@@ -18,20 +18,29 @@ namespace AgcDriver {
 
 enum class FrameCallKind : std::uint32_t {
     RegisterShader = 1,
-    ResolveShaderAbi,
-    ResolveGraphicsAbi,
-    ResolveGraphicsStagesAbi,
-    RegisterVideoOutput,
-    SetTessellationFactorRing,
-    Submit,
-    Flip,
-    ReserveEopFlip,
-    Suspend,
-    Memory,
-    FrameStart,
-    End,
-    DisplayBuffer,
-    UnregisterVideoOutput,
+    ResolveShaderAbi = 2,
+    ResolveGraphicsAbi = 3,
+    ResolveGraphicsStagesAbi = 4,
+    RegisterVideoOutput = 5,
+    SetTessellationFactorRing = 6,
+    Submit = 7,
+    Flip = 8,
+    ReserveEopFlip = 9,
+    Suspend = 10,
+    Memory = 11,
+    FrameStart = 12,
+    End = 13,
+    DisplayBuffer = 14,
+    UnregisterVideoOutput = 15,
+    // v3: deterministic shader replay state. The payload stays in the existing
+    // values/context/primitive channels so a v3 reader can keep using the
+    // v1/v2 call decoder unchanged.
+    PipelineKey = 16,
+    DescriptorState = 17,
+    ResourceState = 18,
+    SparseBind = 19,
+    SyncState = 20,
+    ShaderCapture = 21,
 };
 
 struct FrameCall {
@@ -79,7 +88,8 @@ public:
     static constexpr std::string_view CallsName = "calls.bin";
     static constexpr std::string_view MemoryName = "memory.bin";
     static constexpr std::string_view HeaderName = "capture.json";
-    static constexpr std::string_view CallsMagic = "aps5-frame-calls 2\n";
+    static constexpr std::string_view CallsMagic = "aps5-frame-calls 3\n";
+    static constexpr std::string_view CallsMagicV2 = "aps5-frame-calls 2\n";
     static constexpr std::string_view CallsMagicV1 = "aps5-frame-calls 1\n";
     static constexpr std::string_view MemoryMagic = "aps5-frame-memory 1\n";
     static constexpr std::size_t BlockBytes = 64u * 1024u;

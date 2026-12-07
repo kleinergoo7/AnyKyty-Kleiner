@@ -120,7 +120,7 @@ FrameCall decodeCall(FrameCallKind kind, std::span<const std::byte> payload) {
 }
 
 bool knownCall(std::uint32_t kind) {
-    return kind >= static_cast<std::uint32_t>(FrameCallKind::RegisterShader) && kind <= static_cast<std::uint32_t>(FrameCallKind::UnregisterVideoOutput);
+    return kind >= static_cast<std::uint32_t>(FrameCallKind::RegisterShader) && kind <= static_cast<std::uint32_t>(FrameCallKind::ShaderCapture);
 }
 
 std::vector<std::byte> readFile(const std::filesystem::path& path) {
@@ -195,6 +195,12 @@ std::string_view FrameCallName(FrameCallKind kind) {
     case FrameCallKind::FrameStart: return "frame-start";
     case FrameCallKind::End: return "end";
     case FrameCallKind::DisplayBuffer: return "display-buffer";
+    case FrameCallKind::PipelineKey: return "pipeline-key";
+    case FrameCallKind::DescriptorState: return "descriptor-state";
+    case FrameCallKind::ResourceState: return "resource-state";
+    case FrameCallKind::SparseBind: return "sparse-bind";
+    case FrameCallKind::SyncState: return "sync-state";
+    case FrameCallKind::ShaderCapture: return "shader-capture";
     }
     throw std::runtime_error("frame capture: unknown call kind " + std::to_string(static_cast<std::uint32_t>(kind)));
 }
@@ -388,9 +394,19 @@ struct FrameCaptureReader::Stream {
 FrameCaptureReader::FrameCaptureReader(const std::filesystem::path& directory) : memoryPath(directory / FrameCaptureWriter::MemoryName) {
     const auto callsPath = directory / FrameCaptureWriter::CallsName;
     const auto callBytes = readFile(callsPath);
-    if (hasMagic(callBytes, FrameCaptureWriter::CallsMagicV1)) version = 1;
-    else requireMagic(callBytes, FrameCaptureWriter::CallsMagic, callsPath);
-    std::size_t at = (version == 1 ? FrameCaptureWriter::CallsMagicV1 : FrameCaptureWriter::CallsMagic).size();
+    std::string_view callsMagic = FrameCaptureWriter::CallsMagic;
+    if (hasMagic(callBytes, FrameCaptureWriter::CallsMagic)) {
+        version = 3;
+    } else if (hasMagic(callBytes, FrameCaptureWriter::CallsMagicV2)) {
+        version = 2;
+        callsMagic = FrameCaptureWriter::CallsMagicV2;
+    } else if (hasMagic(callBytes, FrameCaptureWriter::CallsMagicV1)) {
+        version = 1;
+        callsMagic = FrameCaptureWriter::CallsMagicV1;
+    } else {
+        requireMagic(callBytes, FrameCaptureWriter::CallsMagic, callsPath);
+    }
+    std::size_t at = callsMagic.size();
     while (at < callBytes.size()) {
         if (callBytes.size() - at < 8) {
             truncated = true;

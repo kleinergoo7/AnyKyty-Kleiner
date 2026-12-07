@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_FRAMERECORDER_HPP
 
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameCaptureHook.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "SceTypes.hpp"
 #include <atomic>
@@ -34,6 +35,7 @@ public:
     std::uint32_t ReserveEopFlip(const FlipInfo& info, const std::function<std::uint32_t()>& reserve);
     void Suspend(const std::function<void()>& accept);
     void PresentBuffer(const DisplayBuffer& buffer);
+    void HostCapture(const FrameCaptureHook::OperationState& state);
 
 private:
     enum class State { Waiting, Recording, Done };
@@ -53,6 +55,7 @@ private:
     void record(FrameCall call, const std::function<void()>& accept = {});
     void reserveEopFlipLocked(const FlipInfo& info, std::uint32_t token);
     void handOff(FrameCall call, const std::function<bool()>& accept);
+    void maybeStartAtFirstSubmit();
     void frameBoundaryLocked();
     void start();
     void finish();
@@ -61,6 +64,7 @@ private:
     bool covers(std::uint64_t address, std::uint64_t bytes) const;
     void checkDisk() const;
     void stop(const char* reason) noexcept;
+    static void HostCaptureThunk(const FrameCaptureHook::OperationState& state);
 
     const std::filesystem::path directory;
     const std::filesystem::path trigger;
@@ -82,8 +86,12 @@ private:
     std::uint64_t recordedFrames = 0;
     std::uint64_t startBoundary = 0;
     std::uint64_t attempts = 0;
-    std::uint64_t ordinal = 0;
+    std::atomic<std::uint64_t> ordinal{0};
+    std::mutex hostMutex;
+    std::atomic<bool> hostCapture{false};
     std::uint64_t memoryGroups = 0;
+    std::uint64_t unreadableBytes = 0;
+    bool          memoryStale = false;
     std::uint64_t allocationGeneration = 0;
     std::uint64_t unrecordedAccepts = 0;
 };

@@ -44,6 +44,44 @@ std::uint64_t Address(const void* pointer) {
     return reinterpret_cast<std::uintptr_t>(pointer);
 }
 
+std::string JsonString(std::string_view value) {
+    std::string out = "\"";
+    for (const auto character : value) {
+        switch (character) {
+        case '\\': out += "\\\\"; break;
+        case '"': out += "\\\""; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (static_cast<unsigned char>(character) < 0x20) break;
+            out += character;
+            break;
+        }
+    }
+    out += '"';
+    return out;
+}
+
+std::string CaptureSettings() {
+    static constexpr std::array names{
+        "ANYPS5_GPU", "ANYPS5_REQUIRE_VULKAN", "KYTY_ASYNC_PIPELINES", "KYTY_COMPILE_WORKERS",
+        "KYTY_SHADER_CACHE", "KYTY_PIPELINE_MANIFEST", "KYTY_PIPELINE_BINARIES", "KYTY_NATIVE_RT",
+        "KYTY_DEBUG_LOOP_ITERATIONS", "KYTY_GUARD_PIXEL_LOOPS", "KYTY_WAVE_SPLIT_CHECK",
+        "KYTY_FALLBACKS", "KYTY_MEMORY_BUDGET_MB", "KYTY_GUEST_MIRROR_MAX_MIB",
+    };
+    std::string out;
+    for (const auto* name : names) {
+        const auto* value = std::getenv(name);
+        if (value == nullptr) continue;
+        if (!out.empty()) out += ',';
+        out += JsonString(name);
+        out += ':';
+        out += JsonString(value);
+    }
+    return out;
+}
+
 std::pair<std::uint64_t, std::uint64_t> Progress() {
     std::uint64_t accepted = 0;
     std::uint64_t completed = 0;
@@ -203,7 +241,18 @@ void FrameRecorder::Submit(const Packet& packet, std::uint32_t queue, const std:
     call.address = Address(packet.addr);
     call.size = packet.dw_num;
     call.flags = packet.flags;
+    try {
+        maybeStartAtFirstSubmit();
+    } catch (const std::exception& failure) {
+        stop(failure.what());
+    }
     handOff(std::move(call), accept);
+}
+
+void FrameRecorder::maybeStartAtFirstSubmit() {
+    if (atBoundary != 0) return;
+    std::lock_guard lock(mutex);
+    if (state == State::Waiting && unrecordedAccepts == 0) start();
 }
 
 void FrameRecorder::Flip(const FlipInfo& info, const std::function<void()>& accept) {
@@ -253,19 +302,103 @@ void FrameRecorder::PresentBuffer(const DisplayBuffer& buffer) {
 }
 
 void FrameRecorder::write(FrameCall call) {
-    if (call.kind == FrameCallKind::Submit && !covers(call.address, call.size * sizeof(std::uint32_t))) {
+    if (!memoryStale && call.kind == FrameCallKind::Submit && !covers(call.address, call.size * sizeof(std::uint32_t))) {
         throw std::runtime_error("the submitted command buffer is outside captured memory");
     }
-    if (call.kind == FrameCallKind::SetTessellationFactorRing && !covers(call.address, call.size)) {
+    if (!memoryStale && call.kind == FrameCallKind::SetTessellationFactorRing && !covers(call.address, call.size)) {
         throw std::runtime_error("the tessellation factor ring is outside captured memory");
     }
-    if ((call.kind == FrameCallKind::RegisterShader || call.kind == FrameCallKind::ResolveShaderAbi) &&
+    if (!memoryStale && (call.kind == FrameCallKind::RegisterShader || call.kind == FrameCallKind::ResolveShaderAbi) &&
         call.address != 0 && !covers(call.address, sizeof(Shader))) {
         throw std::runtime_error("a shader registration header is outside captured memory");
     }
-    call.ordinal = ++ordinal;
+    call.ordinal = ordinal.fetch_add(1, std::memory_order_relaxed) + 1;
     std::tie(call.accepted, call.completed) = Progress();
     writer->WriteCall(call);
+}
+
+void FrameRecorder::HostCaptureThunk(const FrameCaptureHook::OperationState& state) {
+    if (auto* recorder = Active()) recorder->HostCapture(state);
+}
+
+void FrameRecorder::HostCapture(const FrameCaptureHook::OperationState& state) {
+    if (!hostCapture.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(hostMutex);
+    if (!writer) return;
+    const auto record = [this](FrameCall call) {
+        call.ordinal = ordinal.fetch_add(1, std::memory_order_relaxed) + 1;
+        std::tie(call.accepted, call.completed) = Progress();
+        writer->WriteCall(call);
+    };
+    try {
+        auto pipeline = make(FrameCallKind::PipelineKey);
+        pipeline.values = {state.stage, state.shaderHash, state.moduleId, state.waveSize,
+                           state.hostSubgroupSize, state.lanePairs};
+        record(std::move(pipeline));
+
+        auto descriptors = make(FrameCallKind::DescriptorState);
+        descriptors.values = {state.descriptors.size()};
+        for (const auto& descriptor : state.descriptors) {
+            const auto count = std::min<std::uint32_t>(descriptor.count, 8u);
+            for (std::uint32_t word = 0; word < count; ++word) {
+                descriptors.context.push_back({
+                    (static_cast<std::uint32_t>(descriptor.kind) << 28u) | (descriptor.index << 8u) | word,
+                    descriptor.words[word],
+                });
+            }
+        }
+        record(std::move(descriptors));
+
+        auto resources = make(FrameCallKind::ResourceState);
+        resources.values.push_back(state.ranges.size());
+        for (const auto& range : state.ranges) {
+            resources.values.push_back(range.address);
+            resources.values.push_back(range.size);
+        }
+        record(std::move(resources));
+
+        auto sync = make(FrameCallKind::SyncState);
+        sync.values = {state.stage, static_cast<std::uint64_t>(state.operation), state.shaderHash};
+        record(std::move(sync));
+
+        auto capture = make(FrameCallKind::ShaderCapture);
+        capture.values = {
+            static_cast<std::uint64_t>(state.operation), state.stage, state.shaderHash, state.moduleId,
+            state.waveSize, state.hostSubgroupSize, state.lanePairs,
+            state.groups[0], state.groups[1], state.groups[2],
+            state.threads[0], state.threads[1], state.threads[2],
+            state.dispatchThreads[0], state.dispatchThreads[1], state.dispatchThreads[2],
+            state.argsAddress, state.args[0], state.args[1], state.args[2], state.flags,
+            state.descriptors.size(), state.ranges.size(), state.userData.size(),
+            state.flattenedSrt.size(), state.shaderDataDwords,
+        };
+        for (const auto word : state.userData) capture.values.push_back(word);
+        for (const auto word : state.flattenedSrt) capture.values.push_back(word);
+        for (const auto& descriptor : state.descriptors) {
+            const auto count = std::min<std::uint32_t>(descriptor.count, 8u);
+            for (std::uint32_t word = 0; word < count; ++word) {
+                capture.context.push_back({
+                    (static_cast<std::uint32_t>(descriptor.kind) << 28u) | (descriptor.index << 8u) | word,
+                    descriptor.words[word],
+                });
+            }
+        }
+        for (std::size_t index = 0; index < state.ranges.size(); ++index) {
+            const auto& range = state.ranges[index];
+            const std::uint32_t words[4] = {
+                static_cast<std::uint32_t>(range.address),
+                static_cast<std::uint32_t>(range.address >> 32u),
+                static_cast<std::uint32_t>(range.size),
+                static_cast<std::uint32_t>(range.size >> 32u),
+            };
+            for (std::uint32_t word = 0; word < 4; ++word) {
+                capture.primitive.push_back({static_cast<std::uint32_t>(index * 4 + word), words[word]});
+            }
+        }
+        record(std::move(capture));
+    } catch (const std::exception& failure) {
+        std::fprintf(stderr, "[frame-capture] host shader record dropped: %s\n", failure.what());
+    }
 }
 
 void FrameRecorder::record(FrameCall call, const std::function<void()>& accept) {
@@ -330,7 +463,7 @@ void FrameRecorder::frameBoundaryLocked() {
             return;
         }
         if (trigger.empty()) {
-            if (boundaries < std::max<std::uint64_t>(atBoundary, 1)) return;
+            if (atBoundary != 0 && boundaries < atBoundary) return;
         } else {
             std::ifstream input(trigger);
             if (!input) return;
@@ -355,6 +488,7 @@ void FrameRecorder::start() {
         if (std::filesystem::exists(directory / file)) throw std::runtime_error("the capture directory already contains a capture");
     }
     checkDisk();
+    memoryStale = false;
     allocationGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     collectRanges();
     writer = std::make_unique<FrameCaptureWriter>(directory);
@@ -381,11 +515,15 @@ void FrameRecorder::start() {
         collectDisplay = true;
     }
     state = State::Recording;
+    hostCapture.store(true, std::memory_order_release);
+    FrameCaptureHook::SetSink(&FrameRecorder::HostCaptureThunk);
     std::fprintf(stderr, "[frame-capture] started at frame boundary %llu\n", static_cast<unsigned long long>(startBoundary));
 }
 
 void FrameRecorder::finish() {
     if (!WaitForIdle()) throw std::runtime_error("the GPU did not go idle after the last frame");
+    hostCapture.store(false, std::memory_order_release);
+    FrameCaptureHook::SetSink(nullptr);
     auto end = make(FrameCallKind::End);
     write(std::move(end));
     std::map<std::uint64_t, DisplayBuffer> presented;
@@ -413,24 +551,39 @@ void FrameRecorder::finish() {
                        buffer.pitchInPixel, buffer.dccAddress, buffer.dccClearColor, buffer.alignment};
         write(std::move(call));
     }
-    if (allocationGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {
+    if (!memoryStale && allocationGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {
         throw std::runtime_error("guest memory mappings changed during capture");
     }
     std::uintptr_t arenaBase = 0;
     std::size_t arenaBytes = 0;
     GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
-    const auto header = std::string("{\"magic\":\"aps5-frame-capture 1\",\"commit\":\"") + APS5_TRACE_COMMIT +
-        "\",\"arena_base\":" + std::to_string(arenaBase) + ",\"arena_bytes\":" + std::to_string(arenaBytes) +
-        ",\"start_boundary\":" + std::to_string(startBoundary) + ",\"frames\":" + std::to_string(recordedFrames) +
-        ",\"calls\":" + std::to_string(ordinal) + ",\"memory_groups\":" + std::to_string(memoryGroups) + "}\n";
-    try {
-        writer->Finish(header);
-    } catch (...) {
-        std::error_code error;
-        std::filesystem::remove(directory / FrameCaptureWriter::HeaderName, error);
-        throw;
+    const auto dirty = APS5_TRACE_DIRTY != 0;
+    const auto header = std::string("{\"magic\":\"aps5-frame-capture 1\"") +
+        ",\"calls_format\":3" +
+        ",\"commit\":" + JsonString(APS5_TRACE_COMMIT) +
+        ",\"dirty\":" + (dirty ? "true" : "false") +
+        ",\"stamps\":{\"commit\":" + JsonString(APS5_TRACE_COMMIT) + ",\"dirty\":" + (dirty ? "true" : "false") + "}" +
+        ",\"device\":\"unknown\"" +
+        ",\"settings\":{" + CaptureSettings() + "}" +
+        ",\"expected\":{}" +
+        ",\"arena_base\":" + std::to_string(arenaBase) +
+        ",\"arena_bytes\":" + std::to_string(arenaBytes) +
+        ",\"start_boundary\":" + std::to_string(startBoundary) +
+        ",\"frames\":" + std::to_string(recordedFrames) +
+        ",\"calls\":" + std::to_string(ordinal.load()) +
+        ",\"memory_groups\":" + std::to_string(memoryGroups) +
+        ",\"unreadable_bytes\":" + std::to_string(unreadableBytes) + "}\n";
+    {
+        std::lock_guard hostLock(hostMutex);
+        try {
+            writer->Finish(header);
+        } catch (...) {
+            std::error_code error;
+            std::filesystem::remove(directory / FrameCaptureWriter::HeaderName, error);
+            throw;
+        }
+        writer.reset();
     }
-    writer.reset();
     ranges.clear();
     state = State::Done;
     StopFrameCaptureSerials();
@@ -439,8 +592,14 @@ void FrameRecorder::finish() {
 }
 
 void FrameRecorder::emitMemory(bool snapshot) {
+    if (memoryStale) return;
     if (allocationGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {
-        throw std::runtime_error("guest memory mappings changed during capture");
+        if (!hostCapture.load(std::memory_order_acquire)) {
+            throw std::runtime_error("guest memory mappings changed during capture");
+        }
+        memoryStale = true;
+        std::fprintf(stderr, "[frame-capture] guest mappings changed; continuing with shader records only\n");
+        return;
     }
     std::optional<SettledHold> hold;
     if (!snapshot) {
@@ -458,7 +617,17 @@ void FrameRecorder::emitMemory(bool snapshot) {
         for (std::uint64_t offset = 0; offset < range.bytes;) {
             checkDisk();
             bytes.resize(static_cast<std::size_t>(std::min<std::uint64_t>(FrameCaptureWriter::ChunkBytes, range.bytes - offset)));
-            if (!ReadFrameCaptureMemory(range.address + offset, bytes)) throw UnsupportedRange(range.address + offset);
+            if (!ReadFrameCaptureMemory(range.address + offset, bytes)) {
+                if (!hostCapture.load(std::memory_order_acquire)) throw UnsupportedRange(range.address + offset);
+                const auto pages = (bytes.size() + PageBytes - 1) / PageBytes;
+                if (snapshot) {
+                    for (std::size_t skipped = 0; skipped < pages; ++skipped) range.hashes.push_back(~std::uint64_t{0});
+                }
+                page += pages;
+                unreadableBytes += bytes.size();
+                offset += bytes.size();
+                continue;
+            }
             if (snapshot) writer->WriteSnapshot(range.address + offset, bytes);
             for (std::size_t inChunk = 0; inChunk < bytes.size(); inChunk += PageBytes, ++page) {
                 const auto data = std::span<const std::byte>(bytes).subspan(inChunk, std::min(PageBytes, bytes.size() - inChunk));
@@ -474,8 +643,12 @@ void FrameRecorder::emitMemory(bool snapshot) {
             offset += bytes.size();
         }
     }
-    if (allocationGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {
-        throw std::runtime_error("guest memory mappings changed while reading the capture");
+    if (!memoryStale && allocationGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {
+        if (!hostCapture.load(std::memory_order_acquire)) {
+            throw std::runtime_error("guest memory mappings changed while reading the capture");
+        }
+        memoryStale = true;
+        std::fprintf(stderr, "[frame-capture] guest mappings changed while reading; continuing with shader records only\n");
     }
     if (changed) {
         ++memoryGroups;
@@ -574,10 +747,15 @@ void FrameRecorder::stop(const char* reason) noexcept {
         collectDisplay = false;
         displayBuffers.clear();
     }
+    hostCapture.store(false, std::memory_order_release);
+    FrameCaptureHook::SetSink(nullptr);
     ranges.clear();
     prologue.clear();
     reservations.clear();
-    writer.reset();
+    {
+        std::lock_guard hostLock(hostMutex);
+        writer.reset();
+    }
     state = State::Done;
     StopFrameCaptureSerials();
     done.store(true, std::memory_order_release);
