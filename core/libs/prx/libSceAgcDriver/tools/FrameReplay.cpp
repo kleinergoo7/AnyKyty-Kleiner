@@ -74,9 +74,21 @@ struct Dump {
 
 enum class ResetFault { None, KeepOwners, WrongByte, OmitOwners, Remap };
 
+struct ShaderReplace {
+    std::uint64_t hash = 0;
+    std::filesystem::path path;
+};
+
+struct OutputHash {
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+};
+
 struct Options {
     std::filesystem::path directory;
     std::vector<Dump> dumps;
+    std::vector<OutputHash> outputHashes;
+    std::vector<ShaderReplace> shaderReplace;
     std::filesystem::path frames;
     bool pace = true;
     bool strict = false;
@@ -90,6 +102,7 @@ struct Options {
     bool synthesize = true;
     std::size_t repeat = 1;
     bool shaders = false;
+    bool captureReport = false;
     std::filesystem::path shaderCode;
     std::size_t submits = 0;
     bool traceSerials = false;
@@ -716,6 +729,12 @@ struct Replay {
         case FrameCallKind::FrameStart:
         case FrameCallKind::End:
         case FrameCallKind::DisplayBuffer:
+        case FrameCallKind::PipelineKey:
+        case FrameCallKind::DescriptorState:
+        case FrameCallKind::ResourceState:
+        case FrameCallKind::SparseBind:
+        case FrameCallKind::SyncState:
+        case FrameCallKind::ShaderCapture:
             return;
         }
         throw std::runtime_error("frame replay: unknown call kind");
@@ -1121,6 +1140,11 @@ int usage() {
                          "  --submits <n>       replays nothing; lists the first n submissions and flips of the captured frames with\n"
                          "                      their queue and serials, the packets of each and the fields of its waits and releases\n"
                          "  --dump              writes guest memory to a file after the replay (hexadecimal or decimal)\n"
+                         "  --output-hash <address>:<bytes>\n"
+                         "                      prints a hash of a guest range after a complete replay\n"
+                         "  --shader-replace <hash>:<file>\n"
+                         "                      replaces a registered shader's code before replay\n"
+                         "  --capture-report    replays nothing; lists captured pipeline, descriptor, resource and dispatch records\n"
                          "  --frames <dir>      writes each recorded and replayed display buffer as reference-<n>.bmp and replay-<n>.bmp\n");
     return 2;
 }
@@ -1137,6 +1161,111 @@ Dump parseDump(std::string_view text) {
         return static_cast<std::uint64_t>(parsed);
     };
     return {number(text.substr(0, first)), number(text.substr(first + 1, second - first - 1)), std::filesystem::path(std::string(text.substr(second + 1)))};
+}
+
+ShaderReplace parseShaderReplace(std::string_view text) {
+    const auto colon = text.find(':');
+    if (colon == std::string_view::npos) throw std::invalid_argument("frame replay: --shader-replace takes <hash>:<file>");
+    const std::string hash(text.substr(0, colon));
+    char* end = nullptr;
+    const auto parsed = std::strtoull(hash.c_str(), &end, 16);
+    if (hash.empty() || end != hash.c_str() + hash.size()) throw std::invalid_argument("frame replay: '" + hash + "' is not a hexadecimal shader hash");
+    return {static_cast<std::uint64_t>(parsed), std::filesystem::path(std::string(text.substr(colon + 1)))};
+}
+
+OutputHash parseOutputHash(std::string_view text) {
+    const auto colon = text.find(':');
+    if (colon == std::string_view::npos) throw std::invalid_argument("frame replay: --output-hash takes <address>:<bytes>");
+    const auto number = [](std::string_view part) {
+        const std::string value(part);
+        char* end = nullptr;
+        const auto parsed = std::strtoull(value.c_str(), &end, 0);
+        if (value.empty() || end != value.c_str() + value.size()) throw std::invalid_argument("frame replay: '" + value + "' is not a number");
+        return static_cast<std::uint64_t>(parsed);
+    };
+    return {number(text.substr(0, colon)), number(text.substr(colon + 1))};
+}
+
+std::uint64_t contentHash(const std::byte* bytes, std::size_t size);
+
+void applyShaderReplacements(const FrameCaptureReader& reader, const Options& options) {
+    if (options.shaderReplace.empty()) return;
+    for (const auto& call : reader.Calls()) {
+        if (call.kind != FrameCallKind::RegisterShader || call.address == 0) continue;
+        auto* shader = reinterpret_cast<Shader*>(static_cast<std::uintptr_t>(call.address));
+        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(shader, sizeof(Shader));
+        if (shader->code == nullptr || shader->shader_size == 0) continue;
+        auto* const code = const_cast<void*>(shader->code);
+        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(code, shader->shader_size);
+        const auto hash = contentHash(static_cast<const std::byte*>(code), shader->shader_size);
+        for (const auto& replacement : options.shaderReplace) {
+            if (replacement.hash != hash) continue;
+            std::ifstream file(replacement.path, std::ios::binary);
+            if (!file) throw std::runtime_error("frame replay: cannot open " + replacement.path.string());
+            const std::vector<char> chars((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+            std::vector<std::byte> bytes(chars.size());
+            std::memcpy(bytes.data(), chars.data(), chars.size());
+            if (bytes.size() != shader->shader_size) {
+                char hashText[32];
+                std::snprintf(hashText, sizeof(hashText), "%016llx", static_cast<unsigned long long>(hash));
+                throw std::runtime_error("frame replay: replacement for shader 0x" + std::string(hashText) + " is " +
+                                         std::to_string(bytes.size()) + " bytes, the registered shader is " +
+                                         std::to_string(shader->shader_size));
+            }
+            GuestArena::GuestArenaBeginHostWrite_nid_postfix(code, bytes.size());
+            std::memcpy(code, bytes.data(), bytes.size());
+            GuestArena::GuestArenaEndHostWrite_nid_postfix(code, bytes.size());
+            std::fprintf(stderr, "[frame-replay] replaced shader 0x%016llx from %s\n",
+                         static_cast<unsigned long long>(hash), replacement.path.string().c_str());
+        }
+    }
+}
+
+int listCapture(const Options& options) {
+    const FrameCaptureReader reader(options.directory);
+    std::size_t pipelineKeys = 0;
+    std::size_t descriptorStates = 0;
+    std::size_t resourceStates = 0;
+    std::size_t syncStates = 0;
+    std::string captures;
+    for (const auto& call : reader.Calls()) {
+        switch (call.kind) {
+        case FrameCallKind::PipelineKey: ++pipelineKeys; continue;
+        case FrameCallKind::DescriptorState: ++descriptorStates; continue;
+        case FrameCallKind::ResourceState: ++resourceStates; continue;
+        case FrameCallKind::SyncState: ++syncStates; continue;
+        case FrameCallKind::ShaderCapture: break;
+        default: continue;
+        }
+        if (call.values.size() < 26) continue;
+        char entry[512];
+        std::snprintf(entry, sizeof(entry),
+                      "%s{\"ordinal\":%llu,\"operation\":%llu,\"stage\":%llu,\"shader\":\"%016llx\",\"module\":\"%016llx\","
+                      "\"wave\":%llu,\"subgroup\":%llu,\"lane_pairs\":%llu,\"groups\":[%llu,%llu,%llu],"
+                      "\"threads\":[%llu,%llu,%llu],\"dispatch_threads\":[%llu,%llu,%llu],\"args\":\"%llx\","
+                      "\"flags\":%llu,\"descriptors\":%llu,\"ranges\":%llu,\"user_data\":%llu,\"flattened_srt\":%llu,"
+                      "\"shader_data_dwords\":%llu,\"descriptor_words\":%zu,\"range_words\":%zu,"
+                      "\"accepted\":%llu,\"completed\":%llu}",
+                      captures.empty() ? "" : ",", static_cast<unsigned long long>(call.ordinal),
+                      static_cast<unsigned long long>(call.values[0]), static_cast<unsigned long long>(call.values[1]),
+                      static_cast<unsigned long long>(call.values[2]), static_cast<unsigned long long>(call.values[3]),
+                      static_cast<unsigned long long>(call.values[4]), static_cast<unsigned long long>(call.values[5]),
+                      static_cast<unsigned long long>(call.values[6]), static_cast<unsigned long long>(call.values[7]),
+                      static_cast<unsigned long long>(call.values[8]), static_cast<unsigned long long>(call.values[9]),
+                      static_cast<unsigned long long>(call.values[10]), static_cast<unsigned long long>(call.values[11]),
+                      static_cast<unsigned long long>(call.values[12]), static_cast<unsigned long long>(call.values[13]),
+                      static_cast<unsigned long long>(call.values[14]), static_cast<unsigned long long>(call.values[15]),
+                      static_cast<unsigned long long>(call.values[16]), static_cast<unsigned long long>(call.values[20]),
+                      static_cast<unsigned long long>(call.values[21]), static_cast<unsigned long long>(call.values[22]),
+                      static_cast<unsigned long long>(call.values[23]), static_cast<unsigned long long>(call.values[24]),
+                      static_cast<unsigned long long>(call.values[25]), call.context.size(), call.primitive.size(),
+                      static_cast<unsigned long long>(call.accepted), static_cast<unsigned long long>(call.completed));
+        captures += entry;
+    }
+    std::printf("{\"pipeline_keys\":%zu,\"descriptor_states\":%zu,\"resource_states\":%zu,\"sync_states\":%zu,"
+                "\"shader_captures\":[%s]}\n",
+                pipelineKeys, descriptorStates, resourceStates, syncStates, captures.c_str());
+    return 0;
 }
 
 void writeDump(const Dump& dump) {
@@ -1552,6 +1681,7 @@ int run(const Options& options) {
 #endif
     if (reader.Truncated()) std::fprintf(stderr, "[frame-replay] the capture is truncated; replaying the complete records\n");
     auto skipped = restoreMemory(reader);
+    applyShaderReplacements(reader, options);
     auto resetSince = options.repeat > 1 ? watchBaseline(reader, skipped) : 0;
     const auto loaded = Clock::now();
     Replay replay{options, reader};
@@ -1617,8 +1747,20 @@ int run(const Options& options) {
         passes.push_back(measured);
     }
     FrameCheck check;
+    std::string outputHashes;
     if (replay.unfinished == 0) {
         for (const auto& dump : options.dumps) writeDump(dump);
+        for (const auto& output : options.outputHashes) {
+            if (output.bytes == 0) continue;
+            const auto* const pointer = reinterpret_cast<const std::byte*>(static_cast<std::uintptr_t>(output.address));
+            GuestArena::GuestArenaPrepareHostRead_nid_no_patch(pointer, static_cast<std::size_t>(output.bytes));
+            const auto hash = contentHash(pointer, static_cast<std::size_t>(output.bytes));
+            char entry[160];
+            std::snprintf(entry, sizeof(entry), "%s{\"address\":\"%llx\",\"bytes\":%llu,\"hash\":\"%016llx\"}",
+                          outputHashes.empty() ? "" : ",", static_cast<unsigned long long>(output.address),
+                          static_cast<unsigned long long>(output.bytes), static_cast<unsigned long long>(hash));
+            outputHashes += entry;
+        }
         check = compareFrames(reader, options);
     } else if (!options.dumps.empty()) {
         std::fprintf(stderr, "[frame-replay] no dumps written: the GPU work did not finish\n");
@@ -1673,7 +1815,7 @@ int run(const Options& options) {
         std::snprintf(steadyDraws, sizeof(steadyDraws), "%.1f", static_cast<double>(steady.Draws()) / static_cast<double>(steady.frames));
     }
     const auto steadyCounters = steady.frames ? "{" + steady.PerFrame() + "}" : "null";
-    std::printf("{\"frames\":%zu,\"replay_s\":%.3f,\"fps\":%.3f,\"frame_ms\":{\"p50\":%.3f,\"p90\":%.3f,\"max\":%.3f,\"each\":[%s]},\"passes\":[%s],\"kept_reservations\":%llu,\"submits\":%llu,\"delta_mib\":%.1f,\"kept_words\":%llu,\"park_restores\":%llu,\"pace_timeouts\":%llu,\"pace_wait_s\":%.3f,\"stale_registrations\":%llu,\"failed_registrations\":%llu,\"skipped_mib\":%.1f,\"skipped_bytes\":%llu,\"threads\":%zu,\"released_waits\":%llu,\"of_them_from_earlier_writes\":%llu,\"of_them_synthesized\":%llu,\"unfinished\":%llu,\"frames_compared\":%zu,\"pixels_identical\":%.6f,\"max_channel_diff\":%d,\"load_s\":%.3f,\"journal_s\":%.3f,\"draws\":%llu,\"draws_per_frame\":%.1f,\"frames_written\":%zu,\"stages\":[%s],\"counters_per_frame\":{%s},\"steady\":{\"frames\":%zu,\"draws_per_frame\":%s,\"counters_per_frame\":%s,\"stages\":[%s],\"sample_coverage\":{\"expected_intervals\":%zu,\"missing_intervals\":%zu,\"late_intervals\":%zu}}}\n",
+    std::printf("{\"frames\":%zu,\"replay_s\":%.3f,\"fps\":%.3f,\"frame_ms\":{\"p50\":%.3f,\"p90\":%.3f,\"max\":%.3f,\"each\":[%s]},\"passes\":[%s],\"kept_reservations\":%llu,\"submits\":%llu,\"delta_mib\":%.1f,\"kept_words\":%llu,\"park_restores\":%llu,\"pace_timeouts\":%llu,\"pace_wait_s\":%.3f,\"stale_registrations\":%llu,\"failed_registrations\":%llu,\"skipped_mib\":%.1f,\"skipped_bytes\":%llu,\"threads\":%zu,\"released_waits\":%llu,\"of_them_from_earlier_writes\":%llu,\"of_them_synthesized\":%llu,\"unfinished\":%llu,\"frames_compared\":%zu,\"pixels_identical\":%.6f,\"max_channel_diff\":%d,\"load_s\":%.3f,\"journal_s\":%.3f,\"draws\":%llu,\"draws_per_frame\":%.1f,\"frames_written\":%zu,\"stages\":[%s],\"counters_per_frame\":{%s},\"steady\":{\"frames\":%zu,\"draws_per_frame\":%s,\"counters_per_frame\":%s,\"stages\":[%s],\"sample_coverage\":{\"expected_intervals\":%zu,\"missing_intervals\":%zu,\"late_intervals\":%zu}},\"output_hashes\":[%s]}\n",
                 frames, seconds, seconds > 0 ? static_cast<double>(frames) / seconds : 0.0, percentile(frameMs, 0.5), percentile(frameMs, 0.9), slowest, frameList.c_str(), passList.c_str(),
                 static_cast<unsigned long long>(replay.keptReservations.load()),
                 static_cast<unsigned long long>(replay.submits.load()), static_cast<double>(replay.deltaBytes.load()) / (1024.0 * 1024.0), static_cast<unsigned long long>(replay.keptWords.load()), static_cast<unsigned long long>(replay.parkRestores.load()), static_cast<unsigned long long>(replay.paceTimeouts.load()),
@@ -1683,7 +1825,8 @@ int run(const Options& options) {
                 static_cast<unsigned long long>(replay.syntheticReleases.load()),
                 static_cast<unsigned long long>(replay.unfinished), check.compared, check.identical, check.maxDifference, std::chrono::duration<double>(loaded - loadStart).count(), journalSeconds,
                 static_cast<unsigned long long>(whole.Draws()), frames > 0 ? static_cast<double>(whole.Draws()) / static_cast<double>(frames) : 0.0, check.written, whole.Stages().c_str(), whole.PerFrame().c_str(),
-                steady.frames, steadyDraws, steadyCounters.c_str(), steady.Stages().c_str(), expectedIntervals, missingIntervals, lateIntervals);
+                steady.frames, steadyDraws, steadyCounters.c_str(), steady.Stages().c_str(), expectedIntervals, missingIntervals, lateIntervals,
+                outputHashes.c_str());
     std::fflush(stdout);
     return replay.unfinished == 0 ? 0 : 3;
 }
@@ -1739,16 +1882,22 @@ int main(int argc, char** argv) {
         else if (argument == "--cold-pipelines") options.coldPipelines = true;
         else if (argument == "--wait-manifest") options.waitManifest = true;
         else if (argument == "--dump" && index + 1 < argc) options.dumps.push_back(parseDump(argv[++index]));
+        else if (argument == "--output-hash" && index + 1 < argc) options.outputHashes.push_back(parseOutputHash(argv[++index]));
+        else if (argument == "--shader-replace" && index + 1 < argc) options.shaderReplace.push_back(parseShaderReplace(argv[++index]));
+        else if (argument == "--capture-report") options.captureReport = true;
         else if (argument == "--frames" && index + 1 < argc) options.frames = argv[++index];
         else if (!argument.starts_with("-") && options.directory.empty()) options.directory = argument;
         else return usage();
     }
     if (options.directory.empty()) return usage();
     int code = 2;
-    const bool listing = options.shaders || options.submits != 0;
+    const bool listing = options.shaders || options.submits != 0 || options.captureReport;
     try {
         configureEnvironment(options);
-        code = options.shaders ? listShaders(options) : options.submits != 0 ? listSubmits(options) : run(options);
+        code = options.shaders ? listShaders(options)
+            : options.submits != 0 ? listSubmits(options)
+            : options.captureReport ? listCapture(options)
+            : run(options);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "agc_frame_replay: %s\n", error.what());
     }
