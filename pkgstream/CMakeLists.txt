@@ -12,6 +12,19 @@
 cmake_minimum_required(VERSION 3.20)
 project(AnyKytyPkgStream CXX)
 
+option(ANYPS5_WINELIB "Build the Windows sources as a native winelib ELF binary" OFF)
+option(PKGSTREAM_STATIC_TEST "Compile the CPU test and the reader into one winelib executable" OFF)
+
+if(ANYPS5_WINELIB)
+    # winegcc defines _WIN32.  Keep it for the Windows API headers, but do not
+    # let libstdc++ select its Windows wchar_t std::filesystem::path ABI: the
+    # host libstdc++ is built with the POSIX char path ABI.  Source files use
+    # __WINE__ for the few Win32 path calls that need an A/W conversion.
+    set(PKGSTREAM_WINELIB_FLAGS -U_WIN32)
+else()
+    set(PKGSTREAM_WINELIB_FLAGS "")
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -44,7 +57,7 @@ endif()
 # WIN32 is false for a Linux-hosted MinGW cross-compiler without a toolchain
 # file, so also detect the Windows target from the compiler name. Native
 # MinGW/MSVC builds keep working through WIN32.
-if(WIN32 OR CMAKE_CXX_COMPILER MATCHES "w64-mingw32|mingw32")
+if(WIN32 OR ANYPS5_WINELIB OR CMAKE_CXX_COMPILER MATCHES "w64-mingw32|mingw32")
     set(PKGSTREAM_PLATFORM "1") # KYTY_PLATFORM_WINDOWS
 else()
     set(PKGSTREAM_PLATFORM "5") # KYTY_PLATFORM_LINUX
@@ -57,45 +70,51 @@ file(GLOB PKG_SOURCES CONFIGURE_DEPENDS
 	"${KYTY_DIR}/common/pkg/*.cpp"
 	"${KYTY_DIR}/common/pkg/kraken/*.cpp")
 
-add_library(libpkgstream SHARED
+set(PKGSTREAM_COMMON_SOURCES
 	${PKG_SOURCES}
 	"${KYTY_DIR}/common/archiveReader.cpp"
 	"${PKGSTREAM_ROOT}/core/libs/prx/libc/src/pkgstream.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/pkgArchiveHooks.cpp")
 
-# Same C ABI on both platforms: libpkgstream.so on Linux,
-# libpkgstream.dll on Windows (no "liblibpkgstream").
-if(WIN32)
-    set_target_properties(libpkgstream PROPERTIES OUTPUT_NAME "libpkgstream" PREFIX "")
-else()
-    set_target_properties(libpkgstream PROPERTIES OUTPUT_NAME "pkgstream")
-endif()
-target_compile_definitions(libpkgstream PRIVATE PKGSTREAM_BUILD_DLL=1)
-
-target_include_directories(libpkgstream PRIVATE
-	"${KYTY_DIR}"
-	"${LIBC_INCLUDE_DIR}"
-	"${CMAKE_CURRENT_BINARY_DIR}/generated")
-
-# These files throw/catch PkgException across the shim boundary, so exceptions
-# must stay enabled even though the rest of AnyKyty builds with -fno-exceptions.
-if(MSVC)
-    target_compile_options(libpkgstream PRIVATE /EHsc /O2 /W3)
-else()
-    target_compile_options(libpkgstream PRIVATE -fexceptions -Wall -Wextra)
+if(PKGSTREAM_STATIC_TEST)
+    add_executable(pkgstream_cpu_test
+        ${PKGSTREAM_COMMON_SOURCES}
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pkgstream_cpu.cpp")
+    target_compile_definitions(pkgstream_cpu_test PRIVATE PKGSTREAM_BUILD_DLL=1)
+    target_include_directories(pkgstream_cpu_test PRIVATE
+        "${KYTY_DIR}" "${LIBC_INCLUDE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    target_compile_options(pkgstream_cpu_test PRIVATE -fexceptions -fPIC -Wall -Wextra ${PKGSTREAM_WINELIB_FLAGS})
     if(ANYPS5_MARCH)
-        target_compile_options(libpkgstream PRIVATE "-march=${ANYPS5_MARCH}")
+        target_compile_options(pkgstream_cpu_test PRIVATE "-march=${ANYPS5_MARCH}")
     endif()
     if(ANYPS5_MTUNE)
-        target_compile_options(libpkgstream PRIVATE "-mtune=${ANYPS5_MTUNE}")
+        target_compile_options(pkgstream_cpu_test PRIVATE "-mtune=${ANYPS5_MTUNE}")
     endif()
+else()
+    add_library(libpkgstream SHARED ${PKGSTREAM_COMMON_SOURCES})
+    if(WIN32 OR ANYPS5_WINELIB)
+        set_target_properties(libpkgstream PROPERTIES OUTPUT_NAME "libpkgstream" PREFIX "")
+    else()
+        set_target_properties(libpkgstream PROPERTIES OUTPUT_NAME "pkgstream")
+    endif()
+    target_compile_definitions(libpkgstream PRIVATE PKGSTREAM_BUILD_DLL=1)
+    target_include_directories(libpkgstream PRIVATE
+        "${KYTY_DIR}" "${LIBC_INCLUDE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    if(MSVC)
+        target_compile_options(libpkgstream PRIVATE /EHsc /O2 /W3)
+    else()
+        target_compile_options(libpkgstream PRIVATE -fexceptions -Wall -Wextra ${PKGSTREAM_WINELIB_FLAGS})
+        if(ANYPS5_MARCH)
+            target_compile_options(libpkgstream PRIVATE "-march=${ANYPS5_MARCH}")
+        endif()
+        if(ANYPS5_MTUNE)
+            target_compile_options(libpkgstream PRIVATE "-mtune=${ANYPS5_MTUNE}")
+        endif()
+    endif()
+    if(UNIX AND NOT ANYPS5_WINELIB)
+        target_link_libraries(libpkgstream PRIVATE dl pthread)
+    endif()
+    add_executable(pkgstream_cpu_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pkgstream_cpu.cpp")
+    target_include_directories(pkgstream_cpu_test PRIVATE "${LIBC_INCLUDE_DIR}")
+    target_link_libraries(pkgstream_cpu_test PRIVATE libpkgstream)
 endif()
-
-# CPU-only: link only what is needed. No emulator objects, no Vulkan, no GPU.
-if(UNIX)
-    target_link_libraries(libpkgstream PRIVATE dl pthread)
-endif()
-
-add_executable(pkgstream_cpu_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pkgstream_cpu.cpp")
-target_include_directories(pkgstream_cpu_test PRIVATE "${LIBC_INCLUDE_DIR}")
-target_link_libraries(pkgstream_cpu_test PRIVATE libpkgstream)

@@ -43,10 +43,17 @@ std::unique_ptr<PackageSource> PackageSource::Open(const std::filesystem::path& 
 	auto source = std::unique_ptr<PackageSource>(new PackageSource(path));
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	(void)error;
+#if defined(__WINE__)
+	HANDLE handle =
+	    CreateFileA(path.string().c_str(), GENERIC_READ,
+	                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+	                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+#else
 	HANDLE handle =
 	    CreateFileW(path.c_str(), GENERIC_READ,
 	                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
 	                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+#endif
 	if (handle == INVALID_HANDLE_VALUE) {
 		throw PkgException(PkgError::NotFound, "PKG file not found");
 	}

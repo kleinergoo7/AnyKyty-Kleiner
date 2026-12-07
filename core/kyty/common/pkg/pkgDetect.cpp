@@ -18,8 +18,12 @@ bool HasPkgExtension(const std::filesystem::path& path) {
 PkgKind ProbePkgKind(const std::filesystem::path& path) {
 	std::array<unsigned char, 4> magic {};
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#if defined(__WINE__)
+	FILE* f = std::fopen(path.string().c_str(), "rb");
+#else
 	FILE* f = nullptr;
 	_wfopen_s(&f, path.c_str(), L"rb");
+#endif
 #else
 	FILE* f = std::fopen(path.c_str(), "rb");
 #endif

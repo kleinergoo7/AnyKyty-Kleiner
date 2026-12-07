@@ -9,6 +9,7 @@
 #   local-ci.sh package              # package + validate artifacts
 #   local-ci.sh rust-windows         # cross-build the Rust AnyKyty executables on Ubuntu
 #   local-ci.sh package-windows      # assemble the no-Python Windows quickstart
+#   local-ci.sh winelib              # build/test Windows pkgstream code as winelib
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 MODE="${1:---help}"
@@ -51,6 +52,9 @@ case "$MODE" in
     ;;
   package-windows)
     ./scripts/ci/package-windows.sh
+    ;;
+  winelib)
+    ./scripts/ci/winelib.sh
     ;;
   *)
     echo "usage: local-ci.sh {preflight|build|incremental|--target T|tests|package}" >&2
