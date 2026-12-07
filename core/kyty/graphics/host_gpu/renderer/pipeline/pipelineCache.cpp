@@ -3165,6 +3165,10 @@ void PipelineCache::PostDueDriverCache(bool force) {
 void PipelineCache::Save() {
 	m_driver_cache_timer = {};
 	m_store.Finish();
+	if (!m_store_marker_path.empty()) {
+		std::error_code ec;
+		std::filesystem::remove(m_store_marker_path, ec);
+	}
 	FlushDriverCache();
 }
 

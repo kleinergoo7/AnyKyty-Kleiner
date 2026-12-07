@@ -866,17 +866,32 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
         });
         hdrProbe.Poll(window.Handle());
         const auto extensions = windowExtensions(window.Handle());
+        std::fprintf(stderr, "[videoout] attaching window %p with %zu Vulkan extensions (stop=%d)\n", static_cast<void*>(window.Handle()), extensions.size(), token.stop_requested() ? 1 : 0);
+        std::fflush(stderr);
         AgcDriverAttachWindow_nid_postfix({window.Handle(), extensions, &createWindowSurface, &windowDrawableSize, VIDEO_OUT_DEFAULT_WIDTH, VIDEO_OUT_DEFAULT_HEIGHT, nullptr, &idle, nullptr, [] {
             return AgcDriver::FrameTiming::Clock::now() - lastMainFlip < std::chrono::milliseconds(300);
         }});
         hdrGeneration = AgcDriver::CurrentHostHdr().generation;
+        std::fprintf(stderr, "[videoout] window attached (stop=%d)\n", token.stop_requested() ? 1 : 0);
+        std::fflush(stderr);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[videoout] window setup failed: %s (stop=%d)\n", error.what(), token.stop_requested() ? 1 : 0);
+        std::fflush(stderr);
+        hdrProbe.Release();
+        OnMainThread([&] { window.Destroy(); });
+        started.set_exception(std::current_exception());
+        return;
     } catch (...) {
+        std::fprintf(stderr, "[videoout] window setup failed with a non-standard exception (stop=%d)\n", token.stop_requested() ? 1 : 0);
+        std::fflush(stderr);
         hdrProbe.Release();
         OnMainThread([&] { window.Destroy(); });
         started.set_exception(std::current_exception());
         return;
     }
     started.set_value();
+    std::fprintf(stderr, "[videoout] present loop running\n");
+    std::fflush(stderr);
     struct DialogPresenter {
         ~DialogPresenter() { ModalDialogSetPresenter_nid_postfix(false); }
     } dialogPresenter;
@@ -934,6 +949,10 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                     const std::unique_ptr<char, decltype(&SDL_free)> extendedText(event.type == SDL_TEXTEDITING_EXT ? event.editExt.text : nullptr, SDL_free);
                     if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_CLOSE) windowCloseSeen = true;
                     if (event.type == SDL_QUIT) return true;
+                    if (event.type == SDL_KEYDOWN && event.key.repeat == 0 && event.key.keysym.sym == SDLK_F2) {
+                        if ((event.key.keysym.mod & KMOD_SHIFT) != 0) AgcDriverTogglePerformanceOverlayDetails_nid_postfix();
+                        else AgcDriverTogglePerformanceOverlay_nid_postfix();
+                    }
                     const bool padOwnedMouse = padInput->MouseModeEnabled();
                     padInput->HandleEvent(event, window);
                     if (window.Handle() != nullptr) {
@@ -1053,6 +1072,8 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
         if (!flipQueue->failure) flipQueue->failure = std::current_exception();
     }
     hdrProbe.Release();
+    std::fprintf(stderr, "[videoout] present loop exiting (stop=%d)\n", token.stop_requested() ? 1 : 0);
+    std::fflush(stderr);
     OnMainThread([&] {
         padInput.reset();
         mouseInput.reset();

@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/KytyShim/src/EntryApi.hpp"
 #include "prx/libSceAgcDriver/KytyShim/src/EntryPure.hpp"
+#include "graphics/presentation/performanceOverlay.h"
 #include "prx/libSceAgcDriver/Execution/include/DisplayBuffer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -54,7 +55,11 @@ extern "C" void AgcDriverUseGcnShaders_nid_postfix() {
 }
 
 extern "C" void AgcDriverTogglePerformanceOverlay_nid_postfix() {
-    Note("the performance overlay");
+    Libs::Graphics::TogglePerformanceOverlay();
+}
+
+extern "C" void AgcDriverTogglePerformanceOverlayDetails_nid_postfix() {
+    Libs::Graphics::TogglePerformanceOverlayDetails();
 }
 
 extern "C" void AgcDriverRequestScreenshot_nid_postfix() {

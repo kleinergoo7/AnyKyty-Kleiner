@@ -249,7 +249,7 @@ void toggleBorderlessAction() {
 void toggleBorderlessDefault() {
     useConfig("Cross = KEY:F\n");
     const auto keys = keysFor(Pad::InputControl::ToggleBorderless);
-    require(keys.size() == 1 && keys[0] == SDL_SCANCODE_F2, "F2 is the only default ToggleBorderless key");
+    require(keys.size() == 1 && keys[0] == SDL_SCANCODE_F3, "F3 is the only default ToggleBorderless key");
     useConfig("ToggleBorderless = KEY:F4\n");
     const auto moved = keysFor(Pad::InputControl::ToggleBorderless);
     require(moved.size() == 1 && moved[0] == SDL_SCANCODE_F4, "a ToggleBorderless line replaces the built-in key");

@@ -664,6 +664,15 @@ void RenderContext::CancelMemoryAdmission(uint64_t address, uint64_t size) {
 bool RenderContext::ReserveMirrorRange(uint64_t address, uint64_t size) {
 	auto& mirror = *m_buffer_cache.GetGuestMirror();
 	if (!GuestRange{address, size}.Valid() || !mirror.Holds(address, size)) return false;
+	// A guest GPU mapping can reserve far more address space than the device's sparse mirror. Defer a range
+	// larger than the mirror this device actually got to the device-address fault path, which admits only the
+	// windows the GPU touches. On the reference 40 GiB mirror this defers a 288 GiB reservation; a device with
+	// a larger mirror still pre-admits a range that fits.
+	const uint64_t deferred_limit = mirror.Size() != 0 ? mirror.Size() : (8ull << 30);
+	if (size > deferred_limit) {
+		std::fprintf(stderr, "[kyty-mirror] deferring mirror range %#lx+%#lx (limit %#lx) to device faults\n", address, size, deferred_limit);
+		return true;
+	}
 	const auto end = address + size;
 	const bool previous = address > mirror.Base() && m_mapped_ranges.Contains(address - 1, 1);
 	const bool next = end < mirror.Base() + mirror.GuestSpan() && m_mapped_ranges.Contains(end, 1);

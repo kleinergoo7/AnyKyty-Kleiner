@@ -219,7 +219,12 @@ static void TestShapeUsesFastHeap() {
     void* storage = _ZN3WTF10fastMallocEm(shapeSize);
     guest.ptr()->m_shape.reset(new (storage) WebCore::Region::Shape(*united.ptr()->m_shape));
     Require(_ZNK7WebCore6Region9totalAreaEv(guest.ptr()) == 200);
-    _ZN7WebCore6Region5uniteERKS0_(guest.ptr(), WebCore::Region{WebCore::IntRect{WebCore::IntPoint{0, 0}, WebCore::IntSize{200, 200}}, nullptr});
+    RegionHolder nullShape;
+    _ZN7WebCore6RegionC1Ev(nullShape.ptr());
+    nullShape.ptr()->m_bounds = WebCore::IntRect{WebCore::IntPoint{0, 0}, WebCore::IntSize{200, 200}};
+    Require(nullShape.ptr()->m_shape == nullptr);
+    _ZN7WebCore6Region5uniteERKS0_(guest.ptr(), *nullShape.ptr());
+    _ZN7WebCore6RegionD1Ev(nullShape.ptr());
     Require(guest.ptr()->m_shape == nullptr && _ZNK7WebCore6Region9totalAreaEv(guest.ptr()) == 40000);
 
     storage = _ZN3WTF10fastMallocEm(shapeSize);

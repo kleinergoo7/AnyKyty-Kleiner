@@ -109,6 +109,23 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 #endif
 	const auto start      = std::chrono::steady_clock::now();
 	const auto store_path = SelectShaderStorePath(path, header, stamp);
+	// A store is only trusted if the session that wrote it reached a clean shutdown. A crash can leave a valid-looking
+	// frame whose module or pipeline state makes the graphics driver fault instead of rejecting it. Mark the session
+	// running here, and remove the mark from Save() after the store has been finished.
+	m_store_marker_path = store_path;
+	m_store_marker_path += ".unclean";
+	std::error_code marker_ec;
+	if (std::filesystem::exists(m_store_marker_path, marker_ec)) {
+		std::error_code remove_ec;
+		std::filesystem::remove(store_path, remove_ec);
+		std::filesystem::remove(std::filesystem::path(store_path.string() + ".idx"), remove_ec);
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shader cache: discarding {} (the previous session did not exit cleanly)\n",
+		    Common::PathToString(store_path)));
+	}
+	if (std::ofstream marker(m_store_marker_path, std::ios::binary | std::ios::trunc); marker) {
+		marker << "unclean\n";
+	}
 	if (store_path != path) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "Shader cache: preserving {} (different profile); using {}\n", Common::PathToString(path),
@@ -147,6 +164,19 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 	}
 	WarmUpNativePipelines();
 	const auto modules = MapModules();
+	// A restored graphics pipeline is created before the guest has recreated the render-pass and layout objects it
+	// refers to. Some drivers (RADV on the RX 580) fault inside vkCreateGraphicsPipelines for such a handle instead of
+	// returning an error. Restore the shader modules, and let the pipeline be created on demand once the guest has
+	// built the objects it needs. Opt in with KYTY_RESTORE_GRAPHICS_PIPELINES=1.
+	const char* restore_graphics_env = std::getenv("KYTY_RESTORE_GRAPHICS_PIPELINES");
+	const bool  restore_graphics = restore_graphics_env != nullptr && std::string_view(restore_graphics_env) == "1";
+	if (!m_graphics_pipelines.empty()) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shader cache: {} graphics pipeline handles {} (KYTY_RESTORE_GRAPHICS_PIPELINES={})\n",
+		    m_graphics_pipelines.size(), restore_graphics ? "restored at startup" : "deferred to on-demand",
+		    restore_graphics ? "1" : "0"));
+		if (!restore_graphics) m_graphics_pipelines.clear();
+	}
 #if defined(ANYPS5_KYTY)
 	if (Config::PipelineManifestEnabled() && !PipelineCacheTitleId().empty()) {
 		for (const auto& key: m_graphics_pipelines | std::views::keys) {

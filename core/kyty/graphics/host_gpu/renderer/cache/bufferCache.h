@@ -399,7 +399,7 @@ private:
 	void                   RelieveGuestMirror();
 	uint64_t               GiveBackColdBlocks(uint64_t bytes, const char* reason);
 	uint64_t               GiveBackBlocks(uint64_t bytes, uint32_t older_than, const char* what, const char* reason);
-	void                   AdmitMirrorGrowth(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool     AdmitMirrorGrowth(uint64_t vaddr, uint64_t size);
 	void                   CheckMirrorRange(uint64_t vaddr, uint64_t size) noexcept;
 	void                   CheckMirrorCopies(std::span<const vk::BufferCopy> copies) noexcept;
 	WriteFaultOwner InvalidateGuestWriteFault(uint64_t vaddr);

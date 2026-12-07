@@ -10,6 +10,9 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/hackNotice.h"
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/spscQueue.h"
@@ -2398,6 +2401,15 @@ void BufferCache::ForgetGuestMemory(uint64_t vaddr, uint64_t size) {
 
 void BufferCache::RequestDeviceRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested) {
 	if (vaddr == 0 || size == 0 || !GuestRange {vaddr, size}.Valid()) return;
+#if defined(__linux__)
+	if (size > (32ull << 30)) {
+		Dl_info info {};
+		void*   caller = __builtin_return_address(0);
+		uintptr_t offset = 0;
+		if (dladdr(caller, &info) != 0) offset = reinterpret_cast<uintptr_t>(caller) - reinterpret_cast<uintptr_t>(info.dli_fbase);
+		std::fprintf(stderr, "[kyty-mirror] huge RequestDeviceRange %#lx+%#lx from %s+0x%lx\n", vaddr, size, info.dli_fname != nullptr ? info.dli_fname : "?", offset);
+	}
+#endif
 	RequestRange(vaddr, size, newly_requested);
 	m_guest_mirror->NoteDevice(vaddr, size);
 }
@@ -2407,6 +2419,15 @@ uint64_t BufferCache::Frame() const noexcept {
 }
 
 void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested) {
+#if defined(__linux__)
+	if (size > (32ull << 30)) {
+		Dl_info info {};
+		void*   caller = __builtin_return_address(0);
+		uintptr_t offset = 0;
+		if (dladdr(caller, &info) != 0) offset = reinterpret_cast<uintptr_t>(caller) - reinterpret_cast<uintptr_t>(info.dli_fbase);
+		std::fprintf(stderr, "[kyty-mirror] huge RequestRange %#lx+%#lx from %s+0x%lx\n", vaddr, size, info.dli_fname != nullptr ? info.dli_fname : "?", offset);
+	}
+#endif
 	static_assert(GuestMirror::PageBits == CACHING_PAGEBITS);
 	const auto pin_tick = m_scheduler.CurrentTick();
 	// Submissions before this tick can no longer reference a mirror window they pinned. Retire those pins before
@@ -2417,6 +2438,10 @@ void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_re
 	// range for this tick again.
 	m_guest_mirror->ReleasePendingPins(m_scheduler.SubmittedTick());
 	if (m_guest_mirror->HasSpoiled() || m_guest_mirror->Starved() != 0) RelieveGuestMirror();
+	if (!m_guest_mirror->Owned(vaddr, size) && !AdmitMirrorGrowth(vaddr, size)) {
+		if (newly_requested != nullptr) *newly_requested = 0;
+		return;
+	}
 	const GuestMirror::Reclaimer reclaim = [this](std::span<const uint64_t> windows) {
 		return ReclaimMirrorWindows(windows);
 	};
@@ -2446,7 +2471,6 @@ void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_re
 	if (m_guest_mirror->Owned(vaddr, size)) {
 		return;
 	}
-	AdmitMirrorGrowth(vaddr, size);
 	m_fresh.clear();
 	m_guest_mirror->NoteRange(vaddr, size, &m_fresh, pin_tick);
 	if (!m_fresh.empty() && !m_mirror_pacer.Pressured() && vaddr < m_fresh.front().first && vaddr + size <= m_fresh.back().second) {
@@ -2974,6 +2998,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReach(uint64_t vaddr, uint64_t s
                                                       bool is_texel_buffer, std::span<const GuestRange> writes) {
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()) || reach.size == 0 || reach.address < vaddr ||
 	        reach.End() > vaddr + size);
+	if (size > (32ull << 30)) {
+		std::fprintf(stderr, "[kyty-mirror] huge ObtainReach binding=%#lx+%#lx reach=%#lx+%#lx\n", vaddr, size, reach.address, reach.size);
+	}
+	if (!m_guest_mirror->Owned(vaddr, size) && !AdmitMirrorGrowth(vaddr, size)) {
+		return ObtainRange(vaddr, size, is_written, is_texel_buffer, ObtainFrom::Any, HeapWriteSource::Shader);
+	}
 	if (!m_guest_mirror->MapWindows(vaddr, size)) {
 		return ObtainRange(vaddr, size, is_written, is_texel_buffer, ObtainFrom::Any, HeapWriteSource::Shader);
 	}
@@ -4715,32 +4745,42 @@ uint64_t BufferCache::GiveBackBlocks(uint64_t bytes, uint32_t cutoff, const char
 	return given;
 }
 
-void BufferCache::AdmitMirrorGrowth(uint64_t vaddr, uint64_t size) {
-	if (!m_graphics.CanReportMemoryUsage()) return;
+bool BufferCache::AdmitMirrorGrowth(uint64_t vaddr, uint64_t size) {
+	if (!m_graphics.CanReportMemoryUsage()) return true;
 	const bool cumulative = m_admit_fresh_bytes >= GuestMirror::ChunkBytes;
-	if (size < GuestMirror::ChunkBytes && !cumulative) return;
+	if (size < GuestMirror::ChunkBytes && !cumulative) return true;
 	const auto growth = m_guest_mirror->UnrequestedBytes(vaddr, size);
-	if (growth < GuestMirror::ChunkBytes && !cumulative) return;
+	if (growth < GuestMirror::ChunkBytes && !cumulative) return true;
 	m_admit_fresh_bytes = 0;
 	const auto local    = m_graphics.GetLocalMemoryUsage();
 	const auto ceiling  = local.target != 0 ? std::min(local.target, local.budget) : local.budget;
-	if (ceiling == 0) return;
+	if (ceiling == 0) return true;
 	const auto wanted = local.usage + growth + MirrorEviction::Margin;
-	if (wanted <= ceiling) return;
+	if (wanted <= ceiling) return true;
 	const auto  over   = wanted - ceiling;
 	const char* reason = growth < GuestMirror::ChunkBytes ? "cumulative mirror growth" : "a large request";
 	const auto  cold   = GiveBackColdBlocks(over, reason);
 	const auto  given  = cold + (cold < over ? GiveBackBlocks(over - cold, m_mirror_pacer.Recent(),
 	                                                          "clean blocks unused since the frame before", reason)
 	                                         : 0);
-	::Log::WriteToConsoleAndLog(fmt::format(
-	    "[kyty-mirror] a request of {:.1f} MiB at 0x{:x} would take device memory to {:.1f} MiB, over the {:.1f} MiB target "
-	    "({:.1f} MiB budget): {:.1f} MiB of cold blocks and {:.1f} MiB of blocks unused since the frame before given back "
-	    "first, {:.1f} MiB still over\n",
-	    static_cast<double>(growth) / static_cast<double>(MiB), vaddr, static_cast<double>(wanted) / static_cast<double>(MiB),
-	    static_cast<double>(ceiling) / static_cast<double>(MiB), static_cast<double>(local.budget) / static_cast<double>(MiB),
-	    static_cast<double>(cold) / static_cast<double>(MiB), static_cast<double>(given - cold) / static_cast<double>(MiB),
-	    static_cast<double>(over - std::min(over, given)) / static_cast<double>(MiB)));
+	const auto after = wanted - std::min(wanted, given);
+	if (after <= ceiling) return true;
+	// The device side is over its target, but the guest mirror can still hold this range in host memory: the
+	// chunk allocator checks the same target and spills a whole 32 MiB chunk instead of allocating device-local
+	// memory. Refusing the range here would make the caller fall back to a path that cannot read a sparse GPU
+	// address, so admit it and let the allocator choose the tier.
+	static std::atomic<int64_t> last_report {0};
+	const auto                 now = SteadyNs();
+	const auto                 previous = last_report.load(std::memory_order_relaxed);
+	if (previous == 0 || now - previous >= 1'000'000'000) {
+		last_report.store(now, std::memory_order_relaxed);
+		::Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-mirror] a request of {:.1f} MiB at 0x{:x} is over the {:.1f} MiB device target after giving back "
+		    "{:.1f} MiB; admitting it for host spill instead of refusing the range\n",
+		    static_cast<double>(growth) / static_cast<double>(MiB), vaddr,
+		    static_cast<double>(ceiling) / static_cast<double>(MiB), static_cast<double>(given) / static_cast<double>(MiB)));
+	}
+	return true;
 }
 
 void BufferCache::EvictOldBlocks() {

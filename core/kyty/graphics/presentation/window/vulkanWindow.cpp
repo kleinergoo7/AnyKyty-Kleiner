@@ -671,7 +671,14 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	     graphics.fragment_shader_pixel_interlock_enabled ? "true" : "false");
 	graphics.compute_pipeline_binaries              = false;
 	graphics.pipeline_binary_internal_cache_disabled = false;
-	if (KYTY_BUILD == KYTY_BUILD_RELEASE && graphics.pipeline_cache_persistent && Config::ShaderCacheEnabled() &&
+	static const bool pipeline_binaries_enabled = [] {
+		const char* value = std::getenv("KYTY_PIPELINE_BINARIES");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	if (!pipeline_binaries_enabled) {
+		LOGF("Vulkan pipeline binaries: disabled by KYTY_PIPELINE_BINARIES=0\n");
+	}
+	if (pipeline_binaries_enabled && KYTY_BUILD == KYTY_BUILD_RELEASE && graphics.pipeline_cache_persistent && Config::ShaderCacheEnabled() &&
 	    !Config::GraphicsDebugDumpEnabled() && !Config::PipelineManifestRecord() &&
 	    HasExtension(available_extensions, VK_KHR_MAINTENANCE_5_EXTENSION_NAME) &&
 	    HasExtension(available_extensions, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME)) {

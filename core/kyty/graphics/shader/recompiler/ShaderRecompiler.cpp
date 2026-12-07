@@ -54,6 +54,22 @@ constexpr uint32_t ComputeLoopIterations     = 1u << 20u;
 // KYTY_GUARD_PIXEL_LOOPS is a request to actually guard pixel loops; without a
 // separate iteration override it needs its own small, debug-sized limit.
 constexpr uint32_t PixelGuardLoopIterations  = 100000u;
+// KYTY_GUARD_PIXEL_LOOPS may carry the graphics-stage limit itself; a non-numeric value keeps the historical
+// 100,000 default. Compute loops keep their separate 1,048,576 default unless KYTY_DEBUG_LOOP_ITERATIONS
+// selects a different cap for both.
+uint32_t ConfiguredPixelGuardIterations() {
+	static const uint32_t configured = [] {
+		const char* value = std::getenv("KYTY_GUARD_PIXEL_LOOPS");
+		if (value == nullptr || value[0] == '\0') return PixelGuardLoopIterations;
+		char*      end    = nullptr;
+		const auto parsed = std::strtoull(value, &end, 0);
+		if (end != value && *end == '\0' && parsed >= 16 && parsed <= ComputeLoopIterations) {
+			return static_cast<uint32_t>(parsed);
+		}
+		return PixelGuardLoopIterations;
+	}();
+	return configured;
+}
 // Explicit sentinel: the shader is not selected by the target list, so no guard
 // should be installed even when a graphics guard default is otherwise in effect.
 constexpr uint32_t NoLoopGuard               = 0u;
@@ -696,7 +712,7 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		// A target filter that excludes this shader must win over the pixel-guard
 		// default: use the sentinel, then skip guarding entirely.
 		const auto no_override = guard_pixel_loops ? NoLoopGuard : ComputeLoopIterations;
-		const auto fallback = guard_pixel_loops ? PixelGuardLoopIterations : ComputeLoopIterations;
+		const auto fallback = guard_pixel_loops ? ConfiguredPixelGuardIterations() : ComputeLoopIterations;
 		const auto loop_limit = DebugLoopLimit(ir.shader_hash, no_override, fallback);
 		if (loop_limit != ComputeLoopIterations && loop_limit != NoLoopGuard) {
 			const auto guards = IR::GuardComputeLoops(ir, loop_limit, true, bounded_walks);

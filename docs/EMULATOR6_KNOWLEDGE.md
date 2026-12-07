@@ -265,6 +265,28 @@ the requested range's own windows were pinned/scattered, and whether reclaim ran
 A planning bug can look like capacity exhaustion; a real capacity problem looks
 like many pinned windows and no reclaimable run.
 
+Device limits seen on the reference Polaris RX 580 / RADV path (2026-12-06):
+
+- `maxBufferSize` and `maxMemoryAllocationSize` are 4 GiB
+  (`0xfffffffc`), so a single-buffer mirror cannot reach 64 GiB regardless of
+  `sparseAddressSpaceSize`. `KYTY_GUEST_MIRROR=0` selects the segmented layout.
+- The segmented layout is capped by `MaxSegments = 20` and uses 2 GiB segments
+  (4 GiB segments are refused: 4 GiB exceeds `0xfffffffc` once headroom is
+  added), so its ceiling is 40 GiB.
+- Mesa 25.2.8 reports `sparseAddressSpaceSize = 4 GiB`; Mesa 26.3.1 reports
+  128 GiB. The runtime therefore needs a Mesa new enough to expose the larger
+  sparse space, but even that does not cover ranges above 128 GiB.
+- GTA VI (`GAME00000` 01.002.001) requested a 263.6 GiB contiguous range and was
+  refused; a `SIGSEGV` followed in `libSceAgcDriver.prx+0x836b8f`. Treat ranges
+  above the device's sparse address space as unsupported by the current design,
+  not as a configuration problem.
+
+With an FPKG backend, some startup paths resolve `/app0/...` on disk and refuse
+archive-only files. Materialize only the small `sce_sys` metadata
+(`param.json`, `playgo-*.dat`, `playgo-scenario.json`, `pfs-version.dat`,
+`keystone`); large assets must stay in the package and stream through
+`libpkgstream`.
+
 ### 5.6 Why "memory budget" and "RSS" disagree
 
 - Guest direct memory is sparse/demand-paged; untouched pages cost nothing.

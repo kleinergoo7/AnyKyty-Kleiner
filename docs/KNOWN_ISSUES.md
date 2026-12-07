@@ -151,6 +151,27 @@ would lose that dispatch.
 **Workaround:** none exposed. The refusal is logged; report it with the shader
 and scene.
 
+### KI-23 — Guest ranges larger than the sparse address space are refused
+
+**Severity:** blocking for titles that map a very large contiguous GPU range  
+**Status:** open, architectural
+
+The mirror admits a contiguous guest range only when it can place every 16 MiB
+window. On 2026-12-06 GTA VI (`GAME00000` 01.002.001) requested
+`0xb617000000+0x41e9000000` (263.6 GiB, 16,873 windows). The release's segmented
+mirror tops out at 20 x 2 GiB = 40 GiB, and RADV Polaris reports only 128 GiB of
+sparse address space with a 4 GiB `maxBufferSize`, so neither layout can cover
+the range. The refusal is followed by a `SIGSEGV` in
+`libSceAgcDriver.prx+0x836b8f`.
+
+This is independent of VRAM, the memory budget and the compiler configuration.
+Raising `KYTY_GUEST_MIRROR_MAX_MIB` does not help: the limit is slot capacity
+and sparse address space, not resident memory.
+
+**Workaround:** none. Needs a mirror design that covers more than the device's
+sparse address space, or that does not require contiguous admission of ranges
+the GPU never touches.
+
 ## Platform and feature gaps
 
 ### KI-10 — Windows AMD runtime is unvalidated
@@ -304,6 +325,24 @@ The following need their notices resolved and included before publication:
 | `xbyak` | BSD-3-Clause, notice in `COPYRIGHT` |
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+### KI-24 — Prepared `app0/` is not staged beside `app.elf`
+
+**Severity:** high for packages whose executable is a SELF or whose modules are
+bundled  
+**Status:** open, launcher
+
+`prepare_executable` relinks in the profile `work/` directory, so the relinker
+writes `work/app0/`, but only `app.elf` is moved to `run/`. The executable's
+`DT_NEEDED` entries use `$ORIGIN/app0/...`, so it fails to start with
+`cannot open shared object file`. Separately, with an FPKG backend some startup
+reads (`/app0/sce_sys/param.json`, `playgo-chunk.dat`) go through the on-disk
+path resolver and refuse archive-only files.
+
+**Workaround:** copy `work/app0` to `run/app0` after preparation, and stream
+the small `sce_sys` metadata (`param.json`, `playgo-*.dat`,
+`playgo-scenario.json`, `pfs-version.dat`, `keystone`) into `run/app0/sce_sys`.
+Large assets stay in the FPKG and are read through `libpkgstream`.
 
 ## Reporting
 
