@@ -50,9 +50,19 @@ def windows_runtime(build):
             runtime = Path(compiler).parent
             # llvm-mingw installs the target DLLs under
             # <prefix>/<triple>/bin, while the prefixed driver lives in
-            # <prefix>/bin.  Pick whichever directory carries the runtime.
-            candidates = [runtime]
+            # <prefix>/bin.  Pick the directory matching the compiler's triple
+            # first; a multi-arch install also carries aarch64/armv7/i686.
+            name = Path(compiler).name
+            triple = ""
+            for marker in ("-clang++", "-clang", "-g++", "-gcc"):
+                if marker in name:
+                    triple = name.split(marker, 1)[0]
+                    break
+            candidates = []
             prefix = runtime.parent
+            if triple:
+                candidates.append(prefix / triple / "bin")
+            candidates.append(runtime)
             candidates.extend(sorted(prefix.glob("*-w64-mingw32/bin")))
             runtime_names = ("libc++.dll", "libunwind.dll", "libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll")
             for candidate in candidates:
@@ -303,7 +313,7 @@ def package(platform, build, output, version, *, formats=("zip", "tar.gz"), comp
         # winlibs (MinGW GCC) and llvm-mingw ship different runtimes; pick
         # whichever set the build compiler provides.
         for candidates in (("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"),
-                           ("libc++.dll", "libunwind.dll")):
+                           ("libc++.dll", "libunwind.dll", "libwinpthread-1.dll")):
             if all((runtime / name).is_file() for name in candidates):
                 files.extend(runtime / name for name in candidates)
                 break

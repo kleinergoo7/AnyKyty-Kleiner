@@ -2242,6 +2242,12 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
     return result;
 }
 
+#if !defined(__linux__)
+// Flexible/demand-backed mappings exist only on Linux; keep the Windows path
+// on the pre-admit behaviour it had before the flexible-memory work.
+thread_local bool t_mapFlexible = false;
+#endif
+
 static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t alignment, bool exclusive, bool zero) {
     if (*addr != nullptr && len != 0) GuestWriteWatch::GuestWriteWatchSettleReads_nid_postfix(*addr, len);
     GuestAllocations::Mutation mutation;
