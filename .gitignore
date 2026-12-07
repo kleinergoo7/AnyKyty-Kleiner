@@ -101,6 +101,7 @@ downloads/
 *.png
 
 *.json
+!gta6/evidence/2026-12-07/m2/*.json
 !CMakePresets.json
 !demo/web/i18n/*.json
 !/docs/run-report.schema.json

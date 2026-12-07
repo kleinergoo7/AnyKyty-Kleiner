@@ -227,9 +227,23 @@ void appendDirectDispatch(std::vector<std::uint32_t>& commands, std::uint64_t co
     append(commands, 0x15, {1u, 1u, 1u, 0x41u});
 }
 
+std::uint64_t fnvHash(std::span<const std::uint32_t> words) {
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    for (const auto word : words) {
+        auto value = word;
+        for (int byte = 0; byte < 4; ++byte) {
+            hash ^= value & 0xffu;
+            hash *= 0x100000001b3ull;
+            value >>= 8u;
+        }
+    }
+    return hash;
+}
+
 void makeDirectCapture(const std::filesystem::path& path, std::span<const std::uint32_t> code,
                        const std::array<std::uint32_t, 16>& user, std::span<const std::uint32_t> readback = {},
-                       const std::array<std::uint32_t, 16>& readback_user = {}) {
+                       const std::array<std::uint32_t, 16>& readback_user = {}, bool shaderRecords = false,
+                       std::uint32_t textureSalt = 0) {
     using AgcDriver::FrameCallKind;
     auto memory = std::vector<std::byte>(GuestBytes);
     std::vector<std::uint32_t> commands;
@@ -241,7 +255,7 @@ void makeDirectCapture(const std::filesystem::path& path, std::span<const std::u
     for (std::uint32_t texture = 0; texture < 3u; ++texture) {
         std::vector<std::uint32_t> texels(Lanes);
         for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
-            texels[lane] = (0x9e3779b9u * (lane + 1u + texture * 97u)) ^ (0x01234567u << texture);
+            texels[lane] = ((0x9e3779b9u * (lane + 1u + texture * 97u)) ^ (0x01234567u << texture)) ^ textureSalt;
         }
         write(memory, textureAddress(static_cast<Texture>(texture)), std::span<const std::uint32_t>(texels));
     }
@@ -266,6 +280,22 @@ void makeDirectCapture(const std::filesystem::path& path, std::span<const std::u
     emit({.kind = FrameCallKind::Submit, .address = Commands, .size = commands.size()});
     emit({.kind = FrameCallKind::Flip, .accepted = 1, .cpuFlip = true, .values = {7, UINT64_MAX, 1, 0}});
     emit({.kind = FrameCallKind::End, .accepted = 2});
+    if (shaderRecords) {
+        const auto hash = fnvHash(code);
+        emit({.kind = FrameCallKind::PipelineKey, .values = {0, hash, 0, 64, 64, 0}});
+        std::vector<ShaderRegister> registers;
+        for (std::uint32_t word = 0; word < 4; ++word) registers.push_back({word, user[8 + word]});
+        for (std::uint32_t word = 0; word < 8; ++word) registers.push_back({(1u << 28u) | word, user[word]});
+        emit({.kind = FrameCallKind::DescriptorState, .values = {2}, .context = registers});
+        emit({.kind = FrameCallKind::ResourceState, .values = {1, Output, 64}});
+        emit({.kind = FrameCallKind::SyncState, .values = {0, 1, hash}});
+        std::vector<ShaderRegister> ranges;
+        for (std::uint32_t word = 0; word < 4; ++word) ranges.push_back({word, user[8 + word]});
+        emit({.kind = FrameCallKind::ShaderCapture,
+              .values = {1, 0, hash, 0, 64, 64, 0, 1, 1, 1, 64, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0},
+              .context = registers,
+              .primitive = ranges});
+    }
     const auto prologue = readback.empty() ? 3 : 4;
     writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"arena_base\":65536,\"arena_bytes\":1082331693056,"
                   "\"start_boundary\":1,\"frames\":1,\"calls\":2,\"prologue_calls\":" + std::to_string(prologue) +
@@ -423,12 +453,13 @@ std::size_t count(const std::string& text, std::string_view line) {
 
 bool vulkanUnavailable(const Replay& result) {
     if (result.status == 0) return false;
-    constexpr std::array<std::string_view, 5> diagnostics{
+    constexpr std::array<std::string_view, 6> diagnostics{
         "Could not find suitable device:",
         "kyty presentation: the Vulkan loader offers no window surface extension",
         "Unable to find a compatible Vulkan Driver",
         "Could not load Vulkan",
-        " is required, but loader supports only "};
+        " is required, but loader supports only ",
+        "cannot run on this GPU"};
     return std::ranges::any_of(diagnostics, [&result](std::string_view diagnostic) {
         return result.log.find(diagnostic) != std::string::npos;
     });
@@ -1371,6 +1402,96 @@ int rtStatsCache(const std::filesystem::path& tool, const std::filesystem::path&
     return 0;
 }
 
+struct DirectReplay {
+    int         status = 0;
+    std::string log;
+};
+
+std::string hashFrom(const std::string& log) {
+    const auto at = log.find("\"output_hashes\":[");
+    if (at == std::string::npos) return {};
+    const auto hashAt = log.find("\"hash\":\"", at);
+    if (hashAt == std::string::npos) return {};
+    const auto begin = hashAt + 8;
+    const auto end   = log.find('"', begin);
+    return end == std::string::npos ? std::string {} : log.substr(begin, end - begin);
+}
+
+DirectReplay replayDirect(const std::filesystem::path& tool, const std::filesystem::path& capture,
+                          std::string_view extra) {
+    const auto log = capture / "replay.log";
+    const auto command = quote(tool) + " " + quote(capture) +
+                         " --strict --no-synthesize --repeat 1 --cold-pipelines --output-hash " +
+                         std::to_string(Output) + ":64 " + std::string(extra) + " > " + quote(log) + " 2>&1";
+    std::fflush(nullptr);
+#ifdef _WIN32
+    const int status = std::system(('"' + command + '"').c_str());
+#else
+    const int status = std::system(command.c_str());
+#endif
+    return {status, readFile(log)};
+}
+
+int shaderDifferential(const std::filesystem::path& tool, const std::filesystem::path& root) {
+    setVariable("KYTY_GUEST_MIRROR", "0");
+    const auto directory = root / "shader-differential";
+    std::filesystem::create_directories(directory);
+    const auto buffer = std::array<std::uint32_t, 4>{static_cast<std::uint32_t>(Output),
+                                                      static_cast<std::uint32_t>(Output >> 32u), 16u,
+                                                      0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u)};
+    const auto uint_c = tsharp(UintC);
+    std::array<std::uint32_t, 16> user {};
+    std::ranges::copy(uint_c, user.begin());
+    std::ranges::copy(buffer, user.begin() + 8);
+    makeDirectCapture(directory / "capture", DirectLoad, user, {}, {}, true);
+    makeDirectCapture(directory / "capture-mutated", DirectLoad, user, {}, {}, true, 0x9e3779b9u);
+
+    const auto reportLog = directory / "capture-report.log";
+    const auto reportCommand = quote(tool) + " " + quote(directory / "capture") + " --capture-report > " +
+                               quote(reportLog) + " 2>&1";
+    if (std::system(reportCommand.c_str()) != 0) {
+        std::cerr << "capture report replay files: " << directory << '\n' << readFile(reportLog) << '\n';
+        throw std::runtime_error("the capture report did not complete");
+    }
+    const auto report = readFile(reportLog);
+    if (report.find("\"shader_captures\":[{\"ordinal\"") == std::string::npos ||
+        report.find("\"descriptor_states\":1") == std::string::npos ||
+        report.find("\"pipeline_keys\":1") == std::string::npos) {
+        std::cerr << "capture report replay files: " << directory << '\n' << report << '\n';
+        throw std::runtime_error("the capture report omitted the shader, pipeline or descriptor records");
+    }
+
+    std::vector<std::uint32_t> twin(DirectLoad.begin(), DirectLoad.end());
+    writeFile(directory / "twin.bin", std::string_view(reinterpret_cast<const char*>(twin.data()), twin.size() * 4u));
+    char hashText[32];
+    std::snprintf(hashText, sizeof(hashText), "%016llx", static_cast<unsigned long long>(fnvHash(DirectLoad)));
+
+    const auto baseline = replayDirect(tool, directory / "capture", {});
+    if (baseline.status != 0 || hashFrom(baseline.log).empty()) {
+        std::cerr << "shader differential replay files: " << directory << '\n' << baseline.log << '\n';
+        if (vulkanUnavailable(Replay {.status = baseline.status, .log = baseline.log})) return 77;
+        throw std::runtime_error("the baseline direct-dispatch replay did not produce an output hash");
+    }
+    const auto baselineHash = hashFrom(baseline.log);
+
+    const auto twinRun = replayDirect(tool, directory / "capture",
+                                      "--shader-replace \"" + std::string(hashText) + ":" + (directory / "twin.bin").string() + "\"");
+    if (twinRun.status != 0 || hashFrom(twinRun.log) != baselineHash) {
+        std::cerr << "shader differential replay files: " << directory << '\n' << twinRun.log << '\n';
+        throw std::runtime_error("replaying an identical replacement shader changed the output");
+    }
+
+    const auto mutatedRun = replayDirect(tool, directory / "capture-mutated", {});
+    const auto mutatedHash = hashFrom(mutatedRun.log);
+    if (mutatedRun.status != 0 || mutatedHash.empty() || mutatedHash == baselineHash) {
+        std::cerr << "shader differential replay files: " << directory << '\n' << mutatedRun.log << '\n';
+        throw std::runtime_error("a changed input did not change the differential output hash");
+    }
+
+    std::cout << "kyty_shim_shader_differential: ok (capture report, identical twin output, changed input detected)\n";
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1380,9 +1501,10 @@ int main(int argc, char** argv) {
                                           std::strcmp(argv[2], "--rt-stats-cache") != 0 &&
                                           std::strcmp(argv[2], "--warmup-release") != 0 &&
                                           std::strcmp(argv[2], "--heap-images") != 0 &&
-                                          std::strcmp(argv[2], "--heap-forms") != 0))) {
+                                          std::strcmp(argv[2], "--heap-forms") != 0 &&
+                                          std::strcmp(argv[2], "--shader-differential") != 0))) {
             throw std::runtime_error("usage: kyty_shim_generic_compute_replay_tests <agc_frame_replay> "
-                                     "[--prepared|--rt-stats-cache|--warmup-release|--heap-images|--heap-forms]");
+                                     "[--prepared|--rt-stats-cache|--warmup-release|--heap-images|--heap-forms|--shader-differential]");
         }
         const std::filesystem::path tool = argv[1];
         const auto root = std::filesystem::temp_directory_path() /
@@ -1394,6 +1516,7 @@ int main(int argc, char** argv) {
             if (std::strcmp(argv[2], "--heap-forms") == 0) return heap_images::forms(tool, root);
             if (std::strcmp(argv[2], "--prepared") == 0) return prepared(tool, root);
             if (std::strcmp(argv[2], "--warmup-release") == 0) return warmupRelease(tool, root);
+            if (std::strcmp(argv[2], "--shader-differential") == 0) return shaderDifferential(tool, root);
             return rtStatsCache(tool, root);
         }
         const bool vulkan_required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr;

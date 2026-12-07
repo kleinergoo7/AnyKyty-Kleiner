@@ -34,6 +34,7 @@
 #include "graphics/host_gpu/renderer/meshDrawSplit.h"
 #include "graphics/shader/meshFallback.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "prx/libSceAgcDriver/Execution/include/FrameCaptureHook.hpp"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -2608,6 +2609,56 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
 	PrepareGraphicsBindings(stages, std::span {m_draw_targets->colors, m_draw_targets->color_count});
+	if (state.ps_active && AgcDriver::FrameCaptureHook::Active()) {
+		using namespace AgcDriver::FrameCaptureHook;
+		const auto& program   = state.ps_input_info.stage.module->info;
+		const auto& resources = *state.ps_input_info.stage.resources;
+		std::vector<Descriptor> descriptors;
+		descriptors.reserve(resources.buffers.size() + resources.images.size() + resources.samplers.size());
+		for (uint32_t index = 0; index < resources.buffers.size(); ++index) {
+			Descriptor descriptor;
+			descriptor.kind  = DescriptorKind::Buffer;
+			descriptor.index = index;
+			descriptor.count = std::min(resources.buffers[index].dword_count, 8u);
+			std::copy_n(resources.buffers[index].dwords.begin(), descriptor.count, descriptor.words);
+			descriptors.push_back(descriptor);
+		}
+		for (uint32_t index = 0; index < resources.images.size(); ++index) {
+			Descriptor descriptor;
+			descriptor.kind  = DescriptorKind::Image;
+			descriptor.index = index;
+			descriptor.count = std::min(resources.images[index].dword_count, 8u);
+			std::copy_n(resources.images[index].dwords.begin(), descriptor.count, descriptor.words);
+			descriptors.push_back(descriptor);
+		}
+		for (uint32_t index = 0; index < resources.samplers.size(); ++index) {
+			Descriptor descriptor;
+			descriptor.kind  = DescriptorKind::Sampler;
+			descriptor.index = index;
+			descriptor.count = std::min(resources.samplers[index].dword_count, 8u);
+			std::copy_n(resources.samplers[index].dwords.begin(), descriptor.count, descriptor.words);
+			descriptors.push_back(descriptor);
+		}
+		std::vector<Range> ranges;
+		ranges.reserve(pixel->buffer_sources.size());
+		for (const auto& source: pixel->buffer_sources) {
+			ranges.push_back({source.address, source.size});
+		}
+		OperationState capture;
+		capture.operation        = Operation::Draw;
+		capture.stage            = 1;
+		capture.shaderHash       = program.shader_hash;
+		capture.moduleId         = state.ps_input_info.stage.module->id;
+		capture.waveSize         = program.wave_size;
+		capture.groups           = {draw.index_count, draw.instance_count, 0};
+		capture.flags            = draw.indexed ? 1u : 0u;
+		capture.descriptors      = descriptors;
+		capture.ranges           = ranges;
+		capture.userData         = resources.user_data;
+		capture.flattenedSrt     = resources.flattened_srt;
+		capture.shaderDataDwords = static_cast<uint32_t>(pixel->shader_data.size());
+		Emit(capture);
+	}
 #if defined(ANYPS5_KYTY)
 	m_packed_target_slots = 0;
 	if (state.ps_active && state.ps_input_info.target_packed_blend_mask != 0u) {
