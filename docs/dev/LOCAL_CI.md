@@ -27,6 +27,9 @@ machine. The scripts in `scripts/ci/` run the same commands as
 
 # Windows-specific source as a native winelib ELF (developer test)
 ./scripts/ci/local-ci.sh winelib
+
+# Winelib ELF executable showing the real loading screen
+./scripts/ci/local-ci.sh winelib-loading
 ```
 
 Individual steps mirror the workflow step names:
@@ -39,6 +42,7 @@ Individual steps mirror the workflow step names:
 | `scripts/ci/test.sh` | Launcher / pkgstream / CPU tests |
 | `scripts/ci/package.sh` | Package compiled builds |
 | `scripts/ci/winelib.sh` | Build/test Windows `pkgstream` source as winelib |
+| `scripts/ci/winelib-loading.sh` | Build/run the winelib loading-screen target |
 | `scripts/ci/validate-artifacts.sh` | Artifact checks (checksums, contents) |
 | `scripts/ci/configure-windows.sh` | Linux-hosted Windows cross-configure (llvm-mingw or MinGW) |
 | `scripts/ci/diagnostics.sh` | Compiler/linker/cache/disk diagnostics |

@@ -89,6 +89,45 @@ Linux libraries such as `libstdc++.so.6`, `libm.so.6`, `libc.so.6` and
 `libgcc_s.so.1`; the pkgstream import is resolved by Wine's loader from
 `pkgstream.dll`, not by the host ELF loader.
 
+## Loading-screen target
+
+`winelib-loading/` builds the real Kyty compile-notice layout as a winelib
+ELF executable and draws it through a native X11 window. It is the visible
+loading-screen milestone before the guest runtime is linked in.
+
+```bash
+WINEPREFIX=/path/to/prefix ./scripts/ci/winelib-loading.sh
+```
+
+or:
+
+```bash
+./scripts/ci/local-ci.sh winelib-loading
+```
+
+The target compiles `CompileNotice.cpp` from the Kyty shim, calls
+`KytyShim::CompileNotice::LayOut`, and renders the same "Compiling shaders"
+panel the runtime shows before the first game frame. The window title is
+`AnyKyty - Compiling shaders (winelib)`.
+
+Expected output includes:
+
+```text
+loading_screen.exe.so: ELF 64-bit LSB shared object, x86-64 ...
+  Type: DYN (Shared object file)
+window: AnyKyty - Compiling shaders (winelib)
+screenshot: build-winelib-loading/loading-screen.png
+winelib loading screen: __WINE__ build
+```
+
+`ANYKYTY_LOADING_SECONDS` controls how long the window stays open (default 8),
+and `WINELIB_SCREENSHOT` sets the screenshot path when `xdotool` and `maim`
+are installed.
+
+This is not yet the full guest runtime. It proves the winelib window and the
+real loading-screen layout on an Intel or AMD Linux host; the guest executable
+and system libraries still need the full-runtime work below.
+
 ## The `_WIN32` / `std::filesystem` issue
 
 `wineg++` defines `_WIN32`. That makes the Win32 headers and the Windows code
@@ -117,8 +156,8 @@ Making it winelib-compatible requires one of:
 1. A path abstraction that uses narrow paths under winelib and wide paths on
    native Windows, with explicit Win32 A/W calls at the boundary.
 2. A Windows-path-aware libstdc++/libc++ built as an ELF library for winelib.
-3. Limiting winelib to isolated Windows-specific units, as this first target
-   does.
+3. Limiting winelib to isolated Windows-specific units, as the pkgstream and
+   loading-screen targets do.
 
 Option 1 is the practical route. Option 2 is a large toolchain project.
 Option 3 is what is implemented now.
