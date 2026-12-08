@@ -191,8 +191,10 @@ Merge-hotspot rule: one owner per hotspot per batch. No concurrent edits to
 
 - Unit/host round-trip passes.
 - A remap is recorded with a group-tagged snapshot and an explicit boundary;
-  `memory_complete:false` and multi-remap captures are refused rather than
-  replayed. Live/end-to-end remap replay remains outstanding.
+  strict replay restores one boundary group and the synthetic
+  `kyty_shim_remap_replay` gate passes. `memory_complete:false`, untagged
+  boundaries and multi-remap captures are refused. A live title remap and
+  multi-remap replay remain outstanding.
 - Strict replay is deterministic and reference-output comparison detects a
   changed output or a missing/mismatched manifest reference.
 - No stale-memory replay; private-data audit clean.
@@ -398,13 +400,13 @@ Checkpoint rules:
 ## 16. Progress checklist
 
 - [x] Phase 0 — baseline verified, M1 record corrected, docs/milestone index updated
-- [~] Phase 1 — M2 sparse-bind, device identity, group-tagged remap snapshots, indirect inputs and enforced reference comparisons implemented; host 2-frame strict replay and differential pass; live title frame and live remap replay pending M4a
+- [~] Phase 1 — M2 sparse-bind, device identity, group-tagged remap snapshots, single-remap strict replay, indirect inputs and enforced reference comparisons implemented; host 2-frame strict replay, differential and synthetic remap replay pass; live title frame and multi-remap replay pending M4a
 - [ ] Phase 2 — M4a modern shader model integrated; runaway loops corrected; M1 gate reattempted
 - [ ] Phase 3 — M3 Wave/EXEC/LDS/atomics/barriers/descriptors/DCC/sparse/pipeline validation
 - [x] Phase 4 — System V ABI consolidated; native Linux tests pass; `windows-abi-static.sh` compiles both Windows ABIs and checks static/assembly/unwind/PE metadata (no execution)
 - [~] Phase 5 — four relinker components built (Linux Clang/GCC native; LLVM-MinGW/GCC MinGW compile/static); full guest-runtime builds and packaged separate debug symbols pending
 - [ ] Phase 6 — M4b precook/async/pipeline binaries integrated; zero-compile audit
-- [~] Phase 7 — early window sizing, output-resolution class and aspect-fit fixed/unit-verified; runtime and loading-corruption evidence pending
+- [~] Phase 7 — early window sizing, output-resolution class and aspect-fit fixed/unit-verified and visually rendered on Linux; runtime title and loading-corruption evidence pending
 - [ ] Phase 8 — final builds/tests/Linux runtime/FPS/two independent reviews
 - [ ] Post-Phase 8 — stop; do not begin M5 or M6
 
@@ -449,11 +451,11 @@ Checkpoint rules:
 ## 16b. Current batch state
 
 - Phase 0: complete; `docs/dev/MILESTONES.md` and the corrected status docs are the current record.
-- Phase 1: M2 sparse-bind, device identity, group-tagged remap snapshots, indirect inputs and enforced reference outputs are implemented (format 4). Host `kyty_shim_frame_capture_round_trip` passes with 2/2 frames pixel-identical on Mesa 26.2.8 and the differential/capture-record gates pass; live GTA capture and live remap replay remain blocked/outstanding (`docs/dev/M2_VALIDATION.md`).
+- Phase 1: M2 sparse-bind, device identity, group-tagged remap snapshots, indirect inputs and enforced reference outputs are implemented (format 4). Host `kyty_shim_frame_capture_round_trip` passes with 2/2 frames pixel-identical on Mesa 26.2.8; the differential, capture-record and synthetic single-remap strict replay gates pass. Live GTA capture and multi-remap replay remain blocked/outstanding (`docs/dev/M2_VALIDATION.md`).
 - Phase 2: M4a conflict map complete; wholesale upstream apply rejected because it removes local features. Targeted model port remains blocked; no semantic M4a change is merged (`docs/dev/M4A_INVESTIGATION.md`).
 - Phase 4: System V ABI consolidation implemented and native-unit-verified; `scripts/ci/windows-abi-static.sh` compiles both Windows ABIs and checks static/assembly/unwind/PE metadata, without execution.
 - Phase 5: four relinker components rebuilt at `5b08aede` (Linux Clang/GCC, LLVM-MinGW, GCC MinGW-w64); Windows PE headers/imports/exports/unwind checks pass; Linux Clang production build uses the noble rootfs. Full win-gcc guest-runtime configure and packaged separate debug symbols remain outstanding (`docs/dev/TOOLCHAIN_EVIDENCE.md`).
-- Phase 7: early window sizing, output-resolution class and aspect-fit fixes implemented/unit-verified; runtime evidence remains pending.
+- Phase 7: early window sizing, output-resolution class and aspect-fit fixes implemented/unit-verified; the `video_out_window_visual` test renders six Linux scenarios (exact, letterbox, pillarbox, minimum clamp) and saves BMP evidence. Runtime-title and loading-corruption evidence remains pending.
 - Phase 3: baseline 13-test M3 run completed in the noble chroot (8 pass, 2 environment-sensitive mirror failures, 3 skipped); full A/B validation remains outstanding (`docs/dev/M3_VALIDATION.md`).
 - Phase 6: precook store/audit/startup-gate unit tests pass (54 + 6 + 14) and `kyty_shim_compute_pipeline_binaries` passes in the noble chroot; full M4b integration/zero-compile audit remains blocked on M4a.
 - Phases 8 final build/runtime matrix and two independent reviews are in progress/partial.
