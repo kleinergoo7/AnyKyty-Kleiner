@@ -516,6 +516,17 @@ if(BUILD_TESTING)
         set_tests_properties(guest_video_out_buffer_attr PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+
+    add_test_executable(guest_video_out_buffer_groups_tests ${LIBS_INCLUDE_DIR}/tests/GuestVideoOutBufferGroups.cpp)
+    target_include_directories(guest_video_out_buffer_groups_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
+    target_link_libraries(guest_video_out_buffer_groups_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc)
+    configure_windows_unwind(guest_video_out_buffer_groups_tests)
+    add_test(NAME guest_video_out_buffer_groups COMMAND guest_video_out_buffer_groups_tests)
+    set_tests_properties(guest_video_out_buffer_groups PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_video_out_buffer_groups PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
 endif()
 
 if(BUILD_TESTING)
