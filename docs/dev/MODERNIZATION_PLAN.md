@@ -1,0 +1,422 @@
+# AnyKyty modernization plan — Phase 0–8
+
+**Status:** approved and active  
+**Date:** 2026-12-08  
+**Baseline:** `anykyty-v0.3.0` at `9485e885735c268ec39d8b0cc016302311d556a2` (PR #2, open, mergeable)  
+**Implementation branch:** `modernization/m3-m4`  
+**Scope:** complete Phase 0–8 only. **Do not begin M5 or M6.**
+
+This is the authoritative roadmap for the modernization work. Update it after every
+implementation batch, including the progress checklist, checkpoint table and
+revision history.
+
+## Revision history
+
+| Revision | Date | Change |
+|---|---|---|
+| 1.0 | 2026-12-08 | Initial approved Phase 0–8 plan. Windows validation restricted to offline compilation/static checks; native runtime testing Linux-only. |
+| 1.1 | 2026-12-08 | Plan saved as the authoritative roadmap; progress checklist and checkpoint table added. |
+
+## 1. Goal and constraints
+
+### Goal
+
+Continue AnyKyty development from the verified v0.3.0 baseline through Phase 0–8:
+correct the milestone record, complete essential M2 acceptance, integrate the
+modern shader model (M4a), complete M3 validation, consolidate the System V
+variadic ABI, establish exactly four compiler toolchains, integrate M4b precook
+and pipeline binaries, fix loading/sizing rendering defects, and finish with
+four-toolchain builds, regression tests, controlled runtime validation, honest
+FPS reporting and two independent reviews.
+
+### Hard constraints
+
+- Preserve `pristine`, the M1 checkpoint and existing release functionality.
+- Preserve direct FPKG streaming, the launcher, existing Rust tooling, the
+  ImGui overlay, optimized build infrastructure, licensing boundaries and
+  desktop stability.
+- Do not modify the host system.
+- Do not introduce Rust into runtime components.
+- No arbitrary loop caps, skipped dispatches or fabricated results as
+  correctness fixes.
+- No Windows execution through Wine, Proton, Winelib, virtual machines or any
+  compatibility layer.
+- Windows validation is **compilation-verified and statically validated only**.
+- Native runtime tests are **Linux-only** in this plan. Native Windows runtime
+  validation is deferred to future manual testing.
+- Private game-derived captures, screenshots, logs and caches stay outside Git.
+- Stop after Phase 8. Do not start M5 or M6.
+
+## 2. Baseline and preservation points
+
+| Ref | Commit | Purpose |
+|---|---|---|
+| `anykyty-v0.3.0` / `origin/anykyty-v0.3.0` | `9485e88573` | Verified v0.3.0 starting point and open PR #2 |
+| `origin/m2-capture-replay` | `37ab98e2d8` | Pushed M2 plus Windows quickstart |
+| `origin/m1-correctness` / `m1-checkpoint-7724b45f6a` | `7724b45f6a` | M1 checkpoint |
+| `origin/pristine` | `c3527df7f6` | Pre-M1 baseline |
+| `main` | `658856322a` | Independent line |
+
+Checkpoint tags and published refs are immutable. The work happens on
+`modernization/m3-m4` with per-subsystem worktrees/branches merged only after
+their gates pass.
+
+## 3. Dependencies and prerequisites
+
+| Dependency | Requirement | State |
+|---|---|---|
+| Upstream modern shader model | `simnJS/AnyPS5` `AnyKyty` source, pinned commit/vendor tarball | Fetched locally at `e5477b82bfc7`; integration not started |
+| LLVM-MinGW | Pinned UCRT toolchain under `LLVM_MINGW_ROOT` | Not present in the host PATH; build userspace must provide or block |
+| GCC MinGW-w64 | `x86_64-w64-mingw32-g++`, GNU ld, binutils | Present on the host |
+| Linux Clang/LLD/libc++ | Existing production toolchain | Present |
+| Linux GCC/GNU ld/libstdc++ | Portability toolchain | Present |
+| Linux runtime hardware | RX 580 / RADV Polaris reference | Available |
+| NVIDIA/Intel runtime hardware | Feature-gated paths | Not assumed; label unvalidated without hardware |
+| Windows runtime | **Not required** | Deferred; no Wine/VM/Winelib execution |
+| Licensing | GPL-2.0-only compatibility; KI-21/KI-22 remain blockers | Preserve notices; no GPL-3/MPL/Apache linkage additions |
+| Private evidence | Live captures and screenshots outside Git | Required |
+
+## 4. Milestone map
+
+| Milestone | Intended outcome |
+|---|---|
+| M1 | APR, shader correctness, synchronization, regression testing |
+| M1a (this plan) | Record M1’s three fixes as implemented and unit-verified; runtime acceptance outstanding |
+| M2 | GPU capture/replay and shader differential testing |
+| M4a | Modern upstream shader execution model and runaway-loop correctness |
+| M3 | Polaris/GFX8 validation: Wave32/Wave64, EXEC, LDS, atomics, barriers, descriptors, DCC, sparse/PRT, pipeline compatibility |
+| Phase 4 | System V variadic ABI consolidation |
+| Phase 5 | Four-toolchain portability |
+| M4b | Precooking, asynchronous compilation, persistent pipeline binaries |
+| Phase 7 | Loading corruption, start-menu sizing, window/viewport/aspect/swapchain/resolution |
+| Phase 8 | Final builds, regression tests, runtime validation, FPS, two independent reviews |
+
+M4a is inserted as the dependency that unblocks the M1 runtime gate. The M4b
+phase number and M3 order are intentionally dependency-aware, not a restatement
+of the earlier proposal order.
+
+## 5. Subsystem ownership
+
+| Owner | Scope |
+|---|---|
+| `milestone-scribe` | `docs/dev/MILESTONES.md`, this plan, M1/M2 status, test counts, provenance, dated evidence |
+| `repo-baseline` | Baseline verification, branches, checkpoint tags, private-data audit |
+| `m2-capture-format` | `FrameCapture`/`FrameRecorder`: sparse-bind, device identity, indirect inputs |
+| `m2-remap-memory` | Guest remap detection, snapshots/deltas, stale-memory prevention |
+| `m2-replay-determinism` | Replay strictness, reference outputs, capture filter, differential |
+| `m2-evidence` | M2 tests, private capture evidence, CI wiring |
+| `m4a-vendor` | Upstream vendor/pin and conflict map |
+| `m4a-shader-frontend` | Shader frontend/IR/SPIR-V and target profile |
+| `m4a-runtime-state` | Runtime descriptors, resource plan, wave/float state |
+| `m4a-loop-safety` | Uniform guards, empty-walk bounds, pointer/range validation, cycle detection |
+| `m3-wave-exec` | Wave32/64, EXEC, WQM, subgroup, descriptors |
+| `m3-lds-atomics` | LDS, atomics, barriers, divergence, last-lane |
+| `m3-dcc-sparse` | DCC, sparse/PRT, host imports, mirror validation |
+| `m3-pipeline` | GPL/monolithic fallback, pipeline binaries, dynamic offsets |
+| `abi-sysv` | System V variadic ABI, register capture, shared C++ handling, generated LLVM-MinGW wrappers |
+| `toolchain-linux` | Linux Clang and GCC matrices |
+| `toolchain-windows` | LLVM-MinGW and GCC MinGW-w64 compilation/static matrices |
+| `m4b-precook` | Precook, async compilation, pipeline binaries, cache invalidation |
+| `window-sizing` | Independent window dimensions, viewport, aspect, swapchain extent |
+| `render-presentation` | Loading corruption, presentation, internal/output resolution |
+| `runtime-qa` | Linux runtime validation, FPS measurement, evidence |
+| `review-a` | Independent correctness/runtime/shader review |
+| `review-b` | Independent ABI/toolchain/packaging/licensing review |
+
+Merge-hotspot rule: one owner per hotspot per batch. No concurrent edits to
+`FrameCapture`, `guestMirror`, shader recompiler, pipeline/precook,
+`KytyShim/tests/CMakeLists.txt`, `DisplayWindow`, or CMake toolchains.
+
+## 6. Phase 0 — Baseline, M1 record and documentation repair
+
+**Owners:** `repo-baseline`, `milestone-scribe`
+
+### Tasks
+
+- Verify the v0.3.0 baseline and preserve refs.
+- Record M1’s three fixes:
+  - `bd2fbb8e58` APR compact write-address completion;
+  - `c0828d3a7f` cached-read-view mirror refresh;
+  - `75bba53518` quad live-lane correctness.
+- Mark them **implemented + unit-verified**, runtime acceptance outstanding.
+- Correct the M2 test count: 6 capture/replay + 17 shader/recompiler in the M2
+  log; 11 APR tests are separate. Combined distinct coverage is 11 APR + 6
+  capture/replay + 17 shader/recompiler.
+- Record upstream provenance accurately: the three adapted commits are locally
+  traceable; the other upstream hashes are not present in local history and
+  require donor-ref verification.
+- Create `docs/dev/MILESTONES.md` as the single authoritative index.
+- Correct stale `docs/STATUS.md`, `docs/KNOWN_ISSUES.md`, `gta6/KNOWN_ISSUES.md`,
+  and `gta6/VERIFICATION.md` wording, especially KI-23 and the 413 s clean-run
+  failure.
+- Add dated notes to M1/M2 research documents.
+
+### Acceptance
+
+- Documentation diff only; no code behavior change.
+- Test counts and evidence links match committed files.
+- Implemented / unit-verified / runtime-validated states are explicit.
+- M4a dependency and M1 scope decision are recorded.
+
+## 7. Phase 1 — Essential M2 acceptance
+
+**Owners:** `m2-capture-format`, `m2-remap-memory`, `m2-replay-determinism`, `m2-evidence`
+
+### Tasks
+
+- Emit real `SparseBind` records: buffer/image, virtual pages/address range,
+  page size, binding/backing id, offset, queue family, bind/unbind.
+- Write accurate device identity in `capture.json`: vendor/device IDs, driver
+  version/ID, pipeline-cache UUID, capability descriptor.
+- Make memory capture remap-safe: detect mapping changes, snapshot after remap,
+  mark boundaries, never replay stale memory silently.
+- Capture indirect dispatch/draw inputs and their replay state.
+- Complete deterministic same-device replay and reference-output comparison.
+- Add explicit reference-output fields/paths; keep synthetic and real-frame
+  comparison paths distinct.
+- Add unit tests: sparse-bind round-trip, device identity, remap boundary,
+  indirect inputs, reference comparison, v1/v2/v3 compatibility.
+- Keep GFXReconstruct/RenderDoc optional, never a blocker.
+- Keep live captures private.
+
+### Acceptance
+
+- Unit/host round-trip passes.
+- A live capture survives a remap with an explicit boundary and valid replay
+  state.
+- Strict replay is deterministic and reference-output comparison detects a
+  changed output.
+- No stale-memory replay; private-data audit clean.
+- The committed evidence accurately describes what is synthetic and what is
+  live.
+
+## 8. Phase 2 — M4a modern shader model and runaway-loop correctness
+
+**Owners:** `m4a-vendor`, `m4a-shader-frontend`, `m4a-runtime-state`, `m4a-loop-safety`
+
+### Tasks
+
+- Vendor/pin the modern upstream AnyKyty shader model (`AnyKyty` `e5477b82bfc7`
+  or a user-provided equivalent). Record the exact donor revision.
+- Port the model in a controlled branch; preserve the old path only as a
+  temporary differential fallback.
+- Implement correct uniform guards, empty-walk bounds, pointer/range validation
+  and cycle detection.
+- Do not use arbitrary per-lane caps, skipped dispatches, truncated results or
+  fabricated output as correctness fixes.
+- Use M2 differential and reference comparisons for every change.
+- Reattempt the M1 runtime acceptance gate: 15-minute run, no guest watchdog or
+  ring reset, no truncated-compute SIGSEGV, no unrelated MCE.
+
+### Acceptance
+
+- Shader unit tests and M2 differential pass.
+- M1 runtime gate passes, or the exact residual failure is recorded honestly.
+- No semantic truncation or skipped work is presented as a fix.
+- Shader-store stamp is recorded; caches built before the freeze are invalid.
+
+## 9. Phase 3 — M3 independent validation
+
+**Owners:** `m3-wave-exec`, `m3-lds-atomics`, `m3-dcc-sparse`, `m3-pipeline`
+
+### Tasks
+
+- Wave32/Wave64, EXEC, WQM, subgroup and descriptor validation on RX 580/RADV.
+- Live `KYTY_WAVE_SPLIT_CHECK` A/B where applicable.
+- LDS, atomics, barriers, divergence, last-lane and descriptor-table cases.
+- DCC A/B: baseline vs `RADV_DEBUG=nodcc`, mipmapped zero-allocated images,
+  aliased/migrated resources, SDMA copies.
+- Sparse/PRT stress: ≤4 GiB buffers, 64K binds, unbound SMEM behavior, parallel
+  jobs, dmesg VM faults, another Vulkan app.
+- Monolithic/GPL fallback, pipeline-binary reload, dynamic offsets.
+- Preserve capability-gated AMD/NVIDIA/Intel support. Label unavailable
+  hardware paths as unvalidated; do not infer cross-vendor runtime results.
+
+### Acceptance
+
+- Per-item A/B evidence recorded.
+- No new GPU resets/VM faults/device losses.
+- Cross-vendor claims match available hardware evidence.
+- M3 status table completed.
+
+## 10. Phase 4 — System V variadic ABI consolidation
+
+**Owner:** `abi-sysv`
+
+### Tasks
+
+- Audit the existing variadic ABI and preserve adequate mechanisms.
+- Minimal assembly register capture for the System V variadic path.
+- Shared C++ argument classification/handling used by native and generated
+  wrappers.
+- Generated guest-entry wrappers for LLVM-MinGW.
+- Native ABI regression tests on Linux.
+- Compile Windows ABI regression tests; **do not execute them**.
+- Windows static checks: generated assembly, calling-convention classification,
+  PE imports/exports, runtime dependencies, unwind metadata, LTO compatibility.
+
+### Acceptance
+
+- Linux ABI runtime tests pass.
+- Windows ABI tests compile and pass assembly/PE/unwind/static validation.
+- No Windows execution under any compatibility layer.
+
+## 11. Phase 5 — Four-toolchain portability
+
+**Owners:** `toolchain-linux`, `toolchain-windows`, `build-matrix`
+
+### Exact four configurations
+
+1. Linux x86-64: Clang/LLD/libc++ — production, native tests.
+2. Linux x86-64: GCC/GNU ld/libstdc++ — portability, native tests.
+3. Windows x86-64: LLVM-MinGW/LLD/libc++ — compilation-verified/static only.
+4. Windows x86-64: GCC MinGW-w64/GNU ld/libstdc++ — compilation-verified/static only.
+
+### Requirements
+
+- Release, O3, `x86-64-v3`, generic tuning.
+- Compiler-appropriate LTO.
+- Separate debug symbols.
+- Preserve PGO infrastructure.
+- LLVM remains the production toolchain; GCC is portability validation.
+- Windows validation: compilation, linking, PE imports/exports, runtime
+  dependency closure, generated assembly, System V calling conventions, unwind
+  metadata, LTO compatibility, packaging.
+- Compile Windows ABI regression tests; do not execute them.
+- Do not modify the host; use the existing Ubuntu build userspace or report a
+  missing-toolchain blocker.
+
+### Acceptance
+
+- Four builds produced.
+- Linux builds pass native tests.
+- Windows builds pass compilation/static gates only.
+- No Linux/Windows regression; cache/stamp compatibility documented.
+
+## 12. Phase 6 — M4b precook, async compilation and pipeline binaries
+
+**Owner:** `m4b-precook`
+
+### Tasks
+
+- Integrate modern precooking after the shader model and toolchain stamps are
+  frozen.
+- Use `tools/precache`, `tools/graphics-precache`, `cache_store.py`,
+  `kyty_precache`, `kyty_precook_audit.py`, `startup_gate.py`.
+- Implement/invalidate device-compatible persistent pipeline binaries.
+- Verify zero compilation after guest entry; measure cold/warm startup.
+- Preserve async-compilation fallback.
+- Invalidate all incompatible caches.
+
+### Acceptance
+
+- Zero-compile audit passes (`KYTY_PIPELINE_COMPILE_AUDIT=1`,
+  `KYTY_SHADER_VARIANT_LOG=1`, `--require-zero`).
+- Cache invalidation tests pass.
+- Essential shader execution remains correct under M1/M2/M4a tests.
+- No stale cache is loaded silently.
+
+## 13. Phase 7 — Window, viewport and loading-corruption fixes
+
+**Owners:** `window-sizing` (early), `render-presentation` (later)
+
+### Tasks
+
+- Fix independent window-sizing bugs early when they obstruct testing.
+- Start-menu sizing and window dimensions.
+- Viewport, aspect ratio and letterbox/crop behavior.
+- Swapchain extent/format/transform and resize handling.
+- Internal/output resolution propagation and scaling.
+- Resolve graphical corruption during loading; capture before/after evidence.
+- Preserve desktop stability and windowed behavior.
+
+### Acceptance
+
+- Window geometry/size and viewport/aspect tests pass.
+- No swapchain/device-loss regression.
+- Loading screenshots/evidence show the corrected behavior.
+- Remaining corruption tied to M4a/M4b is documented, not hidden.
+
+## 14. Phase 8 — Final validation and independent reviews
+
+**Owners:** `runtime-qa`, `review-a`, `review-b`, `milestone-scribe`
+
+### Tasks
+
+- Four-toolchain final builds.
+- Full regression tests; Linux native runtime validation.
+- Controlled runtime validation with rendered-FPS vs presentation-FPS separated.
+- Windows artifacts: compilation-verified and statically validated only.
+- Private evidence captured outside Git; text evidence committed.
+- Two independent comprehensive reviews with disjoint focus:
+  - correctness/runtime/shader/model;
+  - ABI/toolchains/packaging/licensing.
+- Update this plan and `docs/dev/MILESTONES.md`; final checkpoint.
+
+### Acceptance
+
+- Four builds and their test/static gates recorded.
+- Linux runtime validation and honest FPS measurement recorded.
+- Windows runtime explicitly deferred; no execution claim.
+- Both reviews completed; findings resolved or recorded as blockers.
+- No M5/M6 work started.
+
+## 15. Checkpoints and push policy
+
+Every verified batch is committed and pushed to `modernization/m3-m4` (or a
+verified per-subsystem branch merged into it). Checkpoints:
+
+| Checkpoint | Scope | State |
+|---|---|---|
+| `modernization-baseline` | Baseline verification and Phase 0 docs | In progress |
+| `m2-acceptance` | Phase 1 capture/replay acceptance | In progress |
+| `window-sizing` | Early Phase 7 independent sizing fixes | In progress |
+| `abi-sysv` | Phase 4 ABI consolidation | In progress |
+| `m4a-shader` | Phase 2 modern shader model and loop correctness | Blocked on upstream port |
+| `m3-validation` | Phase 3 independent validation | Pending M4a |
+| `toolchains` | Phase 5 four-toolchain matrix | Pending inventory/build |
+| `m4b-precook` | Phase 6 precook/pipeline binaries | Pending M4a/toolchains |
+| `window-presentation` | Phase 7 loading/presentation fixes | Pending M4a |
+| `final-validation` | Phase 8 builds/tests/runtime/reviews | Pending |
+
+Checkpoint rules:
+
+- Push only after the batch gate.
+- Do not force-push published v0.3.0/M1/M2 refs.
+- Keep the plan updated in the same checkpoint.
+- No private game data in Git.
+
+## 16. Progress checklist
+
+- [ ] Phase 0 — baseline verified, M1 record corrected, docs/milestone index updated
+- [ ] Phase 1 — M2 sparse-bind, device identity, remap-safe memory, indirect inputs, deterministic replay, references
+- [ ] Phase 2 — M4a modern shader model integrated; runaway loops corrected; M1 gate reattempted
+- [ ] Phase 3 — M3 Wave/EXEC/LDS/atomics/barriers/descriptors/DCC/sparse/pipeline validation
+- [ ] Phase 4 — System V ABI consolidated; Linux runtime + Windows compile/static validation
+- [ ] Phase 5 — four toolchains built and validated (Linux native, Windows compile/static)
+- [ ] Phase 6 — M4b precook/async/pipeline binaries integrated; zero-compile audit
+- [ ] Phase 7 — window/viewport/aspect/swapchain/resolution and loading-corruption fixes
+- [ ] Phase 8 — final builds/tests/Linux runtime/FPS/two independent reviews
+- [ ] Post-Phase 8 — stop; do not begin M5 or M6
+
+## 17. Evidence and status language
+
+Every milestone/batch report must distinguish:
+
+- **Implemented** — code/config present.
+- **Unit-verified** — host/unit tests pass.
+- **Compilation-verified** — Windows build/generated artifacts pass offline
+  compilation/assembly/PE/unwind/static checks; no execution.
+- **Runtime-validated** — Linux native run with hardware, driver, settings,
+  duration and logs.
+- **Unvalidated** — no evidence; state explicitly.
+
+Never present a compilation or static check as runtime validation. Never
+present presentation FPS as rendered FPS.
+
+## 18. Stop condition
+
+Stop after Phase 8 is complete and reviewed. Do not begin M5 or M6. If a
+dependency is unavailable (upstream model, LLVM-MinGW, hardware), record the
+blocker, complete all independent work that does not depend on it, and leave the
+plan state accurate.
