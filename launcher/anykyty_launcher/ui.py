@@ -19,8 +19,8 @@ from typing import Any
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-from .archive import (create_save_directories, input_kind, open_input_stream,
-                      stage_app0_from_folder, stage_sce_sys)
+from .archive import (create_save_directories, input_kind, merge_tree,
+                      open_input_stream, stage_app0_from_folder, stage_sce_sys)
 from .config import (APP_NAME, VERSION, AppConfig, ConfigError, ConfigStore, Profile,
                      default_profile_settings, make_profile_key)
 from .cpu import detect_features, to_intel_requested
@@ -754,12 +754,15 @@ class LauncherApp:
                 run_dir = self.store.run_dir(profile.key)
                 app0 = run_dir / "app0"
                 app0.mkdir(parents=True, exist_ok=True)
+                staged = 0
                 if kind == "folder":
                     staged = stage_app0_from_folder(profile.game_dir or package, app0)
-                else:
+                merged = merge_tree(workdir / "app0", app0)
+                if kind != "folder":
                     staged = stage_sce_sys(stream, app0)
                 create_save_directories(run_dir)
-                log(f"staged app0 files={staged}; save directories ready")
+                log(f"staged app0 files={staged}, relinker app0 files={merged}; "
+                    "save directories ready")
                 profile.prepared = {
                     "app_elf": result.app_elf,
                     "run_dir": str(run_dir),

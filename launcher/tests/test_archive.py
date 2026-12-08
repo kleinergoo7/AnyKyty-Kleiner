@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest import mock
 
 from anykyty_launcher.archive import (FolderStream, ZarStream, create_save_directories,
-                                      input_kind, is_zar_file, open_input_stream,
+                                      input_kind, is_zar_file, merge_tree, open_input_stream,
                                       stage_app0_from_folder, stage_sce_sys)
 
 
@@ -43,6 +43,19 @@ class FolderStreamTests(unittest.TestCase):
         self.assertGreaterEqual(count, 3)
         self.assertTrue((target / "sce_sys" / "trophy2" / "trophy00.ucp").is_file())
         self.assertTrue((target / "sce_module" / "libc.prx").is_file())
+
+    def test_merge_tree_lets_relinker_output_replace_generated_files(self):
+        target = self.root / "run" / "app0"
+        target.mkdir(parents=True)
+        (target / "sce_module").mkdir()
+        (target / "sce_module" / "libc.prx").write_bytes(b"original")
+        generated = self.root / "work" / "app0" / "sce_module"
+        generated.mkdir(parents=True)
+        (generated / "libc.prx").write_bytes(b"converted")
+        (generated / "libc.prx.guest.prx").write_bytes(b"guest")
+        self.assertEqual(merge_tree(self.root / "work" / "app0", target), 2)
+        self.assertEqual((target / "sce_module" / "libc.prx").read_bytes(), b"converted")
+        self.assertEqual((target / "sce_module" / "libc.prx.guest.prx").read_bytes(), b"guest")
 
 
 

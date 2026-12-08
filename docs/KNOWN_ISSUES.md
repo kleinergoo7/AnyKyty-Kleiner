@@ -330,19 +330,18 @@ See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 **Severity:** high for packages whose executable is a SELF or whose modules are
 bundled  
-**Status:** open, launcher
+**Status:** resolved in v0.3.0
 
 `prepare_executable` relinks in the profile `work/` directory, so the relinker
-writes `work/app0/`, but only `app.elf` is moved to `run/`. The executable's
-`DT_NEEDED` entries use `$ORIGIN/app0/...`, so it fails to start with
-`cannot open shared object file`. Separately, with an FPKG backend some startup
-reads (`/app0/sce_sys/param.json`, `playgo-chunk.dat`) go through the on-disk
-path resolver and refuse archive-only files.
+writes `work/app0/`; earlier launchers moved only `app.elf` to `run/`. The
+executable's `DT_NEEDED` entries use `$ORIGIN/app0/...`, so it failed to start
+with `cannot open shared object file`. The v0.3.0 launchers now merge the
+generated `work/app0` into `run/app0` after preparation. They also stage the
+full `sce_sys` tree, so startup reads such as `/app0/sce_sys/param.json` and
+`playgo-chunk.dat` no longer depend on archive-only files.
 
-**Workaround:** copy `work/app0` to `run/app0` after preparation, and stream
-the small `sce_sys` metadata (`param.json`, `playgo-*.dat`,
-`playgo-scenario.json`, `pfs-version.dat`, `keystone`) into `run/app0/sce_sys`.
-Large assets stay in the FPKG and are read through `libpkgstream`.
+Large assets stay in the FPKG or `.zar` and are read through the matching
+backend.
 
 ## Reporting
 

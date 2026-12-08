@@ -348,6 +348,26 @@ def stage_sce_sys(stream: Any, target_app0: str | Path) -> int:
     return count
 
 
+def merge_tree(source: str | Path, destination: str | Path) -> int:
+    """Copy a generated tree over an existing one, replacing matching files."""
+    source = Path(source)
+    destination = Path(destination)
+    if not source.is_dir():
+        return 0
+    count = 0
+    for child in source.rglob("*"):
+        if child.is_symlink() or not child.is_file():
+            continue
+        relative = child.relative_to(source)
+        if any(part in ("", ".", "..") for part in relative.parts):
+            continue
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(child, target)
+        count += 1
+    return count
+
+
 def stage_app0_from_folder(game_dir: str | Path, target_app0: str | Path) -> int:
     """Copy an extracted app0 tree into the run directory."""
     game_dir = Path(game_dir).expanduser().resolve()

@@ -61,9 +61,10 @@ The launcher uses the same two-step model as the project:
 
 The output is verified by ELF magic and atomically moved to
 `<profile>/run/app.elf`. A failed preparation leaves the previous executable
-untouched. The full `sce_sys` tree is staged into `<profile>/run/app0/sce_sys`
-because the runtime opens those files through stdio; `_sd` save directories
-are created automatically.
+untouched. The relinker's generated `work/app0` tree (including converted
+`*.guest.prx` modules) is merged into `<profile>/run/app0`. The full `sce_sys`
+tree is staged into `<profile>/run/app0/sce_sys` because the runtime opens
+those files through stdio; `_sd` save directories are created automatically.
 
 ## Shipped libpkgstream library
 
