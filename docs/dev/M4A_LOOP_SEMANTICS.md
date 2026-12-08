@@ -1,0 +1,113 @@
+# M4a semantic loop investigation — 2026-12-08
+
+Status: **the EXECZ/EXECNZ helper-lane fix is implemented and now has a direct
+regression test. The live M1 attempt still ended in a GPU ring timeout after
+`0d33b277` was compiled, so the observed hang is not closed.**
+
+## Captured failures
+
+| Hash | Stage | Loop / guard evidence |
+|---|---|---|
+| `45be2e2244e0b044` | PS wave32 | **6 loops guarded at 16,384**; there is no `[HACK]` hit for this hash in the 600 s list. This row was previously misreported as a hit. |
+| `35062359573ec117` | PS wave32 | 3 guarded loops; `[HACK]` 16,384 hit in the 600 s run |
+| `02defa99cc8f3d1e` | PS wave32 | 3 guarded loops; `[HACK]` 16,384 hit in the 600 s run |
+| `4b11192686436011` | PS | 3 guarded loops; `[HACK]` 16,384 hit in the 600 s run |
+| `0d33b277a4446adf` | PS | 3 guarded loops; `[HACK]` 16,384 hit in the 600 s run; the 2026-12-08 async-off live run compiles it and then the GPU ring times out |
+| `817d9d2f8e73938d` | CS wave64 | 1 guarded loop; 1,048,576 hit in the 4096-limit session `20261207-073452`, not in the 600 s run; suspected BLAS scan (geometry count is a hypothesis) |
+| `fb3ca6c727da6121` | CS wave64 indirect | 4 guarded loops; 413 s ring timeout before a mark was read |
+
+The four 16,384-hit pixel diagnostics are emitted with `KYTY_DEBUG_LOOP_ITERATIONS`
+(or `KYTY_GUARD_PIXEL_LOOPS`) set. In the live runtime `ShaderRecompiler.cpp`
+only guards compute loops by default; **pixel loops are unguarded unless one of
+those variables is set**. The guard marks therefore prove the debug
+configuration reached the limit; they do not by themselves identify the live
+hang.
+
+The run logs call the four 16,384 hits “compute” because
+`faultManager.cpp:38-41` hard-codes that text. Their hashes and the
+`PS debug loop guard` lines show they are pixel shaders. That notice text is a
+diagnostic bug; it does not change the guard itself.
+
+## What the `0d33b277` ISA shows
+
+`kyty_rt_probe --cache ... --hash 0d33b277a4446adf --wave 32 --dump` decodes the
+RDNA2 shader. It has exactly three back edges:
+
+1. `0x1dd8 -> 0x1d94`: `s44 = 0; while (s44 < s0) { ...; s44++; }`, where
+   `s0 = s39 >> 24`, so the bound is at most 255.
+2. `0x3e24 -> 0x1b44`: a 32-bit lane-mask waterfall. It reads the mask from LDS
+   lane 18, picks the first set bit, processes that lane, XORs the bit out at
+   `0x3e18`, and repeats until the mask is zero (`0x1b50`).
+3. `0x3e3c -> 0x1a84`: the outer list walk over the lane-14/15 masks.
+
+These loops are bounded by the mask width and the `s39` field, so the ISA alone
+does not show an obvious infinite loop. The GPU timeout may be the cost of the
+waterfall (image gathers plus heavy per-lane math), a driver/compiler fault on
+this 110k-word shader, or a loop whose mask is corrupted by an earlier
+emulation bug. The evidence does not yet distinguish those.
+
+## Implemented semantic fix
+
+`spirvEmitterFlow.cpp` (`EmitConditionRef`) now masks
+`!gl_HelperInvocation` out of the `ExecZero`/`ExecNonZero` ballot for quad-lane
+pixel programs. This is a live-lane rule: a helper lane must not keep a guest
+EXEC loop alive after every live lane has left. SCC/VCC keep their existing
+`QuadLiveValue` correction. The condition is gated by `QuadLanes(state)`, so
+helper-less and wave-split programs keep the old path.
+
+The fix has a direct regression now: `QuadLiveValue.cpp` emits the production
+`EmitConditionRef` with `CFG::BranchCondition::ExecNonZero` and runs it through
+the mini SPIR-V interpreter. It checks that a true helper lane produces the same
+vote as no helper lane, that live lanes still vote, and that wave32/wave64 plus
+both poison values pass.
+
+## What this does not close
+
+- The async-off live attempt at 17:55:42 compiled `0d33b277` and then lost the
+  device at 480 s (`amdgpu ring gfx timeout, soft recovered`). The helper-lane
+  fix is therefore not sufficient for that path, or the hang is not the loop
+  the fix targets.
+- A diagnostic 700 s async-off run at 1280x720 with
+  `KYTY_GUARD_PIXEL_LOOPS=16384` logged `0d33` as `3 loops guarded after 16384
+  iterations, 0 left unguarded`; `0d33` produced **no** mark and there was
+  **no** device loss. However, the same run hit the 16,384 guard for `4b11`,
+  `3506` and `02de` (three `[HACK]` marks; the notice text says 1,048,576
+  because of the known diagnostics bug). Presentation then fell to ~0.01 FPS
+  while huge compute shaders were compiled one at a time
+  (`generic-not-prepared:no-recipe`, `Pipeline stall: 1 pipelines left`,
+  ~5 s each). The guard therefore caps three other pixel loops but does not
+  reproduce or fix the `0d33` path; the final stall is compute-pipeline
+  preparation (M4b). The pixel-loop problem is still present.
+- The 16,384 guard hit for `0d33` has not been tied to one of the three ISA
+  back edges. Run a short session with `KYTY_GUARD_PIXEL_LOOPS=16384` to get the
+  exact `debug loop guard` block, then capture that draw with M2 and replay it.
+  That is a diagnostic, not a fix; a pixel-loop cap is not acceptance.
+- The BLAS `offset:108` claim is **withdrawn**. The checked-in M1 analysis
+  (`gta6/evidence/2026-12-07/m1/M1-EVIDENCE.md`) records the bound load at
+  header offset 0, whose word is the `PSR_BVHL` magic. No captured bytes or ISA
+  excerpt support offset 108, and the header is not wholly invalid. Treat a
+  large geometry count as a hypothesis until the capture covers that range.
+- `fb3ca6c727da6121` needs a capture covering the 413 s dispatch and its IR.
+- Guard-coverage holes remain: barrier-bearing loops, dispatcher fallback, and
+  body values used after the loop. `KYTY_GUARD_PIXEL_LOOPS` is off by default,
+  so none of the pixel loops are protected in the live runtime.
+
+## Pipeline-cache caveat for the guard diagnostic
+
+The 700 s `KYTY_GUARD_PIXEL_LOOPS=16384` run used the same pipeline cache as the
+unguarded runs. `KYTY_SHADER_CACHE_STAMP` was not changed, so the cache may now
+contain the guarded variants of `4b11`/`3506`/`02de` (and `0d33`). A later
+unguarded run must not reuse those variants as an implicit cap: set a distinct
+`KYTY_SHADER_CACHE_STAMP` for the guard and unguarded configurations, or clear
+`_PipelineCache`, before an M1 rerun.
+
+## Next steps
+
+1. Rebuild `kyty_rt_probe` at the current source (done for this investigation),
+   dump `0d33` with `KYTY_GUARD_PIXEL_LOOPS=16384` and record the exact guard
+   block.
+2. Capture/replay the loading draw and compare the lane-mask values and viewport
+   with the reference.
+3. Only then decide whether the bound comes from a guest value, a helper/WQM
+   emulation gap, or shader cost. No arbitrary loop cap, skipped operation or
+   fabricated result is acceptable.

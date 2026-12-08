@@ -935,12 +935,24 @@ uint32_t EmitConditionRef(ValueEmitContext& ctx, const IR::Inst& inst) {
 		predicate = Binary(ctx.state, zero ? spv::OpLogicalAnd : spv::OpLogicalOr,
 		                   TypeBool(ctx.state), predicate, ctx.HalfArg(inst, 0, 1));
 	}
-	auto&      state  = ctx.state;
-	const auto u32    = TypeU32(state);
+	auto&      state       = ctx.state;
+	const auto u32         = TypeU32(state);
+	auto       ballot_input = zero ? Unary(state, spv::OpLogicalNot, TypeBool(state), predicate) : predicate;
+	// A dead/helper lane must not keep an EXECZ/EXECNZ guest control-flow loop
+	// alive after every live lane has left it. The console's helper lanes
+	// mirror the live lanes; the emulator's helper lanes can hold a true value
+	// and make s_cbranch_execz loop forever. Ballot only live lanes here; the
+	// SCC/VCC cases keep their existing QuadLiveValue correction.
+	if ((kind == CFG::BranchCondition::ExecZero || kind == CFG::BranchCondition::ExecNonZero) &&
+	    ctx.other_half == nullptr && QuadLanes(state)) {
+		const auto helper = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeBool(state), helper, state.helper_invocation_variable);
+		const auto live = Unary(state, spv::OpLogicalNot, TypeBool(state), helper);
+		ballot_input = Binary(state, spv::OpLogicalAnd, TypeBool(state), ballot_input, live);
+	}
 	const auto ballot = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpGroupNonUniformBallot, TypeU32Vector(state, 4), ballot,
-	                          ConstantU32(state, spv::ScopeSubgroup),
-	                          zero ? Unary(state, spv::OpLogicalNot, TypeBool(state), predicate) : predicate);
+	                          ConstantU32(state, spv::ScopeSubgroup), ballot_input);
 	const auto word = [&](uint32_t index, uint32_t value) {
 		const auto bits = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpCompositeExtract, u32, bits, value, index);

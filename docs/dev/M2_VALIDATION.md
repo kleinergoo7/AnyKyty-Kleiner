@@ -74,7 +74,8 @@ M2 results. The host Mesa 26.2.8 tree is the intended mirror target.
 
 ## Still open
 
-- The live GTA VI warm-up does not reach a flip; full title-frame capture and
+- The live GTA VI warm-up does present frames (the 240 s session presented
+  3865 flips); a complete title-frame capture and
   strict replay still depend on the M4a shader-model/runtime work.
 - Remap replay is exercised end-to-end by the synthetic
   `kyty_shim_remap_replay` fixture (two increasing group-tagged boundaries,

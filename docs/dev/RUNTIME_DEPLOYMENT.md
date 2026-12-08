@@ -1,0 +1,149 @@
+# Linux runtime deployment and visual evidence — 2026-12-08
+
+Status: **the branch-exact guest PRX set is staged and deployed, and real Linux
+sessions present frames. The M1 15-minute gate did not pass: the async-off
+attempt ended at 480 s with `VK_ERROR_DEVICE_LOST` after an amdgpu ring timeout.
+The loading/start artwork is half-size at the top-left; its cause is still open.**
+
+## Runtime composition
+
+The runtime is the existing launcher/relinker/FPKG path, not a new runtime:
+
+1. branch-exact guest `libs/*.prx` from the Clang build tree
+   `$HOME/arch-work/noble-linux-pristine`;
+2. `relinker` from that tree;
+3. `libpkgstream.so` from the existing standalone pkgstream build;
+4. the guest `app.elf` produced by the launcher/relinker from the FPKG, plus
+   `app0` game data.
+
+There is no CMake `app.elf` target; the earlier “app packaging mismatch” was a
+stale PRX set, not a missing host application.
+
+## Staged revision and artifacts
+
+- Source: `modernization/m3-m4`; runtime product source
+  `ef21edba12ea5ac530218c24f5360e07e30cb180`. Later `407ff7a9`/`6beb4ed`
+  commits add documentation, tests and CI, not runtime product code.
+- Stage: `<data-disk>/anykyty-runtime-stage/2026-12-08-ef21edba`
+- Game FPKG: `GAME00000_00-GRANDTHEFTAUTO00` (GTA VI), profile
+  `GAME00000-01.002.001-<profile-id>`.
+- Deployment made in place with rollback copies:
+  - `opt/libs.rollback-20261208-1745` (previous PRX set)
+  - `opt/libs.rollback-20261208-1630` (original pre-modernization set)
+  - `opt/relinker.rollback-*`, `opt/launcher.rollback-*`,
+    `opt/build-info.json.rollback-*`
+- Verified hashes:
+  - `run/app.elf` `a5881357be8690c22891574fc2b254fa6c7723cdeb7c434549b4f3d248ef1eba`
+  - `opt/libs/libSceAgcDriver.prx` `a8352af87873da94c14dbbe6f5f2b495767beee58ec39beab4b8ba680eb54dad`
+  - `opt/libs/libkernel.prx` `f2e55e50c5fcb6e40ac480fe8b6c4f5c64f1e1677bb6c5b863f2b74c31cb1fa2`
+  - `opt/libs/libc.prx`, `opt/libs/libSceVideoOut.prx`, `opt/relinker` and
+    `opt/libs/libpkgstream.so` are listed in the stage manifest
+    (`<data-disk>/anykyty-runtime-stage/2026-12-08-ef21edba/SHA256SUMS`).
+  - `relinker --version` `v0.2.2-win-rust-64-gef21edba12`
+- `libSceAgcDriver.prx` contains `ef21edba12ea…`; `build-info.json` reports
+  `git_revision` `ef21edba…` and `git_dirty:false` (the two intentionally
+  patched 3rdparty submodules remain dirty and are excluded from the build
+  revision).
+- **`app.elf` caveat:** the relinked guest executable embeds no source revision.
+  It is byte-identical to the `97d667fc` stage because it is produced only from
+  the FPKG and the relinker, neither of which changed. The branch-exact anchor
+  is the 413-PRX set, not the `app.elf` hash alone. At staging time all 413
+  staged PRX files byte-matched the `ef21edba` Clang build tree, and the live
+  `opt/libs` 413 files still byte-match the stage. The build tree has since been
+  rebuilt for the new EXECZ regression test; the stage `SHA256SUMS` is the
+  record of the deployed set.
+
+## Controlled sessions
+
+### 240 s windowed session (EXECZ fix)
+
+- Command: `run_session.py --duration 240 --mem-limit-mib 512
+  --env ANYPS5_FULLSCREEN=windowed --env SDL_VIDEODRIVER=x11`.
+- Result: exit 124 at the requested duration, `aborted=False`; the window
+  presented 3865 flips and no ring reset/device loss was recorded.
+- Window: `1116x628` (16:9), title `Grand Theft Auto VI`.
+- Guest output: `1920x1080`; mouse mapping reports presented at `1116x628`,
+  scale `1.7204 x 1.7197`.
+- Screenshots: `<data-disk>/anykyty-test/screens-ef21-20261208/shot-{1..24}.png`.
+- Content observation: the 16:9 window is correctly sized, but the loading/start
+  artwork occupies roughly `558x313` at the top-left of the `1116x628` client
+  area with black right/bottom (the earlier `548x307` measurement was the same
+  region with a slightly different crop). The visible image is a complete
+  16:9 frame at half scale, not a crop of a larger image: the guest is drawing
+  a `960x540` region into the `1920x1080` surface. Host presentation is uniform
+  (the whole guest surface is scaled to the window), so this is a guest
+  loading/video quad or viewport path, not a window or aspect bug.
+- A 60 s control run with the pre-modernization `libSceVideoOut.prx` produced
+  the same half-size artwork (`/tmp/opencode/run-oldvideoout.log`,
+  `<data-disk>/anykyty-test/screens-oldvideoout/shot-*.png`), so the Phase 7
+  resolution-class change is not the cause. The guest is drawing a half-size
+  quad, or its loading/video path believes the target is `960x540`.
+
+### 240 s pixel-guard diagnostic
+
+- Command: 240 s, `KYTY_ASYNC_PIPELINES=0`, `KYTY_GUARD_PIXEL_LOOPS=16384`,
+  `APS5_OUTPUT_RESOLUTION=1920x1080`, window `1116x628`.
+- Result: exit 124 at 253 s, `aborted=False`; 3106+ presented frames; no ring
+  reset or device loss. Screenshots:
+  `<data-disk>/anykyty-test/screens-guard-240/shot-*.png`.
+- It did not reach the `0d33b277` compile (that happens after ~480 s in the
+  unguarded 1280x720 run).
+- A 700 s `KYTY_GUARD_PIXEL_LOOPS=16384` run at the failing 1280x720
+  configuration reached 703 s (`exit 124`, `aborted=False`) with **no ring
+  reset or device loss**. `0d33b277` logged `3 loops guarded after 16384
+  iterations, 0 left unguarded` and produced no loop-guard mark. Presentation
+  fell to ~0.01 FPS while huge compute shaders were compiled one at a time
+  (`generic-not-prepared:no-recipe`, `Pipeline stall: 1 pipelines left`,
+  ~5 s each). The run also hit the 16,384 pixel guard for `4b11`, `3506` and
+  `02de` (three `[HACK]` marks; the notice text says 1,048,576 because of the
+  known diagnostics bug). It is therefore a startup-pipeline stall (M4b) after
+  three other pixel loops were capped, not a `0d33` cap result, and the pixel
+  loop problem persists. It is not M1 acceptance because the title presented
+  essentially no frames for the last minutes. Screenshots:
+  `<data-disk>/anykyty-test/screens-guard-700/`; summary
+  `evidence/session-20261208-183259.json`.
+
+### 900 s M1 gate attempts
+
+Both attempts are recorded; neither is M1 acceptance.
+
+1. **Async-on, 1116x628, 17:46:58.** `KYTY_ASYNC_PIPELINES` was left at its
+   default (1), so this attempt could not satisfy the milestone's async-off
+   requirement. It was stopped at 17:55:25 (~507 s) after frame presentation
+   stalled in pipeline creation (`generic-not-prepared:no-recipe`); there was
+   no session summary JSON. Screenshots:
+   `<data-disk>/anykyty-test/screens-m1-ef21/`.
+2. **Async-off, 1280x720, 17:55:42.**
+   `--env KYTY_ASYNC_PIPELINES=0 --env APS5_OUTPUT_RESOLUTION=1280x720
+   --env ANYPS5_WINDOW_SIZE=1280x720`. It compiled the pipeline for
+   `0d33b277a4446adf`, then ended at **480 s, exit 65** with
+   `[kyty] GPU device lost: vkGetSemaphoreCounterValue returned
+   ErrorDeviceLost (-4)` (`game-20261208-175542.log:16309-16311`). The kernel
+   logged `amdgpu 0000:26:00.0: ring gfx timeout, but soft recovered` at
+   18:03:32 and created a device coredump. This is a real GPU ring timeout,
+   not a clean stop. Evidence:
+   `$HOME/arch-work/anykyty-runs/2026-12-06-gta6/evidence/session-20261208-175542.json`,
+   `/tmp/opencode/run-m1-cache.log`,
+   `<data-disk>/anykyty-test/screens-m1-cache/`.
+- The 1280x720 attempt is the closest M1 evidence: async-off, 480 s, no
+  gameplay reached, ring timeout after the known pixel shader `0d33b277` was
+  compiled. **M1 remains failed/blocked**; the remaining work is the pixel-loop
+  path in [M4A_LOOP_SEMANTICS.md](M4A_LOOP_SEMANTICS.md) plus the startup
+  compute-pipeline preparation (M4b) seen in the 700 s diagnostic.
+- The title's `FPS:` value is presentation cadence, not rendered FPS; the
+  parenthesized number is the presented frame count. Rendered FPS has not yet
+  been measured separately.
+- **Cache caveat:** the 700 s guard diagnostic shared `_PipelineCache` with the
+  unguarded runs and did not set a distinct `KYTY_SHADER_CACHE_STAMP`. Before the
+  next M1 run, use a distinct stamp (or clear the cache) so a guarded pipeline
+  cannot be served as an implicit cap.
+
+## Remaining visual work
+
+- Determine whether the half-size loading/start artwork is a guest quad, a
+  video/texture scaling path, or a `sceVideoOut` attribute negotiation issue.
+  Log `sceVideoOutSetBufferAttribute` dimensions and the loading draw's
+  viewport/scissor/quad constants next.
+- Reach gameplay and capture load-screen transitions, start-menu sizing,
+  viewport/aspect and compositor behavior.
+- Measure rendered FPS separately from the window-title presentation FPS.

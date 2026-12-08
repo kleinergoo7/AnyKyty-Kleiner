@@ -109,6 +109,10 @@ if(BUILD_TESTING)
         target_link_libraries(video_out_window_visual_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc SDL2-static)
     endif()
     configure_windows_unwind(video_out_window_visual_tests)
+    target_compile_definitions(video_out_window_visual_tests PRIVATE SDL_MAIN_HANDLED)
+    if(WIN32)
+        target_link_options(video_out_window_visual_tests PRIVATE -mconsole)
+    endif()
     add_test(NAME video_out_window_visual COMMAND video_out_window_visual_tests)
     set_tests_properties(video_out_window_visual PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
             ENVIRONMENT "SDL_VIDEODRIVER=dummy"

@@ -1,13 +1,30 @@
 # Four-toolchain evidence — 2026-12-08
 
-Status: **Linux Clang, Linux GCC and Windows LLVM-MinGW full builds pass. The
-Windows GCC full guest build is blocked by a GCC/PE-LTO linker defect.**
-Windows artifacts were not executed; no Wine/Proton/Winelib/VM was used.
-Relinker-only builds are not counted as full passes.
+Status: **all four supported builds have a complete pass: Linux Clang, Linux
+GCC, Windows LLVM-MinGW, and Windows GCC (non-LTO).** Windows artifacts were not
+executed; no Wine/Proton/Winelib/VM was used. Relinker-only builds are not
+counted as full passes. Separate debug-symbol packaging is still pending; the
+Windows GCC build is a portability build, not the shipped Windows artifact.
 
-Source revision: `1b0b6e98501b5de04912040c210c81c9b235c896`
-(`modernization/m3-m4`). The `-dirty` strings in some revision headers come from
-the documented `3rdparty/jxrlib`/`tracy` build patches, not the runtime sources.
+The builds are not all at one revision. The Linux Clang tree was rebuilt at
+`407ff7a97b` (documentation commit; product source `ef21edba`). Linux GCC and
+win-llvm are the earlier `1b0b6e9` full builds and therefore do not contain the
+EXECZ change. The win-gcc tree is at `20c03238f3` (product source `ef21edba` plus the test
+and documentation commits). Treat the four-build gate
+as complete for compile/link/static validation at those recorded revisions;
+rebuild Linux GCC/win-llvm before claiming the EXECZ fix in them. The recorded
+build caches have an empty LLVM PGO profile, so this evidence claims ThinLTO,
+not PGO application.
+
+| Build | Revision | LTO/PGO |
+|---|---|---|
+| Linux Clang | build `407ff7a97b`; product source `ef21edba` | ThinLTO on; PGO profile empty in the recorded cache |
+| Linux GCC | `1b0b6e9` | GCC LTO on |
+| win-llvm | `1b0b6e9` | ThinLTO on; PGO profile empty/off in the recorded cache |
+| win-gcc | `20c03238f3`; product source `ef21edba` | non-LTO; Kyty GPU Clang subproject, stale PGO profile |
+
+The `-dirty` strings in some revision headers come from the documented
+`3rdparty/jxrlib`/`tracy` build patches, not the runtime sources.
 
 ## Linux Clang/LLD/libc++ (production, native)
 
@@ -18,15 +35,15 @@ the documented `3rdparty/jxrlib`/`tracy` build patches, not the runtime sources.
 - Log: `/tmp/opencode/full-linux-clang-final4.log`.
 - Artifacts / SHA-256:
   - `$HOME/arch-work/noble-linux-pristine/core/relinker/relinker`
-    `565656210fc00f4a6f05806971abdd4649154fe0ddddd1e06dc0881f18b16bb3`
+    `8c9fbd2ab0f0d1f239eed7d6042bfbff3cf953be6493b99f17baba98022c8a04`
   - `.../core/libs/libs/unpatched/libkernel.prx`
-    `ee721e7d1c90a28ebe4f748256390712cf3ef3e0d0ad772609fcc52028f49985`
+    `5ab352d016c421bc58abc67f034fb93674c6894dd68e8a32fe852ba4cc02578f`
   - `.../core/libs/libs/unpatched/libc.prx`
-    `261f3c46a37d942e0eb87b8961e384cd365b15df046c4708417b3e0bde27f349`
+    `5ff872c0b2657c91d408789ebc92a62d0190ca8cbbebc6ece5ecef117332d3a7`
   - `.../core/libs/libs/unpatched/libSceAgcDriver.prx`
-    `aaf9d8d1e544e66f99d20981caf18c0659bc3e5292d416317abf34c12b5262e2`
+    `faa9b75e4f078002ad56e62e04ff9b45a779eae72d7d90c1d646f13d054ac03e`
   - `.../core/libs/libs/unpatched/libSceVideoOut.prx`
-    `4629d94df73b5d1ec513395ff677256184215a5e9ba966058aff46f04886853a`
+    `efc4ea598b28964749d930ccd1da3557fd4bf9345f647401ad399341efe014f9`
 
 ## Linux GCC/GNU ld/libstdc++ (portability, native)
 
@@ -83,30 +100,28 @@ the documented `3rdparty/jxrlib`/`tracy` build patches, not the runtime sources.
   project objects carry no project `-g`. Earlier “no debug info” wording was
   wrong.
 
-## Windows GCC MinGW-w64/GNU ld/libstdc++ (full build blocked)
+## Windows GCC MinGW-w64/GNU ld/libstdc++ (full non-LTO build)
 
-- Fedora `x86_64-w64-mingw32-g++` 16.2.1 uses SEH and cannot full-configure
-  (`sysv_abi`/SEH check). It remains the component/static path.
-- A Linux-hosted DWARF MinGW-w64 GCC 15.2.0 is at
-  `<data-disk>/anykyty-toolchains/mingw-15.2.0` (GCC 15.2.0, binutils 2.46.0,
-  MinGW-w64 14.0.0 UCRT; `--disable-sjlj-exceptions --with-dwarf2`). The repo
-  toolchain is `cmake/toolchains/mingw-w64-x86_64-dwarf.cmake`; set
-  `MINGW_GCC_ROOT` to use it. GCC source SHA-256
-  `438fd996826b0c82485a29da03a72d71d6e3541a83ec702df4271f6fe025d24e`;
-  binutils SHA-256
-  `d75a94f4d73e7a4086f7513e67e439e8fcdcbb726ffe63f4661744e6256b2cf2`.
-- Full configure succeeds (`ANYPS5_RELINKER_ONLY=OFF`, `BUILD_TESTING=ON`,
-  `ANYPS5_LTO=ON`); the ABI target builds and passes static PE/unwind checks.
-- Full guest build does **not** finish. GNU ld aborts under GCC full LTO while
-  auto-exporting local C++ lambda/template symbols:
-  `cannot export ...: symbol wrong type (4 vs 3)`. First failure:
-  `libSceHttp.prx`; after per-library LTO exclusion it fails at
-  `libSceAgcDriver.prx` the same way. This is a GCC 15.2 MinGW LTO/PE-export
-  defect, not an exception-model failure.
-- Logs: `<data-disk>/anykyty-builds/win-gcc-full-configure.log`,
-  `<data-disk>/anykyty-builds/win-gcc-full-build*.log`.
-- This is a genuine blocker. The GCC Windows guest runtime is
-  compilation/component-only and is not packaged.
+Status: **full guest build completed**; compilation/static only. See
+[WIN_GCC_EVIDENCE.md](WIN_GCC_EVIDENCE.md) for the full command and artifact
+manifest.
+
+- Linux-hosted DWARF MinGW-w64 GCC 15.2.0, GNU ld/ar 2.46.0.20260210.
+- Repo toolchain `cmake/toolchains/mingw-w64-x86_64-dwarf.cmake`;
+  `MINGW_GCC_ROOT` exported for the whole build (ExternalProject included).
+- `ANYPS5_LTO=OFF` for the GCC guest build; root build has no `-flto`.
+  Both production LLVM toolchains keep ThinLTO; the recorded build caches have an empty PGO profile, so no PGO application is claimed here.
+- Result: full default target exit 0; 413 patched/413 unpatched PRX, 2762 test
+  executables, `relinker.exe`, `libkyty_gpu.a`.
+- Static check: 415 artifacts checked (relinker, ABI executable, all unpatched
+  PRX) with `llvm-readobj`/`llvm-objdump`, 0 failures. No execution.
+- Key hashes (patched `core/libs/libs`):
+  relinker `c655ffd7…`, libkernel `51669558…`, libc `07e3a6b0…`,
+  libSceAgcDriver `7ffc5d08…`, libSceVideoOut `0a2e5774…`, ABI
+  `8eb2e0e4…`.
+- GCC LTO remains affected by GNU ld's PE export-symbol type check; this build
+  does not use LTO. The earlier Fedora 16.2.1 full-configure failure is
+  superseded by the DWARF toolchain.
 
 ## Windows ABI static gate
 
@@ -129,8 +144,8 @@ the source revision and build-info are recorded with them.
 
 ## Gaps
 
-- Windows GCC full guest runtime and packaging are blocked by the LTO/PE export
-  defect above. GCC remains a portability/compilation path only.
+- Windows GCC is a complete non-LTO portability build, not a shipped Windows
+  artifact. GCC LTO and Windows packaging remain out of scope.
 - Separate debug symbols are produced by the packaging `--split-debug` step;
   the build trees here are not packaged.
 - Windows runtime validation (SEH and generated wrappers) is deferred by

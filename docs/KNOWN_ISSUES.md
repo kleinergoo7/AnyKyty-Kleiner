@@ -379,10 +379,13 @@ backend.
 **Status:** open
 
 M1's APR, descriptor-mirror and quad-live-lane fixes are implemented and
-unit-verified, but runtime acceptance is outstanding. The 600 s run used the
-diagnostic guard and truncated four compute shaders at the 1M guard; the final
-clean-build rerun failed at 413 s with a ring timeout at indirect compute
-`fb3ca6c727da6121` and no guard hit. The remaining runaway pixel/compute loops
+unit-verified, but runtime acceptance is outstanding. The older clean-build
+rerun failed at 413 s with a ring timeout at indirect compute
+`fb3ca6c727da6121` and no guard hit. On 2026-12-08 the async-off 1280x720 run
+lost the device at 480 s after compiling `0d33b277` (`amdgpu ring gfx timeout,
+soft recovered`); a 700 s `KYTY_GUARD_PIXEL_LOOPS=16384` diagnostic capped
+`4b11`/`3506`/`02de` at 16,384 and then stalled in compute-pipeline preparation
+(~0.01 FPS). The remaining runaway pixel/compute loops
 are the pre-existing old-shader-model limitation; M4a is the proposed dependency
 for the M1 runtime gate.
 
