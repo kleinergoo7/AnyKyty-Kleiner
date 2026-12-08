@@ -376,7 +376,7 @@ verified per-subsystem branch merged into it). Checkpoints:
 | `abi-sysv` | Phase 4 ABI consolidation | In progress |
 | `m4a-shader` | Phase 2 modern shader model and loop correctness | Blocked on upstream port |
 | `m3-validation` | Phase 3 independent validation | Pending M4a |
-| `toolchains` | Phase 5 four-toolchain matrix | In progress: matrix scaffold and configure inventory; win-gcc full-runtime configure blocked on the host MinGW exception check |
+| `toolchains` | Phase 5 four-toolchain matrix | Partial: four relinker components built; Windows PE static checks pass; full win-gcc guest runtime and separate-debug packaging pending |
 | `m4b-precook` | Phase 6 precook/pipeline binaries | Pending M4a/toolchains |
 | `window-presentation` | Phase 7 loading/presentation fixes | Pending M4a |
 | `final-validation` | Phase 8 builds/tests/runtime/reviews | Pending |
@@ -395,7 +395,7 @@ Checkpoint rules:
 - [ ] Phase 2 — M4a modern shader model integrated; runaway loops corrected; M1 gate reattempted
 - [ ] Phase 3 — M3 Wave/EXEC/LDS/atomics/barriers/descriptors/DCC/sparse/pipeline validation
 - [x] Phase 4 — System V ABI consolidated; native Linux tests pass; Windows ABI compiles with static/assembly/unwind/PE validation (no execution)
-- [ ] Phase 5 — four toolchains built and validated (Linux native, Windows compile/static)
+- [~] Phase 5 — four relinker components built (Linux Clang/GCC native; LLVM-MinGW/GCC MinGW compile/static); full guest-runtime builds and packaged separate debug symbols pending
 - [ ] Phase 6 — M4b precook/async/pipeline binaries integrated; zero-compile audit
 - [~] Phase 7 — early window sizing, output-resolution class and aspect-fit fixed/unit-verified; runtime and loading-corruption evidence pending
 - [ ] Phase 8 — final builds/tests/Linux runtime/FPS/two independent reviews
@@ -433,7 +433,7 @@ Checkpoint rules:
 - Phase 1: M2 sparse-bind, device identity, remap boundaries, indirect inputs and reference outputs are implemented. Host `kyty_shim_frame_capture_round_trip` passes with 2/2 frames pixel-identical on Mesa 26.2.8; live GTA capture remains blocked by the known warm-up loops.
 - Phase 2: M4a conflict map complete; wholesale upstream apply rejected because it removes local features. Targeted model port remains blocked; no semantic M4a change is merged.
 - Phase 4: System V ABI consolidation implemented and native-unit-verified; Windows ABI tests compile and pass static/assembly/unwind/PE checks, without execution.
-- Phase 5: matrix scaffold exists. Linux GCC and both Windows relinker components built and PE-validated. Linux Clang production build must use the noble rootfs. Full win-gcc guest-runtime configure is blocked by the host MinGW SEH/System-V ABI check.
+- Phase 5: four relinker components built (Linux Clang/GCC, LLVM-MinGW, GCC MinGW-w64); Windows PE static checks pass; Linux Clang production build uses the noble rootfs. Full win-gcc guest-runtime configure and packaged separate debug symbols remain outstanding (`docs/dev/TOOLCHAIN_EVIDENCE.md`).
 - Phase 7: early window sizing, output-resolution class and aspect-fit fixes implemented/unit-verified; runtime evidence remains pending.
 - Phase 3: baseline 13-test M3 run completed in the noble chroot (8 pass, 2 environment-sensitive mirror failures, 3 skipped); full A/B validation remains outstanding (`docs/dev/M3_VALIDATION.md`).
 - Phases 6 and 8 are pending their dependencies.
