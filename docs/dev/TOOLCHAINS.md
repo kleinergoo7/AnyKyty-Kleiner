@@ -31,7 +31,11 @@ scripts/ci/matrix.sh abi-static              # Windows ABI compile/static checks
 ```
 
 `BUILD_ROOT` defaults to `<data-disk>/anykyty-builds` to avoid exhausting the
-source filesystem. `LLVM_MINGW_ROOT` defaults to `/opt/llvm-mingw`.
+source filesystem. `LLVM_MINGW_ROOT` defaults to `/opt/llvm-mingw`. Set
+`MINGW_GCC_ROOT` to a DWARF MinGW-w64 GCC installation to configure the full
+`win-gcc` guest runtime with
+`cmake/toolchains/mingw-w64-x86_64-dwarf.cmake`; without it, `win-gcc` remains
+the component/static Fedora path.
 
 ## Windows validation policy
 
@@ -59,7 +63,8 @@ compatibility layer is used.
 | Linux Clang/LLD/libc++ | present |
 | Linux GCC/GNU ld/libstdc++ | present |
 | LLVM-MinGW UCRT (`/opt/llvm-mingw`, LLVM 20.1.2) | present |
-| GCC MinGW-w64 (`x86_64-w64-mingw32-g++`) | present |
+| GCC MinGW-w64 (`x86_64-w64-mingw32-g++`) | present; Fedora 16.2.1 is SEH-only and full-configure-blocked |
+| DWARF MinGW-w64 GCC 15.2.0 (`MINGW_GCC_ROOT`) | present at `<data-disk>/anykyty-toolchains/mingw-15.2.0`; full guest configure passes |
 | PE/static tools (`llvm-readobj`, `llvm-objdump`) | present |
 
 ## Current evidence (2026-12-08)

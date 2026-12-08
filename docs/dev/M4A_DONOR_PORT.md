@@ -20,7 +20,7 @@ Therefore this branch ports only the behavior-preserving donor subset. It does
 
 | Stage | Files | Purpose |
 |---|---|---|
-| P1 | `ir/opcodes/ValueOpcodes.h/.cpp` | constexpr opcode metadata; removes duplicate runtime tables |
+| P1 | `ir/opcodes/ValueOpcodes.h/.cpp` | constexpr opcode metadata; keeps the runtime name table |
 | P2 | `ir/Value.h/.cpp` | `SmallUseList` (24-byte inline use list) and move-aware `ReplaceUsesWith`; adapters in `ConstantPropagation`, `DeadCodeElimination`, `RayQueryTraversal` |
 | P3 | `ir/passes/ResourceTracking.cpp` | empty-scalar-read early-out and non-Phi induction filter |
 | P3 | `recompiler/ShaderRecompiler.cpp` | `needs_cleanup` around ray-query traversal/masked-select cleanup; all local guard knobs retained |

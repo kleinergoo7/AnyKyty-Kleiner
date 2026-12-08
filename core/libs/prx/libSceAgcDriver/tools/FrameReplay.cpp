@@ -412,6 +412,18 @@ void mapHostRanges(const FrameCaptureReader& reader, Skipped& skipped) {
 }
 
 void restoreSnapshot(const FrameCaptureReader& reader, const Skipped& skipped, std::uint64_t group) {
+    // A group owns its Range chunks. Clear those extents before restoring the
+    // group's snapshots so a page that became zero in the new backing does not
+    // retain bytes from the previous group. WriteSnapshot elides all-zero runs
+    // and therefore cannot clear them by itself.
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind != FrameMemoryKind::Range || chunk.group != group ||
+            chunk.rangeKind == FrameRangeKind::Alias || skipped.Overlaps(chunk)) {
+            continue;
+        }
+        std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(chunk.address)), 0,
+                    static_cast<std::size_t>(chunk.bytes));
+    }
     std::vector<const FrameMemoryChunk*> snapshot;
     for (const auto& chunk : reader.Chunks()) {
         if (chunk.kind == FrameMemoryKind::Snapshot && chunk.group == group && !skipped.Overlaps(chunk)) snapshot.push_back(&chunk);
@@ -1804,32 +1816,41 @@ int run(const Options& options) {
     std::uint64_t snapshotGroup = snapshotGroups.empty() ? 0 : *snapshotGroups.begin();
     bool remapFromNewestSnapshot = false;
     if (remapBoundaries != 0) {
-        if (remapBoundaries > 1) {
-            throw std::runtime_error("frame replay: the capture crosses " + std::to_string(remapBoundaries) +
-                                     " guest remap boundaries; replaying more than one remap is not supported");
-        }
-        std::uint64_t remapGroup = 0;
+        bool tagged = true;
+        std::uint64_t taggedBoundaries = 0;
+        std::uint64_t lastGroup = 0;
         for (const auto& call : reader.Calls()) {
             if (call.kind != FrameCallKind::Memory) continue;
             const auto record = AgcDriver::DecodeMemoryCall(call);
-            if ((record.flags & AgcDriver::FrameMemoryFlags::RemapSnapshot) != 0) remapGroup = record.group;
+            if ((record.flags & AgcDriver::FrameMemoryFlags::RemapSnapshot) == 0) continue;
+            ++taggedBoundaries;
+            if (record.group == 0 || record.group <= lastGroup) tagged = false;
+            lastGroup = std::max(lastGroup, record.group);
         }
-        const bool boundary = snapshotGroups.contains(remapGroup) && remapGroup != 0;
-        if (!boundary) {
+        if (taggedBoundaries != remapBoundaries || taggedBoundaries == 0) tagged = false;
+        if (!tagged) {
+            if (remapBoundaries > 1) {
+                throw std::runtime_error("frame replay: the capture crosses " + std::to_string(remapBoundaries) +
+                                         " guest remap boundaries without a group-tagged snapshot for every boundary; refusing to fabricate continuity");
+            }
+            if (snapshotGroups.empty()) {
+                throw std::runtime_error("frame replay: the capture has a guest remap boundary but no memory snapshot to start from");
+            }
             remapFromNewestSnapshot = true;
             snapshotGroup = *snapshotGroups.rbegin();
             if (options.strict) {
-                throw std::runtime_error("frame replay: the capture crosses a guest remap without a group-tagged snapshot for its boundary; a strict replay would fabricate continuity");
+                throw std::runtime_error("frame replay: a guest remap boundary has no group-tagged snapshot; a strict replay would fabricate continuity");
             }
         } else {
             // Group 0 is the implicit initial state. It may have no snapshot
-            // chunk when every captured page was zero.
+            // chunk when every captured page was zero; each boundary group is
+            // cleared and restored at its own Memory call.
             snapshotGroup = 0;
         }
         std::fprintf(stderr, "[frame-replay] the capture crosses %llu guest remap boundar%s; loading snapshot group %llu%s\n",
                      static_cast<unsigned long long>(remapBoundaries), remapBoundaries == 1 ? "y" : "ies",
                      static_cast<unsigned long long>(snapshotGroup),
-                     remapFromNewestSnapshot ? " (newest; superseded deltas ignored)" : " and restoring the boundary group");
+                     remapFromNewestSnapshot ? " (newest; superseded deltas ignored)" : " and restoring each boundary group");
     }
     auto skipped = restoreMemory(reader, snapshotGroup);
     applyShaderReplacements(reader, options);

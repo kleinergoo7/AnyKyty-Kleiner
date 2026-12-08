@@ -1529,20 +1529,114 @@ int remapReplay(const std::filesystem::path& tool, const std::filesystem::path& 
     std::filesystem::create_directories(directory);
     constexpr std::uint64_t RangeA = GuestBase;
     constexpr std::uint64_t RangeB = GuestBase + 0x30000;
+    constexpr std::uint64_t RangeC = GuestBase + 0x60000;
     std::vector<std::byte> first(0x4000, std::byte{0x5a});
     std::vector<std::byte> second(0x4000);
+    std::vector<std::byte> third(0x4000);
     for (std::size_t index = 0; index < second.size(); ++index) {
         second[index] = static_cast<std::byte>((index * 37u + 11u) & 0xffu);
+        third[index] = static_cast<std::byte>((index * 73u + 29u) & 0xffu);
     }
-    char referenceHash[32];
-    std::snprintf(referenceHash, sizeof(referenceHash), "%016llx",
-                  static_cast<unsigned long long>(AgcDriver::FrameContentHash(std::span<const std::byte>(second).first(16))));
+    const auto hashOf = [](std::span<const std::byte> bytes) {
+        char text[32];
+        std::snprintf(text, sizeof(text), "%016llx",
+                      static_cast<unsigned long long>(AgcDriver::FrameContentHash(bytes)));
+        return std::string(text);
+    };
+    std::array<std::byte, 16> delta {};
+    for (std::size_t index = 0; index < delta.size(); ++index) delta[index] = static_cast<std::byte>(0xa0u + index);
+    const auto firstHash = hashOf(std::span<const std::byte>(first).first(16));
+    const auto secondHash = hashOf(delta);
+    const auto thirdHash = hashOf(std::span<const std::byte>(third).first(16));
     {
         AgcDriver::FrameCaptureWriter writer(capture);
+        const auto range = [&](std::uint64_t address, const std::vector<std::byte>& page, std::uint64_t group) {
+            writer.WriteRange(address, page.size(), AgcDriver::FrameRangeKind::Watched, 3,
+                              AgcDriver::FrameRangeAccess::Readable | AgcDriver::FrameRangeAccess::Writable, group);
+        };
+        range(RangeA, first, 0);
+        range(RangeB, second, 1);
+        range(RangeC, third, 2);
+        writer.WriteSnapshot(0, RangeA, first);
+        writer.WriteSnapshot(1, RangeB, second);
+        writer.WriteSnapshot(2, RangeC, third);
+        std::uint64_t ordinal = 0;
+        const auto emit = [&](AgcDriver::FrameCall call) {
+            call.ordinal = ++ordinal;
+            call.thread = 1;
+            writer.WriteCall(call);
+        };
+        emit({.kind = FrameCallKind::FrameStart, .values = {0}});
+        AgcDriver::FrameCall memory;
+        memory.kind = FrameCallKind::Memory;
+        memory.values = {0, 0};
+        emit(memory);
+        const auto boundary = [&](std::uint64_t group, std::uint64_t superseded, std::uint64_t address,
+                                  const std::vector<std::byte>& page) {
+            AgcDriver::FrameCall remap;
+            remap.kind = FrameCallKind::SparseBind;
+            remap.address = address;
+            remap.size = page.size();
+            remap.values = {static_cast<std::uint64_t>(AgcDriver::FrameSparseResourceKind::GuestRange), group,
+                            address, page.size(), 4096, group, 0, 1, 0,
+                            AgcDriver::FrameSparseBindFlags::RemapBoundary | AgcDriver::FrameSparseBindFlags::GuestRange,
+                            superseded};
+            emit(remap);
+            AgcDriver::FrameCall snapshot;
+            snapshot.kind = FrameCallKind::Memory;
+            snapshot.flags = AgcDriver::FrameMemoryFlags::RemapSnapshot;
+            snapshot.values = {group, 0};
+            emit(snapshot);
+        };
+        boundary(1, 0, RangeB, second);
+        writer.WriteDelta(1, 0, RangeB, delta);
+        boundary(2, 1, RangeC, third);
+        emit({.kind = FrameCallKind::End, .values = {}});
+        writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"calls_format\":4,\"source\":\"synthetic\","
+                      "\"arena_base\":65536,\"arena_bytes\":1082331693056,\"remaps\":2,"
+                      "\"memory_complete\":true,\"expected\":{\"references\":[]}}\n");
+    }
+    const auto log = capture / "replay.log";
+    const auto command = quote(tool) + " " + quote(capture) +
+                         " --strict --no-synthesize --repeat 1 --cold-pipelines"
+                         " --output-hash " + std::to_string(RangeA) + ":16"
+                         " --output-hash " + std::to_string(RangeB) + ":16"
+                         " --output-hash " + std::to_string(RangeC) + ":16 > " + quote(log) + " 2>&1";
+    std::fflush(nullptr);
+#ifdef _WIN32
+    const int status = std::system(('"' + command + '"').c_str());
+#else
+    const int status = std::system(command.c_str());
+#endif
+    const auto result = readFile(log);
+    if (result.find("no mirror") != std::string::npos || result.find("sparse address space") != std::string::npos ||
+        result.find("cannot run on this GPU") != std::string::npos) {
+        std::cout << "kyty_shim_remap_replay: skipped (no usable sparse mirror)\n";
+        return 77;
+    }
+    const auto addressHash = [](std::uint64_t address, const std::string& hash) {
+        char text[160];
+        std::snprintf(text, sizeof(text), "\"address\":\"%llx\",\"bytes\":16,\"hash\":\"%s\"",
+                      static_cast<unsigned long long>(address), hash.c_str());
+        return std::string(text);
+    };
+    if (status != 0 || result.find(addressHash(RangeA, firstHash)) == std::string::npos ||
+        result.find(addressHash(RangeB, secondHash)) == std::string::npos ||
+        result.find(addressHash(RangeC, thirdHash)) == std::string::npos ||
+        result.find("\"remap_boundaries\":2") == std::string::npos) {
+        std::cerr << "remap replay files: " << directory << '\n' << result << '\n';
+        throw std::runtime_error("the group-tagged remap replay did not restore every boundary snapshot");
+    }
+    // A duplicate boundary group must be refused in strict mode, not replayed
+    // as if the second epoch were continuous with the first.
+    {
+        const auto duplicate = directory / "duplicate-group" / "capture";
+        std::filesystem::create_directories(duplicate.parent_path());
+        AgcDriver::FrameCaptureWriter writer(duplicate);
         writer.WriteRange(RangeA, first.size(), AgcDriver::FrameRangeKind::Watched, 3,
-                          AgcDriver::FrameRangeAccess::Readable | AgcDriver::FrameRangeAccess::Writable);
+                          AgcDriver::FrameRangeAccess::Readable | AgcDriver::FrameRangeAccess::Writable, 0);
         writer.WriteRange(RangeB, second.size(), AgcDriver::FrameRangeKind::Watched, 3,
-                          AgcDriver::FrameRangeAccess::Readable | AgcDriver::FrameRangeAccess::Writable);
+                          AgcDriver::FrameRangeAccess::Readable | AgcDriver::FrameRangeAccess::Writable, 1);
         writer.WriteSnapshot(0, RangeA, first);
         writer.WriteSnapshot(1, RangeB, second);
         std::uint64_t ordinal = 0;
@@ -1556,49 +1650,38 @@ int remapReplay(const std::filesystem::path& tool, const std::filesystem::path& 
         memory.kind = FrameCallKind::Memory;
         memory.values = {0, 0};
         emit(memory);
-        AgcDriver::FrameCall remap;
-        remap.kind = FrameCallKind::SparseBind;
-        remap.address = RangeB;
-        remap.size = second.size();
-        remap.values = {static_cast<std::uint64_t>(AgcDriver::FrameSparseResourceKind::GuestRange), 1, RangeB,
-                        second.size(), 4096, 1, 0, 1, 0,
-                        AgcDriver::FrameSparseBindFlags::RemapBoundary | AgcDriver::FrameSparseBindFlags::GuestRange,
-                        0};
-        emit(remap);
-        AgcDriver::FrameCall boundary;
-        boundary.kind = FrameCallKind::Memory;
-        boundary.flags = AgcDriver::FrameMemoryFlags::RemapSnapshot;
-        boundary.values = {1, 0};
-        emit(boundary);
+        for (int pass = 0; pass < 2; ++pass) {
+            AgcDriver::FrameCall remap;
+            remap.kind = FrameCallKind::SparseBind;
+            remap.address = RangeB;
+            remap.size = second.size();
+            remap.values = {static_cast<std::uint64_t>(AgcDriver::FrameSparseResourceKind::GuestRange), 1,
+                            RangeB, second.size(), 4096, 1, 0, 1, 0,
+                            AgcDriver::FrameSparseBindFlags::RemapBoundary | AgcDriver::FrameSparseBindFlags::GuestRange,
+                            static_cast<std::uint64_t>(pass)};
+            emit(remap);
+            AgcDriver::FrameCall boundary;
+            boundary.kind = FrameCallKind::Memory;
+            boundary.flags = AgcDriver::FrameMemoryFlags::RemapSnapshot;
+            boundary.values = {1, 0};
+            emit(boundary);
+        }
         emit({.kind = FrameCallKind::End, .values = {}});
         writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"calls_format\":4,\"source\":\"synthetic\","
-                      "\"arena_base\":65536,\"arena_bytes\":1082331693056,\"remaps\":1,"
+                      "\"arena_base\":65536,\"arena_bytes\":1082331693056,\"remaps\":2,"
                       "\"memory_complete\":true,\"expected\":{\"references\":[]}}\n");
-    }
-    const auto log = capture / "replay.log";
-    const auto command = quote(tool) + " " + quote(capture) +
-                         " --strict --no-synthesize --repeat 1 --cold-pipelines --output-hash " +
-                         std::to_string(RangeB) + ":16 > " + quote(log) + " 2>&1";
-    std::fflush(nullptr);
-#ifdef _WIN32
-    const int status = std::system(('"' + command + '"').c_str());
-#else
-    const int status = std::system(command.c_str());
-#endif
-    const auto result = readFile(log);
-    if (result.find("no mirror") != std::string::npos || result.find("sparse address space") != std::string::npos ||
-        result.find("cannot run on this GPU") != std::string::npos) {
-        std::cout << "kyty_shim_remap_replay: skipped (no usable sparse mirror)\n";
-        return 77;
-    }
-    const auto expected = std::string("\"hash\":\"") + referenceHash + "\"";
-    if (status != 0 || result.find(expected) == std::string::npos ||
-        result.find("\"remap_boundaries\":1") == std::string::npos) {
-        std::cerr << "remap replay files: " << directory << '\n' << result << '\n';
-        throw std::runtime_error("the group-tagged remap replay did not restore the boundary snapshot");
+        const auto badLog = duplicate / "replay.log";
+        const auto badCommand = quote(tool) + " " + quote(duplicate) +
+                                " --strict --no-synthesize --repeat 1 --cold-pipelines > " + quote(badLog) + " 2>&1";
+        const int badStatus = std::system(badCommand.c_str());
+        const auto badResult = readFile(badLog);
+        if (badStatus == 0 || badResult.find("refusing to fabricate continuity") == std::string::npos) {
+            std::cerr << "duplicate remap replay files: " << duplicate << '\n' << badResult << '\n';
+            throw std::runtime_error("a duplicate remap group was not refused");
+        }
     }
     if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) std::filesystem::remove_all(root);
-    std::cout << "kyty_shim_remap_replay: ok (initial snapshot, one boundary, restored post-remap memory)\n";
+    std::cout << "kyty_shim_remap_replay: ok (two boundaries, every post-remap group restored; duplicate refused)\n";
     return 0;
 }
 

@@ -19,12 +19,15 @@ as indirect data. `capture.json` records `"calls_format":4`.
   writer snapshots the new backing group before writing the remap boundary
   marker; a failed snapshot sets `memory_complete:false` and leaves no marker
   describing a snapshot that does not exist.
-- **Strict and non-strict remap policy:** strict replay supports exactly one
-  group-tagged remap: it loads group 0 (the implicit initial state), restores
-  the boundary group at the `RemapSnapshot` call, and applies that group's
-  later deltas. More than one remap, a boundary without a snapshot, or a
-  capture with `memory_complete:false` is refused. Old v3 captures without
-  group tagging fall back to the newest snapshot in non-strict mode only.
+- **Strict and non-strict remap policy:** strict replay accepts any number of
+  increasing, group-tagged remaps. It loads group 0 (the implicit initial
+  state), then at each `RemapSnapshot` Memory call clears that group's Range
+  extents, restores the group's snapshot and applies its later deltas. Range
+  chunks carry their group so an all-zero page in a new backing is cleared
+  rather than retaining the previous group's bytes. Untagged, duplicate,
+  non-increasing or multi-boundary captures without group tags are refused;
+  `memory_complete:false` is refused. Old v3 single-remap captures fall back
+  to the newest snapshot in non-strict mode only.
 - **Sparse-bind safety:** the guest-mirror binder hook now queues sparse events
   under a dedicated mutex and returns immediately. The recording thread writes
   them on the next recorder call. It no longer reads guest memory or waits for
@@ -57,7 +60,7 @@ Environment: RX 580 / RADV POLARIS10, Mesa 26.2.8, host (128 GiB sparse VA),
 | `kyty_shim_frame_capture_round_trip` | passed: `frames_compared 2`, `pixels_identical 1.000000`, `max_channel_diff 0`, `reference_source:"live"`, `remap_boundaries 0`; both manifest hashes `4f67e5c03a2f2325`, `daee5afadf292325` matched |
 | `kyty_shim_shader_differential` | passed (`capture report, identical twin output, changed input detected`) |
 | `kyty_shim_frame_capture_records` | passed (`sparse bind/unbind, remap boundary, device identity, indirect arguments, reference manifest`) |
-| `kyty_shim_remap_replay` | passed on host: a synthetic two-group capture loads group 0, restores group 1 at the boundary, and the post-remap output hash matches; the chroot skips it because its Mesa sparse VA cannot host the mirror |
+| `kyty_shim_remap_replay` | passed on host: a synthetic three-group/two-boundary capture loads group 0, restores groups 1 and 2 at their boundaries, applies a group-1 delta and matches all three address/hash pairs; the chroot skips it because its Mesa sparse VA cannot host the mirror |
 | `kyty_shim_generic_compute_replay` | passed (noble chroot) |
 | `agc_driver_frame_replay_submits`, `agc_driver_frame_replay_shader_output` | passed (noble chroot) |
 | `frame_replay_report`, `frame_replay_compare` | passed (noble chroot) |
@@ -73,9 +76,9 @@ M2 results. The host Mesa 26.2.8 tree is the intended mirror target.
 
 - The live GTA VI warm-up does not reach a flip; full title-frame capture and
   strict replay still depend on the M4a shader-model/runtime work.
-- Remap replay is now exercised end-to-end by the synthetic
-  `kyty_shim_remap_replay` fixture (one group-tagged boundary). A live title
-  remap and more than one remap remain outstanding.
+- Remap replay is exercised end-to-end by the synthetic
+  `kyty_shim_remap_replay` fixture (two increasing group-tagged boundaries,
+  group-scoped clearing, a delta). A live title remap remains outstanding.
 - Windows validation is compilation/static only; no Windows execution.
 
 ## Next gate

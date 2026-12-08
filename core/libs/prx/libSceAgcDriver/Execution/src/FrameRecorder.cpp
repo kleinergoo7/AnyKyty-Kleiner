@@ -790,7 +790,7 @@ void FrameRecorder::finish() {
 void FrameRecorder::snapshotRanges(std::uint64_t group) {
     std::vector<std::byte> bytes;
     for (auto& range : ranges) {
-        writer->WriteRange(range.address, range.bytes, range.kind, range.protection, range.access);
+        writer->WriteRange(range.address, range.bytes, range.kind, range.protection, range.access, group);
         range.hashes.clear();
         for (std::uint64_t offset = 0; offset < range.bytes;) {
             checkDisk();

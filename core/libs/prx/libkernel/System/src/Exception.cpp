@@ -1653,7 +1653,9 @@ bool RaiseOn(Pthread thread) {
 }
 
 #ifdef __linux__
-[[gnu::visibility("hidden")]] bool Aps5ReturnSavesVectors = false;
+// Referenced only from the inline assembly below; GCC full LTO would
+// otherwise drop the definition and fail the libkernel link.
+[[gnu::visibility("hidden"), gnu::used]] bool Aps5ReturnSavesVectors = false;
 
 namespace {
 

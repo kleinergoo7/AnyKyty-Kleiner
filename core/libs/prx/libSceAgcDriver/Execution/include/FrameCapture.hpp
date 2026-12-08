@@ -237,7 +237,8 @@ public:
     FrameCaptureWriter& operator=(const FrameCaptureWriter&) = delete;
 
     void WriteCall(const FrameCall& call);
-    void WriteRange(std::uint64_t address, std::uint64_t bytes, FrameRangeKind kind, std::uint32_t protection, std::uint32_t access);
+    void WriteRange(std::uint64_t address, std::uint64_t bytes, FrameRangeKind kind,
+                    std::uint32_t protection, std::uint32_t access, std::uint64_t group = 0);
     void WriteAlias(std::uint64_t address, std::uint64_t bytes, std::uint64_t target, std::uint32_t protection, std::uint32_t access);
     std::uint64_t WriteSnapshot(std::uint64_t group, std::uint64_t address, std::span<const std::byte> bytes);
     // Compatibility overload for callers that do not track snapshot groups.

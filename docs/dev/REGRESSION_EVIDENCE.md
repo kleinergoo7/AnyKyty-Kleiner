@@ -34,7 +34,7 @@ Host environment: RX 580 / RADV POLARIS10, Mesa 26.2.8, `KYTY_GUEST_MIRROR=0`,
 | `kyty_shim_frame_capture_round_trip` | `kyty_shim_frame_capture_round_trip_tests ../core/libs/prx/libSceAgcDriver/agc_frame_replay` with `APS5_FRAME_CAPTURE*` | passed; `frames_compared 2`, `pixels_identical 1.000000`, `max_channel_diff 0`, both live reference hashes matched |
 | `kyty_shim_shader_differential` | `... --shader-differential` | passed: capture report, identical twin, changed input detected |
 | `kyty_shim_frame_capture_records` | `... --capture-records` | passed: sparse bind/unbind, remap boundary, device identity, indirect arguments, reference manifest |
-| `kyty_shim_remap_replay` | `... --remap-replay` | passed on host: group 0 loaded, group 1 restored at the boundary, post-remap output hash matched; chroot skips (sparse VA) |
+| `kyty_shim_remap_replay` | `... --remap-replay` | passed on host: group 0 loaded, groups 1 and 2 restored at two boundaries, a group-1 delta applied, all three address/hash pairs matched; chroot skips (sparse VA) |
 
 `agc_frame_capture_filter` also covers snapshot group tagging, rejection of a
 shorter candidate image, and parsing of `expected.references` hashes.
@@ -82,11 +82,12 @@ Result: 4/4 passed. The resolution-selection test uses volatile runtime inputs,
 so it exercises `VideoOutDisplayResolution::Select` rather than being folded to
 constants.
 
-`video_out_window_visual` passed and rendered six Linux scenarios (1080p/720p
-exact, 16:10 letterbox, ultrawide pillarbox, 21:9 letterbox, 4:3 minimum clamp)
-to BMPs under `<data-disk>/anykyty-test/window-visual` (outside Git). The test
-asserts the initial extent, SDL window extent, image rect, bar pixels and exact
-fills.
+`video_out_window_visual` passed and painted six software-surface fit-rect
+scenarios (1080p/720p exact, 16:10 letterbox, ultrawide pillarbox, 21:9
+letterbox, 4:3 minimum clamp) to BMPs under
+`<data-disk>/anykyty-test/window-visual` (outside Git). The test asserts the
+initial extent, SDL window extent, image rect, bar pixels and exact fills. It
+does not capture the real compositor or a title frame; that remains pending.
 
 ## M4a controlled donor port
 
