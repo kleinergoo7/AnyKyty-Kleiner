@@ -12,6 +12,24 @@ allocation and host-memory limits listed below. v0.1.0 still has less runtime
 evidence than its code paths suggest; absence from this list is not proof that
 something works.
 
+## Post-M1/M2 modernization status (2026-12-08)
+
+The v0.1.0 issues below remain the last public-release baseline. The post-release
+M1/M2 work changes the current state and is tracked authoritatively in
+[dev/MILESTONES.md](dev/MILESTONES.md):
+
+- M1's APR, descriptor-mirror and quad-live-lane fixes are implemented and
+  unit-verified (11/11 APR, 17/17 shader/recompiler). Runtime acceptance is
+  outstanding: the 600 s pass used the diagnostic guard and truncated compute,
+  and the clean-build rerun failed at 413 s with a ring timeout.
+- M2 capture/replay implementation is pushed but acceptance is incomplete. The
+  host round-trip and shader differential pass; a complete live frame has not
+  been replayed deterministically.
+- M2's committed gate log is 23/23 = 6 capture/replay + 17 shader/recompiler.
+  The 11 APR tests are separate; the combined distinct coverage is 34 tests.
+
+These do not make v0.1.0 playable or change its release evidence.
+
 ## Blocking and high severity
 
 ### KI-1 — Sustained player-controlled gameplay is not demonstrated
@@ -151,26 +169,38 @@ would lose that dispatch.
 **Workaround:** none exposed. The refusal is logged; report it with the shader
 and scene.
 
-### KI-23 — Guest ranges larger than the sparse address space are refused
+### KI-23 — Oversized guest ranges exceed the sparse mirror; deferred fault path
 
 **Severity:** blocking for titles that map a very large contiguous GPU range  
-**Status:** open, architectural
+**Status:** open, architectural; failure mode changed post-v0.1.0, not fixed
 
 The mirror admits a contiguous guest range only when it can place every 16 MiB
 window. On 2026-12-06 GTA VI (`GAME00000` 01.002.001) requested
 `0xb617000000+0x41e9000000` (263.6 GiB, 16,873 windows). The release's segmented
 mirror tops out at 20 x 2 GiB = 40 GiB, and RADV Polaris reports only 128 GiB of
-sparse address space with a 4 GiB `maxBufferSize`, so neither layout can cover
-the range. The refusal is followed by a `SIGSEGV` in
-`libSceAgcDriver.prx+0x836b8f`.
+sparse address space with a 4 GiB `maxBufferSize`. That build refused the range
+and a `SIGSEGV` in `libSceAgcDriver.prx+0x836b8f` followed.
 
-This is independent of VRAM, the memory budget and the compiler configuration.
-Raising `KYTY_GUEST_MIRROR_MAX_MIB` does not help: the limit is slot capacity
-and sparse address space, not resident memory.
+The current pristine/M1 tree changes the failure mode, not the underlying
+capacity limit: ranges above the device target spill to host memory instead of
+being refused, and reservations larger than the mirror are intended to be
+deferred to the device-address fault path, which admits only the windows the GPU
+touches rather than pre-admitting the whole range. The spill path has a 300 s
+async-off run with no refusal or sparse-read abort; the deferred fault path is
+the documented design, not a complete fix. The 263.6 GiB range was not
+re-verified end-to-end after M1/M2, because those runs ended earlier in
+pre-existing shader ring timeouts.
 
-**Workaround:** none. Needs a mirror design that covers more than the device's
-sparse address space, or that does not require contiguous admission of ranges
-the GPU never touches.
+The continued limits are the finite segmented-mirror slots (20 x 2 GiB in the
+tested profile), RADV Polaris's 4 GiB `maxBufferSize` and 128 GiB sparse address
+space, and any fault-path failure. A range that exceeds slot or virtual-address
+capacity can still refuse or fault. Raising `KYTY_GUEST_MIRROR_MAX_MIB` does not
+add slots or sparse address space.
+
+**Workaround:** use a build with the spill/deferred admission path and report
+whether the range is admitted by fault. There is no verified workaround for a
+range beyond the device's sparse capacity; capture the first refusal or fault
+with the requested range and window count.
 
 ## Platform and feature gaps
 
@@ -342,6 +372,27 @@ full `sce_sys` tree, so startup reads such as `/app0/sce_sys/param.json` and
 
 Large assets stay in the FPKG or `.zar` and are read through the matching
 backend.
+
+### KI-25 — M1/M2 runtime acceptance is incomplete
+
+**Severity:** high for milestone claims  
+**Status:** open
+
+M1's APR, descriptor-mirror and quad-live-lane fixes are implemented and
+unit-verified, but runtime acceptance is outstanding. The 600 s run used the
+diagnostic guard and truncated four compute shaders at the 1M guard; the final
+clean-build rerun failed at 413 s with a ring timeout at indirect compute
+`fb3ca6c727da6121` and no guard hit. The remaining runaway pixel/compute loops
+are the pre-existing old-shader-model limitation; M4a is the proposed dependency
+for the M1 runtime gate.
+
+M2's capture/replay implementation is pushed but acceptance is incomplete. The
+host round-trip and shader differential pass, but the live GTA VI capture stops
+after a guest remap, its memory image is stale and no complete frame has been
+replayed deterministically.
+
+**Workaround:** none. Do not describe either milestone as runtime-validated. See
+[dev/MILESTONES.md](dev/MILESTONES.md) for the gates and evidence.
 
 ## Reporting
 

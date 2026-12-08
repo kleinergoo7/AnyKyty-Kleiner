@@ -1,0 +1,117 @@
+# Modernization milestones — M1–M6
+
+- Date: 2026-12-08
+- Scope: documentation and status only. No source changes.
+- Authority: this is the single index for the modernization milestones. Where a
+  research note, issue file or verification page disagrees with this table, this
+  page and the linked evidence are the current reading.
+- Basis: [the finalized architecture proposal](research/00-synthesis-architecture-proposal.md),
+  [the M1 report](research/M1-2026-12-07.md) and
+  [the M2 report](research/M2-2026-12-07.md).
+
+## Status vocabulary
+
+| Label | Meaning |
+|---|---|
+| **Implemented** | The code is committed on the named branch. |
+| **Unit-verified** | The committed host/unit tests pass. This is not a runtime result. |
+| **Runtime-validated** | The milestone acceptance gate has passed on the reference hardware under the stated profile. |
+| **Outstanding** | The work or its gate is not complete. |
+
+A milestone can be implemented and unit-verified while its runtime acceptance is
+still outstanding. Do not collapse those states into "done".
+
+## Summary
+
+| Milestone | Status | Branch / refs | Evidence | Dependency / blocker | Next gate |
+|---|---|---|---|---|---|
+| **M1** — APR, shader correctness, synchronization | **Implemented; unit-verified; runtime acceptance outstanding** | `m1-correctness` from `pristine` @ `c3527df7f6`; commits `bd2fbb8e58`, `c0828d3a7f`, `75bba53518`; tag `m1-checkpoint-7724b45f6a`; `origin/m1-correctness` | `gta6/evidence/2026-12-07/m1/`; [M1 report](research/M1-2026-12-07.md) | Pre-existing runaway pixel/compute loops; M4a is the proposed dependency | A 15-minute async-off run with no ring reset/device loss and no truncated-compute `SIGSEGV`, or a recorded scope decision that accepts the loops as M4a work |
+| **M2** — capture/replay and differential testing | **Implemented; host/unit-verified; runtime acceptance incomplete** | `m2-capture-replay` from M1 checkpoint `7724b45f6a`; implementation `71133cc147`, `eb5b8fd524`, `a390ac5c48`; support `4503f1e478`, `98a897c785`, `7a2625be53`, `0a1181c11b`; pushed as `origin/m2-capture-replay` @ `37ab98e2d8` (local tip `d5376a0a7d` adds a later launcher commit; both also carry later v0.3.0 work) | `gta6/evidence/2026-12-07/m2/`; [M2 report](research/M2-2026-12-07.md) | A complete live frame is blocked by the same warm-up loops and by the recorder stopping at a pre-existing submit rejection after a guest remap | Golden-frame/back-end replay on a complete live capture: deterministic same-device replay, mutation fails, twin passes |
+| **M3** — Polaris validation and hardware workarounds | **Outstanding; baseline tests only** | None | Proposal §7; `research/06-radv-aco-nir-shaders.md`, `research/07-radv-amdgpu-ttm-vma-memory.md`; [baseline run](M3_VALIDATION.md) | M1 runtime gate and the M2 replay safety net | Per-item A/B plans for DCC, sparse/PRT, wave/EXEC, pipeline/GPL and fp16; no assumed upstream gains |
+| **M4** — modern shader model (M4a) and precook/pipeline binaries (M4b) | **Outstanding; not milestone-started. M4a is the proposed dependency for the M1 runtime gate.** | None | Proposal §3 (M4) and §5; M1 report; [modernization plan](MODERNIZATION_PLAN.md) | M1 scope decision; M4a must replace the runaway-loop behaviour without an arbitrary cap | Land M4a, reattempt the M1 runtime gate, then M4b precook/pipeline-binary integration and zero-compile audit |
+| **M5** — memory policy and tiering | **Out of scope for the current phase; not started** | None | Proposal §3 (M5) and §8 | M1–M4 stability and a working replay/differential harness | Deferred: no OOM/refusal abort and a stable 30-minute run |
+| **M6** — optional Rust evaluation | **Out of scope for the current phase; not started** | None | Proposal §3 (M6) and §9 | M1–M5 stable and interfaces frozen; no production Rust before that | Deferred: evaluation only, behind a batched C ABI |
+
+## M1 — APR, shader correctness, synchronization
+
+The modernization plan calls this Phase 0 record **M1a**; it is
+documentation-only. The three adapted fixes are **implemented and
+unit-verified**:
+
+| Local commit | Change | Donor ID recorded in the commit |
+|---|---|---|
+| `bd2fbb8e58` | APR compact write-address completion | `58f6b76f04` |
+| `c0828d3a7f` | Cached-read-view mirror use on descriptor cache hits | `1ae9f70b0e` |
+| `75bba53518` | Live-lane values in quad votes and subgroup reductions | `2989b0b5e7` + `f56cba4517` |
+
+Unit evidence is 11/11 APR tests and 17/17 shader/recompiler tests in
+`gta6/evidence/2026-12-07/m1/`. The known baseline failure
+`kyty_shim_mirror_admission` is unchanged from `pristine`. Two Vulkan tests are
+environment-blocked inside the Ubuntu 24.04 chroot because its Mesa exposes only
+about 4 GiB of sparse virtual address space.
+
+Runtime acceptance is **outstanding**. The 600 s pass used the diagnostic guard
+and truncated four compute shaders at the 1M guard; the final clean-build rerun
+failed at 413 s with a ring timeout at indirect compute `fb3ca6c727da6121` and no
+guard hit. This is not a 15-minute clean pass and not an M1 stability claim. The
+remaining failure is the pre-existing old-shader-model runaway loop; the M1
+report and this index assign the real fix to M4a, not to an arbitrary loop cap.
+
+## M2 — capture/replay and differential testing
+
+M2 implementation is **pushed but acceptance is incomplete**. The committed gate
+log `gta6/evidence/2026-12-07/m2/ctest.txt` is **23/23 = 6 capture/replay tests +
+17 shader/recompiler tests**. The 11 APR tests are a separate run in
+`gta6/evidence/2026-12-07/m1/apr-ctest.txt`. The combined distinct coverage is
+**11 APR + 6 capture + 17 shader/recompiler = 34 tests**; the 23/23 log does not
+include the APR run.
+
+What is verified: the v3 capture format and replay tools, the capture-diff
+mutation cases, the host strict round-trip (`frames_compared 2`,
+`pixels_identical 1.000000`), and the shader differential twin/mutant test on the
+host GPU. What is incomplete: the live GTA VI captures stop after a guest remap,
+their memory image is stale, and `capture.json` is absent because the warm-up
+never reaches a flip. A 400 s capture records the known failing shader states,
+but it is a shader-state record, not a complete deterministic frame replay.
+
+The acceptance gate therefore remains: a complete captured frame replays
+deterministically on the same device; a backend change that alters sparse
+binding, descriptor state or layouts fails the comparison; and the differential
+harness catches a mutated expectation while passing a hand-written twin.
+
+## M3–M6 — not milestone-started
+
+- **M3** stays behind the M1 runtime gate and the M2 replay safety net. A 2026-12-08 baseline run executed 13 existing tests in the noble chroot (8 passed, 2 mirror failures from the chroot sparse-VA limit, 3 device-gated/skipped); this is not acceptance. Every
+  Polaris claim (DCC, PRT, wave32/wave64, pipeline/GPL, fp16) needs local A/B
+  evidence; reported lichii or upstream RDNA results do not transfer by
+  assumption.
+- **M4** is not started. **M4a** is the working name for the new shader-model,
+  empty-walk and data-bound compute-loop work that M1 identified as its runtime
+  dependency. It is not a loop cap and it is not the same as M4b precook work.
+  M4b (precook, pipeline binaries, zero-compile audit) follows M4a and a passing
+  M1 runtime gate.
+- **M5** and **M6** are out of scope for the current phase. M5 is the unified
+  memory policy and pressure controller; M6 is an optional Rust evaluation only
+  after M1–M5 are stable. No production Rust is planned in M1–M2 or this phase.
+
+## Provenance caveat
+
+The three adapted commits above are locally traceable in this repository and
+their commit messages carry the donor IDs. The donor hashes named in those
+messages are provenance references, not local objects. The other upstream hashes
+listed in the proposal and the M1 report are **not present in local history or
+remotes**. Treat their "already present" or "local implementation is equivalent"
+status as a claim requiring verification against the donor refs, not as verified
+ancestry. The donor IDs in the adapted commit messages remain the current
+provenance.
+
+## Related documents
+
+- [Modernization plan](MODERNIZATION_PLAN.md)
+- [Architecture proposal](research/00-synthesis-architecture-proposal.md)
+- [M1 status report](research/M1-2026-12-07.md)
+- [M2 status report](research/M2-2026-12-07.md)
+- [Project status](../STATUS.md)
+- [Known issues](../KNOWN_ISSUES.md)
+- [GTA VI known issues](../../gta6/KNOWN_ISSUES.md)
+- [GTA VI verification](../../gta6/VERIFICATION.md)
