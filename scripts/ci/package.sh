@@ -4,7 +4,7 @@
 set -euo pipefail
 BUILD_DIR=build
 OUTPUT=dist
-VERSION=v0.1.0
+VERSION=v0.3.0
 while (($#)); do
   case "$1" in
     --build-dir) BUILD_DIR="$2"; shift 2 ;;

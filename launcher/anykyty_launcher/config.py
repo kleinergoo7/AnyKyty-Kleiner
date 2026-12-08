@@ -20,7 +20,7 @@ from .validation import (ValidationError, validate_advanced, validate_profile,
                          validate_settings)
 
 APP_NAME = "AnyKytyLauncher"
-VERSION = "0.1.0"
+VERSION = "0.3.0"
 PROFILE_VERSION = 1
 
 

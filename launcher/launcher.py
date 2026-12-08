@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AnyKyty v0.1.0 graphical launcher entry point."""
+"""AnyKyty v0.3.0 graphical launcher entry point."""
 
 from __future__ import annotations
 

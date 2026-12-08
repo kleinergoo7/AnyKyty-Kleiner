@@ -18,6 +18,22 @@ installed system-wide. The runtime libraries are linked into the game profile
 as `run/libs`; the link is created only if it does not exist and is never made
 over a real directory.
 
+## Input sources
+
+The launcher now accepts three read-only sources through one preparation path:
+
+| Source | Adapter | Launch environment |
+|---|---|---|
+| FPKG `.pkg` | `PkgStream` + `libpkgstream.so` | `ANYPS5_PKG`, `ANYPS5_PKGSTREAM` |
+| ZArchive `.zar` | `ZarStream` calling `anykyty-tool` | `ANYPS5_APP0_ZAR` |
+| extracted folder | `FolderStream` | `ANYPS5_APP0_ZAR_NONE=1`, staged `app0` |
+
+`ZarStream` uses the Rust `anykyty-tool` helper (`zar-list`, `zar-read`,
+`zar-extract`). The helper is built by `scripts/ci/build-rust-linux.sh` and is
+resolved from `build-rust`, the source target directory, beside the launcher,
+or `PATH`. The archive is read in place; only the executable, modules and
+`sce_sys` are written.
+
 ## Executable preparation contract
 
 The launcher uses the same two-step model as the project:
@@ -45,7 +61,9 @@ The launcher uses the same two-step model as the project:
 
 The output is verified by ELF magic and atomically moved to
 `<profile>/run/app.elf`. A failed preparation leaves the previous executable
-untouched.
+untouched. The full `sce_sys` tree is staged into `<profile>/run/app0/sce_sys`
+because the runtime opens those files through stdio; `_sd` save directories
+are created automatically.
 
 ## Shipped libpkgstream library
 

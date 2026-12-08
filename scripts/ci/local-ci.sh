@@ -65,7 +65,7 @@ case "$MODE" in
     ./scripts/ci/winelib-loading.sh
     ;;
   *)
-    echo "usage: local-ci.sh {preflight|build|incremental|--target T|tests|package|winelib|winelib-loading}" >&2
+    echo "usage: local-ci.sh {preflight|build|incremental|--target T|tests|package|rust-windows|rust-linux|package-windows|winelib|winelib-loading}" >&2
     exit 2
     ;;
 esac
