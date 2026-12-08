@@ -58,7 +58,7 @@ void RemoveIdentities(Program& program) {
 	for (auto* src: dirty_sources) {
 		src->SetDefinition(0, 0u);
 		if (!src->uses.empty()) {
-			std::erase_if(src->uses, is_identity_use);
+			src->uses.erase_if(is_identity_use);
 		}
 	}
 	for (const auto& [block, it]: to_erase) {
@@ -144,7 +144,7 @@ void EliminateDeadCode(const BlockList& blocks) {
 			for (auto* input: dirty_live) {
 				input->SetDefinition(0, 0u);
 				if (!input->uses.empty()) {
-					std::erase_if(input->uses, is_dead_use);
+					input->uses.erase_if(is_dead_use);
 				}
 			}
 			for (const auto& [block, it]: dead_iters) {

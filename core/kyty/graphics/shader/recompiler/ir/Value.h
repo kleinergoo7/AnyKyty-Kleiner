@@ -4,10 +4,13 @@
 #include "graphics/shader/recompiler/ir/Reg.h"
 #include "graphics/shader/recompiler/ir/opcodes/ValueOpcodes.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <new>
+#include <span>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -96,6 +99,200 @@ struct Use {
 
 	bool operator==(const Use&) const = default;
 };
+static_assert(std::is_trivially_copyable_v<Use>);
+
+class SmallUseList {
+public:
+	SmallUseList() noexcept = default;
+	~SmallUseList() {
+		if (on_heap) {
+			::operator delete(storage.heap.ptr);
+		}
+	}
+
+	SmallUseList(const SmallUseList& other) {
+		if (other.count == 0u) {
+			return;
+		}
+		if (other.count == 1u) {
+			storage.inline_use = *other.data();
+			count              = 1u;
+			return;
+		}
+		Allocate(other.count);
+		std::memcpy(storage.heap.ptr, other.data(), static_cast<size_t>(other.count) * sizeof(Use));
+		count = other.count;
+	}
+
+	SmallUseList& operator=(const SmallUseList& other) {
+		if (this == &other) {
+			return *this;
+		}
+		if (other.count == 0u) {
+			count = 0u;
+			return *this;
+		}
+		if (!on_heap && other.count == 1u) {
+			storage.inline_use = *other.data();
+			count              = 1u;
+			return *this;
+		}
+		if (on_heap) {
+			if (storage.heap.capacity >= other.count) {
+				std::memcpy(storage.heap.ptr, other.data(), static_cast<size_t>(other.count) * sizeof(Use));
+				count = other.count;
+				return *this;
+			}
+			::operator delete(storage.heap.ptr);
+			on_heap = false;
+			count   = 0u;
+		}
+		Allocate(other.count);
+		std::memcpy(storage.heap.ptr, other.data(), static_cast<size_t>(other.count) * sizeof(Use));
+		count = other.count;
+		return *this;
+	}
+
+	SmallUseList(SmallUseList&& other) noexcept {
+		if (other.on_heap) {
+			storage.heap  = other.storage.heap;
+			count         = other.count;
+			on_heap       = true;
+			other.on_heap = false;
+			other.count   = 0u;
+		} else if (other.count != 0u) {
+			storage.inline_use = other.storage.inline_use;
+			count              = other.count;
+			other.count        = 0u;
+		}
+	}
+
+	SmallUseList& operator=(SmallUseList&& other) noexcept {
+		if (this == &other) {
+			return *this;
+		}
+		if (on_heap) {
+			::operator delete(storage.heap.ptr);
+			on_heap = false;
+		}
+		count = 0u;
+		if (other.on_heap) {
+			storage.heap  = other.storage.heap;
+			count         = other.count;
+			on_heap       = true;
+			other.on_heap = false;
+			other.count   = 0u;
+		} else if (other.count != 0u) {
+			storage.inline_use = other.storage.inline_use;
+			count              = other.count;
+			other.count        = 0u;
+		}
+		return *this;
+	}
+
+	[[nodiscard]] const Use* data() const noexcept { return on_heap ? storage.heap.ptr : &storage.inline_use; }
+	[[nodiscard]] Use*       data() noexcept { return on_heap ? storage.heap.ptr : &storage.inline_use; }
+	[[nodiscard]] const Use* begin() const noexcept { return data(); }
+	[[nodiscard]] Use*       begin() noexcept { return data(); }
+	[[nodiscard]] const Use* end() const noexcept { return data() + count; }
+	[[nodiscard]] Use*       end() noexcept { return data() + count; }
+	[[nodiscard]] bool       empty() const noexcept { return count == 0u; }
+	[[nodiscard]] size_t     size() const noexcept { return count; }
+	[[nodiscard]] const Use& front() const noexcept { return data()[0]; }
+	[[nodiscard]] Use&       front() noexcept { return data()[0]; }
+	[[nodiscard]] const Use& back() const noexcept { return data()[count - 1u]; }
+	[[nodiscard]] Use&       back() noexcept { return data()[count - 1u]; }
+	[[nodiscard]] const Use& operator[](size_t index) const noexcept { return data()[index]; }
+	[[nodiscard]] Use&       operator[](size_t index) noexcept { return data()[index]; }
+
+	void push_back(const Use& value) {
+		if (!on_heap) {
+			if (count == 0u) {
+				storage.inline_use = value;
+				count              = 1u;
+				return;
+			}
+			const Use first = storage.inline_use;
+			Allocate(4u);
+			storage.heap.ptr[0] = first;
+			storage.heap.ptr[1] = value;
+			count               = 2u;
+			return;
+		}
+		if (count == storage.heap.capacity) {
+			Grow(count + 1u);
+		}
+		storage.heap.ptr[count++] = value;
+	}
+
+	void append(const Use* items, size_t n) {
+		if (n == 0u) {
+			return;
+		}
+		const size_t needed = static_cast<size_t>(count) + n;
+		if (!on_heap) {
+			if (needed == 1u) {
+				storage.inline_use = items[0];
+				count              = 1u;
+				return;
+			}
+			const Use first     = storage.inline_use;
+			const uint32_t old_count = count;
+			Allocate(static_cast<uint32_t>(std::max<size_t>(4u, needed)));
+			if (old_count != 0u) {
+				storage.heap.ptr[0] = first;
+			}
+			std::memcpy(storage.heap.ptr + old_count, items, n * sizeof(Use));
+			count = static_cast<uint32_t>(needed);
+			return;
+		}
+		if (needed > storage.heap.capacity) {
+			Grow(static_cast<uint32_t>(needed));
+		}
+		std::memcpy(storage.heap.ptr + count, items, n * sizeof(Use));
+		count = static_cast<uint32_t>(needed);
+	}
+
+	void pop_back() noexcept { --count; }
+	void clear() noexcept { count = 0u; }
+
+	template <typename Pred>
+	void erase_if(Pred pred) {
+		auto* first = begin();
+		auto* last  = end();
+		auto* kept  = std::remove_if(first, last, std::move(pred));
+		count       = static_cast<uint32_t>(kept - first);
+	}
+
+private:
+	void Allocate(uint32_t cap) {
+		storage.heap.ptr      = static_cast<Use*>(::operator new(static_cast<size_t>(cap) * sizeof(Use)));
+		storage.heap.capacity = cap;
+		on_heap               = true;
+	}
+
+	void Grow(uint32_t min_cap) {
+		const uint32_t new_cap = std::max(min_cap, storage.heap.capacity * 2u);
+		auto*          new_ptr = static_cast<Use*>(::operator new(static_cast<size_t>(new_cap) * sizeof(Use)));
+		if (count != 0u) {
+			std::memcpy(new_ptr, storage.heap.ptr, static_cast<size_t>(count) * sizeof(Use));
+		}
+		::operator delete(storage.heap.ptr);
+		storage.heap.ptr      = new_ptr;
+		storage.heap.capacity = new_cap;
+	}
+
+	union Storage {
+		Use inline_use {};
+		struct {
+			Use*     ptr;
+			uint32_t capacity;
+		} heap;
+	} storage {};
+	uint32_t count   = 0u;
+	bool     on_heap = false;
+};
+static_assert(sizeof(SmallUseList) == 24);
 
 class Inst {
 public:
@@ -117,7 +314,7 @@ public:
 	[[nodiscard]] Value                   Arg(size_t index) const;
 	[[nodiscard]] Block*                  PhiBlock(size_t index) const;
 	[[nodiscard]] Block*                  Parent() const { return parent; }
-	[[nodiscard]] const std::vector<Use>& Uses() const { return uses; }
+	[[nodiscard]] const SmallUseList& Uses() const { return uses; }
 	[[nodiscard]] uint32_t WalkOutput() const { return walk_output; }
 	void SetWalkOutput(uint32_t index) const { walk_output = index; }
 	[[nodiscard]] uint32_t Definition(uint32_t half) const { return definitions[half]; }
@@ -173,7 +370,7 @@ private:
 		std::vector<Value> large_args;
 		std::vector<std::pair<Block*, Value>> phi_args;
 	};
-	std::vector<Use>    uses;
+	SmallUseList    uses;
 };
 
 static_assert(sizeof(Inst) <= 120, "Inst operand and backend storage unintentionally increased");

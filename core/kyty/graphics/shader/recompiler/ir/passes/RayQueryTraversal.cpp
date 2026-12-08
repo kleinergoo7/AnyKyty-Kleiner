@@ -4490,7 +4490,7 @@ void RewriteClosestLeafWalk(Program& program, PacketWalk& w, uint32_t site) {
 	};
 	const auto outside = [&](Inst* inst) {
 		auto uses = inst->Uses();
-		std::erase_if(uses, [&](const Use& use) { return in_walk(use.user->Parent()); });
+		uses.erase_if([&](const Use& use) { return in_walk(use.user->Parent()); });
 		return uses;
 	};
 	const auto walk_lanes = [&](const Inst* value) {
