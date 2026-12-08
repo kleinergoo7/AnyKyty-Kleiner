@@ -17,6 +17,7 @@ revision history.
 | 1.0 | 2026-12-08 | Initial approved Phase 0–8 plan. Windows validation restricted to offline compilation/static checks; native runtime testing Linux-only. |
 | 1.1 | 2026-12-08 | Plan saved as the authoritative roadmap; progress checklist and checkpoint table added. |
 | 1.2 | 2026-12-08 | Phase 0 documentation and milestone index completed. Four-toolchain matrix scaffold added; full win-gcc runtime configure blocked by the Fedora MinGW SEH/System-V check and will be validated through component/static builds. |
+| 1.4 | 2026-12-08 | Phase 0–4/7 batches committed: M2 capture b3377fea9c, ABI ab746e02dd, videoout 76facb6858; documentation 20abef19f5, 5c0fa12c28, e32c21432d, 8e58166276, cd5dcf48b0. M4a remains blocked; M4b unit/infrastructure verified. |
 | 1.3 | 2026-12-08 | Phase 5 inventory: Linux GCC and both Windows relinker components build; Windows PE static checks pass. Linux Clang must build in the Ubuntu noble rootfs (host Fedora clang lacks libc++ headers). M4a first batch reverted: upstream has no common ancestor and its diff removes local features; targeted model port required. |
 
 ## 1. Goal and constraints
@@ -370,13 +371,13 @@ verified per-subsystem branch merged into it). Checkpoints:
 
 | Checkpoint | Scope | State |
 |---|---|---|
-| `modernization-baseline` | Baseline verification and Phase 0 docs | Complete |
-| `m2-acceptance` | Phase 1 capture/replay acceptance | In progress |
-| `window-sizing` | Early Phase 7 independent sizing fixes | In progress |
-| `abi-sysv` | Phase 4 ABI consolidation | In progress |
+| `modernization-baseline` | Baseline verification and Phase 0 docs | Complete (`112f2c2`, `7ca2c6a`, `b1ea427`) |
+| `m2-acceptance` | Phase 1 capture/replay acceptance | Host gate complete (`b3377fe`, evidence `20abef1`); live title frame pending M4a |
+| `window-sizing` | Early Phase 7 independent sizing fixes | Code/unit verified (`76facb6`); runtime pending |
+| `abi-sysv` | Phase 4 ABI consolidation | Complete native/static (`ab746e0`) |
 | `m4a-shader` | Phase 2 modern shader model and loop correctness | Blocked on upstream port |
 | `m3-validation` | Phase 3 independent validation | Pending M4a |
-| `toolchains` | Phase 5 four-toolchain matrix | In progress: matrix scaffold and configure inventory; win-gcc full-runtime configure blocked on the host MinGW exception check |
+| `toolchains` | Phase 5 four-toolchain matrix | Partial: four relinker components built; Windows PE static checks pass; full win-gcc guest runtime and separate-debug packaging pending |
 | `m4b-precook` | Phase 6 precook/pipeline binaries | Pending M4a/toolchains |
 | `window-presentation` | Phase 7 loading/presentation fixes | Pending M4a |
 | `final-validation` | Phase 8 builds/tests/runtime/reviews | Pending |
@@ -391,13 +392,13 @@ Checkpoint rules:
 ## 16. Progress checklist
 
 - [x] Phase 0 — baseline verified, M1 record corrected, docs/milestone index updated
-- [ ] Phase 1 — M2 sparse-bind, device identity, remap-safe memory, indirect inputs, deterministic replay, references
+- [~] Phase 1 — M2 sparse-bind, device identity, remap-safe memory, indirect inputs and references implemented; host 2-frame strict replay and differential pass; live title frame pending M4a
 - [ ] Phase 2 — M4a modern shader model integrated; runaway loops corrected; M1 gate reattempted
 - [ ] Phase 3 — M3 Wave/EXEC/LDS/atomics/barriers/descriptors/DCC/sparse/pipeline validation
-- [ ] Phase 4 — System V ABI consolidated; Linux runtime + Windows compile/static validation
-- [ ] Phase 5 — four toolchains built and validated (Linux native, Windows compile/static)
+- [x] Phase 4 — System V ABI consolidated; native Linux tests pass; Windows ABI compiles with static/assembly/unwind/PE validation (no execution)
+- [~] Phase 5 — four relinker components built (Linux Clang/GCC native; LLVM-MinGW/GCC MinGW compile/static); full guest-runtime builds and packaged separate debug symbols pending
 - [ ] Phase 6 — M4b precook/async/pipeline binaries integrated; zero-compile audit
-- [ ] Phase 7 — window/viewport/aspect/swapchain/resolution and loading-corruption fixes
+- [~] Phase 7 — early window sizing, output-resolution class and aspect-fit fixed/unit-verified; runtime and loading-corruption evidence pending
 - [ ] Phase 8 — final builds/tests/Linux runtime/FPS/two independent reviews
 - [ ] Post-Phase 8 — stop; do not begin M5 or M6
 
@@ -430,13 +431,18 @@ Checkpoint rules:
 ## 16b. Current batch state
 
 - Phase 0: complete; `docs/dev/MILESTONES.md` and the corrected status docs are the current record.
-- Phase 1: M2 sparse-bind/device/remap/indirect/reference work is in progress.
-- Phase 2: M4a conflict map complete; wholesale upstream apply rejected because it removes local features. Targeted model port remains blocked; no semantic M4a change is merged.
-- Phase 4: System V ABI consolidation is in progress.
-- Phase 5: matrix scaffold exists. Linux GCC and both Windows relinker components built and PE-validated. Linux Clang production build must use the noble rootfs. Full win-gcc guest-runtime configure is blocked by the host MinGW SEH/System-V ABI check.
-- Phase 7: early window-sizing audit/fix is in progress.
+- Phase 1: M2 sparse-bind, device identity, remap boundaries, indirect inputs and reference outputs are implemented. Host `kyty_shim_frame_capture_round_trip` passes with 2/2 frames pixel-identical on Mesa 26.2.8; live GTA capture remains blocked by the known warm-up loops.
+- Phase 2: M4a conflict map complete; wholesale upstream apply rejected because it removes local features. Targeted model port remains blocked; no semantic M4a change is merged (`docs/dev/M4A_INVESTIGATION.md`).
+- Phase 4: System V ABI consolidation implemented and native-unit-verified; Windows ABI tests compile and pass static/assembly/unwind/PE checks, without execution.
+- Phase 5: four relinker components built (Linux Clang/GCC, LLVM-MinGW, GCC MinGW-w64); Windows PE static checks pass; Linux Clang production build uses the noble rootfs. Full win-gcc guest-runtime configure and packaged separate debug symbols remain outstanding (`docs/dev/TOOLCHAIN_EVIDENCE.md`).
+- Phase 7: early window sizing, output-resolution class and aspect-fit fixes implemented/unit-verified; runtime evidence remains pending.
 - Phase 3: baseline 13-test M3 run completed in the noble chroot (8 pass, 2 environment-sensitive mirror failures, 3 skipped); full A/B validation remains outstanding (`docs/dev/M3_VALIDATION.md`).
-- Phases 6 and 8 are pending their dependencies.
+- Phase 6: precook store/audit/startup-gate unit tests pass (54 + 6 + 14) and `kyty_shim_compute_pipeline_binaries` passes in the noble chroot; full M4b integration/zero-compile audit remains blocked on M4a.
+- Phases 8 final build/runtime matrix and two independent reviews are in progress/partial.
+
+## 16c. Regression evidence
+
+`docs/dev/REGRESSION_EVIDENCE.md` records the current 2026-12-08 gates: M1 29/29, M2 filter/round-trip/differential, ABI native, window/videoout, M4b unit/infrastructure and toolchain component builds. It is partial final validation, not Phase 8 completion.
 
 ## 17. Evidence and status language
 

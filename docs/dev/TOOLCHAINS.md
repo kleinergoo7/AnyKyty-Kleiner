@@ -54,6 +54,10 @@ Wine, Proton, Winelib, VM or other compatibility layer is used.
 | GCC MinGW-w64 (`x86_64-w64-mingw32-g++`) | present |
 | PE/static tools (`llvm-readobj`, `llvm-objdump`) | present |
 
+## Current evidence (2026-12-08)
+
+See [TOOLCHAIN_EVIDENCE.md](TOOLCHAIN_EVIDENCE.md): four relinker components build; Windows PE imports/exports static checks pass; full guest-runtime and separate-debug packaging remain outstanding.
+
 ## Required evidence per configuration
 
 - Configure log with compiler/linker/runtime versions.

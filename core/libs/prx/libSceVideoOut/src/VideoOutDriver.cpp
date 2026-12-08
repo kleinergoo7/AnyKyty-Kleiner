@@ -33,6 +33,7 @@
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
 #include "prx/libSceVideoOut/include/VblankSchedule.hpp"
 #include "prx/libSceVideoOut/include/Telemetry.hpp"
+#include "prx/libSceVideoOut/src/DisplayResolution.hpp"
 #if APS5_ENABLE_TIMING_LOG
 #include "prx/libSceVideoOut/include/FrameTimingLog.hpp"
 #endif
@@ -659,7 +660,24 @@ int VideoOutDriver::GetDisplayRefreshRate() {
 
 std::uint32_t VideoOutDriver::GetDisplayResolution() {
     if (const auto configured = configuredResolution()) return *configured;
-    return displayResolution.load();
+    static const bool hasParamJson = [] {
+        try {
+            return HasAppParamJson_nid_no_patch();
+        } catch (...) {
+            return false;
+        }
+    }();
+    static const std::optional<std::uint32_t> attribute3 = []() -> std::optional<std::uint32_t> {
+        if (!hasParamJson) return std::nullopt;
+        try {
+            return GetAppAttribute3_nid_no_patch();
+        } catch (...) {
+            return std::nullopt;
+        }
+    }();
+    static_assert(VideoOutDisplayResolution::Resolution1080p == VIDEO_OUT_RESOLUTION_1080P);
+    static_assert(VideoOutDisplayResolution::Resolution2160p == VIDEO_OUT_RESOLUTION_2160P);
+    return VideoOutDisplayResolution::Select(std::nullopt, hasParamJson, attribute3, displayResolution.load());
 }
 
 HostDisplayMode KeepHostDisplayMode(const std::optional<HostDisplayMode>& known, const std::optional<HostDisplayMode>& measured, const std::string& failure) {

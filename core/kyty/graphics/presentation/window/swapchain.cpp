@@ -996,21 +996,6 @@ bool Swapchain::PrepareSystemOverlay() {
 	return m_system_overlay->PrepareFrame(m_extent, m_format, ImageCount());
 }
 
-static vk::Rect2D FitAspect(const vk::Extent3D& source, const vk::Extent2D& target) {
-	const uint64_t src_w = std::max(source.width, 1u);
-	const uint64_t src_h = std::max(source.height, 1u);
-	uint32_t       w     = target.width;
-	uint32_t       h     = target.height;
-	if (src_w * h > src_h * w) {
-		h = std::max<uint32_t>(1, static_cast<uint32_t>(src_h * w / src_w));
-	} else {
-		w = std::max<uint32_t>(1, static_cast<uint32_t>(src_w * h / src_h));
-	}
-	return {{static_cast<int32_t>((target.width - w) / 2),
-	         static_cast<int32_t>((target.height - h) / 2)},
-	        {w, h}};
-}
-
 void Swapchain::EnsureFsrPipelines() {
 	auto device = m_window.graphic_ctx.device;
 	if (m_easu_pipeline != nullptr) {
@@ -1645,7 +1630,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	    source != nullptr && VideoOutSourceNeedsDraw(source->source_flags, m_hdr_active);
 	const auto* aspect_source = source != nullptr ? source : overlay.frame;
 	const auto  game_rect     = !Config::StretchEnabled() && aspect_source != nullptr
-	                               ? FitAspect(aspect_source->image.extent, m_extent)
+	                               ? PresentationFitAspect(aspect_source->image.extent, m_extent)
 	                               : vk::Rect2D {{0, 0}, m_extent};
 	const bool  upscaled      = m_upscale_mode.fsr && source != nullptr && !convert_source &&
 	                            (game_rect.extent.width > source->image.extent.width ||

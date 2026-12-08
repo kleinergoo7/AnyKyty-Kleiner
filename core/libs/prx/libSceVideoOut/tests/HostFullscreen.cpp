@@ -1,5 +1,6 @@
 #include "prx/libSceVideoOut/include/DisplayWindow.hpp"
 #include "prx/libSceVideoOut/include/HostFullscreen.hpp"
+#include "prx/libSceVideoOut/src/WindowSizing.hpp"
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -221,6 +222,22 @@ static void WindowSizeParseTest() {
         Require(!ParseHostWindowSize(invalid).has_value(), (std::string("an invalid window size was accepted: ") + invalid).c_str());
     }
     Require(!ParseHostWindowSize(nullptr).has_value(), "unset was accepted as a window size");
+}
+
+static void WindowInitialSizeTest() {
+    using VideoOutWindowSizing::Initial;
+    const auto contained = Initial(1920, 1080, 1920, 1080, 60, std::nullopt);
+    Require(contained.width == 1152 && contained.height == 648, "60 % of a 1080p display did not contain a 1080p source");
+    const auto ultrawide = Initial(2560, 1080, 1920, 1080, 60, std::nullopt);
+    Require(ultrawide.width == 1152 && ultrawide.height == 486, "an ultrawide source did not fit the 60 % bounds");
+    const auto tiny = Initial(1920, 1080, 320, 240, 60, std::nullopt);
+    Require(tiny.width == DisplayWindowMinimumWidth && tiny.height == DisplayWindowMinimumHeight, "a tiny display was not raised to the minimum window extent");
+    const auto overridden = Initial(1920, 1080, 1920, 1080, 60, HostWindowSize{800, 600});
+    Require(overridden.width == 800 && overridden.height == 600, "ANYPS5_WINDOW_SIZE did not replace the default window extent");
+    const auto overrideTiny = Initial(1920, 1080, 1920, 1080, 60, HostWindowSize{1, 1});
+    Require(overrideTiny.width == DisplayWindowMinimumWidth && overrideTiny.height == DisplayWindowMinimumHeight, "an undersized ANYPS5_WINDOW_SIZE was not raised to the minimum");
+    const auto full = Initial(1920, 1080, 1920, 1080, 100, std::nullopt);
+    Require(full.width == 1920 && full.height == 1080, "100 % of a 1080p display did not give the display extent");
 }
 
 static bool Borderless(const DisplayWindow& window) {
@@ -496,6 +513,7 @@ int main(int argc, char** argv) {
 #endif
     ParseTest();
     WindowSizeParseTest();
+    WindowInitialSizeTest();
     Require(WindowModeStartsBorderless("borderless") && !WindowModeStartsBorderless(nullptr), "ANYPS5_WINDOW_MODE=borderless was not recognised");
     for (const char* other : {"", "windowed", "1", "0", "Borderless", "borderless ", "yes"}) {
         Require(!WindowModeStartsBorderless(other), (std::string("a window mode other than borderless started borderless: ") + other).c_str());
