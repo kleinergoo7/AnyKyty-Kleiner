@@ -1099,7 +1099,7 @@ class LauncherApp:
                 summary = write_summary(
                     self.store.run_dir(self.profile.key), code, to_intel, features,
                     run_log=run_log, console_log=run_log, prepare_log=prepare_log,
-                    build_info=Path(__file__).resolve().parents[1] / "build-info.json",
+                    build_info=Path(__file__).resolve().parents[2] / "build-info.json",
                     source_root=self.var_source_root.get().strip(),
                 )
                 self._append_log("Error report: " + str(summary.path))
