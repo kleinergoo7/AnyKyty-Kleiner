@@ -1,9 +1,9 @@
 # Regression evidence — 2026-12-08
 
 Status: **partial final validation.** Linux native tests are real; Windows checks
-are compilation/static only and no Windows binary was executed. Most gates were
-collected at `5b08aedef126b7520a59694424acffcb76e567c8`; the later window/capture
-tips through `8328b9c6d3` are on `modernization/m3-m4`.
+are compilation/static only and no Windows binary was executed. Correctness and
+build evidence was collected at `1b0b6e98501b5de04912040c210c81c9b235c896`;
+the documentation tip is `71ae553867` on `modernization/m3-m4`.
 
 ## M1 unit gate — 29/29
 
@@ -62,15 +62,19 @@ ThinLTO path for Clang (see `SYSV_VARIADIC_ABI.md`).
 ## Windows ABI — compilation/static only
 
 `scripts/ci/matrix.sh abi-static` compiled and linked both ABI test sources with
-GCC MinGW-w64 16.2.1 and LLVM-MinGW 20.1.2 at revision `5b08aede`; no binary was
-executed. Evidence: `<data-disk>/anykyty-builds/windows-abi-static`.
+GCC MinGW-w64 16.2.1 and LLVM-MinGW 20.1.2 at revision `1b0b6e9`; no binary was
+executed. Evidence: `<data-disk>/anykyty-builds/windows-abi-static` (Fedora SEH)
+and `<data-disk>/anykyty-builds/windows-abi-static-gcc15` (DWARF GCC 15.2.0).
 
-- GCC executable SHA-256:
-  `befd113448fb3b141d9007d8420e76604bde5493e573c98bff5e172bf7b07826`
+- Fedora GCC executable SHA-256:
+  `d154a94dac53c8f65af9ae543e4a7e4beb05aae732d7c7ddaad6e83988a50e15`
 - LLVM executable SHA-256:
-  `cfe20bcee42155f8f1ebc4c19c97a4bcdaf89864cfb93f4d4916bf1c285fece5`
-- Checks: COFF-x86-64 headers, `KERNEL32.dll` import, `.pdata`/`.xdata` unwind,
-  `x86_64_sysvcc` and `__aps5_body` in LLVM IR.
+  `dfcd150da20b12c9df6c81015df20c75d003b87324141773f406eae4d3245952`
+- DWARF GCC 15.2.0 executable SHA-256:
+  `e76f651993a36acca3e092dc754f4dc32a728f33d48481f2aeb4e45093fd8efe`
+- Checks: COFF-x86-64 headers, `KERNEL32.dll` import, unwind metadata,
+  `x86_64_sysvcc`/`__aps5_body`, SysV register capture, and a DWARF unwind-model
+  probe. PE hashes are timestamp-specific.
 
 ## Window/videoout
 
@@ -116,7 +120,7 @@ integration remains blocked on M4a.
 
 ## M3 baseline
 
-`docs/dev/M3_VALIDATION.md`: explicit 13-test set at `5b08aede`, 8 passed, 2
+`docs/dev/M3_VALIDATION.md`: explicit 13-test set rerun at `1b0b6e9`, 8 passed, 2
 environment-sensitive mirror failures, 3 skipped/device-gated. Not M3
 acceptance.
 
