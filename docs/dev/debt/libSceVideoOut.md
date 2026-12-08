@@ -321,3 +321,9 @@
 ### Host input mapping gaps
 
 - [InputMapping](../../../core/libs/prx/libSceVideoOut/src/InputMapping.cpp) - the file watch compares modification time and size, so a rewrite that keeps both is not seen; the stamp is taken when the watch thread starts, so a change made between the initial load and that start is not reloaded until the next change.
+
+### 2026-12-08 window sizing and resolution selection
+
+- [sceVideoOutGetOutputStatus / GetResolutionStatus resolution class](../../../core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp) (libSceVideoOut) - the host class is no longer the only source. A title whose `param.json` exists and whose `attribute3` lacks bit `0x4` is reported as 2160p, matching the Kyty-native backend's rule; `APS5_OUTPUT_RESOLUTION` still wins. The decision is the pure `VideoOutDisplayResolution::Select` helper. Unmeasured: a title that declares `0x4` but composes at 2160p on a non-4K host; unknown output-mode probes and `ANYPS5_VIDEO_OUT_MAX_WIDTH/HEIGHT` still choose the title's composition class.
+- [Startup window sizing](../../../core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp) (libSceVideoOut) - the initial extent is clamped to the minimum and `ANYPS5_WINDOW_SIZE` is parsed before `SDL_CreateWindow`. The Win32 `WM_SIZING` aspect path returns instead of throwing through the window procedure. The Kyty-native `core/kyty/graphics/presentation/videoOut.cpp` still derives its output class from the `VideoOutInit` constructor dimensions rather than the live drawable, so that backend can disagree.
+- [Presentation aspect fit](../../../core/kyty/graphics/presentation/window/surfaceCopy.h) - `PresentationFitAspect` is shared by the swapchain and the mouse mapping, using nearest rounding for odd extents. Non-identity surface transforms are not folded in; desktop paths select identity.

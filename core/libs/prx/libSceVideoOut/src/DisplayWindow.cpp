@@ -1,6 +1,7 @@
 #include "prx/libSceVideoOut/include/DisplayWindow.hpp"
 #include "prx/libSceVideoOut/include/Telemetry.hpp"
 #include "prx/libSceVideoOut/include/WindowTitleUpdate.hpp"
+#include "prx/libSceVideoOut/src/WindowSizing.hpp"
 #include "prx/libSceAgcDriver/Execution/include/AspectFit.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceMouse/include/MouseState.hpp"
@@ -11,6 +12,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -100,19 +102,20 @@ void DisplayWindow::create(std::uint32_t sourceWidth, std::uint32_t sourceHeight
     require(SDL_GetDisplayUsableBounds(displayIndex, &usable) == 0, SDL_GetError());
     require(DisplayWindowInitialSizePercent > 0 && DisplayWindowInitialSizePercent <= 100, "initial window size percent must be between 1 and 100");
     require(usable.w > 0 && usable.h > 0, "usable display extent must be positive");
-    const auto boundsWidth = static_cast<std::uint32_t>(static_cast<std::uint64_t>(usable.w) * DisplayWindowInitialSizePercent / 100);
-    const auto boundsHeight = static_cast<std::uint32_t>(static_cast<std::uint64_t>(usable.h) * DisplayWindowInitialSizePercent / 100);
-    auto initialSize = AgcDriver::ComputeContainSize_nid_postfix(sourceWidth, sourceHeight, boundsWidth, boundsHeight, true);
+    std::optional<HostWindowSize> requestedSize;
     const char* sizeSetting = std::getenv("ANYPS5_WINDOW_SIZE");
     if (sizeSetting != nullptr && *sizeSetting != '\0') {
-        if (const auto size = ParseHostWindowSize(sizeSetting)) {
-            initialSize.width = std::max(static_cast<std::uint32_t>(size->width), DisplayWindowMinimumWidth);
-            initialSize.height = std::max(static_cast<std::uint32_t>(size->height), DisplayWindowMinimumHeight);
-        } else {
+        requestedSize = ParseHostWindowSize(sizeSetting);
+        if (!requestedSize.has_value()) {
             std::fprintf(stderr, "DisplayWindow: ANYPS5_WINDOW_SIZE is not <width>x<height> with each side from 1 to %d; the window keeps its default size\n", HostWindowSizeMaximum);
         }
     }
-    require(initialSize.width >= DisplayWindowMinimumWidth && initialSize.height >= DisplayWindowMinimumHeight, "initial window extent is smaller than the minimum");
+    const auto windowSize = VideoOutWindowSizing::Initial(sourceWidth, sourceHeight,
+                                                          static_cast<std::uint32_t>(usable.w),
+                                                          static_cast<std::uint32_t>(usable.h),
+                                                          DisplayWindowInitialSizePercent,
+                                                          requestedSize);
+    require(windowSize.width >= DisplayWindowMinimumWidth && windowSize.height >= DisplayWindowMinimumHeight, "initial window extent is smaller than the minimum");
     const char* fullscreenSetting = std::getenv("ANYPS5_FULLSCREEN");
     bool unrecognizedFullscreen = false;
     const auto fullscreenMode = ParseHostFullscreenMode(fullscreenSetting, &unrecognizedFullscreen);
@@ -121,18 +124,18 @@ void DisplayWindow::create(std::uint32_t sourceWidth, std::uint32_t sourceHeight
     const char* windowTitle = title.value[0] != '\0' ? title.value : "AnyKyty";
     AgcDriverLockVulkanLoader_nid_postfix();
     const auto fullscreenFlag = fullscreenMode == HostFullscreenMode::Borderless ? static_cast<Uint32>(SDL_WINDOW_FULLSCREEN_DESKTOP) : 0u;
-    window = SDL_CreateWindow(windowTitle, SDL_WINDOWPOS_CENTERED_DISPLAY(displayIndex), SDL_WINDOWPOS_CENTERED_DISPLAY(displayIndex), static_cast<int>(initialSize.width), static_cast<int>(initialSize.height), SDL_WINDOW_SHOWN | SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | fullscreenFlag);
+    window = SDL_CreateWindow(windowTitle, SDL_WINDOWPOS_CENTERED_DISPLAY(displayIndex), SDL_WINDOWPOS_CENTERED_DISPLAY(displayIndex), static_cast<int>(windowSize.width), static_cast<int>(windowSize.height), SDL_WINDOW_SHOWN | SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | fullscreenFlag);
     AgcDriverUnlockVulkanLoader_nid_postfix();
     require(window != nullptr, SDL_GetError());
     SDL_ShowWindow(window);
     SDL_RaiseWindow(window);
-    std::fprintf(stderr, "[videoout] window created id=%u title='%s' size=%ux%u\n", SDL_GetWindowID(window), windowTitle, initialSize.width, initialSize.height);
+    std::fprintf(stderr, "[videoout] window created id=%u title='%s' size=%ux%u\n", SDL_GetWindowID(window), windowTitle, windowSize.width, windowSize.height);
     SDL_SetWindowMinimumSize(window, static_cast<int>(DisplayWindowMinimumWidth), static_cast<int>(DisplayWindowMinimumHeight));
     applyAppIcon(window);
     installSubclass();
     hostWindow = std::make_unique<SdlHostWindow>(window);
     fullscreen = std::make_unique<HostFullscreenState>(*hostWindow);
-    fullscreen->Adopt(fullscreenMode, HostWindowSize{static_cast<int>(initialSize.width), static_cast<int>(initialSize.height)});
+    fullscreen->Adopt(fullscreenMode, HostWindowSize{static_cast<int>(windowSize.width), static_cast<int>(windowSize.height)});
     if (fullscreenMode == HostFullscreenMode::Windowed && WindowModeStartsBorderless(std::getenv("ANYPS5_WINDOW_MODE"))) enterBorderless();
 }
 
@@ -274,18 +277,20 @@ void DisplayWindow::removeSubclass() noexcept {
 
 void DisplayWindow::applyAspectRatio(void* hwnd, std::uintptr_t edge, void* rect) const {
 #ifdef _WIN32
-    require(aspectWidth != 0 && aspectHeight != 0, "source extent must be non-zero during resize");
+    if (aspectWidth == 0 || aspectHeight == 0 || rect == nullptr) return;
     RECT windowBounds{};
     RECT clientBounds{};
-    require(GetWindowRect(static_cast<HWND>(hwnd), &windowBounds) != FALSE, "GetWindowRect failed");
-    require(GetClientRect(static_cast<HWND>(hwnd), &clientBounds) != FALSE, "GetClientRect failed");
+    if (GetWindowRect(static_cast<HWND>(hwnd), &windowBounds) == FALSE ||
+        GetClientRect(static_cast<HWND>(hwnd), &clientBounds) == FALSE) {
+        return;
+    }
     const auto frameWidth = (windowBounds.right - windowBounds.left) - (clientBounds.right - clientBounds.left);
     const auto frameHeight = (windowBounds.bottom - windowBounds.top) - (clientBounds.bottom - clientBounds.top);
-    require(frameWidth >= 0 && frameHeight >= 0, "invalid window frame extent");
+    if (frameWidth < 0 || frameHeight < 0) return;
     auto* bounds = static_cast<RECT*>(rect);
     const auto clientWidth = bounds->right - bounds->left - frameWidth;
     const auto clientHeight = bounds->bottom - bounds->top - frameHeight;
-    require(clientWidth > 0 && clientHeight > 0, "resized client extent must be positive");
+    if (clientWidth <= 0 || clientHeight <= 0) return;
     if (edge == WMSZ_TOP || edge == WMSZ_BOTTOM) {
         const auto width = AgcDriver::ComputeWidthForHeight_nid_postfix(aspectWidth, aspectHeight, static_cast<std::uint32_t>(clientHeight));
         bounds->right = bounds->left + static_cast<LONG>(width) + frameWidth;

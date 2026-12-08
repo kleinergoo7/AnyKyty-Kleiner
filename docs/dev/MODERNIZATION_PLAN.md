@@ -430,11 +430,11 @@ Checkpoint rules:
 ## 16b. Current batch state
 
 - Phase 0: complete; `docs/dev/MILESTONES.md` and the corrected status docs are the current record.
-- Phase 1: M2 sparse-bind/device/remap/indirect/reference work is in progress.
+- Phase 1: M2 sparse-bind, device identity, remap boundaries, indirect inputs and reference outputs are implemented. Host `kyty_shim_frame_capture_round_trip` passes with 2/2 frames pixel-identical on Mesa 26.2.8; live GTA capture remains blocked by the known warm-up loops.
 - Phase 2: M4a conflict map complete; wholesale upstream apply rejected because it removes local features. Targeted model port remains blocked; no semantic M4a change is merged.
-- Phase 4: System V ABI consolidation is in progress.
+- Phase 4: System V ABI consolidation implemented and native-unit-verified; Windows ABI tests compile and pass static/assembly/unwind/PE checks, without execution.
 - Phase 5: matrix scaffold exists. Linux GCC and both Windows relinker components built and PE-validated. Linux Clang production build must use the noble rootfs. Full win-gcc guest-runtime configure is blocked by the host MinGW SEH/System-V ABI check.
-- Phase 7: early window-sizing audit/fix is in progress.
+- Phase 7: early window sizing, output-resolution class and aspect-fit fixes implemented/unit-verified; runtime evidence remains pending.
 - Phase 3: baseline 13-test M3 run completed in the noble chroot (8 pass, 2 environment-sensitive mirror failures, 3 skipped); full A/B validation remains outstanding (`docs/dev/M3_VALIDATION.md`).
 - Phases 6 and 8 are pending their dependencies.
 

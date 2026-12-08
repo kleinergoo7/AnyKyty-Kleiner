@@ -27,40 +27,12 @@ bool Refused(Function&& function) {
     }
 }
 
-struct Extent3D {
-    uint32_t width = 0;
-    uint32_t height = 0;
-    uint32_t depth = 1;
-};
-
-struct Extent2D {
-    uint32_t width = 0;
-    uint32_t height = 0;
-};
-
-struct Offset2D {
-    int32_t x = 0;
-    int32_t y = 0;
-};
-
-struct Rect2D {
-    Offset2D offset;
-    Extent2D extent;
-};
+using Extent3D = vk::Extent3D;
+using Extent2D = vk::Extent2D;
+using Rect2D = vk::Rect2D;
 
 Rect2D FitAspect(const Extent3D& source, const Extent2D& target) {
-    const uint64_t src_w = std::max(source.width, 1u);
-    const uint64_t src_h = std::max(source.height, 1u);
-    uint32_t w = target.width;
-    uint32_t h = target.height;
-    if (src_w * h > src_h * w) {
-        h = std::max<uint32_t>(1, static_cast<uint32_t>(src_h * w / src_w));
-    } else {
-        w = std::max<uint32_t>(1, static_cast<uint32_t>(src_w * h / src_h));
-    }
-    return {{static_cast<int32_t>((target.width - w) / 2),
-             static_cast<int32_t>((target.height - h) / 2)},
-            {w, h}};
+    return Libs::Graphics::PresentationFitAspect(source, target);
 }
 
 bool DecidesUpscale(bool fsr, const Extent3D& source, const Extent2D& target) {
@@ -218,6 +190,13 @@ void TestFitAspectAndUpscaleDecisions() {
     Require(!DecidesUpscale(true, display_1080p, {1920, 1200}), "16:10 letterbox at 1:1 width decided upscale");
     Require(DecidesNativeRcas(true, display_1080p, {1920, 1200}), "16:10 letterbox at 1:1 failed to decide native RCAS");
     Require(DecidesCmaa2(true, display_1080p, {1920, 1200}), "16:10 letterbox at 1:1 failed to decide CMAA2");
+
+    const auto odd_ratio = FitAspect({1280, 720, 1}, {1000, 1000});
+    Require(odd_ratio.extent.width == 1000 && odd_ratio.extent.height == 563, "odd-size fit did not round to the nearest extent");
+    Require(odd_ratio.offset.x == 0 && odd_ratio.offset.y == 218, "odd-size fit did not center the rounded extent");
+    const auto empty_target = FitAspect(display_1080p, {0, 0});
+    Require(empty_target.extent.width == 0 && empty_target.extent.height == 0 && empty_target.offset.x == 0 && empty_target.offset.y == 0,
+            "empty target produced a non-empty fit");
 }
 
 void TestCmaa2MorphologicalEdgeMath() {

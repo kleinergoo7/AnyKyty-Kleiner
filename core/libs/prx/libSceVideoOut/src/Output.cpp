@@ -62,9 +62,9 @@ static constexpr std::uint32_t VIDEO_OUT_OUTPUT_OPTIONS_FIRST_WORD = 0x00FF0000;
 static constexpr std::size_t VIDEO_OUT_OUTPUT_OPTIONS_FREE_WORD = 3;
 static constexpr int VIDEO_OUT_ERROR_0x8029001C = -2144796644;
 
-static VideoOutOutputStatus outputStatus(const auto& cfg) {
+static VideoOutOutputStatus outputStatus(const auto& cfg, std::uint32_t resolution) {
     VideoOutOutputStatus status{};
-    status.resolution = VideoOutDriver::Get().GetDisplayResolution();
+    status.resolution = resolution;
     const bool hdr = AgcDriver::CurrentHostHdr().available;
     status.dynamicRange = hdr ? VIDEO_OUT_DYNAMIC_RANGE_HDR : VIDEO_OUT_DYNAMIC_RANGE_SDR;
     status.refreshRate = (cfg.outputMode == VIDEO_OUT_OUTPUT_MODE_119_88HZ) ? VIDEO_OUT_REFRESH_RATE_119_88HZ : VIDEO_OUT_REFRESH_RATE_59_94HZ;
@@ -260,9 +260,10 @@ int APS5_VABI sceVideoOutGetOutputStatus(int handle, VideoOutOutputStatus* statu
     if (cfg == nullptr) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
     }
+    const auto resolution = VideoOutDriver::Get().GetDisplayResolution();
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
-    if (!GuestPtr<VideoOutOutputStatus>(status).CopyOut(outputStatus(*cfg))) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (!GuestPtr<VideoOutOutputStatus>(status).CopyOut(outputStatus(*cfg, resolution))) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
@@ -274,11 +275,12 @@ int APS5_VABI sceVideoOutGetOutputStatusWithVrr(int handle, void* status) try {
     if (status == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     if (!VideoOutDriver::Get().HasConfig(handle) || !VideoOutDriver::Get().IsOpen(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     if (isFreshHandle(handle)) return VIDEO_OUT_ERROR_0x8029001C;
+    const auto resolution = VideoOutDriver::Get().GetDisplayResolution();
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
     std::array<std::byte, 80> bytes{};
-    const auto output = outputStatus(*cfg);
+    const auto output = outputStatus(*cfg, resolution);
     std::memcpy(bytes.data(), &output, sizeof(output));
     if (!GuestBytes(status).CopyOut(bytes.data(), bytes.size())) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     return 0;
@@ -294,9 +296,10 @@ int APS5_VABI sceVideoOutGetResolutionStatus(int handle, VideoOutResolutionStatu
     if (cfg == nullptr) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
     }
+    const auto resolution = VideoOutDriver::Get().GetDisplayResolution();
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
-    const bool uhd = VideoOutDriver::Get().GetDisplayResolution() == VIDEO_OUT_RESOLUTION_2160P;
+    const bool uhd = resolution == VIDEO_OUT_RESOLUTION_2160P;
     VideoOutResolutionStatus value{};
     value.fullWidth = uhd ? 3840 : 1920;
     value.fullHeight = uhd ? 2160 : 1080;
