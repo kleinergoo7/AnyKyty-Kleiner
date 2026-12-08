@@ -228,3 +228,14 @@ and record the post-fix M3 log. A re-review is still required.
 - M1 runtime: unguarded new PRX device-lost at 203 s; guard run 603 s no loss
   but stalls. The producer count-image bytes are outside the existing capture;
   targeted range/out-of-band capture is the remaining evidence step.
+
+
+## Final regressions at `fe0dfcc96e1b`
+
+- Combined regression set (M1 29 + PM4/FSR/VideoOut/presentation): **34/34 passed**.
+- Host M3 explicit 13-test set: **11 passed / 2 hardware skips / 0 failed**
+  (67.45 s).
+- Windows GCC targeted static check: **415 artifacts, 0 failures**; win-llvm:
+  5 PE artifacts, 0 failures (DLL/host subset, not the 413 guest set).
+- M1 runtime remains failed: unguarded new PRX device-lost at 203 s; guarded
+  run 603 s no loss but stalls; producer capture gap remains.

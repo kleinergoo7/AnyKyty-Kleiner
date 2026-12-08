@@ -150,3 +150,21 @@ the source revision and build-info are recorded with them.
   the build trees here are not packaged.
 - Windows runtime validation (SEH and generated wrappers) is deferred by
   design.
+
+
+## Final one-revision builds — `fe0dfcc96e1b`
+
+All four build trees were incrementally rebuilt from `fe0dfcc96e1b`:
+
+| Build | Artifacts | Key hashes |
+|---|---|---|
+| Linux Clang | full 413 PRX, 2770 test binaries | relinker `1af2e574…`, libSceAgcDriver `72bb764d…`, libkernel `4a562fee…`, libc `71734987…`, libSceVideoOut `e0af040a…` |
+| Linux GCC | full 413 PRX, 2770 test binaries | relinker `07f8a1ad…`, libSceAgcDriver `56e4609e…`, libkernel `2bc09bb3…`, libc `49276712…`, libSceVideoOut `42a923ee…` |
+| win-llvm | DLL/host build with 18 PRX (5 PE static checked); **not** the 413 guest PRX set | relinker `445c389a…`, libkernel `b89898c5…`, libc `a20e6139…` |
+| win-gcc non-LTO | full 413 PRX, 2763 tests; 415 targeted static pass | relinker `496be057…`, libSceAgcDriver `da88883b…`, libkernel `0e4786e2…`, libc `36d47c17…`, libSceVideoOut `01f20ba6…` |
+
+The win-llvm tree is a DLL/host configuration and does not produce the 413
+guest PRX set; treat the four-build gate as **three full guest builds plus the
+win-llvm host/DLL build**, not four identical guest sets. The LLVM PGO profiles
+are empty in these caches; no PGO application is claimed. Windows binaries were
+not executed.
