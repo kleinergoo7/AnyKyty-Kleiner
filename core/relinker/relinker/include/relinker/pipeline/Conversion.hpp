@@ -21,6 +21,7 @@ struct ConversionOptions {
     bool TrapSdkSyscallStubs = false;
     bool FunctionSymbolRoots = false;
     bool LazyBinding = false;
+    bool WinElib = false;
     bool OmitUnavailableDependencies = false;
     bool WindowsGui = false;
     bool TraceImports = false;

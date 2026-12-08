@@ -48,6 +48,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     if (options.ToAvx && (!options.ToIntel || options.Target != TargetSystem::MacOs)) throw Domain::RelinkerException("AVX conversion requires Intel lowering and a macOS target: only the macOS runtime skips the host CPU check");
     if (options.UnusedFilterLevel > 2) throw Domain::RelinkerException("Unused NID filter level must be 0, 1 or 2");
     if (options.FrameRedZone && options.Target != TargetSystem::Windows) throw Domain::RelinkerException("Red-zone framing requires a Windows target: only Windows exception dispatch writes below RSP");
+    if (options.WinElib && (options.LazyBinding || options.LinuxFixedBase)) throw Domain::RelinkerException("--winelib is a position-independent eager target and conflicts with --lazy-binding and --linux-fixed-base");
     if (input.InputPath.empty() || input.OutputPath.empty()) throw Domain::RelinkerException("Input and output names are required");
     if (input.InputPath.lexically_normal() == input.OutputPath.lexically_normal()) throw Domain::RelinkerException("Executable output would overwrite the input executable");
     if (!input.Modules.empty() && input.ModuleRoot.empty()) throw Domain::RelinkerException("Module root is required");
@@ -148,10 +149,14 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     auto byteWriter = std::make_shared<Io::ByteWriter>();
 
     std::optional<std::uint64_t> linuxBase;
-    if (!windows && !macos)
-        linuxBase = options.LinuxFixedBase || options.LazyBinding ? options.LinuxFixedBase : std::optional<std::uint64_t>(Elfpatcher::Linux::DefaultFixedBase);
+    if (!windows && !macos) {
+        if (options.LinuxFixedBase) linuxBase = options.LinuxFixedBase;
+        else if (!options.LazyBinding && !options.WinElib) linuxBase = std::optional<std::uint64_t>(Elfpatcher::Linux::DefaultFixedBase);
+    }
     if (!windows && !macos && options.LazyBinding)
         inputProgress.Message("Warning: with --lazy-binding the Linux executable stays position independent and is not placed at 0x400000; a title whose own sceLibcMspaceCreate checks the 40-bit address window stops at start-up\n");
+    if (!windows && !macos && options.WinElib)
+        inputProgress.Message("Winelib target: position-independent eager Linux ELF, not placed at 0x400000\n");
     std::shared_ptr<Elfpatcher::IElfPatcher> patcher;
     if (macos) {
         patcher = std::make_shared<Elfpatcher::MacOs::MacOsMachOPatcher>(options.MacosFixedBase, [&](std::string_view text) { inputProgress.Message(text); }, options.TraceImports, options.FunctionSymbolRoots, Io::Utf8Path(input.OutputPath.filename()));

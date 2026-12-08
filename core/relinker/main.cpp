@@ -79,6 +79,7 @@ ConvertedExecutable Convert(const Cli::Args& args, const std::string& inputPath,
     options.FunctionSymbolRoots = args.functionSymbolRoots;
     options.UnusedFilterLevel = args.unusedFilterLevel;
     options.LazyBinding = args.lazyBinding;
+    options.WinElib = args.toWinElib;
     options.OmitUnavailableDependencies = args.omitUnavailableDependencies;
     options.RunPath = args.runPath;
     options.WindowsGui = args.windowsGui;
