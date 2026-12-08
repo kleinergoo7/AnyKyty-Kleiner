@@ -375,6 +375,10 @@ def package(platform, build, output, version, *, formats=("zip", "tar.gz"), comp
                 if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
             )
         if platform == "linux":
+            helper = ROOT / "build-rust" / "anykyty-tool"
+            if helper.is_file():
+                entries.append((helper, "launcher/anykyty-tool"))
+        if platform == "linux":
             entries.extend(linux_cxx_runtimes())
         if stem is not None:
             archives = {stem: entries}

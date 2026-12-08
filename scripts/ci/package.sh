@@ -14,6 +14,7 @@ while (($#)); do
   esac
 done
 mkdir -p "$OUTPUT"
+"$(dirname "$0")/build-rust-linux.sh"
 python3 tools/package_release.py --platform linux --build "$BUILD_DIR" \
   --output "$OUTPUT" --version "$VERSION" --bundle --format tar.gz --compression-level 3
 ( cd "$OUTPUT" && sha256sum ./*.tar.gz > SHA256SUMS )

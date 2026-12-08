@@ -103,6 +103,38 @@ def file_identity(path: Path) -> dict[str, Any]:
     }
 
 
+def folder_identity(path: Path) -> dict[str, Any]:
+    path = Path(path).expanduser().resolve()
+    stat = path.stat()
+    digest = hashlib.sha256()
+    digest.update(str(stat.st_mtime_ns).encode("ascii"))
+    names: list[str] = []
+    try:
+        for child in sorted(path.iterdir(), key=lambda item: item.name.casefold()):
+            names.append(child.name)
+            try:
+                child_stat = child.stat()
+                size = 0 if child.is_dir() else child_stat.st_size
+                digest.update(f"{child.name}:{size}:{child_stat.st_mtime_ns}\n".encode("utf-8"))
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return {
+        "path": str(path),
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+        "fingerprint": digest.hexdigest(),
+        "entries": names[:200],
+    }
+
+
+def identity_for_input(path: Path, kind: str = "") -> dict[str, Any]:
+    path = Path(path).expanduser()
+    kind = kind or ("folder" if path.is_dir() else "pkg")
+    return folder_identity(path) if kind == "folder" else file_identity(path)
+
+
 def atomic_write_json(path: Path, data: Any, mode: int = 0o600) -> None:
     """Write JSON atomically; an existing file is replaced, never half-written."""
     path = Path(path)

@@ -1,0 +1,99 @@
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from anykyty_launcher.archive import (FolderStream, ZarStream, create_save_directories,
+                                      input_kind, is_zar_file, open_input_stream,
+                                      stage_app0_from_folder, stage_sce_sys)
+
+
+class FolderStreamTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        (self.root / "app0" / "sce_sys" / "trophy2").mkdir(parents=True)
+        (self.root / "app0" / "sce_sys" / "param.json").write_text("{}", encoding="utf-8")
+        (self.root / "app0" / "sce_sys" / "trophy2" / "trophy00.ucp").write_bytes(b"trophy")
+        (self.root / "app0" / "sce_module").mkdir(parents=True)
+        (self.root / "app0" / "sce_module" / "libc.prx").write_bytes(b"\x7fELF" + b"\0" * 8)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_folder_stream_exposes_directories_and_ranges(self):
+        stream = FolderStream(self.root / "app0")
+        self.assertEqual(stream.lookup_ci("sce_sys/param.json").size, 2)
+        entry = stream.lookup_ci("sce_module/libc.prx")
+        self.assertEqual(stream.read(entry.handle, 0, 4), b"\x7fELF")
+        self.assertEqual([item.path for item in stream.list_path("sce_module")],
+                         ["sce_module/libc.prx"])
+
+    def test_stage_sce_sys_includes_trophy_metadata(self):
+        stream = FolderStream(self.root / "app0")
+        target = self.root / "run" / "app0"
+        count = stage_sce_sys(stream, target)
+        self.assertEqual(count, 2)
+        self.assertEqual((target / "sce_sys" / "trophy2" / "trophy00.ucp").read_bytes(), b"trophy")
+
+    def test_stage_app0_from_folder_copies_the_tree(self):
+        target = self.root / "run" / "app0"
+        count = stage_app0_from_folder(self.root, target)
+        self.assertGreaterEqual(count, 3)
+        self.assertTrue((target / "sce_sys" / "trophy2" / "trophy00.ucp").is_file())
+        self.assertTrue((target / "sce_module" / "libc.prx").is_file())
+
+
+
+class ZarStreamTests(unittest.TestCase):
+    def test_adapter_uses_the_rust_reader_contract(self):
+        entries = {
+            "entries": [
+                {"path": "sce_sys", "is_dir": True, "size": 0},
+                {"path": "sce_sys/param.json", "is_dir": False, "size": 2},
+                {"path": "sce_sys/trophy2", "is_dir": True, "size": 0},
+                {"path": "sce_sys/trophy2/trophy00.ucp", "is_dir": False, "size": 6},
+                {"path": "eboot.bin", "is_dir": False, "size": 4},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / "anything.zar"
+            archive.write_bytes(b"archive")
+            with mock.patch("anykyty_launcher.archive.find_tool", return_value="/tool"), \
+                 mock.patch("anykyty_launcher.archive.run_json", return_value=entries), \
+                 mock.patch("anykyty_launcher.archive.run_bytes", return_value=b"\x7fELF"):
+                stream = ZarStream(archive)
+                self.assertEqual([item.path for item in stream.list_path("sce_sys")],
+                                 ["sce_sys/param.json", "sce_sys/trophy2"])
+                param = stream.lookup_ci("SCE_SYS/PARAM.JSON")
+                self.assertEqual(param.size, 2)
+                self.assertEqual(stream.read(stream.lookup("eboot.bin").handle, 0, 4), b"\x7fELF")
+
+
+class InputKindTests(unittest.TestCase):
+    def test_zar_footer_detection(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "anything.bin"
+            footer = bytearray(144)
+            struct.pack_into(">I", footer, 136, 0x61BF3A01)
+            struct.pack_into(">I", footer, 140, 0x169F52D6)
+            path.write_bytes(b"\0" * 32 + bytes(footer))
+            self.assertTrue(is_zar_file(path))
+            self.assertEqual(input_kind(path), "zar")
+
+    def test_folder_detection(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            self.assertEqual(input_kind(Path(temporary)), "folder")
+            self.assertIsInstance(open_input_stream(temporary), FolderStream)
+
+    def test_save_directories_are_created(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            create_save_directories(root)
+            self.assertTrue((root / "_sd" / "SAVEDATAPlayer").is_dir())
+            self.assertTrue((root / "_sd" / "SAVEDATASettingsProfileSettings").is_dir())
+
+
+if __name__ == "__main__":
+    unittest.main()

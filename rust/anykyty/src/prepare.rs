@@ -1,6 +1,8 @@
 use crate::diag;
 use crate::self_format;
 use crate::zar::ZArchive;
+use anykyty_core::platform::Platform;
+use anykyty_core::staging;
 use anyhow::{bail, Context, Result};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -51,7 +53,7 @@ pub fn run(
     to_intel: bool,
 ) -> Result<LaunchProfile> {
     let root = root_dir()?;
-    create_save_directories(&root);
+    let _ = staging::create_save_directories(&root);
     let pkg = pkg.map(|path| std::path::absolute(&path).unwrap_or(path));
     if let Some(pkg) = pkg {
         let mut logger = Logger::new(&root);
@@ -105,12 +107,6 @@ pub fn run(
     prepare_folder(&root, &folder, archive.as_deref(), to_intel, &mut logger)
 }
 
-fn create_save_directories(root: &Path) {
-    for relative in ["_sd/SAVEDATAPlayer", "_sd/SAVEDATASettingsProfileSettings"] {
-        let _ = fs::create_dir_all(root.join(relative));
-    }
-}
-
 fn log_environment(logger: &mut Logger, to_intel: bool) {
     let cpu = crate::cpu::CpuInfo::detect();
     logger.log(format!("cpu={}", cpu.describe()));
@@ -123,7 +119,8 @@ pub fn root_dir() -> Result<PathBuf> {
     }
     let executable = std::env::current_exe()?;
     let parent = executable.parent().unwrap_or(Path::new("."));
-    if parent.join("relinker.exe").is_file() || parent.join("libs").is_dir() {
+    let platform = Platform::current();
+    if parent.join(platform.relinker_name()).is_file() || parent.join(platform.libraries_dir()).is_dir() {
         return Ok(parent.to_path_buf());
     }
     Ok(std::env::current_dir()?)
@@ -137,11 +134,7 @@ fn prepare_pkg(root: &Path, package: &Path, to_intel: bool, logger: &mut Logger)
         fs::remove_dir_all(&inputs)?;
     }
     fs::create_dir_all(&inputs)?;
-    let library = if cfg!(windows) {
-        root.join("libs").join("libpkgstream.dll")
-    } else {
-        root.join("libs").join("libpkgstream.so")
-    };
+    let library = root.join("libs").join(Platform::current().pkgstream_name());
     let stream = crate::pkg::PkgStream::new(&library, package)?;
     stream.open()?;
     let (title_id, version, title_name) = stream.title();
@@ -179,11 +172,12 @@ fn prepare_pkg(root: &Path, package: &Path, to_intel: bool, logger: &mut Logger)
     }
     let elf = unwrap_if_self(&inputs.join("eboot.bin"), &inputs, logger)?;
     unwrap_modules(&inputs, &module_dirs, logger)?;
-    let relinker = root.join("relinker.exe");
+    let platform = Platform::current();
+    let relinker = root.join(platform.relinker_name());
     if !relinker.is_file() {
-        bail!("relinker.exe was not found next to AnyKyty.exe: {}", relinker.display());
+        bail!("{} was not found next to the launcher: {}", platform.relinker_name(), relinker.display());
     }
-    let output = work.join("app.exe.new");
+    let output = work.join(format!("{}.new", platform.default_executable_name()));
     if output.exists() {
         fs::remove_file(&output)?;
     }
@@ -191,7 +185,7 @@ fn prepare_pkg(root: &Path, package: &Path, to_intel: bool, logger: &mut Logger)
     if !module_dirs.is_empty() {
         command.arg("--sce-module-path").arg(&inputs);
     }
-    command.arg("--windows");
+    command.args(platform.relinker_target_args());
     if to_intel {
         command.arg("--to-intel");
     }
@@ -210,7 +204,7 @@ fn prepare_pkg(root: &Path, package: &Path, to_intel: bool, logger: &mut Logger)
     paths.extend(std::env::split_paths(&path));
     command.env("PATH", std::env::join_paths(paths)?);
     logger.log(format!("relinker: {:?}", command));
-    let result = command.output().with_context(|| "cannot start relinker.exe")?;
+    let result = command.output().with_context(|| format!("cannot start {}", platform.relinker_name()))?;
     for line in String::from_utf8_lossy(&result.stdout).lines().chain(String::from_utf8_lossy(&result.stderr).lines()) {
         logger.log(line);
     }
@@ -221,8 +215,9 @@ fn prepare_pkg(root: &Path, package: &Path, to_intel: bool, logger: &mut Logger)
     if bytes.len() < 4 || (!bytes.starts_with(b"MZ") && !bytes.starts_with(b"\x7fELF")) {
         bail!("relinker did not produce a PE or ELF executable");
     }
-    fs::copy(&output, root.join("app.exe"))?;
-    logger.log(format!("app.exe={}", root.join("app.exe").display()));
+    let executable_name = platform.default_executable_name();
+    fs::copy(&output, root.join(&executable_name))?;
+    logger.log(format!("{}={}", executable_name, root.join(&executable_name).display()));
     let app0 = root.join("app0");
     fs::create_dir_all(&app0)?;
     let generated = work.join("app0");
@@ -233,7 +228,8 @@ fn prepare_pkg(root: &Path, package: &Path, to_intel: bool, logger: &mut Logger)
     if sce_sys.is_dir() {
         fs::remove_dir_all(&sce_sys)?;
     }
-    materialize_pkg_sce_sys(&stream, &sce_sys, logger)?;
+    let metadata_files = staging::stage_sce_sys_from_pkg(&stream, &app0)?;
+    logger.log(format!("staged sce_sys metadata files={metadata_files}"));
     Ok(LaunchProfile {
         root: root.to_path_buf(),
         pkg: Some(package.to_path_buf()),
@@ -319,31 +315,6 @@ fn find_pkg_executable(stream: &crate::pkg::PkgStream) -> Result<crate::pkg::Ent
     best.map(|(_, entry)| entry).ok_or_else(|| {
         anyhow::anyhow!("no eboot executable was found in the package")
     })
-}
-
-fn materialize_pkg_sce_sys(stream: &crate::pkg::PkgStream, target: &Path, logger: &mut Logger) -> Result<()> {
-    for root in ["sce_sys", "app0/sce_sys"] {
-        let entries = stream.list(root);
-        if entries.is_empty() {
-            continue;
-        }
-        for entry in entries {
-            if entry.is_dir {
-                continue;
-            }
-            let name = entry.path.rsplit('/').next().unwrap_or("");
-            let limit = if name.eq_ignore_ascii_case("icon0.png") { 2 * 1024 * 1024 } else { 64 * 1024 };
-            if entry.size > limit {
-                continue;
-            }
-            let relative = entry.path.strip_prefix(root).unwrap_or(&entry.path).trim_start_matches('/');
-            let destination = target.join(relative);
-            stream.extract(&entry.path, &destination)?;
-            logger.log(format!("metadata {:>7} {}", entry.size, entry.path));
-        }
-        return Ok(());
-    }
-    Ok(())
 }
 
 fn validate_archive(
@@ -469,11 +440,12 @@ fn prepare_folder(
     let elf = unwrap_if_self(&executable, &inputs, logger)?;
     unwrap_modules(&inputs, &module_dirs, logger)?;
 
-    let relinker = root.join("relinker.exe");
+    let platform = Platform::current();
+    let relinker = root.join(platform.relinker_name());
     if !relinker.is_file() {
-        bail!("relinker.exe was not found next to AnyKyty.exe: {}", relinker.display());
+        bail!("{} was not found next to the launcher: {}", platform.relinker_name(), relinker.display());
     }
-    let output = work.join("app.exe.new");
+    let output = work.join(format!("{}.new", platform.default_executable_name()));
     if output.exists() {
         fs::remove_file(&output)?;
     }
@@ -481,7 +453,7 @@ fn prepare_folder(
     if !module_dirs.is_empty() {
         command.arg("--sce-module-path").arg(&inputs);
     }
-    command.arg("--windows");
+    command.args(platform.relinker_target_args());
     if to_intel {
         command.arg("--to-intel");
     }
@@ -500,7 +472,7 @@ fn prepare_folder(
     paths.extend(std::env::split_paths(&path));
     command.env("PATH", std::env::join_paths(paths)?);
     logger.log(format!("relinker: {:?}", command));
-    let result = command.output().with_context(|| "cannot start relinker.exe")?;
+    let result = command.output().with_context(|| format!("cannot start {}", platform.relinker_name()))?;
     let stdout = String::from_utf8_lossy(&result.stdout);
     let stderr = String::from_utf8_lossy(&result.stderr);
     for line in stdout.lines().chain(stderr.lines()) {
@@ -513,8 +485,9 @@ fn prepare_folder(
     if bytes.len() < 4 || (!bytes.starts_with(b"MZ") && !bytes.starts_with(b"\x7fELF")) {
         bail!("relinker did not produce a PE or ELF executable");
     }
-    fs::copy(&output, root.join("app.exe"))?;
-    logger.log(format!("app.exe={}", root.join("app.exe").display()));
+    let executable_name = platform.default_executable_name();
+    fs::copy(&output, root.join(&executable_name))?;
+    logger.log(format!("{}={}", executable_name, root.join(&executable_name).display()));
 
     stage_app0(root, &source_root, archive, &work, logger)?;
     Ok(LaunchProfile {
@@ -618,32 +591,26 @@ fn stage_app0(root: &Path, source_root: &Path, archive: Option<&Path>, work: &Pa
         copy_tree(&generated, &target)?;
     }
     if let Some(archive) = archive {
-        // The archive is opened in place through ANYPS5_APP0_ZAR.  Only the
-        // small metadata the runtime reads from disk is extracted here, and
-        // it always replaces metadata from a previous title.
+        // The archive is opened in place through ANYPS5_APP0_ZAR.  The
+        // runtime opens sce_sys through stdio, so that tree is staged on disk;
+        // everything else remains in the archive.
         let sce_sys = target.join("sce_sys");
         if sce_sys.is_dir() {
             fs::remove_dir_all(&sce_sys)?;
         }
-        let mut zar = ZArchive::open(archive)?;
-        if zar.has("sce_sys") {
-            // The runtime opens sce_sys files directly through stdio.  They
-            // must therefore exist on disk; the archive-only path cannot
-            // service those reads.  This includes trophy00.ucp (~10 MiB) and
-            // imagedigs.dat, so the old 1 MiB per-file limit skipped files the
-            // title actually opens.
-            zar.extract_tree("sce_sys", &sce_sys, None)?;
-            logger.log("extracted sce_sys metadata from app0.zar");
-        }
+        let metadata_files = staging::stage_sce_sys_from_zar(archive, &target)?;
+        logger.log(format!("staged sce_sys metadata files={metadata_files} from app0.zar"));
     }
     Ok(())
 }
 
 pub fn launch(profile: &LaunchProfile) -> Result<LaunchOutcome> {
     let root = &profile.root;
-    let executable = root.join("app.exe");
+    let platform = Platform::current();
+    let executable_name = platform.default_executable_name();
+    let executable = root.join(&executable_name);
     if !executable.is_file() {
-        bail!("app.exe was not found in {}", root.display());
+        bail!("{} was not found in {}", executable_name, root.display());
     }
     let mut command = Command::new(&executable);
     command.current_dir(root);

@@ -125,6 +125,8 @@ class AppConfig:
 class Profile:
     key: str
     package_path: str
+    input_kind: str = "pkg"
+    game_dir: str = ""
     package_size: int = 0
     package_mtime_ns: int = 0
     fingerprint: str = ""
@@ -145,6 +147,8 @@ class Profile:
             "version": self.version,
             "key": self.key,
             "package_path": self.package_path,
+            "input_kind": self.input_kind,
+            "game_dir": self.game_dir,
             "package_size": self.package_size,
             "package_mtime_ns": self.package_mtime_ns,
             "fingerprint": self.fingerprint,
@@ -166,6 +170,8 @@ class Profile:
         profile = cls(
             key=str(data.get("key", "")),
             package_path=str(data.get("package_path", "")),
+            input_kind=str(data.get("input_kind", "pkg") or "pkg"),
+            game_dir=str(data.get("game_dir", "") or ""),
             package_size=int(data.get("package_size", 0) or 0),
             package_mtime_ns=int(data.get("package_mtime_ns", 0) or 0),
             fingerprint=str(data.get("fingerprint", "") or ""),
@@ -181,6 +187,8 @@ class Profile:
             updated=str(data.get("updated", "") or ""),
             version=int(data.get("version", 1) or 1),
         )
+        if profile.input_kind not in ("pkg", "zar", "folder"):
+            profile.input_kind = "pkg"
         return profile
 
 
@@ -267,7 +275,8 @@ class ConfigStore:
         )
 
     def create_profile(self, package_path: str | Path, identity: dict[str, Any],
-                       metadata: dict[str, Any], candidate: str = "") -> Profile:
+                       metadata: dict[str, Any], candidate: str = "",
+                       input_kind: str = "pkg", game_dir: str = "") -> Profile:
         title_id = str(metadata.get("title_id", "") or "")
         content_version = str(metadata.get("content_version", "") or "")
         fingerprint = str(identity.get("fingerprint", "") or "")
@@ -276,6 +285,8 @@ class ConfigStore:
         profile = Profile(
             key=key,
             package_path=str(Path(package_path).expanduser()),
+            input_kind=input_kind,
+            game_dir=game_dir,
             package_size=int(identity.get("size", 0) or 0),
             package_mtime_ns=int(identity.get("mtime_ns", 0) or 0),
             fingerprint=fingerprint,

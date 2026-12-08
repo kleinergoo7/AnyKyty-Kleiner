@@ -135,9 +135,9 @@ AnyKyty launches `app.exe` directly. For a manual prepare and launch, add `--run
   `AnyKyty.exe`; it unwraps the executable and every SELF module before
   relinking.
 - **`reading /app0/sce_sys/... in app0.zar not implemented`**: the title opens
-  `sce_sys` files through stdio, so those files must be on disk. v0.2.4 extracts
+  `sce_sys` files through stdio, so those files must be on disk. v0.3.0 extracts
   the full `sce_sys` tree, including `trophy00.ucp`; older builds skipped files
-  over 1 MiB. Re-prepare with v0.2.4, or extract `sce_sys` next to `app0.zar`.
+  over 1 MiB. Re-prepare with v0.3.0, or extract `sce_sys` next to `app0.zar`.
 - **`not a readable ZArchive`**: run `AnyKytyCheck.exe` and send
   `zar-diag.log`. A ZIP/7z/FPKG renamed to `.zar` is not a ZArchive, and a
   `.zar` packed with an extra `app0/` prefix cannot be used as `app0.zar`.
@@ -157,7 +157,7 @@ AnyKyty launches `app.exe` directly. For a manual prepare and launch, add `--run
 
 ```bash
 ./scripts/ci/build-rust-windows.sh
-./scripts/ci/package-windows.sh --native-dir "$WINDOWS_BUILD" --version v0.2.2
+./scripts/ci/package-windows.sh --native-dir "$WINDOWS_BUILD" --version v0.3.0
 ```
 
 The build machine needs Rust, the `x86_64-pc-windows-gnu` target and the

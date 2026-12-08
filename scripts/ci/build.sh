@@ -18,6 +18,9 @@ done
 if [ "$MODE" = "rust" ]; then
   exec "$(dirname "$0")/build-rust-windows.sh"
 fi
+if [ "$MODE" = "rust-linux" ]; then
+  exec "$(dirname "$0")/build-rust-linux.sh"
+fi
 if [ "${#TARGETS[@]}" -eq 0 ]; then
   if [ "$MODE" = "full" ]; then TARGETS=(kyty_gpu libs relinker)
   else TARGETS=(relinker); fi

@@ -16,13 +16,33 @@ pub struct ErrorSummary {
 /// suitable for the GUI dialog. Keep the dialog readable; the file carries the
 /// detail the tester can send.
 pub fn write(root: &Path, code: i32, to_intel: bool, cpu: &CpuInfo) -> std::io::Result<ErrorSummary> {
+    write_at(
+        root,
+        code,
+        to_intel,
+        cpu,
+        &root.join("run.log"),
+        &root.join("console.log"),
+        &root.join("prepare.log"),
+        &root.join("build-info.json"),
+    )
+}
+
+/// Write the same summary with explicit log paths.  The Linux launcher keeps
+/// its log under the profile directory instead of the run root.
+pub fn write_at(
+    root: &Path,
+    code: i32,
+    to_intel: bool,
+    cpu: &CpuInfo,
+    run_log: &Path,
+    console_log: &Path,
+    prepare_log: &Path,
+    build_info: &Path,
+) -> std::io::Result<ErrorSummary> {
     let path = root.join("error.log");
     let status = code as u32;
     let meaning = exit_meaning(status);
-    let run_log = root.join("run.log");
-    let console_log = root.join("console.log");
-    let prepare_log = root.join("prepare.log");
-    let build_info = root.join("build-info.json");
 
     let mut file = String::new();
     file.push_str("AnyKyty error report\n");
