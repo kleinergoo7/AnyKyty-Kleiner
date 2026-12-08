@@ -463,7 +463,7 @@ void testRemapBoundary(const std::filesystem::path& root) {
         writer.WriteRange(0x10000, 0x2000, AgcDriver::FrameRangeKind::Watched, 3,
                           AgcDriver::FrameRangeAccess::Readable | AgcDriver::FrameRangeAccess::Writable);
         const std::vector<std::byte> first(0x2000, std::byte{0x11});
-        writer.WriteSnapshot(0x10000, first);
+        writer.WriteSnapshot(1, 0x10000, first);
         AgcDriver::FrameCall memory;
         memory.kind = AgcDriver::FrameCallKind::Memory;
         memory.ordinal = 1;
@@ -478,7 +478,7 @@ void testRemapBoundary(const std::filesystem::path& root) {
         writer.WriteRange(0x30000, 0x2000, AgcDriver::FrameRangeKind::Watched, 3,
                           AgcDriver::FrameRangeAccess::Readable | AgcDriver::FrameRangeAccess::Writable);
         const std::vector<std::byte> second(0x2000, std::byte{0x22});
-        writer.WriteSnapshot(0x30000, second);
+        writer.WriteSnapshot(2, 0x30000, second);
         AgcDriver::FrameCall remapped;
         remapped.kind = AgcDriver::FrameCallKind::Memory;
         remapped.ordinal = 3;
@@ -497,6 +497,12 @@ void testRemapBoundary(const std::filesystem::path& root) {
     check(first.group == 1 && first.flags == 0, "pre-remap memory record changed");
     check(second.group == 2 && (second.flags & AgcDriver::FrameMemoryFlags::RemapSnapshot) != 0,
           "post-remap memory record did not mark its snapshot");
+    std::vector<std::uint64_t> snapshotGroups;
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind == AgcDriver::FrameMemoryKind::Snapshot) snapshotGroups.push_back(chunk.group);
+    }
+    check(snapshotGroups == std::vector<std::uint64_t>{1, 2},
+          "snapshot chunks did not carry their memory group");
 }
 
 void testIndirectArguments(const std::filesystem::path& root) {
@@ -577,6 +583,13 @@ void testReferenceComparison(const std::filesystem::path& root) {
     const auto different = AgcDriver::CompareFramePixels(reference, changed);
     check(!different.Identical() && different.maxChannelDifference == 1 && different.identicalPixels == 1,
           "reference comparison missed a changed channel");
+    const auto truncated = std::span<const std::byte>(reference).first(4);
+    const auto sizeMismatch = AgcDriver::CompareFramePixels(reference, truncated);
+    check(!sizeMismatch.Identical() && sizeMismatch.comparedPixels == 0 && sizeMismatch.maxChannelDifference == 255,
+          "reference comparison accepted a shorter candidate");
+    const auto expected = AgcDriver::ParseFrameCaptureExpectedReferences(reader.Header());
+    check(expected.size() == 1 && expected[0].index == 4 && expected[0].hash == 0xdeadbeefull,
+          "expected reference hashes were not parsed from the manifest");
     check(reader.Header().find("\"source\":\"live\"") != std::string::npos &&
               reader.Header().find("\"references\"") != std::string::npos,
           "reference manifest did not stay separate from the synthetic path");

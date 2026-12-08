@@ -357,8 +357,8 @@ void FrameRecorder::SparseBind(const FrameCaptureHook::SparseBindState& event) {
     // the binder while a GPU thread waits for it. Queue the event instead; the
     // recording thread flushes it on the next write. This must not take the
     // recorder mutex, which the recording thread can hold across a GPU settle.
+    if (!hostCapture.load(std::memory_order_acquire)) return;
     std::lock_guard lock(sparseMutex);
-    if (state != State::Recording) return;
     pendingSparse.push_back({event});
 }
 

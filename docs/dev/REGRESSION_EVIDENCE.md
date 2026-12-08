@@ -35,6 +35,9 @@ Host environment: RX 580 / RADV POLARIS10, Mesa 26.2.8, `KYTY_GUEST_MIRROR=0`,
 | `kyty_shim_shader_differential` | `... --shader-differential` | passed: capture report, identical twin, changed input detected |
 | `kyty_shim_frame_capture_records` | `... --capture-records` | passed: sparse bind/unbind, remap boundary, device identity, indirect arguments, reference manifest |
 
+`agc_frame_capture_filter` also covers snapshot group tagging, rejection of a
+shorter candidate image, and parsing of `expected.references` hashes.
+
 Noble-chroot unit gates: `agc_frame_capture_filter`, `frame_capture_minimize`,
 `agc_driver_frame_replay_submits`, `agc_driver_frame_replay_shader_output`,
 `kyty_shim_generic_compute_replay`, `frame_replay_report`, `frame_replay_compare`
