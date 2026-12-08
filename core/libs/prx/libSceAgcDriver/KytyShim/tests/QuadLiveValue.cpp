@@ -1,7 +1,9 @@
+#include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 
 #include <spirv-tools/libspirv.hpp>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -13,6 +15,7 @@
 namespace {
 
 namespace IR    = Libs::Graphics::ShaderRecompiler::IR;
+namespace CFG   = Libs::Graphics::ShaderRecompiler::CFG;
 namespace Spirv = Libs::Graphics::ShaderRecompiler::Spirv;
 namespace Emit  = Spirv::Emitter;
 
@@ -39,6 +42,8 @@ struct Shader {
 	uint32_t              input     = 0;
 	uint32_t              own       = 0;
 	uint32_t              vote      = 0;
+	uint32_t              condition = 0;
+	uint32_t              condition_zero = 0;
 };
 
 Shader Build(uint32_t wave_size) {
@@ -76,6 +81,27 @@ Shader Build(uint32_t wave_size) {
 	const auto value = builder.AllocateId();
 	builder.AddFunction(spv::OpLoad, u32, value, shader.input);
 	shader.own        = Emit::QuadLiveValue(state, u32, value);
+	{
+		// Exercise the production EXECZ/EXECNZ path, not just its
+		// QuadLiveValue helper. The condition instruction is an IR value so
+		// EmitConditionRef can resolve it; Define maps it to the SPIR-V id
+		// loaded from the lane input.
+		IR::Block condition_block;
+		auto&     predicate_inst = condition_block.AppendNewInst(IR::ValueOpcode::INotEqual32,
+		                                                         {IR::Value(0u), IR::Value(0u)});
+		auto& condition_inst = condition_block.AppendNewInst(
+		    IR::ValueOpcode::ConditionRef, {IR::Value(&predicate_inst)},
+		    static_cast<uint64_t>(CFG::BranchCondition::ExecNonZero));
+		auto& condition_zero_inst = condition_block.AppendNewInst(
+		    IR::ValueOpcode::ConditionRef, {IR::Value(&predicate_inst)},
+		    static_cast<uint64_t>(CFG::BranchCondition::ExecZero));
+		Emit::ValueEmitContext condition_context(state);
+		condition_context.Define(predicate_inst,
+		                         Emit::Binary(state, spv::OpINotEqual, boolean, value,
+		                                      Emit::ConstantU32(state, 0)));
+		shader.condition      = Emit::EmitConditionRef(condition_context, condition_inst);
+		shader.condition_zero = Emit::EmitConditionRef(condition_context, condition_zero_inst);
+	}
 	const auto ballot = builder.AllocateId();
 	builder.AddFunction(spv::OpGroupNonUniformBallot, Emit::TypeU32Vector(state, 4), ballot,
 	                    Emit::ConstantU32(state, spv::ScopeSubgroup),
@@ -303,6 +329,49 @@ void EveryLaneVotesAlike(const Shader& shader, uint32_t poison, uint32_t set) {
 	}
 }
 
+void HelpersDoNotHoldTheExecVote(const Shader& shader, uint32_t poison) {
+	const auto            lanes = Layout(shader.wave_size);
+	const auto            label = "wave" + std::to_string(shader.wave_size) + " poison " +
+	                   std::to_string(poison) + " EXECNZ [" + Describe(lanes) + "]";
+	std::vector<uint32_t> helper_true(lanes.size(), 0u);
+	std::vector<uint32_t> helpers_clear(lanes.size(), 0u);
+	std::vector<uint32_t> live_true(lanes.size(), 0u);
+	for (size_t lane = 0; lane < lanes.size(); lane++) {
+		helper_true[lane] = lanes[lane] == Lane::Helper ? 1u : 0u;
+		live_true[lane]   = lanes[lane] == Lane::Live ? 1u : 0u;
+	}
+	const auto with_helpers = Run(shader, lanes, helper_true, poison);
+	const auto control      = Run(shader, lanes, helpers_clear, poison);
+	const auto with_live    = Run(shader, lanes, live_true, poison);
+	Check(with_helpers.error.empty() && control.error.empty() && with_live.error.empty(),
+	      label + ": " + (with_helpers.error.empty() ? control.error : with_helpers.error));
+	if (!with_helpers.error.empty() || !control.error.empty() || !with_live.error.empty()) return;
+	const bool any_live = std::ranges::any_of(lanes, [](Lane lane) { return lane == Lane::Live; });
+	for (size_t lane = 0; lane < lanes.size(); lane++) {
+		if (lanes[lane] == Lane::Absent) continue;
+		const auto helper_vote = with_helpers.At(shader.condition, lane);
+		const auto control_vote = control.At(shader.condition, lane);
+		Check(helper_vote == control_vote,
+		      label + ": lane " + std::to_string(lane) + " votes " + std::to_string(helper_vote) +
+		          " with a true helper lane, expected " + std::to_string(control_vote) + " without it");
+		const auto live_vote = with_live.At(shader.condition, lane);
+		const auto expected  = any_live ? 1u : 0u;
+		Check(live_vote == expected,
+		      label + ": lane " + std::to_string(lane) + " votes " + std::to_string(live_vote) +
+		          " for a live lane, expected " + std::to_string(expected));
+		const auto zero_helper  = with_helpers.At(shader.condition_zero, lane);
+		const auto zero_control = control.At(shader.condition_zero, lane);
+		Check(zero_helper == zero_control,
+		      label + ": EXECZ lane " + std::to_string(lane) + " votes " + std::to_string(zero_helper) +
+		          " with a true helper lane, expected " + std::to_string(zero_control) + " without it");
+		const auto zero_live = with_live.At(shader.condition_zero, lane);
+		const auto zero_expected = any_live ? 1u : 0u;
+		Check(zero_live == zero_expected,
+		      label + ": EXECZ lane " + std::to_string(lane) + " votes " + std::to_string(zero_live) +
+		          " for live lanes, expected " + std::to_string(zero_expected));
+	}
+}
+
 void WaterfallEnds(const Shader& shader, uint32_t poison) {
 	const auto lanes   = Layout(shader.wave_size);
 	auto       in_loop = lanes;
@@ -355,6 +424,7 @@ int main() {
 		for (const uint32_t poison: {0u, 0xdeadbeefu}) {
 			LiveLanesKeepTheirValues(shader, poison);
 			for (const uint32_t set: {1u, 3u, 1000u}) EveryLaneVotesAlike(shader, poison, set);
+			HelpersDoNotHoldTheExecVote(shader, poison);
 			WaterfallEnds(shader, poison);
 		}
 	}

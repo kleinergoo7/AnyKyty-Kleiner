@@ -1,9 +1,11 @@
 # Regression evidence — 2026-12-08
 
 Status: **partial final validation.** Linux native tests are real; Windows checks
-are compilation/static only and no Windows binary was executed. Correctness and
-build evidence was collected at `1b0b6e98501b5de04912040c210c81c9b235c896`;
-the documentation tip is `71ae553867` on `modernization/m3-m4`.
+are compilation/static only and no Windows binary was executed. Build evidence
+spans `1b0b6e98501b5de04912040c210c81c9b235c896` (Linux GCC, win-llvm) and
+`ef21edba12ea5ac530218c24f5360e07e30cb180` (Linux Clang, win-gcc; the EXECZ
+fix). The documentation tip is `407ff7a97b` on `modernization/m3-m4`. The M1
+runtime gate failed at 480 s with an amdgpu ring timeout (see below).
 
 ## M1 unit gate — 29/29
 
@@ -15,7 +17,10 @@ NOBLE_BINDS="$HOME/arch-work/AnyKyty-Public:/work/src \
 ```
 
 Result: **100% tests passed, 0 failed out of 29** (11 APR reads + 18
-shader/recompiler/descriptor tests).
+shader/recompiler/descriptor tests). `kyty_shim_quad_live_value` now includes a
+direct `EmitConditionRef` regression for both `ExecNonZero` and `ExecZero`: a
+true helper lane must not change the vote, while live lanes still vote. It
+passes for wave32/wave64 and both poison values.
 
 Count reconciliation: the historical M2 gate log is 23/23 = 6 capture/replay +
 17 shader/recompiler tests. The 11 APR tests are a separate M1 run. The combined
@@ -126,16 +131,19 @@ acceptance.
 
 ## Four-toolchain builds
 
-Source revision `ef21edba` (runtime/GCC evidence).
+The four builds are not all at one revision. Linux Clang and win-gcc are at
+`ef21edba`; Linux GCC and win-llvm are the earlier `1b0b6e9` full builds and do
+not contain the EXECZ fix. Rebuild those two before claiming the fix in them.
 
 - **Linux Clang/LLD/libc++:** full `ninja -j8` build completed; final
   incremental at the revision completed. Native 47-test selected suite passed
   (one environment skip) and the host M2 GPU gates passed.
 - **Windows LLVM-MinGW/LLD/libc++:** full default build plus explicit
-  `libSceAgcDriver`/`libSceVideoOut` targets completed; `matrix.sh static`
-  checked 22 PE artifacts (headers, imports, exports, unwind). No execution.
-- **Linux GCC/GNU ld/libstdc++:** full `6116/6116` build completed; final
-  incremental `3452/3452` at the revision above. Product libraries are LTO;
+  `libSceAgcDriver`/`libSceVideoOut` targets completed at `1b0b6e9`;
+  `matrix.sh static` checked 22 PE artifacts (headers, imports, exports,
+  unwind). No execution.
+- **Linux GCC/GNU ld/libstdc++:** full `6116/6116` build completed at
+  `1b0b6e9`; final incremental `3452/3452` at that revision. Product libraries are LTO;
   GCC-LTO retention fixes cover inline/global-asm symbols, and test translation
   units are compiled `-fno-lto` so their asm fixtures link. See
   [TOOLCHAIN_EVIDENCE.md](TOOLCHAIN_EVIDENCE.md).
@@ -148,35 +156,50 @@ Source revision `ef21edba` (runtime/GCC evidence).
 Windows binaries were not executed. Relinker-only builds are not counted as
 full passes. Separate debug-symbol packaging remains pending.
 
-## Not yet run
+## Not yet run / open
 
-- Full four-toolchain guest-runtime builds.
-- M4a modern shader model and runaway-loop closure.
+- M1 runtime acceptance: the async-off gate failed at 480 s with `VK_ERROR_DEVICE_LOST`
+  after `amdgpu ring gfx timeout, soft recovered`; the shader `0d33b277` was
+  compiled immediately before it.
+- M4a runaway-loop closure for the live `0d33b277` path; the EXECZ helper-lane
+  fix has a new regression test but did not prevent the ring timeout.
 - A complete live title frame capture/replay.
-- M3 A/B matrix and M5/M6 (out of scope).
+- M3 A/B matrix, M5 and M6 (out of scope).
 - Windows runtime (deferred by design).
 
 ## Independent reviews
 
+Earlier (at `1b0b6e9`):
 - Reviewer A (correctness/runtime/shader/model): **approve** after re-checking
   the multi-remap policy, group-scoped clearing, zero-page test, duplicate
   refusal and M4a local-feature preservation.
 - Reviewer B (ABI/toolchains/packaging/licensing): **approve** after the
-  evidence-table re-check; all documented Linux Clang/GCC/win-llvm/ABI hashes
-  match the artifacts and the embedded revision `1b0b6e9`.
+  evidence-table re-check.
 
-Non-blocking follow-up recorded by Reviewer A: the live title runtime gate and
-real-compositor window evidence remain outstanding with the M4a loop blocker.
+Current (`407ff7a9`), both reviewers: **NEEDS WORK**. They independently found
+the same blockers: the 480 s ring timeout was not recorded; the docs said the
+gate was still running; the EXECZ path had no regression; `45be` was
+misattributed; the BLAS `offset:108` claim was unsupported; the mirror fixture
+was wrong; and the four builds were documented as one revision. The fixes in
+this tree add the `QuadLiveValue` EXECZ regression, correct those documents,
+and record the post-fix M3 log. A re-review is still required.
 
 ## Runtime / M3 (2026-12-08)
 
 - Branch-exact Linux runtime staged/deployed at `ef21edba`; `libSceAgcDriver.prx`
   and `libkernel.prx` embed the revision, `relinker --version` matches. See
   [RUNTIME_DEPLOYMENT.md](RUNTIME_DEPLOYMENT.md).
-- Windowed runtime: 240 s session stable, window `1116x628` 16:9, guest
-  `1920x1080` presented at `1116x628`; no ring reset/device loss. Loading/start
-  artwork is half-size top-left and is still under investigation.
-- 15-minute M1 gate is running at `ef21edba`; result to be appended.
+- Windowed runtime: the 240 s session presented 3865 flips, window `1116x628`
+  16:9, guest `1920x1080` presented at `1116x628`; no ring reset/device loss.
+  Loading/start artwork is half-size top-left and is still under investigation.
+- 15-minute M1 gate **failed**: the async-off 1280x720 attempt ended at 480 s
+  with `VK_ERROR_DEVICE_LOST` and an `amdgpu ring gfx timeout, soft recovered`
+  after compiling `0d33b277`. It did not reach gameplay.
+- A 700 s diagnostic with `KYTY_GUARD_PIXEL_LOOPS=16384` reached 703 s with no
+  ring reset/device loss, but `0d33` had 3 guarded loops and no guard mark;
+  presentation then stalled at ~0.01 FPS in compute-pipeline preparation. This
+  is not a pass; it separates the original ring timeout from the M4b startup
+  pipeline stall.
 - Host M3 Mesa 26.2.8: 9 pass / 2 capacity-fixture mirror failures / 2 hardware
   skips. Mirror probe headroom fixed; details in
   [M3_HOST_VALIDATION.md](M3_HOST_VALIDATION.md).

@@ -21,7 +21,9 @@ ThinLTO/PGO unchanged:
   libjpeg-turbo ExternalProject.
 - Kyty GPU subproject uses the recorded
   `<data-disk>/anykyty-toolchains/mingw-15.2.0/clang-wrapper/clang{++,}` and
-  `ANYPS5_KYTY_THIN_LTO=OFF`.
+  `ANYPS5_KYTY_THIN_LTO=OFF`. The GPU subproject is Clang-built, not GCC-built;
+  the configure warns that its `kyty_gpu.proftext` PGO profile is stale (223 of
+  502 sources changed). That is a subproject PGO caveat, not an LTO regression.
 
 ## Configure/build
 
@@ -41,31 +43,45 @@ cmake -S . -B <data-disk>/anykyty-builds/win-gcc-full-nolto -G Ninja \
 cmake --build <data-disk>/anykyty-builds/win-gcc-full-nolto --parallel 16
 ```
 
-Result: full default target completed (exit 0). Root `build.ninja` has zero
-`-flto` flags for the GCC guest build. Logs:
-`<data-disk>/anykyty-builds/win-gcc-full-nolto-build-complete.log`.
+Result: the final full default target completed (exit 0, `[636/637]` then the
+post-build step). The earlier `...-build-complete.log` ends at `[15/16]` and is
+not the exit proof; the full-build log is
+`/tmp/opencode/win-gcc-nolto-build4.log` (last line `[636/637]`), and
+`cmake --build ... -- -n` reports no work. A final incremental build after the
+EXECZ regression test (`/tmp/opencode/win-gcc-final-incremental.log`, `[56/57]`,
+exit 0) rebuilt the changed test and PRX; the hashes below are from that tree. Root `build.ninja` has zero `-flto`
+flags for the GCC guest build.
 
-Only real link failure: `video_out_window_visual_tests.exe` selected the GUI
-subsystem and expected `WinMain`; fixed in commit `ef21edba` with
-`SDL_MAIN_HANDLED` plus `-mconsole` on Windows.
+The final link failure was `video_out_window_visual_tests.exe` selecting the GUI
+subsystem and expecting `WinMain`; fixed in commit `ef21edba` with
+`SDL_MAIN_HANDLED` plus `-mconsole` on Windows. Earlier libjpeg-turbo and
+kyty_gpu configure failures were environment fixes (exporting `MINGW_GCC_ROOT`,
+the Clang wrapper), recorded in `win-gcc-nolto-build.log` and `build2.log`.
+
+The build reuses the prebuilt FFmpeg from the win-llvm tree
+(`externals/ffmpeg-9ac4cfd195f1`). That archive has no recipe or hash in this
+document, so a clean environment needs the same prebuilt directory or its own
+FFmpeg build; this is a reproducibility gap, not a GCC compile failure.
 
 ## Artifacts
 
-- 413 patched `.prx`, 413 unpatched `.prx`, 2762 test executables,
-  `core/relinker/relinker.exe`, `libkyty_gpu.a`.
+- 413 patched `.prx`, 413 unpatched `.prx`, 2762 test executables at the top
+  level of `tests/` (the artifact list has 2797 entries and `tests/` has 2801
+  `.exe` files including subdirectories), `core/relinker/relinker.exe`,
+  `core/kyty/libkyty_gpu.a`.
 - No `app`/`app.exe` target exists in this guest build, so no app hash is
   produced.
 - Key SHA-256:
   - `core/relinker/relinker.exe`
-    `c655ffd739f3cebb7f47b36a611abde7be1f4a9ce540c76cb9ce82c12d30d666`
+    `556ca352f8b6302fafb6863a0bfe615875586cd5a0420a8f1602d88e672a2455`
   - `core/libs/libs/libkernel.prx`
-    `5166955802106255d79e376dc7be1489eceb87f7feda80fa4d6410891df0618b`
+    `684678b4aaa3f8ff86542e5ae383744a1bee8fb3b7e75999c2878b5ebce69448`
   - `core/libs/libs/libc.prx`
-    `07e3a6b07bdeae0de3ab4f9df34ee74f263c823e739f88d1c74618e71bbfbdc0`
+    `8c14e55e7ca14d8c5aa5d3300ea8f8da5981f281d924ce2ccab0e4fe9d90578b`
   - `core/libs/libs/libSceAgcDriver.prx`
-    `7ffc5d083e158d1a459088d3f379c888461d02898cfcb07b9005c7eb5be61504`
+    `1eaf15b6308ec0a04dd18f99208b8d8c12a8edec66757234e990c3730f523dca`
   - `core/libs/libs/libSceVideoOut.prx`
-    `0a2e5774c2c2b5e4412d7a751e6154e8e496ee4db9d1a8d547a6be9313983abc`
+    `569690154d5e26dc14e4b09402bd7c6eb34a1cb0d29c39d5ae81d9043303fb33`
   - `tests/guest_sysv_variadic_abi_tests.exe`
     `8eb2e0e4ade7209252c1d757df786471a0906d7036aceb0aa56843b3297686d8`
 
@@ -73,7 +89,10 @@ subsystem and expected `WinMain`; fixed in commit `ef21edba` with
 
 - Parallel `llvm-readobj --file-headers --coff-imports --coff-exports --unwind`
   and `llvm-objdump -p` over the relinker, ABI executable and 413 unpatched
-  PRX files: **415 checked, 0 failures**.
+  PRX files: **415 checked, 0 failures**. The same check is now part of
+  `scripts/ci/matrix.sh static win-gcc` (it includes `.prx` as well as
+  `.exe`/`.dll`), so the claim is reproducible from the repo. The recorded
+  manual run is in the build-tree evidence logs.
 - ABI executable: COFF x86-64, console subsystem, 85 `.pdata`/`.xdata` entries,
   no export table, KERNEL32/UCRT/`libstdc++-6.dll` imports.
 - No Windows binary was executed.

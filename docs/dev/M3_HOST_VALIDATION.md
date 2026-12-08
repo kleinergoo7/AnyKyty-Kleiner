@@ -1,13 +1,15 @@
 # M3 host validation — 2026-12-08
 
 Status: **host Mesa 26.2.8 run completed. 9 passed / 2 mirror-test failures /
-2 hardware skips on the explicit 13-test set. The mirror probe root cause is
-fixed; the remaining mirror failures are a capacity-test assumption.**
+2 hardware skips on the explicit 13-test set. The full set ran at `97d667fc`
+before the probe fix; after the `ef21edba` probe fix only the two mirror tests
+were rerun, and they still fail in the capacity fixture. The probe fix is kept.**
 
 ## Environment
 
 - Fedora 45, kernel 7.3.7, RX 580 (RADV POLARIS10), Mesa 26.2.8, X11.
-- Source `97d667fc`/`ef21edba`; build `$HOME/arch-work/noble-linux-pristine`
+- Full 13-test run: source `97d667fc`; post-fix mirror rerun: `ef21edba`.
+  Build `$HOME/arch-work/noble-linux-pristine`
   (chroot-built Clang release binaries run on host RADV).
 - `ANYPS5_GPU=Radeon` to avoid llvmpipe; `KYTY_GUEST_MIRROR=0` (segmented mirror)
   for the primary run.
@@ -51,12 +53,22 @@ oversized 96 GiB headroom buffer and failed before exercising capacity.
 (`... bound, 4.00 GiB of room beside it`).
 
 `mirror_windows`/`mirror_windows_checked` now reach `CheckCapacity` but still
-fail with `capacity refusal changed live mappings`: filling the 512 MiB mirror's
-slots evicts the oldest mapping (including the fixture's `extended` page), and
-the test treats that legitimate eviction as a capacity-refusal error. This is a
-test-fixture assumption, not a missing mirror. The probe fix is kept; the
-capacity fixture needs to check the most recent live window instead of the
-oldest one.
+fail with `capacity refusal changed live mappings`. The post-fix log is
+`/tmp/opencode/mirror-windows-new2.log` (the cited
+`/tmp/opencode/m3-host/REPORT.md` is the pre-fix 9/13 report and concludes the
+probe is a defect; it is not the post-fix evidence). The failure message
+aggregates five conditions, so it does not say which one failed.
+
+The fixture's 33 `sceKernelMapFlexibleMemory` pages are host flexible mappings;
+they do **not** consume mirror windows, so this is not a mirror-capacity
+refusal. A separate check that admitted one page per mirror window through
+`RenderContext::AdmitMemory` showed that `GuestMirror::MapWindows` may evict an
+unpinned window instead of refusing; a hard-refusal assertion is therefore not
+the right invariant. The fixture needs to pin the live window (a requested
+range) and assert that capacity pressure evicts only unpinned windows. That
+change was prototyped but not merged because it needs a settled product policy
+for requested-versus-evictable windows; it is not a missing mirror or a reason
+to reset the GPU.
 
 ## Phase 3 area checks
 
@@ -87,8 +99,14 @@ for the run; `vkcube` still renders on RADV afterwards and X11 stayed up.
 
 ## Evidence
 
-- `/tmp/opencode/m3-host/REPORT.md`
-- `/tmp/opencode/m3-host/logs/*.log`, `logs-sha256.txt`,
-  `binary-sha256.txt`, `env.txt`
+- Pre-fix full run: `/tmp/opencode/m3-host/REPORT.md` (HEAD `97d667fc`),
+  `/tmp/opencode/m3-host/logs/*.log`, `logs-sha256.txt`,
+  `binary-sha256.txt`, `env.txt`.
+- Post-fix mirror rerun: `/tmp/opencode/mirror-windows-new2.log` (probe binds
+  with 4.00 GiB of room; `CheckCapacity` still reports the fixture failure).
 - Standalone sparse probe: `/tmp/opencode/m3-host/sparse_buffer_probe.c` and
   `sparse_buffer_probe*.log`.
+- The M3 tests did not reset the GPU or create a device-lost entry. The later
+  M1 runtime attempt's `ring gfx timeout` is a separate runtime finding
+  ([RUNTIME_DEPLOYMENT.md](RUNTIME_DEPLOYMENT.md)); it is not part of this
+  test run.

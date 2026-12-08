@@ -1,13 +1,27 @@
 # Four-toolchain evidence — 2026-12-08
 
-Status: **Linux Clang, Linux GCC and Windows LLVM-MinGW full builds pass. The
-Windows GCC full guest build is blocked by a GCC/PE-LTO linker defect.**
-Windows artifacts were not executed; no Wine/Proton/Winelib/VM was used.
-Relinker-only builds are not counted as full passes.
+Status: **all four supported builds have a complete pass: Linux Clang, Linux
+GCC, Windows LLVM-MinGW, and Windows GCC (non-LTO).** Windows artifacts were not
+executed; no Wine/Proton/Winelib/VM was used. Relinker-only builds are not
+counted as full passes. Separate debug-symbol packaging is still pending; the
+Windows GCC build is a portability build, not the shipped Windows artifact.
 
-Source revision: `1b0b6e98501b5de04912040c210c81c9b235c896`
-(`modernization/m3-m4`). The `-dirty` strings in some revision headers come from
-the documented `3rdparty/jxrlib`/`tracy` build patches, not the runtime sources.
+The builds are not all at one revision. The Linux Clang tree was rebuilt at
+`ef21edba` (the EXECZ fix); Linux GCC and win-llvm are the earlier `1b0b6e9`
+full builds and therefore do not contain the EXECZ change; win-gcc is the
+`ef21edba` non-LTO build. Treat the four-build gate as complete for
+compile/link/static validation at those recorded revisions, and rebuild Linux
+GCC/win-llvm before claiming the EXECZ fix in them.
+
+| Build | Revision | LTO/PGO |
+|---|---|---|
+| Linux Clang | `ef21edba` | ThinLTO + PGO on |
+| Linux GCC | `1b0b6e9` | GCC LTO on |
+| win-llvm | `1b0b6e9` | ThinLTO + PGO on |
+| win-gcc | `ef21edba` | non-LTO; Kyty GPU Clang subproject, stale PGO profile |
+
+The `-dirty` strings in some revision headers come from the documented
+`3rdparty/jxrlib`/`tracy` build patches, not the runtime sources.
 
 ## Linux Clang/LLD/libc++ (production, native)
 
@@ -18,15 +32,15 @@ the documented `3rdparty/jxrlib`/`tracy` build patches, not the runtime sources.
 - Log: `/tmp/opencode/full-linux-clang-final4.log`.
 - Artifacts / SHA-256:
   - `$HOME/arch-work/noble-linux-pristine/core/relinker/relinker`
-    `565656210fc00f4a6f05806971abdd4649154fe0ddddd1e06dc0881f18b16bb3`
+    `8c9fbd2ab0f0d1f239eed7d6042bfbff3cf953be6493b99f17baba98022c8a04`
   - `.../core/libs/libs/unpatched/libkernel.prx`
-    `ee721e7d1c90a28ebe4f748256390712cf3ef3e0d0ad772609fcc52028f49985`
+    `5ab352d016c421bc58abc67f034fb93674c6894dd68e8a32fe852ba4cc02578f`
   - `.../core/libs/libs/unpatched/libc.prx`
-    `261f3c46a37d942e0eb87b8961e384cd365b15df046c4708417b3e0bde27f349`
+    `5ff872c0b2657c91d408789ebc92a62d0190ca8cbbebc6ece5ecef117332d3a7`
   - `.../core/libs/libs/unpatched/libSceAgcDriver.prx`
-    `aaf9d8d1e544e66f99d20981caf18c0659bc3e5292d416317abf34c12b5262e2`
+    `faa9b75e4f078002ad56e62e04ff9b45a779eae72d7d90c1d646f13d054ac03e`
   - `.../core/libs/libs/unpatched/libSceVideoOut.prx`
-    `4629d94df73b5d1ec513395ff677256184215a5e9ba966058aff46f04886853a`
+    `efc4ea598b28964749d930ccd1da3557fd4bf9345f647401ad399341efe014f9`
 
 ## Linux GCC/GNU ld/libstdc++ (portability, native)
 

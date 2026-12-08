@@ -93,13 +93,29 @@ configure_one() {
       ;;
     win-gcc)
       if [ -n "${MINGW_GCC_ROOT:-}" ]; then
-        # A DWARF-configured Linux-hosted GCC can build the full guest runtime.
+        # A DWARF-configured Linux-hosted GCC builds the full guest runtime
+        # without LTO: GNU ld's PE export-symbol type check rejects the local
+        # C++ lambda/template exports that ThinLTO emits. Both LLVM toolchains
+        # keep ThinLTO/PGO. MINGW_GCC_ROOT must be exported for sub-builds
+        # (libjpeg-turbo included).
+        local mingw_sysroot="$MINGW_GCC_ROOT/x86_64-w64-mingw32/sysroot"
+        local ffmpeg_prebuilt=${FFMPEG_PREBUILT_DIR:-"$BUILD_ROOT/win-llvm/externals/ffmpeg-9ac4cfd195f1"}
         extra+=(
           --toolchain "$ROOT_DIR/cmake/toolchains/mingw-w64-x86_64-dwarf.cmake"
           -DANYPS5_USE_LIBCXX=OFF
           -DANYPS5_USE_LLD=OFF
           -DBUILD_TESTING=ON
+          -DANYPS5_LTO=OFF
+          -DANYPS5_KYTY_THIN_LTO=OFF
+          -DANYPS5_KYTY_SYSROOT="$mingw_sysroot"
+          -DANYPS5_KYTY_C_COMPILER="$MINGW_GCC_ROOT/clang-wrapper/clang"
+          -DANYPS5_KYTY_CXX_COMPILER="$MINGW_GCC_ROOT/clang-wrapper/clang++"
+          -DFFMPEG_PREBUILT_DIR="$ffmpeg_prebuilt"
         )
+        if [ ! -d "$ffmpeg_prebuilt" ]; then
+          echo "[matrix] win-gcc needs FFMPEG_PREBUILT_DIR (default $ffmpeg_prebuilt is missing)." >&2
+          exit 2
+        fi
       else
         # The distribution GCC MinGW-w64 cannot configure the guest libraries
         # on this host (its sysv_abi/SEH check fails). Validate the relinker and
@@ -142,7 +158,8 @@ static_one() {
   # PE inspection is compile-time/static only. Never execute the binaries.
   local files=()
   while IFS= read -r -d '' file; do files+=("$file"); done \
-    < <(find "$dir" -maxdepth 5 -type f \( -name '*.exe' -o -name '*.dll' \) -not -path '*/CMakeFiles/*' -print0)
+    < <(find "$dir" -maxdepth 6 -type f \( -name '*.exe' -o -name '*.dll' -o -name '*.prx' \) \
+        -not -path '*/CMakeFiles/*' -print0)
   if ((${#files[@]} == 0)); then
     echo "[matrix] $config: no PE artifacts; build the configuration before static validation" >&2
     return 1
