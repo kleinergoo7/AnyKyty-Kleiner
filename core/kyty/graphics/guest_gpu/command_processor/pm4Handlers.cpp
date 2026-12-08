@@ -6,6 +6,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/command_processor/fsrTrace.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -15,7 +16,9 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
+#include <fmt/format.h>
 
 #define KYTY_HW_SH_PARSER_ARGS                                                                     \
 	[[maybe_unused]] CommandProcessor &cp, uint32_t cmd_id, [[maybe_unused]] uint32_t cmd_offset,  \
@@ -195,6 +198,103 @@ static void HwCtxSetDepthMetadataRegister(CommandProcessor& cp, uint32_t, uint32
 }
 
 static void IgnoreRegister(CommandProcessor&, uint32_t, uint32_t) {}
+
+namespace FsrTrace {
+
+namespace {
+
+std::atomic<std::uint32_t> g_count {0};
+std::atomic<std::uint32_t> g_space {0};
+std::atomic<std::uint32_t> g_offset {0};
+std::atomic<std::uint32_t> g_value {0};
+
+bool TraceEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_FSR_TRACE");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	return enabled;
+}
+
+const char* SpaceName(Space space) {
+	return space == Space::Context ? "context" : "uconfig";
+}
+
+const char* RegisterName(Space space, std::uint32_t offset) {
+	if (space == Space::Context) {
+		switch (offset) {
+			case Pm4::PA_SC_FSR_ENABLE: return "PA_SC_FSR_ENABLE";
+			case Pm4::FSR_RECURSIONS0: return "FSR_RECURSIONS0";
+			case Pm4::FSR_RECURSIONS1: return "FSR_RECURSIONS1";
+			default: break;
+		}
+		return "FSR_CONTEXT";
+	}
+	switch (offset) {
+		case Pm4::FSR_WINDOW_LEFT: return "FSR_WINDOW_LEFT";
+		case Pm4::FSR_WINDOW_LEFT + 1: return "FSR_WINDOW_RIGHT";
+		case Pm4::FSR_CONTROL_POINTS_LEFT_X:
+		case Pm4::FSR_CONTROL_POINTS_LEFT_X + 1:
+		case Pm4::FSR_CONTROL_POINTS_LEFT_X + 2:
+		case Pm4::FSR_CONTROL_POINTS_LEFT_X + 3: return "FSR_CONTROL_POINTS_LEFT_X";
+		case Pm4::FSR_CONTROL_POINTS_LEFT_Y:
+		case Pm4::FSR_CONTROL_POINTS_LEFT_Y + 1:
+		case Pm4::FSR_CONTROL_POINTS_LEFT_Y + 2:
+		case Pm4::FSR_CONTROL_POINTS_LEFT_Y + 3: return "FSR_CONTROL_POINTS_LEFT_Y";
+		case Pm4::FSR_ALPHA_LEFT_X:
+		case Pm4::FSR_ALPHA_LEFT_X + 1: return "FSR_ALPHA_LEFT_X";
+		case Pm4::FSR_ALPHA_LEFT_Y:
+		case Pm4::FSR_ALPHA_LEFT_Y + 1: return "FSR_ALPHA_LEFT_Y";
+		default: break;
+	}
+	return "FSR_UCONFIG";
+}
+
+}
+
+bool Enabled() {
+	return TraceEnabled();
+}
+
+void Reset() {
+	g_count.store(0, std::memory_order_relaxed);
+	g_space.store(0, std::memory_order_relaxed);
+	g_offset.store(0, std::memory_order_relaxed);
+	g_value.store(0, std::memory_order_relaxed);
+}
+
+Snapshot GetSnapshot() {
+	Snapshot result;
+	result.count  = g_count.load(std::memory_order_relaxed);
+	result.space  = static_cast<Space>(g_space.load(std::memory_order_relaxed));
+	result.offset = g_offset.load(std::memory_order_relaxed);
+	result.value  = g_value.load(std::memory_order_relaxed);
+	return result;
+}
+
+void Record(CommandProcessor& cp, Space space, std::uint32_t offset, std::uint32_t value) {
+	if (!TraceEnabled()) {
+		return;
+	}
+	const auto& ctx = cp.GetCtx();
+	const auto& vp  = ctx.GetScreenViewport().viewports[0];
+	const auto& rt  = ctx.GetRenderTarget(0);
+	const auto  target_width  = rt.attrib2.width + 1u;
+	const auto  target_height = rt.attrib2.height + 1u;
+	const auto  viewport_width  = static_cast<int>(vp.xscale * 2.0f);
+	const auto  viewport_height = static_cast<int>(vp.yscale * 2.0f);
+	g_count.fetch_add(1, std::memory_order_relaxed);
+	g_space.store(static_cast<std::uint32_t>(space), std::memory_order_relaxed);
+	g_offset.store(offset, std::memory_order_relaxed);
+	g_value.store(value, std::memory_order_relaxed);
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[fsr-trace] {} {} offset=0x{:03x} value=0x{:08x} target={}x{} viewport={}x{} queue={}\n",
+	    SpaceName(space), RegisterName(space, offset), offset, value, target_width,
+	    target_height, viewport_width, viewport_height,
+	    cp.IsAsyncComputeQueue() ? "compute" : "graphics"));
+}
+
+}
 
 static void HwCtxSetDepthShadingRateEncodingRegister(CommandProcessor& cp, uint32_t value) {
 	const auto shading_rate_encoding =
@@ -1837,6 +1937,22 @@ static constexpr auto MakeContextIndirectTable() {
 	}
 	table[Pm4::DB_RENDER_OVERRIDE] = HwCtxSetDepthMetadataRegister;
 
+	table[Pm4::PA_SC_FSR_ENABLE] = [](KYTY_HW_REG_ARGS) {
+		cp.GetCtx().SetFsrEnable(value);
+		cp.PublishFsrState();
+		FsrTrace::Record(cp, FsrTrace::Space::Context, cmd_offset, value);
+	};
+	table[Pm4::FSR_RECURSIONS0] = [](KYTY_HW_REG_ARGS) {
+		cp.GetCtx().SetFsrRecursion(cmd_offset - Pm4::FSR_RECURSIONS0, value);
+		cp.PublishFsrState();
+		FsrTrace::Record(cp, FsrTrace::Space::Context, cmd_offset, value);
+	};
+	table[Pm4::FSR_RECURSIONS1] = [](KYTY_HW_REG_ARGS) {
+		cp.GetCtx().SetFsrRecursion(cmd_offset - Pm4::FSR_RECURSIONS0, value);
+		cp.PublishFsrState();
+		FsrTrace::Record(cp, FsrTrace::Space::Context, cmd_offset, value);
+	};
+
 	for (const auto cmd_offset: {Pm4::CB_DCC_CONTROL,
 	                             Pm4::DB_COUNT_CONTROL,
 	                             Pm4::DB_SRESULTS_COMPARE_STATE0,
@@ -1865,9 +1981,6 @@ static constexpr auto MakeContextIndirectTable() {
 	                             Pm4::SPI_TMPRING_SIZE,
 	                             Pm4::PA_SC_FOV_WINDOW_LR,
 	                             Pm4::PA_SC_FOV_WINDOW_TB,
-	                             Pm4::PA_SC_FSR_ENABLE,
-	                             Pm4::FSR_RECURSIONS0,
-	                             Pm4::FSR_RECURSIONS1,
 	                             Pm4::PA_SC_MODE_CNTL_1,
 	                             Pm4::PA_SC_AA_MASK_X0Y0_X1Y0,
 	                             Pm4::PA_SC_AA_MASK_X0Y1_X1Y1,
@@ -2478,13 +2591,37 @@ static constexpr auto MakeShaderIndirectTable() {
 static constexpr auto MakeUconfigIndirectTable() {
 	std::array<hw_reg_func_t, Pm4::UC_NUM> table {};
 	for (uint32_t i = 0; i < 4; ++i) {
-		table[Pm4::FSR_CONTROL_POINTS_LEFT_X + i] = IgnoreRegister;
-		table[Pm4::FSR_CONTROL_POINTS_LEFT_Y + i] = IgnoreRegister;
+		table[Pm4::FSR_CONTROL_POINTS_LEFT_X + i] = [](KYTY_HW_REG_ARGS) {
+			cp.GetCtx().SetFsrControlPointX(cmd_offset - Pm4::FSR_CONTROL_POINTS_LEFT_X, value);
+			cp.PublishFsrState();
+			FsrTrace::Record(cp, FsrTrace::Space::Uconfig, cmd_offset, value);
+		};
+		table[Pm4::FSR_CONTROL_POINTS_LEFT_Y + i] = [](KYTY_HW_REG_ARGS) {
+			cp.GetCtx().SetFsrControlPointY(cmd_offset - Pm4::FSR_CONTROL_POINTS_LEFT_Y, value);
+			cp.PublishFsrState();
+			FsrTrace::Record(cp, FsrTrace::Space::Uconfig, cmd_offset, value);
+		};
 	}
 	for (uint32_t i = 0; i < 2; ++i) {
-		table[Pm4::FSR_ALPHA_LEFT_X + i] = IgnoreRegister;
-		table[Pm4::FSR_ALPHA_LEFT_Y + i] = IgnoreRegister;
-		table[Pm4::FSR_WINDOW_LEFT + i]  = IgnoreRegister;
+		table[Pm4::FSR_ALPHA_LEFT_X + i] = [](KYTY_HW_REG_ARGS) {
+			cp.GetCtx().SetFsrAlphaX(cmd_offset - Pm4::FSR_ALPHA_LEFT_X, value);
+			cp.PublishFsrState();
+			FsrTrace::Record(cp, FsrTrace::Space::Uconfig, cmd_offset, value);
+		};
+		table[Pm4::FSR_ALPHA_LEFT_Y + i] = [](KYTY_HW_REG_ARGS) {
+			cp.GetCtx().SetFsrAlphaY(cmd_offset - Pm4::FSR_ALPHA_LEFT_Y, value);
+			cp.PublishFsrState();
+			FsrTrace::Record(cp, FsrTrace::Space::Uconfig, cmd_offset, value);
+		};
+		table[Pm4::FSR_WINDOW_LEFT + i] = [](KYTY_HW_REG_ARGS) {
+			if (cmd_offset == Pm4::FSR_WINDOW_LEFT) {
+				cp.GetCtx().SetFsrWindowLeft(value);
+			} else {
+				cp.GetCtx().SetFsrWindowRight(value);
+			}
+			cp.PublishFsrState();
+			FsrTrace::Record(cp, FsrTrace::Space::Uconfig, cmd_offset, value);
+		};
 	}
 
 	table[Pm4::GE_CNTL] = [](KYTY_HW_REG_ARGS) {

@@ -333,6 +333,71 @@ struct SxDownconvert {
 	}
 };
 
+struct FsrRect {
+	uint32_t left   = 0;
+	uint32_t top    = 0;
+	uint32_t right  = 0;
+	uint32_t bottom = 0;
+
+	[[nodiscard]] bool Valid() const { return right > left && bottom > top; }
+	[[nodiscard]] uint32_t Width() const { return Valid() ? right - left : 0; }
+	[[nodiscard]] uint32_t Height() const { return Valid() ? bottom - top : 0; }
+};
+
+struct FsrState {
+	uint32_t             enable      = 0;
+	std::array<uint32_t, 2> recursions {};
+	uint32_t             window_left  = 0;
+	uint32_t             window_right = 0;
+	std::array<uint32_t, 4> control_points_x {};
+	std::array<uint32_t, 4> control_points_y {};
+	std::array<uint32_t, 2> alpha_x {};
+	std::array<uint32_t, 2> alpha_y {};
+
+	[[nodiscard]] bool Enabled() const { return enable != 0; }
+
+	void Reset() { *this = {}; }
+
+	// The FSR window is the source rectangle the scan converter upscales into
+	// the current target.  WINDOW_LEFT/RIGHT are pixel columns; the four left
+	// control points carry the pixel rows.  A state with no valid bounds (or
+	// one that already covers the target) leaves the current path untouched.
+	[[nodiscard]] FsrRect Window(uint32_t target_width, uint32_t target_height) const {
+		FsrRect rect {};
+		if (!Enabled() || target_width == 0 || target_height == 0 ||
+		    window_right <= window_left || window_right > target_width) {
+			return rect;
+		}
+		uint32_t top    = target_height;
+		uint32_t bottom = 0;
+		bool     any    = false;
+		for (const auto y: control_points_y) {
+			if (y <= target_height) {
+				top    = y < top ? y : top;
+				bottom = y > bottom ? y : bottom;
+				any    = true;
+			}
+		}
+		if (!any || bottom <= top) {
+			top    = 0;
+			bottom = static_cast<uint32_t>(
+			    (static_cast<uint64_t>(window_right - window_left) * target_height) /
+			    target_width);
+		}
+		if (bottom > target_height) {
+			bottom = target_height;
+		}
+		rect.left   = window_left;
+		rect.top    = top;
+		rect.right  = window_right;
+		rect.bottom = bottom;
+		if (!rect.Valid() || (rect.Width() >= target_width && rect.Height() >= target_height)) {
+			return {};
+		}
+		return rect;
+	}
+};
+
 struct ScanModeControl {
 	bool msaa_enable          = false;
 	bool vport_scissor_enable = true;
@@ -790,6 +855,26 @@ public:
 	[[nodiscard]] const SxDownconvert& GetSxDownconvert() const { return m_sx_downconvert; }
 	void SetSxDownconvertControl(uint32_t control) { m_sx_downconvert.control = control; }
 	void SetSxDownconvertFormats(uint32_t formats) { m_sx_downconvert.formats = formats; }
+	[[nodiscard]] const FsrState& GetFsr() const { return m_fsr; }
+	[[nodiscard]] FsrState& GetFsr() { return m_fsr; }
+	void SetFsrEnable(uint32_t value) { m_fsr.enable = value; }
+	void SetFsrRecursion(uint32_t index, uint32_t value) {
+		if (index < m_fsr.recursions.size()) m_fsr.recursions[index] = value;
+	}
+	void SetFsrWindowLeft(uint32_t value) { m_fsr.window_left = value; }
+	void SetFsrWindowRight(uint32_t value) { m_fsr.window_right = value; }
+	void SetFsrControlPointX(uint32_t index, uint32_t value) {
+		if (index < m_fsr.control_points_x.size()) m_fsr.control_points_x[index] = value;
+	}
+	void SetFsrControlPointY(uint32_t index, uint32_t value) {
+		if (index < m_fsr.control_points_y.size()) m_fsr.control_points_y[index] = value;
+	}
+	void SetFsrAlphaX(uint32_t index, uint32_t value) {
+		if (index < m_fsr.alpha_x.size()) m_fsr.alpha_x[index] = value;
+	}
+	void SetFsrAlphaY(uint32_t index, uint32_t value) {
+		if (index < m_fsr.alpha_y.size()) m_fsr.alpha_y[index] = value;
+	}
 	[[nodiscard]] const ScanModeControl& GetScanModeControl() const { return m_scan_mode_control; }
 	void SetScanModeControl(const ScanModeControl& control) { m_scan_mode_control = control; }
 	[[nodiscard]] const AaSampleControl& GetAaSampleControl() const { return m_aa_sample_control; }
@@ -854,6 +939,7 @@ private:
 	ClipControl     m_clip_control;
 	ColorControl    m_color_control;
 	SxDownconvert   m_sx_downconvert;
+	FsrState        m_fsr;
 	ScanModeControl m_scan_mode_control;
 
 	std::array<uint32_t, 24> m_user_clip_planes {};

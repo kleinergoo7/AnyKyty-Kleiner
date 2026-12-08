@@ -12,6 +12,7 @@
 #include "gpu_blit_shaders/gpu_fsr_rcas_spv.h"
 #include "gpu_blit_shaders/gpu_cmaa2_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "prx/libSceAgcDriver/Execution/include/UpscaleMode.hpp"
 #include "graphics/host_gpu/renderer/render.h"
@@ -51,6 +52,7 @@ struct Presenter::Frame {
 	bool          busy         = false;
 	uint32_t      source_flags = 0;
 	bool          blank        = false;
+	std::optional<vk::Rect2D> fsr_window;
 
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void Transit(CommandRecorder command, vk::ImageLayout layout, vk::AccessFlags2 access);
@@ -491,7 +493,7 @@ private:
 	void ReleaseRetired();
 	void EnsureFsrPipelines();
 	void DrawFsr(vk::CommandBuffer command, Presenter::Frame* source,
-	             const vk::Rect2D& game_rect);
+	             const vk::Rect2D& game_rect, std::optional<vk::Rect2D> source_window = {});
 	void DrawRcasNative(vk::CommandBuffer command, Presenter::Frame* source,
 	                    const vk::Rect2D& game_rect);
 	void DrawCmaa2(vk::CommandBuffer command, Presenter::Frame* source,
@@ -1026,6 +1028,10 @@ void Swapchain::EnsureFsrPipelines() {
 		float source_h;
 		float output_w;
 		float output_h;
+		float window_x;
+		float window_y;
+		float window_w;
+		float window_h;
 	};
 	struct RcasParameters {
 		int32_t x;
@@ -1162,7 +1168,7 @@ void Swapchain::EnsureFsrPipelines() {
 }
 
 void Swapchain::DrawFsr(vk::CommandBuffer command, Presenter::Frame* source,
-                        const vk::Rect2D& game_rect) {
+                        const vk::Rect2D& game_rect, std::optional<vk::Rect2D> source_window) {
 	auto& graphics = m_window.graphic_ctx;
 	auto  device   = graphics.device;
 	EnsureFsrPipelines();
@@ -1275,11 +1281,21 @@ void Swapchain::DrawFsr(vk::CommandBuffer command, Presenter::Frame* source,
 		float source_h;
 		float output_w;
 		float output_h;
+		float window_x;
+		float window_y;
+		float window_w;
+		float window_h;
 	} easu_params {
 		static_cast<float>(source->image.extent.width),
 		static_cast<float>(source->image.extent.height),
 		static_cast<float>(game_rect.extent.width),
-		static_cast<float>(game_rect.extent.height)
+		static_cast<float>(game_rect.extent.height),
+		static_cast<float>(source_window ? source_window->offset.x : 0),
+		static_cast<float>(source_window ? source_window->offset.y : 0),
+		static_cast<float>(source_window ? source_window->extent.width
+		                                 : source->image.extent.width),
+		static_cast<float>(source_window ? source_window->extent.height
+		                                 : source->image.extent.height)
 	};
 	command.pushConstants(m_easu_layout, vk::ShaderStageFlagBits::eFragment, 0,
 	                      sizeof(easu_params), &easu_params);
@@ -1632,8 +1648,12 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	const auto  game_rect     = !Config::StretchEnabled() && aspect_source != nullptr
 	                               ? PresentationFitAspect(aspect_source->image.extent, m_extent)
 	                               : vk::Rect2D {{0, 0}, m_extent};
-	const bool  upscaled      = m_upscale_mode.fsr && source != nullptr && !convert_source &&
-	                            (game_rect.extent.width > source->image.extent.width ||
+	const auto  fsr_window    = source != nullptr ? source->fsr_window : std::nullopt;
+	const bool  fsr_window_upscale = fsr_window.has_value();
+	const bool  upscaled      = (fsr_window_upscale || m_upscale_mode.fsr) && source != nullptr &&
+	                            !convert_source &&
+	                            (fsr_window_upscale ||
+	                             game_rect.extent.width > source->image.extent.width ||
 	                             game_rect.extent.height > source->image.extent.height);
 	const bool native_1_1 = source != nullptr && !convert_source &&
 	                        game_rect.extent.width == source->image.extent.width &&
@@ -1745,7 +1765,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 			                           &to_present);
 		};
 		if (upscaled) {
-			DrawFsr(vk_command.Direct(), source, game_rect);
+			DrawFsr(vk_command.Direct(), source, game_rect, fsr_window);
 			if (draw_overlay || draw_system_overlay) {
 				attachment_barrier();
 			}
@@ -1911,6 +1931,14 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	}
 	frame->Configure(m_impl->window.graphic_ctx, {copy.extent.width, copy.extent.height}, frame_format);
 	frame->CopyFrom(buffer, image, copy);
+	frame->fsr_window.reset();
+	const auto fsr = m_impl->renderer.GetGpu().GetFsrState();
+	const auto window = fsr.Window(frame->image.extent.width, frame->image.extent.height);
+	if (window.Valid()) {
+		frame->fsr_window = vk::Rect2D {
+		    {static_cast<int32_t>(window.left), static_cast<int32_t>(window.top)},
+		    {window.Width(), window.Height()}};
+	}
 	if (headset) {
 		frame->Transit(buffer.Handle(), vk::ImageLayout::eTransferSrcOptimal,
 		               vk::AccessFlagBits2::eTransferRead);
@@ -1926,6 +1954,7 @@ Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, 
 	auto*             frame  = m_impl->frames.Acquire({width, height}, format);
 	frame->source_flags = 0;
 	frame->blank        = true;
+	frame->fsr_window.reset();
 	frame->Configure(m_impl->window.graphic_ctx, {width, height}, format);
 	vk::ClearColorValue clear {};
 	clear.float32[3] = opaque ? 1.0f : 0.0f;

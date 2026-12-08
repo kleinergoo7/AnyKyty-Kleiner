@@ -3,6 +3,7 @@
 #include "common/emulatorConfig.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/command_processor/fsrTrace.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/pm4.h"
 
@@ -30,6 +31,142 @@ static uint32_t AttribValue(uint32_t slot, uint32_t flags, bool alternate = fals
 	const uint32_t tile = alternate ? 0u : 0x1bu;
 	return depth | (tile << 14u) | ((slot % 4u) << 24u) | ((flags & 1u) << 26u) |
 	       (((flags >> 1u) & 1u) << 30u) | (((slot % 2u) ^ uint32_t(alternate)) << 31u);
+}
+
+static void SetTraceEnvironment(const char* value) {
+#if defined(_WIN32)
+	if (_putenv_s("KYTY_FSR_TRACE", value) != 0) throw std::runtime_error("could not set KYTY_FSR_TRACE");
+#else
+	if (setenv("KYTY_FSR_TRACE", value, 1) != 0) throw std::runtime_error("could not set KYTY_FSR_TRACE");
+#endif
+}
+
+extern "C" int RunKytyPm4FsrTraceTest() {
+	constexpr const char* name = "kyty_shim_pm4_fsr_trace";
+	Common::InitializeThreads();
+	Config::Initialize();
+	Config::Load(Config::ConfigOptions {});
+	KytyShimTests::TestVulkanDevice gpu;
+	if (const auto* unavailable = gpu.Initialize(false, true)) {
+		const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr;
+		std::fprintf(stderr, "%s: %s, no usable Vulkan device (%s)\n", name,
+		             required ? "FAILED" : "skipped", unavailable);
+		return required ? 1 : 77;
+	}
+	if (!gpu.graphics.CreateAllocator()) {
+		std::fprintf(stderr, "%s: FAILED: could not create the allocator\n", name);
+		return 1;
+	}
+	try {
+		SetTraceEnvironment("1");
+		Libs::Graphics::RenderContext renderer(gpu.graphics);
+		Libs::Graphics::CommandProcessor cp(renderer, 0);
+		cp.Reset();
+		Libs::Graphics::FsrTrace::Reset();
+
+		const auto send_context = [&cp](uint32_t offset, uint32_t value) {
+			const std::array packet {0xc0016900u, offset, value};
+			Libs::Graphics::CpOpSetContextReg(cp, packet[0], packet.data() + 1, 1, 3);
+		};
+		const auto send_uconfig = [&cp](uint32_t offset, uint32_t value) {
+			const std::array packet {0xc0017900u, offset, value};
+			Libs::Graphics::CpOpSetUconfigReg(cp, packet[0], packet.data() + 1, 1, 3);
+		};
+		const auto check = [](uint32_t count, Libs::Graphics::FsrTrace::Space space,
+		                      uint32_t offset, uint32_t value) {
+			const auto state = Libs::Graphics::FsrTrace::GetSnapshot();
+			if (state.count != count || state.space != space || state.offset != offset ||
+			    state.value != value) {
+				throw std::runtime_error("FSR trace state does not match the written register");
+			}
+		};
+
+		send_context(Libs::Graphics::Pm4::PA_SC_FSR_ENABLE, 1);
+		check(1, Libs::Graphics::FsrTrace::Space::Context,
+		      Libs::Graphics::Pm4::PA_SC_FSR_ENABLE, 1);
+		send_context(Libs::Graphics::Pm4::FSR_RECURSIONS0, 2);
+		check(2, Libs::Graphics::FsrTrace::Space::Context,
+		      Libs::Graphics::Pm4::FSR_RECURSIONS0, 2);
+		send_context(Libs::Graphics::Pm4::FSR_RECURSIONS1, 3);
+		check(3, Libs::Graphics::FsrTrace::Space::Context,
+		      Libs::Graphics::Pm4::FSR_RECURSIONS1, 3);
+
+		send_uconfig(Libs::Graphics::Pm4::FSR_WINDOW_LEFT, 0x960);
+		check(4, Libs::Graphics::FsrTrace::Space::Uconfig,
+		      Libs::Graphics::Pm4::FSR_WINDOW_LEFT, 0x960);
+		send_uconfig(Libs::Graphics::Pm4::FSR_WINDOW_LEFT + 1, 0x540);
+		check(5, Libs::Graphics::FsrTrace::Space::Uconfig,
+		      Libs::Graphics::Pm4::FSR_WINDOW_LEFT + 1, 0x540);
+		send_uconfig(Libs::Graphics::Pm4::FSR_CONTROL_POINTS_LEFT_X + 3, 0x11);
+		check(6, Libs::Graphics::FsrTrace::Space::Uconfig,
+		      Libs::Graphics::Pm4::FSR_CONTROL_POINTS_LEFT_X + 3, 0x11);
+		send_uconfig(Libs::Graphics::Pm4::FSR_ALPHA_LEFT_Y + 1, 0x22);
+		check(7, Libs::Graphics::FsrTrace::Space::Uconfig,
+		      Libs::Graphics::Pm4::FSR_ALPHA_LEFT_Y + 1, 0x22);
+
+		const auto before = Libs::Graphics::FsrTrace::GetSnapshot();
+		send_context(Libs::Graphics::Pm4::PA_SC_FOV_WINDOW_LR, 1);
+		send_uconfig(Libs::Graphics::Pm4::GE_CNTL, 0);
+		send_uconfig(Libs::Graphics::Pm4::TEXTURE_GRADIENT_CONTROL, 0);
+		const auto after = Libs::Graphics::FsrTrace::GetSnapshot();
+		if (after.count != before.count) {
+			throw std::runtime_error("an unrelated register was classified as an FSR write");
+		}
+
+		const auto send_indirect = [&cp](uint32_t opcode, std::span<const uint32_t> registers,
+		                                 uint32_t count) {
+			const auto address = reinterpret_cast<uintptr_t>(registers.data());
+			const std::array packet {opcode, static_cast<uint32_t>(address),
+			                         static_cast<uint32_t>(address >> 32u), 0x80000000u, count};
+			if (opcode == 0xc0039f00u) {
+				Libs::Graphics::CpOpIndirectCxRegs(cp, packet[0], packet.data() + 1, 1, 5);
+			} else {
+				Libs::Graphics::CpOpIndirectUcRegs(cp, packet[0], packet.data() + 1, 1, 5);
+			}
+		};
+		const std::array<uint32_t, 4> context_list {
+		    0x3b0u, 0u, Libs::Graphics::Pm4::PA_SC_FSR_ENABLE, 1u};
+		send_indirect(0xc0039f00u, context_list, 2);
+		check(8, Libs::Graphics::FsrTrace::Space::Context,
+		      Libs::Graphics::Pm4::PA_SC_FSR_ENABLE, 1);
+		const std::array<uint32_t, 4> uconfig_list {
+		    Libs::Graphics::Pm4::GE_CNTL, 0u, Libs::Graphics::Pm4::FSR_WINDOW_LEFT, 0x960u};
+		send_indirect(0xc0036400u, uconfig_list, 2);
+		check(9, Libs::Graphics::FsrTrace::Space::Uconfig,
+		      Libs::Graphics::Pm4::FSR_WINDOW_LEFT, 0x960);
+
+		// The setters must retain a coherent FSR window so the present path can
+		// upscale the 960x540 source rect into a 1920x1080 target.
+		send_context(Libs::Graphics::Pm4::PA_SC_FSR_ENABLE, 1);
+		send_uconfig(Libs::Graphics::Pm4::FSR_WINDOW_LEFT, 0);
+		send_uconfig(Libs::Graphics::Pm4::FSR_WINDOW_LEFT + 1, 960);
+		send_uconfig(Libs::Graphics::Pm4::FSR_CONTROL_POINTS_LEFT_Y + 0, 0);
+		send_uconfig(Libs::Graphics::Pm4::FSR_CONTROL_POINTS_LEFT_Y + 1, 540);
+		{
+			const auto& fsr    = cp.GetCtx().GetFsr();
+			const auto  window = fsr.Window(1920, 1080);
+			if (!fsr.Enabled() || !window.Valid() || window.left != 0 || window.top != 0 ||
+			    window.Width() != 960 || window.Height() != 540) {
+				throw std::runtime_error(
+				    "FSR window was not resolved to the 960x540 source rect");
+			}
+			if (fsr.Window(960, 540).Valid()) {
+				throw std::runtime_error("FSR window requested an upscale to the same extent");
+			}
+		}
+
+		// PA_SC_FSR_ENABLE=0 must leave the current path untouched.
+		send_context(Libs::Graphics::Pm4::PA_SC_FSR_ENABLE, 0);
+		if (cp.GetCtx().GetFsr().Window(1920, 1080).Valid()) {
+			throw std::runtime_error("disabled FSR still requested a window upscale");
+		}
+
+		std::printf("%s: ok\n", name);
+		return 0;
+	} catch (const std::exception& error) {
+		std::fprintf(stderr, "%s: FAILED: %s\n", name, error.what());
+		return 1;
+	}
 }
 
 extern "C" int RunKytyPm4ContextRegistersTest() {

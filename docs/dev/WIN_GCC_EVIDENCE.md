@@ -1,18 +1,19 @@
 # Windows GCC non-LTO full build — 2026-12-08
 
-Status: **full guest build completed at source `20c03238f3` (product source
-`ef21edba` plus the EXECZ regression test and documentation); compilation/static
-validation only. No Windows binary was executed.**
+Status: **full guest build completed at source `fe0dfcc96e1b`; 413 patched/413
+unpatched PRX, 2763 top-level test executables, 415 targeted static checks pass.
+Compilation/static only; no Windows binary was executed.**
 
 ## Decision
 
 GCC MinGW is the portability validation toolchain. The maintainable result is a
 complete **non-LTO** GCC guest build. Both production LLVM toolchains keep
-ThinLTO; the recorded build caches have an empty PGO profile, so this evidence
-does not claim PGO was applied:
+ThinLTO; the root PGO is empty but the Kyty GPU subproject still applies its
+`ANYPS5_KYTY_PGO` profile (Linux GCC/win-llvm) or a stale Kyty profile (win-gcc):
 
-- `linux-clang`: `ANYPS5_LTO=ON`, `ANYPS5_KYTY_THIN_LTO=ON`, PGO profile empty.
-- `win-llvm`: `ANYPS5_LTO=ON`, `ANYPS5_KYTY_DLL_THIN_LTO=ON`, PGO profile empty/off.
+- `linux-clang`: `ANYPS5_LTO=ON`, `ANYPS5_KYTY_THIN_LTO=ON`, root/Kyty PGO empty.
+- `win-llvm`: `ANYPS5_LTO=ON`, `ANYPS5_KYTY_DLL_THIN_LTO=ON`, Kyty static PGO
+  applied, DLL PGO OFF.
 
 ## Toolchain
 
@@ -45,13 +46,11 @@ cmake -S . -B <data-disk>/anykyty-builds/win-gcc-full-nolto -G Ninja \
 cmake --build <data-disk>/anykyty-builds/win-gcc-full-nolto --parallel 16
 ```
 
-Result: the final full default target completed (exit 0, `[636/637]` then the
-post-build step). The earlier `...-build-complete.log` ends at `[15/16]` and is
-not the exit proof; the full-build log is
-`/tmp/opencode/win-gcc-nolto-build4.log` (last line `[636/637]`), and
-`cmake --build ... -- -n` reports no work. The final incremental build at `20c03238f3`
-(`/tmp/opencode/win-gcc-final4.log`, `[53/54]`, exit 0) rebuilt the test and the
-revision-bearing PRX; the hashes below are from that tree. Root `build.ninja` has zero `-flto`
+Result: the final one-revision full default target completed (`fe0dfcc96e1b`).
+The archived log `<data-disk>/anykyty-test/phase8-20261208/final/win-gcc.log` ends
+after the last link step, and an appended `ninja -n` check exits 0; the earlier
+`...-build-complete.log`/`build4.log` citations are historical. The hashes below
+are from the final tree. Root `build.ninja` has zero `-flto`
 flags for the GCC guest build.
 
 The final link failure was `video_out_window_visual_tests.exe` selecting the GUI
@@ -67,23 +66,21 @@ FFmpeg build; this is a reproducibility gap, not a GCC compile failure.
 
 ## Artifacts
 
-- 413 patched `.prx`, 413 unpatched `.prx`, 2762 test executables at the top
-  level of `tests/` (the artifact list has 2797 entries and `tests/` has 2801
-  `.exe` files including subdirectories), `core/relinker/relinker.exe`,
+- 413 patched `.prx`, 413 unpatched `.prx`, 2763 test executables at the top level of `tests/`, `core/relinker/relinker.exe`,
   `core/kyty/libkyty_gpu.a`.
 - No `app`/`app.exe` target exists in this guest build, so no app hash is
   produced.
 - Key SHA-256:
   - `core/relinker/relinker.exe`
-    `21beb27b5402554acf47bda908748e9e55d2fc1adf004eeb330642576b81ba16`
+    `496be057cf3c2f3194722f61341aaf5fa5f8cffab0b365ec7aacc929290ccaa4`
   - `core/libs/libs/libkernel.prx`
-    `639acdfc24887b1e15d24756043dacaf81506aacaf86989da5d9cfb8fa9cf596`
+    `0e4786e2c4e04ac45ca32ca968f5ddbc247b94fd9b5083ce36083398278fad88`
   - `core/libs/libs/libc.prx`
-    `e76512e21ca226196e2d56736094e2b7418990c570442ebc30e3ddbe4ae443fb`
+    `36d47c17494a0e0c62f78f88f864689608e9f4f158b70fe5872e746eed6118d7`
   - `core/libs/libs/libSceAgcDriver.prx`
-    `45af6b286dd94e88a95bbdb92734c75c6be59a120636328f9ebd8ec00384b14a`
+    `da88883b01d5baf884fc74d3e0b55ca3e583f4fec3c6f32155a68b907fedf735`
   - `core/libs/libs/libSceVideoOut.prx`
-    `7dd6d460d4bb02b44c62716e00eabed1a2d2a3d78b4cc0515024fd0c78a27c33`
+    `01f20ba6bb22c373b1fb1a5c9c5f70d351e3bfbe1f9b91c84fa34d638f2c8fcb`
   - `tests/guest_sysv_variadic_abi_tests.exe`
     `8eb2e0e4ade7209252c1d757df786471a0906d7036aceb0aa56843b3297686d8`
 

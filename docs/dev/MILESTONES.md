@@ -27,8 +27,8 @@ still outstanding. Do not collapse those states into "done".
 |---|---|---|---|---|---|
 | **M1** — APR, shader correctness, synchronization | **Implemented; unit-verified; runtime acceptance failed** | `m1-correctness` from `pristine` @ `c3527df7f6`; commits `bd2fbb8e58`, `c0828d3a7f`, `75bba53518`; tag `m1-checkpoint-7724b45f6a`; `origin/m1-correctness` | `gta6/evidence/2026-12-07/m1/`; [M1 report](research/M1-2026-12-07.md); [runtime deployment](RUNTIME_DEPLOYMENT.md) | The async-off 15-minute attempt failed at 480 s with an amdgpu ring timeout after `0d33b277`; M4a is the dependency | A 15-minute async-off run with no ring reset/device loss, or a recorded scope decision that accepts the loop as M4a work |
 | **M2** — capture/replay and differential testing | **Implemented; host/unit-verified; live frame capture incomplete** | `modernization/m3-m4`; original `m2-capture-replay` from M1 checkpoint `7724b45f6a`; v4 capture/remap fixes `b3377fea9c`, `5b08aedef1`; pushed as `origin/modernization/m3-m4` | M2 report `research/M2-2026-12-07.md`; [2026-12-08 acceptance evidence](M2_VALIDATION.md); [regression evidence](REGRESSION_EVIDENCE.md); [runtime deployment](RUNTIME_DEPLOYMENT.md) | A complete live frame is blocked by the same warm-up loops; live remap replay is outstanding | Golden-frame/back-end replay on a complete live capture: deterministic same-device replay, mutation fails, twin passes |
-| **M3** — Polaris validation and hardware workarounds | **Host 9/13; probe fixed; capacity fixture outstanding** | None | Proposal §7; [baseline run](M3_VALIDATION.md); [host run](M3_HOST_VALIDATION.md); [toolchain evidence](TOOLCHAIN_EVIDENCE.md) | M1 runtime gate and the M2 replay safety net | Per-item A/B plans for DCC, sparse/PRT, wave/EXEC, pipeline/GPL and fp16; the `mirror_windows` capacity fixture needs a pinned-window invariant |
-| **M4** — modern shader model (M4a) and precook/pipeline binaries (M4b) | **M4a partial; M4b blocked. The donor has no runaway-loop model; the live `0d33b277` path still ring-times out.** | `m4a-donor-port` (`ab6e13b`, merge `9e03a0e`) | Proposal §3/§5; [donor port](M4A_DONOR_PORT.md); [loop investigation](M4A_LOOP_SEMANTICS.md) | The live `0d33b277` path needs a semantic explanation; arbitrary caps are forbidden | Explain the live ring timeout, reattempt the M1 gate, then M4b zero-compile audit |
+| **M3** — Polaris validation and hardware workarounds | **Host 11/13 passed, 2 hardware skips, 0 failed** | None | Proposal §7; [baseline run](M3_VALIDATION.md); [host run](M3_HOST_VALIDATION.md); [toolchain evidence](TOOLCHAIN_EVIDENCE.md) | M1 runtime gate and the M2 replay safety net | Per-item A/B plans for DCC, sparse/PRT, wave/EXEC, pipeline/GPL and fp16; remaining skips are hardware-gated |
+| **M4** — modern shader model (M4a) and precook/pipeline binaries (M4b) | **M4b pipeline infrastructure landed; M4a diagnostics/ISA analysis landed; M1 residual is a producer-capture/cost question** | `m4a-donor-port` (`ab6e13b`, merge `9e03a0e`) | Proposal §3/§5; [donor port](M4A_DONOR_PORT.md); [loop investigation](M4A_LOOP_SEMANTICS.md) | The 3D count image/producer ranges are outside the existing capture and the loading path presents out-of-band; a targeted capture is needed. Arbitrary caps remain forbidden. | Targeted out-of-band/range capture of the count producer, then M1 rerun |
 | **M5** — memory policy and tiering | **Out of scope for the current phase; not started** | None | Proposal §3 (M5) and §8 | M1–M4 stability and a working replay/differential harness | Deferred: no OOM/refusal abort and a stable 30-minute run |
 | **M6** — optional Rust evaluation | **Out of scope for the current phase; not started** | None | Proposal §3 (M6) and §9 | M1–M5 stable and interfaces frozen; no production Rust before that | Deferred: evaluation only, behind a batched C ABI |
 
@@ -85,16 +85,19 @@ harness catches a mutated expectation while passing a hand-written twin.
 
 ## M3–M6 — status
 
-- **M3** stays behind the M1 runtime gate and the M2 replay safety net. The 2026-12-08 host Mesa 26.2.8 run executed the explicit 13-test set (9 passed, 2 mirror capacity-fixture failures, 2 hardware skips); the full set was rerun after the probe headroom fix (`/tmp/opencode/m3-host-final.log`, 9/2/2), and the two mirror tests are still red. The noble-chroot baseline was 8 passed / 2 mirror failures / 3 skips. This is not acceptance. Every
+- **M3** stays behind the M1 runtime gate and the M2 replay safety net. The 2026-12-08 final host Mesa 26.2.8 run executed the explicit 13-test set: **11 passed, 0 failed, 2 hardware skips** (`final/m3-13-final.log`); the corrected capacity/relocation fixture passes both mirror tests. The noble-chroot baseline was 8 passed / 2 mirror failures / 3 skips. This is not acceptance. Every
   Polaris claim (DCC, PRT, wave32/wave64, pipeline/GPL, fp16) needs local A/B
   evidence; reported lichii or upstream RDNA results do not transfer by
   assumption.
-- **M4** is partly started. **M4a** donor IR port is merged, and the EXECZ
-  helper-lane fix plus its regression test are in. The live `0d33b277` path
-  still ring-times out at 480 s, so M4a is not closed. It is not a loop cap and
-  it is not the same as M4b precook work. M4b (precook, pipeline binaries,
-  zero-compile audit) follows M4a and a passing M1 runtime gate. The donor
-  conflict and safe next seams are recorded in [M4A_INVESTIGATION.md](M4A_INVESTIGATION.md).
+- **M4** is partly started. **M4b** demand promotion, recipe serving, store
+  isolation and persistent pipeline binaries landed; a warm run restores 905
+  pipelines with 0 compiles. **M4a** guard diagnostics and the ISA/count-producer
+  analysis landed: the known loops are bounded 16-bit guest counts, not a
+  runaway mask. The unguarded new PRX still device-loses; the guarded run lasts
+  603 s but stalls, and the producer bytes are outside the existing capture.
+  The donor conflict and safe next seams are in
+  [M4A_INVESTIGATION.md](M4A_INVESTIGATION.md) and
+  [M4A_LOOP_SEMANTICS.md](M4A_LOOP_SEMANTICS.md).
 - **M5** and **M6** are out of scope for the current phase. M5 is the unified
   memory policy and pressure controller; M6 is an optional Rust evaluation only
   after M1–M5 are stable. No production Rust is planned in M1–M2 or this phase.

@@ -22,6 +22,9 @@ revision history.
 | 1.6 | 2026-12-08 | Windows GCC non-LTO full build passes; branch-exact Linux runtime staged/deployed; EXECZ helper-lane fix plus a direct regression; mirror probe headroom fixed; host M3 9/13; real windowed runtime screenshots captured. The async-off 15-minute M1 attempt failed at 480 s with an amdgpu ring timeout after compiling `0d33b277`. |
 | 1.7 | 2026-12-08 | Review fixes: recorded the 480 s ring timeout and the failed M1 gate, added direct EXECZ/EXECNZ `EmitConditionRef` regressions, diagnosed the `mirror_windows` capacity fixture, made `matrix.sh win-gcc` reproduce the non-LTO build, corrected per-build revisions and the stale status statements, and recorded the post-fix M3 log. |
 | 1.8 | 2026-12-08 | Revised Phase 8 execution order: M4b pipeline infrastructure first; then M4a loop semantics/GPU-timeout work; then M3 mirror validation; then graphical correctness; then M1 with fresh configuration-matched caches; then the final four-toolchain/regression/review gate. M5 and M6 remain out of scope. |
+| 1.9 | 2026-12-08 | M4b demand/recipe and persistent-binary/cache work landed; M4a guard diagnostics and bounded-loop ISA/count-producer analysis landed; M3 host 13/13 closed; guarded FSR window upscale landed and the VideoOut group hypothesis was ruled out; M1 remains blocked by the unguarded device loss/producer-capture gap; final four-build and review gate started. |
+| 1.10 | 2026-12-08 | Final one-revision build pass at `fe0dfcc96e1b`: Linux Clang, Linux GCC and win-gcc are full 413-PRX builds; win-llvm is a DLL/host build with 18 PRX (6 PE static incl. the rebuilt `kyty_gpu.prx`), not the 413 guest set. Regressions 34/34 and M3 13/13 (11 pass, 2 skips); M1 and the graphics FSR proof remain open. |
+| 2.0 | 2026-12-08 | Capture-first Phase 8 order: targeted/out-of-band capture and producer-consumer tracking first; then shader count-producer/cost/synchronization analysis; then M4b demand-handoff robustness; then graphics loading-path/FSR capture and source fix; then full Windows LLVM-MinGW guest-library build; then fresh-cache unguarded M1 and the final same-revision four-build/regression/review gate. M3 remains closed; M5/M6 out of scope. |
 
 | 1.3 | 2026-12-08 | Phase 5 inventory: Linux GCC and both Windows relinker components build; Windows PE static checks pass. Linux Clang must build in the Ubuntu noble rootfs (host Fedora clang lacks libc++ headers). M4a first batch reverted: upstream has no common ancestor and its diff removes local features; targeted model port required. |
 
@@ -399,12 +402,13 @@ verified per-subsystem branch merged into it). Checkpoints:
 | `m2-acceptance` | Phase 1 capture/replay acceptance | Host gate complete (`b3377fe`, `5b08aede`; evidence `20abef1`, `M2_VALIDATION.md`); live title frame and live remap replay pending M4a |
 | `window-sizing` | Early Phase 7 independent sizing fixes | Code/unit verified (`76facb6`, `5b08aede`); runtime pending |
 | `abi-sysv` | Phase 4 ABI consolidation | Complete native/static (`ab746e0`, `5b08aede`; `scripts/ci/windows-abi-static.sh`) |
-| `m4a-shader` | Phase 2 modern shader model and loop correctness | Partial: donor IR port merged; EXECZ helper-lane fix + regression test; async-off M1 failed at 480 s with an amdgpu ring timeout after `0d33b277`; BLAS/fb3ca work open |
-| `m3-validation` | Phase 3 independent validation | Host 9/13; mirror probe fixed; remaining capacity-fixture test issue documented |
-| `toolchains` | Phase 5 four-toolchain matrix | Four full builds: Linux Clang, Linux GCC, win-llvm, Windows GCC non-LTO. LLVM ThinLTO/PGO preserved; separate-debug packaging pending (`docs/dev/WIN_GCC_EVIDENCE.md`) |
-| `m4b-precook` | Phase 6 precook/pipeline binaries | Pending M4a/toolchains |
-| `window-presentation` | Phase 7 loading/presentation fixes | Pending M4a |
-| `final-validation` | Phase 8 builds/tests/runtime/reviews | Partial: four builds recorded at per-build revisions; M1 failed at 480 s with a ring timeout; final FPS and re-review pending |
+| `capture-infra` | Phase 8 capture enablement | **Active next:** targeted guest ranges, out-of-band loading-path trigger, producer/consumer tracking, front-end command-buffer recording; reuse M2 |
+| `m4a-shader` | Phase 2 modern shader model and loop correctness | Partial: bounded 16-bit count loops; unguarded 203 s loss / guarded 603 s caps+stall; count-producer capture is the next gate |
+| `m3-validation` | Phase 3 independent validation | **Closed on host: 11 passed / 2 hardware skips / 0 failed**; both mirror tests pass |
+| `toolchains` | Phase 5 four-toolchain matrix | `fe0dfcc96e1b`: full 413-PRX Linux Clang/Linux GCC/win-gcc; win-llvm DLL/host 18-PRX/6-PE subset. **Full win-llvm guest-library build still required.** ThinLTO preserved; root PGO empty, Kyty subproject PGO applied/stale |
+| `m4b-precook` | Phase 6 precook/pipeline binaries | Demand/recipe/store isolation/persistent binaries landed; warm run restored 905 pipelines/0 manifest builds but hit a RADV SIGSEGV at ~200 s; **demand handoff/vanished-job liveness tests pending** |
+| `window-presentation` | Phase 7 loading/presentation fixes | Guarded FSR/VideoOut tests landed; **loading-path/FSR capture and source fix pending**; no stretch |
+| `final-validation` | Phase 8 builds/tests/runtime/reviews | Pending capture/shader/M4b/graphics/full-win-llvm and fresh unguarded M1; final reviews NEEDS WORK |
 
 Checkpoint rules:
 
@@ -417,13 +421,13 @@ Checkpoint rules:
 
 - [x] Phase 0 — baseline verified, M1 record corrected, docs/milestone index updated
 - [~] Phase 1 — M2 sparse-bind, device identity, group-tagged remap snapshots, multi-boundary strict replay, indirect inputs and enforced reference comparisons implemented; host 2-frame strict replay, differential and synthetic two-boundary remap replay pass; live title frame and live remap pending M4a
-- [~] Phase 2 — M4a donor IR port integrated; EXECZ helper-lane fix implemented with a direct regression; the async-off M1 attempt failed at 480 s with a ring timeout after `0d33b277`; BLAS/fb3ca work remains
-- [ ] Phase 3 — M3 Wave/EXEC/LDS/atomics/barriers/descriptors/DCC/sparse/pipeline validation
+- [~] Phase 2 — bounded 16-bit guest-count loops identified; count-image producer/cost/synchronization capture and semantic decision pending
+- [x] Phase 3 — M3 host validation: 11 passed / 2 hardware skips / 0 failed; mirror capacity/relocation fixed
 - [x] Phase 4 — System V ABI consolidated; native Linux tests pass; `windows-abi-static.sh` compiles both Windows ABIs and checks static/assembly/unwind/PE metadata (no execution)
-- [~] Phase 5 — four full builds produced: Linux Clang, Linux GCC, win-llvm, and Windows GCC non-LTO (maintainable portability build). LLVM ThinLTO/PGO preserved. Linux GCC/win-llvm are still at `1b0b6e9`, and separate debug-symbol packaging is pending
-- [ ] Phase 6 — M4b precook/async/pipeline binaries integrated; zero-compile audit
-- [~] Phase 7 — window sizing/aspect fixed and verified on a branch-exact Linux runtime (`1116x628` 16:9 window, guest 1920x1080 → 1116x628); loading/start artwork composition still under investigation (`docs/dev/RUNTIME_DEPLOYMENT.md`)
-- [~] Phase 8 — four builds recorded at per-build revisions, branch-exact runtime deployed, real screenshots captured; the 15-minute M1 gate failed at 480 s with a ring timeout; final FPS and re-review pending
+- [~] Phase 5 — `fe0dfcc96e1b`: full 413-PRX Linux Clang/Linux GCC/win-gcc; win-llvm is still a DLL/host subset. **Full win-llvm guest-library build is required.** ThinLTO and Kyty PGO preserved; debug-symbol packaging pending
+- [~] Phase 6 — M4b demand/recipe/store/persistence landed; demand-handoff/vanished-job/queue liveness and warm-run SIGSEGV test pending
+- [~] Phase 7 — loading path/FSR registers uncaptured; guarded FSR window and VideoOut group tests landed; quarter-screen source fix and stale-FSR lifecycle pending
+- [~] Phase 8 — capture-first execution: targeted capture, shader producer decision, M4b liveness, graphics source fix, full win-llvm guest build, fresh unguarded M1, four-build/regression/two-review gate
 - [ ] Post-Phase 8 — stop; do not begin M5 or M6
 
 ## 16a. Batch log
@@ -468,13 +472,13 @@ Checkpoint rules:
 
 - Phase 0: complete; `docs/dev/MILESTONES.md` and the corrected status docs are the current record.
 - Phase 1: M2 sparse-bind, device identity, group-tagged remap snapshots, indirect inputs and enforced reference outputs are implemented (format 4). Host `kyty_shim_frame_capture_round_trip` passes with 2/2 frames pixel-identical on Mesa 26.2.8; the differential, capture-record and synthetic two-boundary strict replay gates pass. Live GTA capture and a live remap remain blocked/outstanding (`docs/dev/M2_VALIDATION.md`).
-- Phase 2: M4a controlled donor port merged; semantic loop investigation found pixel EXECZ/EXECNZ helper-lane waterfalls and a data-driven BLAS scan. `spirvEmitterFlow.cpp` now masks helper lanes from EXECZ/EXECNZ ballots and `QuadLiveValue.cpp` has a direct regression. The async-off M1 attempt on `ef21edba` compiled `0d33b277` and then hit an amdgpu ring timeout at 480 s. The BLAS `offset:108` claim is withdrawn; the `fb3ca` capture remains (`docs/dev/M4A_LOOP_SEMANTICS.md`).
+- Phase 2: M4a guard diagnostics now report the real stage/limit; the ISA analysis shows the known pixel loops are bounded guest-count loops, not an EXEC/WQM mask bug. The unguarded new PRX device-lost at 203 s; the same PRX with `KYTY_GUARD_PIXEL_LOOPS=16384` ran 603 s without a device loss but hit seven 16,384 pixel-loop marks and stalled in pipeline preparation. The 3D count-image/producer ranges are outside the existing capture; a targeted range/out-of-band capture is the remaining evidence step. The BLAS `offset:108` claim is withdrawn (`docs/dev/M4A_LOOP_SEMANTICS.md`).
 - Phase 4: System V ABI consolidation implemented and native-unit-verified; `scripts/ci/windows-abi-static.sh` compiles both Windows ABIs and checks static/assembly/unwind/PE metadata, without execution.
-- Phase 5: four full builds pass: Linux Clang, Linux GCC, win-llvm and Windows GCC non-LTO (415 static PE artifacts). Linux Clang and win-gcc are at `ef21edba`; Linux GCC and win-llvm are at `1b0b6e9` and do not contain the EXECZ fix. GCC LTO is intentionally not used for win-gcc; LLVM ThinLTO/PGO are unchanged. Separate debug-symbol packaging and Windows packaging remain outstanding (`docs/dev/TOOLCHAIN_EVIDENCE.md`, `docs/dev/WIN_GCC_EVIDENCE.md`).
-- Phase 7: window sizing/aspect fixed and validated on the branch-exact runtime: window `1116x628` 16:9, guest output `1920x1080` presented at `1116x628`. Screenshots show the game loading/start artwork occupying a half-size top-left region with black right/bottom; that guest composition issue is under investigation. Software-surface fit-rect tests and BMP evidence also pass (`docs/dev/RUNTIME_DEPLOYMENT.md`).
-- Phase 3: the host Mesa 26.2.8 13-test run was completed at `97d667fc` (9 pass, 2 capacity-fixture mirror failures, 2 hardware skips); the per-buffer 40 GiB RADV probe cause is fixed, and the full 13-test set was rerun after the fix (9/2/2, `/tmp/opencode/m3-host-final.log`); the two mirror tests are still red. DCC/pipeline/wave/descriptor A/B groups recorded (`docs/dev/M3_HOST_VALIDATION.md`).
-- Phase 6: precook store/audit/startup-gate unit tests pass (54 + 6 + 14) and `kyty_shim_compute_pipeline_binaries` passes in the noble chroot; full M4b integration/zero-compile audit remains blocked on M4a.
-- Phase 8 final build/runtime matrix: four builds recorded at per-build revisions; two independent reviews returned NEEDS WORK and the listed fixes are being applied; the M1 runtime gate remains failed.
+- Phase 5: the final one-revision build pass at `fe0dfcc96e1b` produced full 413-PRX Linux Clang, Linux GCC and win-gcc builds; win-llvm is a DLL/host build with 18 PRX (6 PE static incl. the rebuilt `kyty_gpu.prx`), not the 413 guest set. Windows GCC targeted static check is 415/0. The root PGO is empty; the Kyty GPU subproject PGO profile is applied/stale as recorded. Separate debug-symbol packaging remains outstanding (`docs/dev/TOOLCHAIN_EVIDENCE.md`, `docs/dev/WIN_GCC_EVIDENCE.md`).
+- Phase 7: window sizing/aspect is verified; the loading art is a deliberately half-resolution frontend (1920x1080 texture drawn as a 960x540 quad into a 1920x1080 target). A guarded PS5 FSR window upscale is implemented and tested; the VideoOut per-group extent hypothesis is disproven by audit and a regression test. The remaining proof gap is the out-of-band loading command buffer/FSR trace (`docs/dev/RUNTIME_DEPLOYMENT.md`).
+- Phase 3: M3 is closed on the host: the corrected capacity/relocation fixture gives **11 passed, 2 hardware skips, 0 failed**; `mirror_windows`, `_checked` and the segmented-mirror sparse import pass; `PageManager`'s fatal assertion is restored unchanged (`docs/dev/M3_HOST_VALIDATION.md`).
+- Phase 6: M4b demand promotion, recipe/manifest serving, translation-option store isolation and driver-cache persistence landed. A warm run restores 1632 modules/905 pipelines and 0 manifest builds, but it ended with a RADV driver-thread SIGSEGV at ~200 s; the 0-compile claim is manifest-only. The cold/abrupt-kill `.unclean` issue is a harness save-grace problem, now mitigated by a 180 s kill-after.
+- Phase 8 final build/runtime matrix: the one-revision gate is `fe0dfcc96e1b` (three full guest builds + win-llvm host/DLL subset); M1 remains failed (203 s unguarded loss; 603 s guarded stall), and the graphics FSR proof gap remains. Final reviews returned NEEDS WORK; no pass is claimed.
 
 ## 16c. Regression evidence
 
@@ -561,3 +565,53 @@ the plan, cross-document evidence and final staging.
   duration, exit code, ring/device-loss state and evidence path.
 - Windows remains compilation/static only; no Wine/Proton/Winelib/VM execution.
 - No M5/M6 work.
+
+
+## 20. Capture-first execution plan — 2026-12-08
+
+Checkpoint `3a665af47a`; build revision `fe0dfcc96e1b`. M3 is closed (11
+passed / 2 hardware skips / 0 failed). M1 is failed (unguarded 203 s device
+loss; guarded 603 s with seven 16,384 pixel caps and a stall). Graphics is
+unproven (1920x1080 art texture drawn as a 960x540 quad; FSR window guarded and
+inert unless the title writes `PA_SC_FSR_ENABLE`; loading path out-of-band).
+
+### Order
+
+1. **capture-infra** — targeted guest-range capture, out-of-band loading trigger,
+   producer/consumer tracking, front-end command-buffer recording. Reuse
+   `FrameRecorder`/`FrameCaptureHook`/`FrameCaptureWriter`; no second capture
+   system. Add `APS5_FRAME_CAPTURE_RANGES` (`addr+size;...`) and a
+   present/draw/time trigger. Initial ranges: `0xfbd7e10000+0x100000`,
+   `0xfbd7f00000+0x20000`, `0xfbd7f10000+0x20000`, `0xfbd7f20000+0x20000`,
+   `0x106c1ff000+0x180000`, `0x106c180000+0x40000`.
+2. **shader-count** — read the 3D R32_UINT count image/producer for `4b11`,
+   `3506`, `02de`/`0d33`; evaluate
+   `((count-1)<<5)+(active_s44<<9)+160` against the record buffer; decide
+   malformed data vs cost vs synchronization; fix semantics, no permanent cap.
+3. **m4b-liveness** — integration-test demanded large-compute handoff, add
+   vanished-job recovery/fallback and queue forward-progress/cancellation
+   coverage; scope the warm claim to 0 manifest builds and record the RADV
+   SIGSEGV.
+4. **graphics-loading** — capture the loading draw/command buffer,
+   viewport/scissor/resolution constants and FSR writes; fix the quarter-screen
+   source; consume/reset FSR per frame or on target change; no unconditional
+   upscale.
+5. **win-llvm-full** — full Windows LLVM-MinGW guest-library build (413 PRX),
+   not the DLL/host subset; preserve ThinLTO and the recorded Kyty PGO profile;
+   offline compile/static only.
+6. **final-gates** — fresh configuration-matched caches; unguarded 15-minute M1;
+   same-revision Linux Clang, Linux GCC, full win-llvm, win-gcc; regressions;
+   two independent reviews.
+
+### Ownership
+
+- `capture-infra`: capture recorder/hook/writer/tests.
+- `shader-count`: shader frontend/IR/SPIR-V + capture data.
+- `m4b-liveness`: `pipelineCache`/`pipelineManifest`/startup queue.
+- `graphics-loading`: guest GPU/presentation/VideoOut/FSR state.
+- `win-llvm-full`: build configuration only.
+- `final-gates`: runtime, staging, reviews; no product source.
+
+Subagents must not edit the same files. Builds/runtime are serialized with the
+persistent build lock; evidence stays under `<data-disk>/anykyty-test/phase8-20261208/`.
+No M5/M6. Windows validation remains offline-only.

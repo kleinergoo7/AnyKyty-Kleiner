@@ -64,15 +64,20 @@ both poison values pass.
 ## What this does not close
 
 - The async-off live attempt at 17:55:42 compiled `0d33b277` and then lost the
-  device at 480 s (`amdgpu ring gfx timeout, soft recovered`). The helper-lane
-  fix is therefore not sufficient for that path, or the hang is not the loop
-  the fix targets.
+  device at 480 s (`amdgpu ring gfx timeout, soft recovered`). This is temporal
+  adjacency only: no guard mark or dispatch record ties the loss to `0d33`.
+  The helper-lane fix is therefore not sufficient for that path, or the hang is
+  not the loop the fix targets.
 - A diagnostic 700 s async-off run at 1280x720 with
   `KYTY_GUARD_PIXEL_LOOPS=16384` logged `0d33` as `3 loops guarded after 16384
   iterations, 0 left unguarded`; `0d33` produced **no** mark and there was
   **no** device loss. However, the same run hit the 16,384 guard for `4b11`,
   `3506` and `02de` (three `[HACK]` marks; the notice text says 1,048,576
-  because of the known diagnostics bug). Presentation then fell to ~0.01 FPS
+  because of the known diagnostics bug).
+- A later 603 s guarded run (async-on, 1116x628) logged **seven** marks:
+  `4b11`, `1ad0f8de`, `3506`, `02de`, `8958c5c6`, `cbf01d0c`, `8ba4a6db`,
+  each `pixel ... after 16384 complete iterations`. It did not device-lose but
+  stalled at 3327 flips. The guard is diagnostic only. Presentation then fell to ~0.01 FPS
   while huge compute shaders were compiled one at a time
   (`generic-not-prepared:no-recipe`, `Pipeline stall: 1 pipelines left`,
   ~5 s each). The guard therefore caps three other pixel loops but does not
@@ -111,3 +116,29 @@ unguarded run must not reuse those variants as an implicit cap: set a distinct
 3. Only then decide whether the bound comes from a guest value, a helper/WQM
    emulation gap, or shader cost. No arbitrary loop cap, skipped operation or
    fabricated result is acceptable.
+
+
+## ISA and count-producer resolution (2026-12-08 continuation)
+
+All four known hashes are the same shader family: a scalar loop bounded by
+`s39 >> 24` (<=255), a mask loop that clears one bit per iteration (<=32), and a
+16-bit guest count loop (<=65,535). Only the count loop can reach the 16,384
+diagnostic guard. The count is read from a 3D `R32_UINT` image at
+`0xfbd7e10000` (160x90x13, tile 5), high 16 bits at the `IMAGE_LOAD`/shift PCs;
+the producer is compute shader `1c55d7dcf0bd821d` (and `01a41c887b7d7b42` writes
+the same image). The 400 s capture covers only `0x400000..0xfa01400000` and
+does not contain these ranges (`0xfbd7e10000`, `0xfbd7f00000..f20000`,
+`0x106c1ff000`, `0x106c180000`). Zero-filled probe reads were discarded, not
+reported.
+
+The malformed-producer check once the bytes are captured is:
+
+```text
+max_byte_index = ((count - 1) << 5) + (active_s44 << 9) + 160
+malformed if max_byte_index >= bound_buffer_bytes
+```
+
+`0xffff` alone is not proof; it must be compared with the actual bound
+descriptor. The next step is a targeted out-of-band/range capture of the count
+image and producer inputs; the current recorder has no such range-list trigger.
+No cap or semantic shortcut was added.

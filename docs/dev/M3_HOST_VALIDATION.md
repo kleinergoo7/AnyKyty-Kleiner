@@ -1,9 +1,9 @@
 # M3 host validation — 2026-12-08
 
-Status: **host Mesa 26.2.8 post-fix run completed. 9 passed / 2 mirror-test
-failures / 2 hardware skips on the explicit 13-test set. The probe headroom fix
-is in, and the full set was rerun after it. The two failures are in the
-capacity fixture, not a missing mirror.**
+Status: **host Mesa 26.2.8 M3 closed. 11 passed / 0 failed / 2 hardware skips
+on the explicit 13-test set. The corrected capacity/relocation fixture and the
+segmented-mirror handle checks pass; `PageManager`'s fatal assertion is restored
+unchanged.**
 
 ## Environment
 
@@ -28,16 +28,17 @@ capacity fixture, not a missing mirror.**
 | PASS | `kyty_shim_image_heap_dcc_epoch` |
 | PASS | `kyty_shim_wave64_cross_lane` (was chroot-skipped) |
 | PASS | `kyty_shim_wave_split_codegen` |
-| FAIL | `kyty_shim_mirror_windows` |
-| FAIL | `kyty_shim_mirror_windows_checked` |
+| PASS | `kyty_shim_mirror_windows` |
+| PASS | `kyty_shim_mirror_windows_checked` |
 | SKIP | `kyty_shim_gpl_generated_module_lifetime_draw` (Polaris lacks required features) |
 | SKIP | `kyty_shim_wave_split_written_reads` (host subgroup 64, no split path) |
 
-Default single-mirror run: 6 passed / 4 failed / 3 skipped. The 64 GiB single
-sparse buffer is refused by RADV on this host; `KYTY_GUEST_MIRROR=0` is the
-correct host setting.
+Historical default single-mirror run: 6 passed / 4 failed / 3 skipped. The
+64 GiB single sparse buffer is refused by RADV on this host;
+`KYTY_GUEST_MIRROR=0` is the correct host setting. The final corrected set is
+11 passed / 0 failed / 2 hardware skips.
 
-## Mirror failure root cause and fix
+## Mirror failure root cause and fix (historical, before the final fixture)
 
 A standalone Vulkan sparse-buffer probe showed RADV accepts single sparse
 buffers through **40 GiB**, and refuses 40 GiB + 16 MiB or larger with
@@ -55,7 +56,7 @@ oversized 96 GiB headroom buffer and failed before exercising capacity.
 
 `mirror_windows`/`mirror_windows_checked` now reach `CheckCapacity` but still
 fail with `capacity refusal changed live mappings`. The post-fix logs are
-`/tmp/opencode/m3-host-final.log` (full 13-test rerun: 9/2/2, 16.81 s) and
+`<data-disk>/anykyty-test/phase8-20261208/final/m3-13-final.log` (full 13-test rerun: 11/2/0, 67.45 s) and
 `/tmp/opencode/mirror-windows-new2.log` (mirror-only rerun); the earlier
 `/tmp/opencode/m3-host/REPORT.md` is the pre-fix report and concludes the probe
 is a defect, so it is not the post-fix evidence. The failure message
@@ -105,7 +106,7 @@ for the run; `vkcube` still renders on RADV afterwards and X11 stayed up.
   `/tmp/opencode/m3-host/logs/*.log`, `logs-sha256.txt`,
   `binary-sha256.txt`, `env.txt`.
 - Post-fix full 13-test rerun: `/tmp/opencode/m3-host-final.log`
-  (9 passed, 2 failed, 2 skipped; the same 13 names).
+  (11 passed, 0 failed, 2 skipped; the same 13 names).
 - Post-fix mirror-only rerun: `/tmp/opencode/mirror-windows-new2.log` (probe
   binds with 4.00 GiB of room; `CheckCapacity` still reports the fixture
   failure).
@@ -115,3 +116,14 @@ for the run; `vkcube` still renders on RADV afterwards and X11 stayed up.
   M1 runtime attempt's `ring gfx timeout` is a separate runtime finding
   ([RUNTIME_DEPLOYMENT.md](RUNTIME_DEPLOYMENT.md)); it is not part of this
   test run.
+
+
+## Final M3 rerun
+
+The corrected `CheckCapacity` fixture (pinned `extended`, fill all 32 windows,
+exactly one unpinned eviction) and the segmented-mirror `MirrorBuffer`/reach
+fixes give `kyty_shim_mirror_windows`, `_checked` and the sparse DMA-BUF test
+passing. The explicit 13-test host set is 11 passed / 2 hardware skips / 0
+failed. `Relocate` now refuses to move a requested resident window without an
+unbind. Evidence: `REPORT.md`, `host-13test.log`,
+`host-mirror-windows*.log`.

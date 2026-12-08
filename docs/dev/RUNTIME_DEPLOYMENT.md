@@ -147,3 +147,32 @@ Both attempts are recorded; neither is M1 acceptance.
 - Reach gameplay and capture load-screen transitions, start-menu sizing,
   viewport/aspect and compositor behavior.
 - Measure rendered FPS separately from the window-title presentation FPS.
+
+
+## Phase 8 continuation — M4b/M4a/M3/graphics
+
+- New runtime PRX set at `4d0fa940`/`ca5e147086` includes M4a diagnostics, M4b
+  demand/recipe/store work, the M3 mirror fix and the guarded FSR window path.
+- The unguarded PRX reached 3323 flips and then `VK_ERROR_DEVICE_LOST`
+  (`amdgpu ring gfx timeout`) at 203 s. The same PRX with
+  `KYTY_GUARD_PIXEL_LOOPS=16384` ran 603 s with no device loss, but stalled at
+  3327 flips in pipeline preparation. It **did** hit the 16,384 pixel guard:
+  seven `[HACK] pixel loop left by the loop guard` marks (`4b11`, `1ad0f8de`,
+  `3506`, `02de`, `8958c5c6`, `cbf01d0c`, `8ba4a6db`). The run was async-on at
+  1116x628 with a diagnostic guard, not the async-off M1 gate.
+- M4a ISA analysis shows the known pixel loops are bounded 16-bit guest-count
+  loops (<=65,535), not an EXEC/WQM mask. The count producer is a 3D
+  `R32_UINT` image at `0xfbd7e10000` (160x90x13); its bytes are outside the
+  existing capture, so the remaining evidence step is a targeted out-of-band
+  range capture.
+- M4b: a warm run restores 1632 modules/905 pipeline handles and 0 manifest
+  builds, but that run (session `20261208-214320`) ended with a SIGSEGV in a
+  RADV driver thread at ~200 s. The 0-compile claim is manifest-only and is not
+  a stable zero-compile title session. The abrupt `timeout --kill-after=20`
+  also left `.unclean`; the harness now waits 180 s after SIGTERM and
+  `run_session.py` waits `duration+240`.
+- The guarded FSR window upscale is committed (`ca5e147086`); it is inert unless
+  `PA_SC_FSR_ENABLE` is written. The `sceVideoOut` per-group extent hypothesis
+  is disproven by audit and a regression test (`905ecf13e5`). The loading path
+  still presents out-of-band and the FSR/front-end command buffer is
+  uncaptured; this is the remaining graphics proof gap, not a stretch.
