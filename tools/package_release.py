@@ -107,8 +107,12 @@ def linux_cxx_runtimes():
     dependencies (floor: Ubuntu 24.04, glibc 2.39).
     """
     runtimes = []
+    configured = os.environ.get("ANYKYTY_CXX_RUNTIME_DIR", "")
+    directories = ([configured] if configured else []) + [
+        "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/lib64", "/usr/lib64"
+    ]
     for name in ("libc++.so.1", "libc++abi.so.1", "libunwind.so.1", "libgcc_s.so.1"):
-        for directory in ("/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu"):
+        for directory in directories:
             candidate = Path(directory) / name
             if candidate.is_file():
                 runtimes.append((Path(os.path.realpath(candidate)), "libs/" + name))

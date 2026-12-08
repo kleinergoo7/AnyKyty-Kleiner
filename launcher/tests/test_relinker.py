@@ -13,6 +13,8 @@ from anykyty_launcher.relinker import (PrepareError, PrepareOptions,
                                        find_folder_executable, find_relinker,
                                        find_unwrap_helper, prepare_executable,
                                        stage_inputs_folder)
+from anykyty_launcher.archive import ZarStream
+from anykyty_launcher.tool import find_tool
 from tests.support import FakeStream
 
 ELF = b"\x7fELF" + b"\x00" * 64
@@ -83,6 +85,19 @@ print('modules: ' + sys.argv[sys.argv.index('--sce-module-path') + 1])
         self.assertEqual(result.modules, ["sce_module/lib.prx"])
         self.assertEqual(stream.extract_calls, ["eboot.bin", "sce_module/lib.prx"])
         self.assertNotIn("sce_sys/param.json", stream.extract_calls)
+
+
+    @unittest.skipUnless(find_tool(source_root=str(Path(__file__).resolve().parents[2])),
+                         "anykyty-tool is not built")
+    def test_zar_prepare_uses_the_shared_reader(self):
+        fixture = Path(__file__).resolve().parents[2] / "rust/anykyty-core/tests/fixtures/small.zar"
+        stream = ZarStream(fixture)
+        scan = discover_package(stream, str(fixture))
+        self.assertEqual(scan.selected, "eboot.bin")
+        self.assertEqual([module.path for module in scan.modules], ["sce_module/lib.prx"])
+        result = prepare_executable(stream, scan, self.options())
+        self.assertTrue(Path(result.app_elf).is_file())
+        self.assertEqual(result.modules, ["sce_module/lib.prx"])
 
     def test_self_requires_a_helper(self):
         stream = self.package(True)
