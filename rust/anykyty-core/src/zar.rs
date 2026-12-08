@@ -178,7 +178,7 @@ impl ZArchive {
             if start >= self.names.len() {
                 return None;
             }
-            length |= usize::from(first) << 7;
+            length |= usize::from(self.names[start]) << 7;
             start += 1;
         }
         if start + length > self.names.len() {
@@ -331,6 +331,38 @@ impl ZArchive {
         Ok(self.cache.get(&block_index).unwrap())
     }
 
+
+    /// Read a byte range without extracting the whole file.  Used by the
+    /// launcher to inspect magic and small metadata in a large archive.
+    pub fn read_file(&mut self, path: &str, offset: u64, length: usize) -> Result<Vec<u8>> {
+        let node = self
+            .node(path)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("archive entry not found: {path}"))?;
+        if !node.is_file {
+            bail!("archive entry is a directory: {path}");
+        }
+        if offset >= node.file_size || length == 0 {
+            return Ok(Vec::new());
+        }
+        let wanted = (node.file_size - offset).min(length as u64) as usize;
+        let mut output = Vec::with_capacity(wanted);
+        let mut position = offset;
+        while output.len() < wanted {
+            let raw = node.file_offset + position;
+            let block_index = raw / BLOCK_SIZE as u64;
+            let block_offset = (raw % BLOCK_SIZE as u64) as usize;
+            let step = (wanted - output.len()).min(BLOCK_SIZE - block_offset);
+            let block = self.load_block(block_index)?;
+            if block_offset + step > block.len() {
+                bail!("archive block {block_index} is shorter than its file entry");
+            }
+            output.extend_from_slice(&block[block_offset..block_offset + step]);
+            position += step as u64;
+        }
+        Ok(output)
+    }
+
     pub fn extract_file(&mut self, path: &str, output: &Path) -> Result<()> {
         let node = self
             .node(path)
@@ -371,11 +403,15 @@ impl ZArchive {
             if entry.is_dir {
                 continue;
             }
-            if entry.path.len() < prefix_len
-                || !entry.path[..prefix_len].eq_ignore_ascii_case(prefix)
-                || (entry.path.len() > prefix_len && entry.path.as_bytes()[prefix_len] != b'/')
-            {
-                continue;
+            if !prefix.is_empty() {
+                let Some(head) = entry.path.get(..prefix_len) else {
+                    continue;
+                };
+                if !head.eq_ignore_ascii_case(prefix)
+                    || (entry.path.len() > prefix_len && entry.path.as_bytes()[prefix_len] != b'/')
+                {
+                    continue;
+                }
             }
             if let Some(limit) = max_size {
                 if entry.size > limit {
@@ -383,7 +419,7 @@ impl ZArchive {
                 }
             }
             let relative = entry.path[prefix_len..].trim_start_matches('/');
-            if relative.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+            if !crate::paths::is_safe_relative(relative) {
                 continue;
             }
             let destination = if relative.is_empty() {
@@ -412,3 +448,91 @@ fn read_u64s_be(buffer: &[u8], count: usize) -> Vec<u64> {
         .collect()
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::ZArchive;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn fixture() -> std::path::PathBuf {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("anykyty-zar-{unique}.zar"));
+        fs::write(&path, include_bytes!("../tests/fixtures/small.zar")).unwrap();
+        path
+    }
+
+    #[test]
+    fn decodes_extended_name_lengths() {
+        let path = fixture();
+        let mut archive = ZArchive::open(&path).unwrap();
+        let name = format!("long/{}.txt", "a".repeat(130));
+        assert!(archive.entries().iter().any(|entry| entry.path == name));
+        assert_eq!(archive.read_file(&name, 0, 4).unwrap(), b"long");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn lists_and_reads_ranges_without_extracting() {
+        let path = fixture();
+        let mut archive = ZArchive::open(&path).unwrap();
+        let entries = archive.entries();
+        assert!(entries.iter().any(|entry| entry.path == "sce_sys/trophy2/trophy00.ucp"));
+        assert_eq!(archive.read_file("sce_sys/param.json", 0, 2).unwrap(), b"{}");
+        assert_eq!(archive.read_file("sce_sys/param.json", 1, 1).unwrap(), b"}");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn extracts_every_file_for_an_empty_tree() {
+        let path = fixture();
+        let output = std::env::temp_dir().join(format!("anykyty-zar-all-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&output);
+        let mut archive = ZArchive::open(&path).unwrap();
+        let count = archive.extract_tree("", &output, None).unwrap();
+        assert_eq!(count, 6);
+        assert!(output.join("eboot.bin").is_file());
+        assert!(output.join("データ/メモ.txt").is_file());
+        fs::remove_dir_all(output).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ignores_non_ascii_siblings_when_extracting_a_tree() {
+        let path = fixture();
+        let output = std::env::temp_dir().join(format!("anykyty-zar-utf8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&output);
+        let mut archive = ZArchive::open(&path).unwrap();
+        let count = archive.extract_tree("sce_sys", &output, None).unwrap();
+        assert_eq!(count, 2);
+        assert!(!output.join("データ").exists());
+        fs::remove_dir_all(output).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn extracts_a_non_ascii_tree() {
+        let path = fixture();
+        let output = std::env::temp_dir().join(format!("anykyty-zar-unicode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&output);
+        let mut archive = ZArchive::open(&path).unwrap();
+        let count = archive.extract_tree("データ", &output, None).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(fs::read(output.join("メモ.txt")).unwrap(), b"unicode");
+        fs::remove_dir_all(output).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn extracts_a_tree_including_trophy_metadata() {
+        let path = fixture();
+        let output = std::env::temp_dir().join(format!("anykyty-zar-tree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&output);
+        let mut archive = ZArchive::open(&path).unwrap();
+        let count = archive.extract_tree("sce_sys", &output, None).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(fs::read(output.join("trophy2/trophy00.ucp")).unwrap(), b"trophy");
+        fs::remove_dir_all(output).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+}

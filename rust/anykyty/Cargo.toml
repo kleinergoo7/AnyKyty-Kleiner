@@ -1,6 +1,6 @@
 [package]
 name = "anykyty"
-version = "0.2.3"
+version = "0.3.0"
 edition = "2021"
 description = "AnyKyty Windows quickstart: archive inspection, extraction, SELF unwrapping and relinker orchestration"
 
@@ -20,6 +20,7 @@ path = "src/bin/AnyKytyCheck.rs"
 anyhow = "1"
 zstd = "0.13"
 libloading = "0.8"
+anykyty-core = { path = "../anykyty-core" }
 
 [target.'cfg(windows)'.dependencies]
 rfd = "0.15"

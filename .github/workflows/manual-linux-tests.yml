@@ -107,6 +107,14 @@ jobs:
           cmake --build build/pkgstream --target libpkgstream pkgstream_cpu_test --parallel 4
           ./build/pkgstream/pkgstream_cpu_test
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test the shared Rust core and build anykyty-tool
+        run: |
+          cargo test --locked --manifest-path rust/anykyty-core/Cargo.toml
+          ./scripts/ci/build-rust-linux.sh
+
       - name: Run launcher CPU tests
         run: |
           cd launcher

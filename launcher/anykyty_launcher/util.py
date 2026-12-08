@@ -103,6 +103,63 @@ def file_identity(path: Path) -> dict[str, Any]:
     }
 
 
+def folder_identity(path: Path) -> dict[str, Any]:
+    path = Path(path).expanduser().resolve()
+    stat = path.stat()
+    digest = hashlib.sha256()
+    digest.update(str(stat.st_mtime_ns).encode("ascii"))
+    names: list[str] = []
+
+    def add_file(relative: str) -> None:
+        target = path / relative
+        try:
+            target_stat = target.stat()
+        except OSError:
+            return
+        if not target.is_file():
+            return
+        names.append(relative)
+        digest.update(f"{relative}:{target_stat.st_size}:{target_stat.st_mtime_ns}\n".encode("utf-8"))
+
+    try:
+        for child in sorted(path.iterdir(), key=lambda item: item.name.casefold()):
+            names.append(child.name)
+            try:
+                child_stat = child.stat()
+                size = 0 if child.is_dir() else child_stat.st_size
+                digest.update(f"{child.name}:{size}:{child_stat.st_mtime_ns}\n".encode("utf-8"))
+            except OSError:
+                continue
+    except OSError:
+        pass
+    for relative in ("app0/eboot.bin", "app0/eboot.elf", "app0/eboot.self",
+                     "app0/eboot.fself", "eboot.bin", "eboot.elf", "eboot.self",
+                     "eboot.fself", "app0/sce_sys/param.json", "app0/sce_sys/param.sfo",
+                     "sce_sys/param.json", "sce_sys/param.sfo"):
+        add_file(relative)
+    for directory in ("app0/sce_module", "app0/sce_modules", "app0/prx",
+                      "sce_module", "sce_modules", "prx"):
+        try:
+            for child in sorted((path / directory).iterdir(), key=lambda item: item.name.casefold()):
+                if child.is_file() and not child.is_symlink():
+                    add_file(str(child.relative_to(path)))
+        except OSError:
+            continue
+    return {
+        "path": str(path),
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+        "fingerprint": digest.hexdigest(),
+        "entries": names[:200],
+    }
+
+
+def identity_for_input(path: Path, kind: str = "") -> dict[str, Any]:
+    path = Path(path).expanduser()
+    kind = kind or ("folder" if path.is_dir() else "pkg")
+    return folder_identity(path) if kind == "folder" else file_identity(path)
+
+
 def atomic_write_json(path: Path, data: Any, mode: int = 0o600) -> None:
     """Write JSON atomically; an existing file is replaced, never half-written."""
     path = Path(path)

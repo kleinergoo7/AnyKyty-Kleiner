@@ -11,7 +11,14 @@ while (($#)); do
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
+export PATH="$HOME/.cargo/bin:$PATH"
 cd launcher
+if command -v cargo >/dev/null 2>&1; then
+  ( cd .. && ./scripts/ci/build-rust-linux.sh )
+  ( cd .. && cargo test --locked --manifest-path rust/anykyty-core/Cargo.toml )
+else
+  echo "cargo not found; skipping the shared Rust core tests and anykyty-tool" >&2
+fi
 python3 -m unittest discover -s tests -v 2>&1 | tee ../launcher-tests.log
 cd ..
 ./build/pkgstream/pkgstream_cpu_test

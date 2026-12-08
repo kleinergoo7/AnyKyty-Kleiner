@@ -1,14 +1,15 @@
-# AnyKyty v0.1.0 launcher
+# AnyKyty v0.3.0 launcher
 
 > The library is `libpkgstream.so` on Linux and `libpkgstream.dll` on Windows.
 > The launcher selects the platform filename automatically.
 
 
-A graphical, per-game launcher for the experimental AnyKyty v0.1.0 build. It
-selects an FPKG directly, streams only the executable and bundled modules out
-for relinking, runs the project's `relinker`, detects the host graphics stack,
-applies adaptive graphics presets, launches the converted game, and displays
-rendered FPS separately from presentation FPS.
+A graphical, per-game launcher for the experimental AnyKyty v0.3.0 build. It
+accepts an FPKG, an `app0.zar`, or an extracted game folder, streams only the
+executable and bundled modules out for relinking, runs the project's
+`relinker`, detects the host graphics stack, applies adaptive graphics presets,
+launches the converted game, and displays rendered FPS separately from
+presentation FPS.
 
 The launcher is a Python 3 standard-library application with a Tkinter UI. It
 does not contain game assets, screenshots, proprietary SDK material, or a copy
@@ -18,14 +19,17 @@ claims.
 ## Requirements
 
 - Python 3.10 or newer with Tkinter (`python3-tk` / `python3-tkinter`).
-- The AnyKyty v0.1.0 runtime:
+- The AnyKyty v0.3.0 runtime:
   - `relinker` from the matching build (`ANYPS5_RELINKER_ONLY=ON` is enough),
   - the `libpkgstream.so` built and shipped with the release from the source in
-    the repository, in the install/runtime layout,
+    the repository, in the install/runtime layout (required for FPKG input;
+    `.zar` and folder input use the shared `anykyty-tool` helper),
   - the built runtime libraries directory (normally `core/libs/libs` with the
     `*.prx` files),
   - an FPKG the emulator can stream.
 - A Vulkan-capable AMD, NVIDIA, or Intel GPU with its normal driver.
+- The shared `anykyty-tool` helper, shipped beside the launcher; it provides
+  ZArchive reading and CPU feature detection.
 - For SELF/fSELF executables, the project's `tools/unwrap_self.py` helper.
   The launcher detects its absence and gives an actionable message. A package
   whose executable is already a plain ELF does not need the helper.
@@ -45,8 +49,10 @@ No third-party Python packages are required. See `requirements.txt`.
   `VkCache` directories below the game's run folder.
 - It never requires full package extraction. The selected executable and the
   files in `sce_module`, `sce_modules`, or `prx` are streamed into the profile
-  work folder. The game data remains in the original FPKG and the emulator
-  streams it through `ANYPS5_PKG` + `libpkgstream.so`.
+  work folder. `sce_sys` is staged because the runtime opens it through stdio.
+  FPKG data is streamed through `ANYPS5_PKG` + `libpkgstream.so`; a `.zar` is
+  opened in place through `ANYPS5_APP0_ZAR`; a folder's `app0` tree is staged
+  in the run directory.
 
 ## Quick start
 
@@ -60,7 +66,9 @@ or:
 python3 launcher.py
 ```
 
-1. Choose an FPKG with **Browse…**, then click **Inspect**.
+1. Choose an FPKG or `app0.zar` with **Browse…**, or a folder with **Folder…**,
+   then click **Inspect**. A folder that contains `app0.zar` but no extracted
+   executable is inspected through that archive automatically.
 2. Review the detected title, content version, and executable path.
 3. Confirm the relinker and libraries paths in **Advanced / Debug**. The
    shipped `libpkgstream.so` is auto-detected from the install/runtime layout
@@ -301,7 +309,7 @@ limitation.
 
 ## Integration notes
 
-This launcher is distributed as part of the AnyKyty v0.1.0 release and follows
+This launcher is distributed as part of the AnyKyty v0.3.0 release and follows
 the project's GPL-2.0 licensing; see the core release for the full licence and
 third-party notices. It invokes the project's tools but does not vendor them.
 

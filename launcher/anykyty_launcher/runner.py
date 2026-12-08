@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .archive import find_app0_zar, input_kind, is_zar_file
 from .config import AppConfig, Profile
 from .fps import (LogFps, RenderedFps, ReportFps, parse_frame_profile, parse_log_text,
                   parse_report, summary_line)
@@ -35,6 +36,7 @@ class LaunchContext:
     input_path: str = ""
     app_elf: str = ""
     warnings: list[str] = field(default_factory=list)
+    input_kind: str = "pkg"
 
 
 @dataclass
@@ -126,26 +128,33 @@ def build_launch_context(profile: Profile, config: AppConfig, hardware: Hardware
     advanced = validate_advanced(profile.advanced)
     app_elf = _check_app(profile)
     package = Path(profile.package_path)
-    if not package.is_file():
-        raise LaunchError(f"The selected FPKG is missing: {package}. Choose it again.")
-    try:
-        with package.open("rb") as handle:
-            handle.read(1)
-    except OSError as error:
-        raise LaunchError(
-            f"The selected FPKG is not readable: {package} ({error}). Check file permissions "
-            "and that it is a regular package. The launcher does not modify it.") from error
+    kind = profile.input_kind or input_kind(package)
+    if kind == "folder":
+        if not package.is_dir():
+            raise LaunchError(f"The selected game folder is missing: {package}. Choose it again.")
+    else:
+        if not package.is_file():
+            raise LaunchError(f"The selected input is missing: {package}. Choose it again.")
+        try:
+            with package.open("rb") as handle:
+                handle.read(1)
+        except OSError as error:
+            raise LaunchError(
+                f"The selected input is not readable: {package} ({error}). Check file permissions "
+                "and that it is a regular file. The launcher does not modify it.") from error
 
-    from .pkgstream import LIBPKGSTREAM_FILENAME, locate_libpkgstream
-    library_check = locate_libpkgstream(
-        config.libpkgstream_path, config.source_root, expected_sha256=config.libpkgstream_sha256,
-        extra_candidates=[str(Path(app_elf).parent.parent / LIBPKGSTREAM_FILENAME)])
-    if not library_check.ok:
-        raise LaunchError(library_check.message)
-    libpkgstream = library_check.path
+    libpkgstream = ""
     warnings: list[str] = []
-    if not library_check.matches_tested:
-        warnings.append(library_check.message)
+    if kind == "pkg":
+        from .pkgstream import LIBPKGSTREAM_FILENAME, locate_libpkgstream
+        library_check = locate_libpkgstream(
+            config.libpkgstream_path, config.source_root, expected_sha256=config.libpkgstream_sha256,
+            extra_candidates=[str(Path(app_elf).parent.parent / LIBPKGSTREAM_FILENAME)])
+        if not library_check.ok:
+            raise LaunchError(library_check.message)
+        libpkgstream = library_check.path
+        if not library_check.matches_tested:
+            warnings.append(library_check.message)
 
     run_dir = Path(profile.prepared.get("run_dir", "")) if profile.prepared else Path("")
     if not str(run_dir) or not run_dir.is_dir():
@@ -176,8 +185,26 @@ def build_launch_context(profile: Profile, config: AppConfig, hardware: Hardware
     environment = dict(os.environ)
     environment.update(advanced.get("env", {}))
     environment.update(settings_env(settings))
-    environment["ANYPS5_PKG"] = str(package)
-    environment["ANYPS5_PKGSTREAM"] = str(libpkgstream)
+    if kind == "pkg":
+        environment["ANYPS5_PKG"] = str(package)
+        environment["ANYPS5_PKGSTREAM"] = str(libpkgstream)
+        environment.pop("ANYPS5_APP0_ZAR", None)
+        environment["ANYPS5_APP0_ZAR_NONE"] = "1"
+    elif kind == "zar":
+        environment.pop("ANYPS5_PKG", None)
+        environment.pop("ANYPS5_PKGSTREAM", None)
+        environment["ANYPS5_APP0_ZAR"] = str(package)
+        environment.pop("ANYPS5_APP0_ZAR_NONE", None)
+    else:
+        environment.pop("ANYPS5_PKG", None)
+        environment.pop("ANYPS5_PKGSTREAM", None)
+        archive = find_app0_zar(package)
+        if archive is not None and is_zar_file(archive):
+            environment["ANYPS5_APP0_ZAR"] = str(archive)
+            environment.pop("ANYPS5_APP0_ZAR_NONE", None)
+        else:
+            environment.pop("ANYPS5_APP0_ZAR", None)
+            environment["ANYPS5_APP0_ZAR_NONE"] = "1"
     environment["ANYPS5_INPUT_CONFIG"] = input_path
     environment["ANYPS5_LOG_FILE"] = str(final_log)
     if log_level == "Quiet":
@@ -189,7 +216,10 @@ def build_launch_context(profile: Profile, config: AppConfig, hardware: Hardware
 
     values = {
         "app_elf": str(app_elf),
-        "pkg": str(package),
+        "pkg": str(package) if kind == "pkg" else "",
+        "input": str(package),
+        "archive": str(package) if kind == "zar" else "",
+        "game_dir": str(package) if kind == "folder" else "",
         "profile": str(Path(config.data_dir) / "profiles" / profile.key),
         "run_dir": str(run_dir),
         "libpkgstream": str(libpkgstream),
@@ -205,7 +235,7 @@ def build_launch_context(profile: Profile, config: AppConfig, hardware: Hardware
         raise LaunchError("The launch command is empty.")
     return LaunchContext(command=command, cwd=str(run_dir), env=environment,
                          log_path=str(final_log), input_path=input_path, app_elf=str(app_elf),
-                         warnings=warnings)
+                         warnings=warnings, input_kind=kind)
 
 
 def cache_targets(profile: Profile) -> list[Path]:

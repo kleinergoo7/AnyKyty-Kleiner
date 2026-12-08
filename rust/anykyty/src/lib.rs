@@ -1,11 +1,8 @@
-pub mod cpu;
+pub use anykyty_core::{cpu, pkg, report, zar};
 pub mod diag;
 pub mod gui;
-pub mod pkg;
 pub mod prepare;
-pub mod report;
 pub mod self_format;
-pub mod zar;
 
 use std::path::PathBuf;
 

@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from anykyty_launcher.config import (AppConfig, ConfigError, ConfigStore,
+from anykyty_launcher.config import (AppConfig, ConfigError, ConfigStore, Profile,
                                      default_data_dir, make_profile_key)
 
 
@@ -70,6 +70,17 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             store.load_app_config()
         self.assertEqual(store.app_path.read_text(encoding="utf-8"), "{not json")
+
+    def test_old_profiles_infer_folder_and_zar_input_kinds(self):
+        folder = Profile(key="old", package_path=str(self.root)).to_dict()
+        folder.pop("input_kind")
+        self.assertEqual(Profile.from_dict(folder).input_kind, "folder")
+        archive = Profile(key="old", package_path=str(self.root / "app0.zar")).to_dict()
+        archive.pop("input_kind")
+        self.assertEqual(Profile.from_dict(archive).input_kind, "zar")
+        empty = Profile(key="old", package_path="").to_dict()
+        empty.pop("input_kind")
+        self.assertEqual(Profile.from_dict(empty).input_kind, "pkg")
 
     def test_profile_directories_are_separate(self):
         store = ConfigStore(self.root)

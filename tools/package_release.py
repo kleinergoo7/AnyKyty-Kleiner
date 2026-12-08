@@ -107,8 +107,12 @@ def linux_cxx_runtimes():
     dependencies (floor: Ubuntu 24.04, glibc 2.39).
     """
     runtimes = []
+    configured = os.environ.get("ANYKYTY_CXX_RUNTIME_DIR", "")
+    directories = ([configured] if configured else []) + [
+        "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/lib64", "/usr/lib64"
+    ]
     for name in ("libc++.so.1", "libc++abi.so.1", "libunwind.so.1", "libgcc_s.so.1"):
-        for directory in ("/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu"):
+        for directory in directories:
             candidate = Path(directory) / name
             if candidate.is_file():
                 runtimes.append((Path(os.path.realpath(candidate)), "libs/" + name))
@@ -374,6 +378,13 @@ def package(platform, build, output, version, *, formats=("zip", "tar.gz"), comp
                 for path in sorted((ROOT / directory).rglob("*"))
                 if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
             )
+        if platform == "linux":
+            helper = ROOT / "build-rust" / "anykyty-tool"
+            if not helper.is_file():
+                raise RuntimeError(
+                    "Missing launcher helper build-rust/anykyty-tool; "
+                    "run scripts/ci/build-rust-linux.sh first")
+            entries.append((helper, "launcher/anykyty-tool"))
         if platform == "linux":
             entries.extend(linux_cxx_runtimes())
         if stem is not None:

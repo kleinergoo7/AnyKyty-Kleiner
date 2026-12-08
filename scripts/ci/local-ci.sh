@@ -8,6 +8,7 @@
 #   local-ci.sh tests                # launcher + pkgstream + CPU tests
 #   local-ci.sh package              # package + validate artifacts
 #   local-ci.sh rust-windows         # cross-build the Rust AnyKyty executables on Ubuntu
+#   local-ci.sh rust-linux           # build the shared Rust helper for Linux
 #   local-ci.sh package-windows      # assemble the no-Python Windows quickstart
 #   local-ci.sh winelib              # build/test Windows pkgstream code as winelib
 #   local-ci.sh winelib-loading      # winelib ELF loading-screen target
@@ -17,7 +18,7 @@ MODE="${1:---help}"
 case "$MODE" in
   preflight)
     python3 -c 'import yaml; [yaml.safe_load(open(p)) for p in [".github/workflows/manual-linux.yml", ".github/workflows/manual-windows.yml", ".github/workflows/manual-linux-tests.yml", ".github/workflows/manual-windows-tests.yml"]]; print("workflows: YAML OK")'
-    bash -n scripts/ci/setup.sh && bash -n scripts/ci/configure.sh && bash -n scripts/ci/build.sh && bash -n scripts/ci/test.sh && bash -n scripts/ci/package.sh && bash -n scripts/ci/validate-artifacts.sh && bash -n scripts/ci/build-rust-windows.sh && bash -n scripts/ci/package-windows.sh && bash -n scripts/ci/winelib.sh && bash -n scripts/ci/winelib-loading.sh && echo "scripts: bash -n OK"
+    bash -n scripts/ci/setup.sh && bash -n scripts/ci/configure.sh && bash -n scripts/ci/build.sh && bash -n scripts/ci/test.sh && bash -n scripts/ci/package.sh && bash -n scripts/ci/validate-artifacts.sh && bash -n scripts/ci/build-rust-windows.sh && bash -n scripts/ci/build-rust-linux.sh && bash -n scripts/ci/package-windows.sh && bash -n scripts/ci/winelib.sh && bash -n scripts/ci/winelib-loading.sh && echo "scripts: bash -n OK"
     python3 -m py_compile tools/package_release.py && echo "package_release.py: compile OK"
     ./scripts/ci/configure.sh --mode full --march x86-64-v3 --optimize true --testing OFF
     cmake --build build --target kyty_gpu-configure
@@ -51,6 +52,9 @@ case "$MODE" in
   rust-windows)
     ./scripts/ci/build-rust-windows.sh
     ;;
+  rust-linux)
+    ./scripts/ci/build-rust-linux.sh
+    ;;
   package-windows)
     ./scripts/ci/package-windows.sh
     ;;
@@ -61,7 +65,7 @@ case "$MODE" in
     ./scripts/ci/winelib-loading.sh
     ;;
   *)
-    echo "usage: local-ci.sh {preflight|build|incremental|--target T|tests|package|winelib|winelib-loading}" >&2
+    echo "usage: local-ci.sh {preflight|build|incremental|--target T|tests|package|rust-windows|rust-linux|package-windows|winelib|winelib-loading}" >&2
     exit 2
     ;;
 esac

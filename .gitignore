@@ -161,3 +161,6 @@ libpkgstream.so
 !gta6/evidence/**/*.png
 !gta6/evidence/**/*.log
 !gta6/evidence/**/SHA256SUMS
+
+# Rust build output
+rust/anykyty-core/target/

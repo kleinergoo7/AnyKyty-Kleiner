@@ -41,7 +41,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  VERSION: v0.1.0
+  VERSION: v0.3.0
   CCACHE_COMPRESS: "true"
   CCACHE_SLOPPINESS: ""
   CCACHE_BASEDIR: ${{ github.workspace }}

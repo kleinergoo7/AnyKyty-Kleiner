@@ -1,5 +1,12 @@
 # Project status — v0.1.0
 
+> **v0.3.0 test builds.** The `m2-capture-replay` integration branch produces
+> v0.3.0 Linux and Windows test artifacts with a shared Rust core, Linux
+> `.zar`/folder input and Windows parity. They are **not public releases**;
+> KI-21 and KI-22 still block publication. The v0.1.0 material below remains
+> the last public developer preview.
+
+
 **Snapshot date:** 2026-12-05  
 **Release:** v0.1.0 Experimental Developer Preview  
 **Base commit:** `0131a76014adbae567d84d4c92162fa04c993253` (final v0.1.0 release head)  

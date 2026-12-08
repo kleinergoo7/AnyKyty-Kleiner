@@ -1,0 +1,26 @@
+[package]
+name = "anykyty-core"
+version = "0.3.0"
+edition = "2021"
+description = "Shared AnyKyty input, archive, CPU and error routines"
+
+[lib]
+name = "anykyty_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "anykyty-tool"
+path = "src/bin/anykyty-tool.rs"
+
+[dependencies]
+anyhow = "1"
+zstd = "0.13"
+libloading = "0.8"
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

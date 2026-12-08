@@ -8,10 +8,46 @@ v0.1.0 is the first public preview.
 
 | Version | Date | Base commit | Status |
 |---|---|---|---|
+| 0.3.0 | 2026-12-08 | `m2-capture-replay` test branch | Internal test build; publication blocked by KI-21/KI-22 |
 | 0.1.0 | 2026-12-05 | `0131a76014adbae567d84d4c92162fa04c993253` (final release head) | Experimental Developer Preview |
 
 No earlier public release exists. Development builds before this date were
 private and are not compatibility references.
+
+## v0.3.0 — 2026-12-08 (internal test build)
+
+### Added
+
+- A shared Rust core for ZArchive reading, FPKG streaming, CPU policy, platform
+  names, `sce_sys` staging, save directories and failure summaries; Windows
+  `AnyKyty.exe` and the Linux `anykyty-tool` helper use the same code.
+- Linux launcher input parity: an FPKG, an `app0.zar` or an extracted folder
+  now share one prepare/launch path. The archive is read in place and only the
+  executable, modules and `sce_sys` are written.
+- Automatic `--to-intel` conversion from SSE4a/CLWB detection on Linux and
+  Windows, with the `ANYKYTY_TO_INTEL` override.
+- A structured `error.log` summary on a nonzero exit, with decoded NTSTATUS
+  and POSIX signal exits.
+- Windows save directories and full `sce_sys` extraction, including trophy
+  metadata.
+- A winelib developer build and loading-screen target. The native fixed-base
+  loader reaches the real guest loading screen; the winelib host remains
+  blocked by Wine's low-memory reservation (see `docs/dev/WINELIB.md`).
+
+### Fixed
+
+- Relinker-generated `work/app0` (converted `*.guest.prx` modules) is merged
+  into `run/app0`, so prepared executables find their modules (KI-24).
+- ZArchive extraction no longer panics on non-ASCII sibling paths, and
+  extended name lengths are decoded correctly.
+- Linux folder input detects `app0.zar`, avoids copying it into the run tree,
+  and no longer reports an intentional Stop as a crash.
+
+### Publication gate
+
+This is an internal test build. KI-21 (SPIRV-Tools licensing) and KI-22
+(submodule notices) remain open; do not publish the artifacts as a public
+release until both are resolved.
 
 ## v0.1.0 — 2026-12-05
 

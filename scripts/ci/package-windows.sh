@@ -8,7 +8,7 @@ set -euo pipefail
 ROOT_DIR=$(cd "$(dirname "$0")/../.." && pwd -P)
 NATIVE_DIR=""
 OUTPUT="$ROOT_DIR/dist-windows"
-VERSION="v0.2.2"
+VERSION="v0.3.0"
 MARCH=${MARCH:-x86-64-v3}
 while (($#)); do
   case "$1" in
@@ -77,7 +77,7 @@ cp "$ROOT_DIR/README-WINDOWS.md" "$PATCH/"
 cat > "$PATCH/PATCH-NOTES.txt" <<'TXT'
 AnyKyty patch
 
-Extract these files over the full v0.2.0/v0.2.1 AnyKyty folder:
+Extract these files over the full v0.2.x/v0.3.0 AnyKyty folder:
   AnyKyty.exe
   AnyKytyCheck.exe
   libs\libc.prx
