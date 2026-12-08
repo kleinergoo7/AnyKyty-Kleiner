@@ -89,7 +89,7 @@ harness catches a mutated expectation while passing a hand-written twin.
   empty-walk and data-bound compute-loop work that M1 identified as its runtime
   dependency. It is not a loop cap and it is not the same as M4b precook work.
   M4b (precook, pipeline binaries, zero-compile audit) follows M4a and a passing
-  M1 runtime gate.
+  M1 runtime gate. The donor conflict and safe next seams are recorded in [M4A_INVESTIGATION.md](M4A_INVESTIGATION.md).
 - **M5** and **M6** are out of scope for the current phase. M5 is the unified
   memory policy and pressure controller; M6 is an optional Rust evaluation only
   after M1–M5 are stable. No production Rust is planned in M1–M2 or this phase.
