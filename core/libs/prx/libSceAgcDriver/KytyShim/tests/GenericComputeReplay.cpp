@@ -1627,6 +1627,63 @@ int remapReplay(const std::filesystem::path& tool, const std::filesystem::path& 
         std::cerr << "remap replay files: " << directory << '\n' << result << '\n';
         throw std::runtime_error("the group-tagged remap replay did not restore every boundary snapshot");
     }
+    // A boundary group whose new backing is all zero has no Snapshot chunk.
+    // The Range chunk must still be cleared, otherwise the previous group's
+    // bytes survive at the same address.
+    {
+        const auto zeroDirectory = directory / "zero-page" / "capture";
+        std::filesystem::create_directories(zeroDirectory.parent_path());
+        std::vector<std::byte> zeros(0x4000, std::byte{0});
+        AgcDriver::FrameCaptureWriter writer(zeroDirectory);
+        writer.WriteRange(RangeA, first.size(), AgcDriver::FrameRangeKind::Watched, 3,
+                          AgcDriver::FrameRangeAccess::Readable | AgcDriver::FrameRangeAccess::Writable, 0);
+        writer.WriteRange(RangeA, first.size(), AgcDriver::FrameRangeKind::Watched, 3,
+                          AgcDriver::FrameRangeAccess::Readable | AgcDriver::FrameRangeAccess::Writable, 1);
+        writer.WriteSnapshot(0, RangeA, first);
+        writer.WriteSnapshot(1, RangeA, zeros);
+        std::uint64_t ordinal = 0;
+        const auto emit = [&](AgcDriver::FrameCall call) {
+            call.ordinal = ++ordinal;
+            call.thread = 1;
+            writer.WriteCall(call);
+        };
+        emit({.kind = FrameCallKind::FrameStart, .values = {0}});
+        AgcDriver::FrameCall memory;
+        memory.kind = FrameCallKind::Memory;
+        memory.values = {0, 0};
+        emit(memory);
+        AgcDriver::FrameCall remap;
+        remap.kind = FrameCallKind::SparseBind;
+        remap.address = RangeA;
+        remap.size = zeros.size();
+        remap.values = {static_cast<std::uint64_t>(AgcDriver::FrameSparseResourceKind::GuestRange), 1,
+                        RangeA, zeros.size(), 4096, 1, 0, 1, 0,
+                        AgcDriver::FrameSparseBindFlags::RemapBoundary | AgcDriver::FrameSparseBindFlags::GuestRange,
+                        0};
+        emit(remap);
+        AgcDriver::FrameCall boundary;
+        boundary.kind = FrameCallKind::Memory;
+        boundary.flags = AgcDriver::FrameMemoryFlags::RemapSnapshot;
+        boundary.values = {1, 0};
+        emit(boundary);
+        emit({.kind = FrameCallKind::End, .values = {}});
+        writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"calls_format\":4,\"source\":\"synthetic\","
+                      "\"arena_base\":65536,\"arena_bytes\":1082331693056,\"remaps\":1,"
+                      "\"memory_complete\":true,\"expected\":{\"references\":[]}}\n");
+        const auto zeroLog = zeroDirectory / "replay.log";
+        const auto zeroCommand = quote(tool) + " " + quote(zeroDirectory) +
+                                 " --strict --no-synthesize --repeat 1 --cold-pipelines --output-hash " +
+                                 std::to_string(RangeA) + ":16 > " + quote(zeroLog) + " 2>&1";
+        const int zeroStatus = std::system(zeroCommand.c_str());
+        const auto zeroResult = readFile(zeroLog);
+        const auto zeroExpected = addressHash(RangeA, hashOf(std::span<const std::byte>(zeros).first(16)));
+        if (zeroStatus != 0 || zeroResult.find(zeroExpected) == std::string::npos ||
+            zeroResult.find("\"remap_boundaries\":1") == std::string::npos) {
+            std::cerr << "zero-page remap files: " << zeroDirectory << '\n' << zeroResult << '\n';
+            throw std::runtime_error("an all-zero boundary group retained the previous bytes");
+        }
+    }
+
     // A duplicate boundary group must be refused in strict mode, not replayed
     // as if the second epoch were continuous with the first.
     {

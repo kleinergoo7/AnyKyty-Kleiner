@@ -150,6 +150,7 @@ if(ANYPS5_LTO AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     # LibcCaptureRegisters/LibcRestoreRegisters symbols survive.
     set_source_files_properties(
         ${LIBC_DIR}/src/specifics/x86_64/RegisterContext.cpp
+        ${LIBC_DIR}/src/StandardStreams.cpp
         PROPERTIES COMPILE_OPTIONS "-fno-lto")
 endif()
 target_include_directories(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
