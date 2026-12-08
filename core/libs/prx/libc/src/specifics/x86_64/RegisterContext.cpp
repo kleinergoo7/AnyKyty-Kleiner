@@ -1,8 +1,10 @@
 #include <cstdint>
 #include <cstdlib>
 
-extern "C" void LibcCaptureRegisters(std::uintptr_t*);
-extern "C" [[noreturn]] void LibcRestoreRegisters(const std::uintptr_t*);
+// Defined in the global assembly below; GCC full LTO otherwise discards the
+// definitions because it cannot see the asm references.
+extern "C" [[gnu::used]] void LibcCaptureRegisters(std::uintptr_t*);
+extern "C" [[gnu::used, noreturn]] void LibcRestoreRegisters(const std::uintptr_t*);
 
 #if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
 asm(
@@ -11,7 +13,7 @@ asm(
 ".private_extern _LibcCaptureRegisters\n"
 "_LibcCaptureRegisters:\n"
 #else
-".hidden LibcCaptureRegisters\n"
+".globl LibcCaptureRegisters\n"
 ".type LibcCaptureRegisters,@function\n"
 "LibcCaptureRegisters:\n"
 #endif
@@ -26,7 +28,7 @@ asm(
 "_LibcRestoreRegisters:\n"
 #else
 ".size LibcCaptureRegisters,.-LibcCaptureRegisters\n"
-".hidden LibcRestoreRegisters\n.type LibcRestoreRegisters,@function\n"
+".globl LibcRestoreRegisters\n.type LibcRestoreRegisters,@function\n"
 "LibcRestoreRegisters:\n"
 #endif
 "movq %rdi,%r10\nmovq 128(%r10),%r11\n"

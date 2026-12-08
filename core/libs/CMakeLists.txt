@@ -47,7 +47,7 @@ if(MINGW)
     check_cxx_source_compiles("#ifdef __USING_SJLJ_EXCEPTIONS__\n#error\n#endif\nint main() { return 0; }" ANYPS5_MINGW_DWARF_EXCEPTIONS)
     unset(CMAKE_REQUIRED_FLAGS)
     if(NOT ANYPS5_MINGW_DWARF_EXCEPTIONS)
-        check_cxx_source_compiles("#if !defined(__SEH__) || defined(__USING_SJLJ_EXCEPTIONS__)\n#error\n#endif\n[[gnu::sysv_abi, gnu::noinline]] void Throw() { throw 1; }\n[[gnu::sysv_abi, gnu::noinline]] int Catch() { try { Throw(); } catch (int value) { return value; } return 0; }\nint main() { return Catch() != 1; }" ANYPS5_MINGW_SYSV_SEH_EXCEPTIONS)
+        check_cxx_source_compiles("#if !defined(__SEH__) || defined(__USING_SJLJ_EXCEPTIONS__)\n#error\n#endif\n[[gnu::sysv_abi, gnu::noinline]] int Sum(int first, ...) { __builtin_sysv_va_list args; __builtin_sysv_va_start(args, first); int total = first; for (int i = 0; i < 3; ++i) total += __builtin_va_arg(args, int); __builtin_sysv_va_end(args); return total; }\n[[gnu::sysv_abi, gnu::noinline]] void Throw() { throw 1; }\n[[gnu::sysv_abi, gnu::noinline]] int Catch() { try { Throw(); } catch (int value) { return value; } return 0; }\nint main() { return Sum(1, 2, 3, 4) != 10 || Catch() != 1; }" ANYPS5_MINGW_SYSV_SEH_EXCEPTIONS)
         if(NOT ANYPS5_MINGW_SYSV_SEH_EXCEPTIONS)
             message(FATAL_ERROR "The Windows libraries require DWARF exceptions or GCC with System V ABI SEH support. Use the toolchains listed in docs/dev/BUILD.md.")
         endif()
@@ -144,6 +144,14 @@ set(LIBC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/prx/libc)
 add_library(libc SHARED EXCLUDE_FROM_ALL)
 set(LIBS_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 add_subdirectory(${LIBC_DIR} ${CMAKE_CURRENT_BINARY_DIR}/prx/libc)
+if(ANYPS5_LTO AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # GCC's LTO plugin does not carry the global asm register-capture
+    # definitions in this translation unit. Compile it natively so the
+    # LibcCaptureRegisters/LibcRestoreRegisters symbols survive.
+    set_source_files_properties(
+        ${LIBC_DIR}/src/specifics/x86_64/RegisterContext.cpp
+        PROPERTIES COMPILE_OPTIONS "-fno-lto")
+endif()
 target_include_directories(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 if(WIN32)
     target_compile_options(libc PRIVATE "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/prx/libc/include/HostStandardStreams.hpp\"")
