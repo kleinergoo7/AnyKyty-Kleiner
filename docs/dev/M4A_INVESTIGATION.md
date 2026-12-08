@@ -66,3 +66,17 @@ M4a needs either:
 
 Until then, M4a is **blocked**, and M4b precook/pipeline-binary integration must
 not freeze caches against the old model.
+
+## 2026-12-08 correction after the interface audit
+
+The donor `e5477b82bfc7` is **not** a new runaway-loop model. Its
+`ir/passes/LoopGuard.*` and `RayQueryOracle.*` are byte-identical to local, its
+`Program.cpp` validation is semantically equivalent (same failure strings and
+dominance checks), and it has no graphics/pixel loop guard. The donor is a
+performance/memory refactor of the same shader model.
+
+The safe behavior-preserving donor subset (opcode metadata, `SmallUseList`,
+ResourceTracking early-out, cleanup, WaveSplit bounds) was ported on
+`m4a-donor-port` and merged; see [M4A_DONOR_PORT.md](M4A_DONOR_PORT.md). The
+M1 runtime gate still needs a local semantic loop model; it cannot be closed by
+importing this donor or by an arbitrary iteration cap.
