@@ -29,8 +29,10 @@ fi
 export CC_x86_64_pc_windows_gnu="$CC"
 export AR_x86_64_pc_windows_gnu="$AR"
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER:-$CC}"
-# Keep the developer's home and cargo cache out of the shipped binaries.
-REMAP="--remap-path-prefix=$HOME=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/build/cargo"
+# Keep the developer's home, cargo cache and checkout path out of the shipped binaries.
+REMAP="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/build/cargo"
+REMAP="$REMAP --remap-path-prefix=$ROOT_DIR=/build/src"
+REMAP="$REMAP --remap-path-prefix=$HOME=/build"
 export RUSTFLAGS="${RUSTFLAGS:-} $REMAP"
 
 mkdir -p "$OUT_DIR"
