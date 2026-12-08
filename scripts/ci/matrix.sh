@@ -158,7 +158,7 @@ static_one() {
   # PE inspection is compile-time/static only. Never execute the binaries.
   local files=()
   while IFS= read -r -d '' file; do files+=("$file"); done \
-    < <(find "$dir" -maxdepth 6 -type f \( -name '*.exe' -o -name '*.dll' -o -name '*.prx' \) \
+    < <(find -L "$dir" -maxdepth 6 -type f \( -name '*.exe' -o -name '*.dll' -o -name '*.prx' \) \
         -not -path '*/CMakeFiles/*' -print0)
   if ((${#files[@]} == 0)); then
     echo "[matrix] $config: no PE artifacts; build the configuration before static validation" >&2

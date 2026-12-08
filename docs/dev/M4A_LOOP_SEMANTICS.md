@@ -13,7 +13,7 @@ regression test. The live M1 attempt still ended in a GPU ring timeout after
 | `02defa99cc8f3d1e` | PS wave32 | 3 guarded loops; `[HACK]` 16,384 hit in the 600 s run |
 | `4b11192686436011` | PS | 3 guarded loops; `[HACK]` 16,384 hit in the 600 s run |
 | `0d33b277a4446adf` | PS | 3 guarded loops; `[HACK]` 16,384 hit in the 600 s run; the 2026-12-08 async-off live run compiles it and then the GPU ring times out |
-| `817d9d2f8e73938d` | CS wave64 | 1 guarded loop; 1,048,576 hit in the 4096-limit session `20261207-073452`, not in the 600 s run; BLAS geometry-count scan |
+| `817d9d2f8e73938d` | CS wave64 | 1 guarded loop; 1,048,576 hit in the 4096-limit session `20261207-073452`, not in the 600 s run; suspected BLAS scan (geometry count is a hypothesis) |
 | `fb3ca6c727da6121` | CS wave64 indirect | 4 guarded loops; 413 s ring timeout before a mark was read |
 
 The four 16,384-hit pixel diagnostics are emitted with `KYTY_DEBUG_LOOP_ITERATIONS`
@@ -69,13 +69,15 @@ both poison values pass.
   the fix targets.
 - A diagnostic 700 s async-off run at 1280x720 with
   `KYTY_GUARD_PIXEL_LOOPS=16384` logged `0d33` as `3 loops guarded after 16384
-  iterations, 0 left unguarded`, but produced **no** loop-guard mark and **no**
-  device loss. Instead, presentation fell to ~0.01 FPS while huge compute
-  shaders were compiled one at a time (`generic-not-prepared:no-recipe`,
-  `Pipeline stall: 1 pipelines left`, ~5 s each). The 16,384 pixel guard
-  therefore does not reproduce or fix the original ring timeout, and the
-  remaining startup blocker is compute-pipeline preparation (M4b), not a pixel
-  loop cap.
+  iterations, 0 left unguarded`; `0d33` produced **no** mark and there was
+  **no** device loss. However, the same run hit the 16,384 guard for `4b11`,
+  `3506` and `02de` (three `[HACK]` marks; the notice text says 1,048,576
+  because of the known diagnostics bug). Presentation then fell to ~0.01 FPS
+  while huge compute shaders were compiled one at a time
+  (`generic-not-prepared:no-recipe`, `Pipeline stall: 1 pipelines left`,
+  ~5 s each). The guard therefore caps three other pixel loops but does not
+  reproduce or fix the `0d33` path; the final stall is compute-pipeline
+  preparation (M4b). The pixel-loop problem is still present.
 - The 16,384 guard hit for `0d33` has not been tied to one of the three ISA
   back edges. Run a short session with `KYTY_GUARD_PIXEL_LOOPS=16384` to get the
   exact `debug loop guard` block, then capture that draw with M2 and replay it.

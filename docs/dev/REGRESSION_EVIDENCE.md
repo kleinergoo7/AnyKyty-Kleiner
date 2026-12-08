@@ -3,8 +3,9 @@
 Status: **partial final validation.** Linux native tests are real; Windows checks
 are compilation/static only and no Windows binary was executed. Build evidence
 spans `1b0b6e98501b5de04912040c210c81c9b235c896` (Linux GCC, win-llvm) and
-`ef21edba12ea5ac530218c24f5360e07e30cb180` (Linux Clang, win-gcc; the EXECZ
-fix). The documentation tip is `407ff7a97b` on `modernization/m3-m4`. The M1
+`ef21edba12ea5ac530218c24f5360e07e30cb180` (product source for Linux Clang
+and win-gcc; their build trees are at `407ff7a97b`/dirty test edits). The current
+documentation tip is `b52002f31a` on `modernization/m3-m4`. The M1
 runtime gate failed at 480 s with an amdgpu ring timeout (see below).
 
 ## M1 unit gate — 29/29
@@ -18,9 +19,10 @@ NOBLE_BINDS="$HOME/arch-work/AnyKyty-Public:/work/src \
 
 Result: **100% tests passed, 0 failed out of 29** (11 APR reads + 18
 shader/recompiler/descriptor tests). `kyty_shim_quad_live_value` now includes a
-direct `EmitConditionRef` regression for both `ExecNonZero` and `ExecZero`: a
-true helper lane must not change the vote, while live lanes still vote. It
-passes for wave32/wave64 and both poison values.
+direct `EmitConditionRef` regression for `ExecNonZero` (the condition the
+translator emits for both EXECZ and EXECNZ after its outer negation): a true
+helper lane must not change the vote, while live lanes still vote. It passes for
+wave32/wave64 and both poison values.
 
 Count reconciliation: the historical M2 gate log is 23/23 = 6 capture/replay +
 17 shader/recompiler tests. The 11 APR tests are a separate M1 run. The combined
@@ -198,10 +200,11 @@ and record the post-fix M3 log. A re-review is still required.
   with `VK_ERROR_DEVICE_LOST` and an `amdgpu ring gfx timeout, soft recovered`
   after compiling `0d33b277`. It did not reach gameplay.
 - A 700 s diagnostic with `KYTY_GUARD_PIXEL_LOOPS=16384` reached 703 s with no
-  ring reset/device loss, but `0d33` had 3 guarded loops and no guard mark;
-  presentation then stalled at ~0.01 FPS in compute-pipeline preparation. This
-  is not a pass; it separates the original ring timeout from the M4b startup
-  pipeline stall.
+  ring reset/device loss. `0d33` had 3 guarded loops and no guard mark, but the
+  run did hit the 16,384 guard for `4b11`, `3506` and `02de` (the `[HACK]` text
+  says 1,048,576). Presentation then stalled at ~0.01 FPS in compute-pipeline
+  preparation. This is not a pass: it separates the original ring timeout from
+  the M4b stall but the pixel-loop problem persists in three other shaders.
 - Host M3 Mesa 26.2.8: 9 pass / 2 capacity-fixture mirror failures / 2 hardware
   skips. Mirror probe headroom fixed; details in
   [M3_HOST_VALIDATION.md](M3_HOST_VALIDATION.md).

@@ -61,9 +61,11 @@ arbitrary cap is forbidden. The remaining work is a local semantic loop model
 (uniform guards, empty-walk bounds, pointer/range validation, cycle detection)
 with runtime iteration; it cannot be resolved by importing this donor.
 
-The live gate was not reattempted in this batch: the prepared runtime's
-`app.elf` and guest library set are produced by the separate runtime packaging
-tree, not by this repository's CMake targets. Rebuilding `kyty_gpu`/the guest
+The live gate was reattempted on 2026-12-08 at `ef21edba`: the async-off
+1280x720 run lost the device at 480 s after compiling `0d33b277`
+(`amdgpu ring gfx timeout, soft recovered`). The prepared runtime's `app.elf`
+and guest library set are produced by the separate runtime packaging tree, not
+by this repository's CMake targets. Rebuilding `kyty_gpu`/the guest
 PRX here does not produce a deployable `app.elf`, and executing an old app would
 not validate this branch. This is recorded as a genuine environment blocker,
 not as a pass.

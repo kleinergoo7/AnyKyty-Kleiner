@@ -21,8 +21,9 @@ stale PRX set, not a missing host application.
 
 ## Staged revision and artifacts
 
-- Source: `modernization/m3-m4` at `ef21edba12ea5ac530218c24f5360e07e30cb180`
-  (`407ff7a9` only adds documentation).
+- Source: `modernization/m3-m4`; runtime product source
+  `ef21edba12ea5ac530218c24f5360e07e30cb180`. Later `407ff7a9`/`6beb4ed`
+  commits add documentation, tests and CI, not runtime product code.
 - Stage: `<data-disk>/anykyty-runtime-stage/2026-12-08-ef21edba`
 - Game FPKG: `GAME00000_00-GRANDTHEFTAUTO00` (GTA VI), profile
   `GAME00000-01.002.001-<profile-id>`.
@@ -93,9 +94,12 @@ stale PRX set, not a missing host application.
   iterations, 0 left unguarded` and produced no loop-guard mark. Presentation
   fell to ~0.01 FPS while huge compute shaders were compiled one at a time
   (`generic-not-prepared:no-recipe`, `Pipeline stall: 1 pipelines left`,
-  ~5 s each). This is a startup-pipeline stall (M4b), not a pixel-loop cap
-  result; it is not M1 acceptance because the title presented essentially no
-  frames for the last minutes. Screenshots:
+  ~5 s each). The run also hit the 16,384 pixel guard for `4b11`, `3506` and
+  `02de` (three `[HACK]` marks; the notice text says 1,048,576 because of the
+  known diagnostics bug). It is therefore a startup-pipeline stall (M4b) after
+  three other pixel loops were capped, not a `0d33` cap result, and the pixel
+  loop problem persists. It is not M1 acceptance because the title presented
+  essentially no frames for the last minutes. Screenshots:
   `<data-disk>/anykyty-test/screens-guard-700/`; summary
   `evidence/session-20261208-183259.json`.
 
@@ -123,8 +127,9 @@ Both attempts are recorded; neither is M1 acceptance.
    `<data-disk>/anykyty-test/screens-m1-cache/`.
 - The 1280x720 attempt is the closest M1 evidence: async-off, 480 s, no
   gameplay reached, ring timeout after the known pixel shader `0d33b277` was
-  compiled. **M1 remains failed/blocked**; the remaining work is the same
-  shader/loop path described in [M4A_LOOP_SEMANTICS.md](M4A_LOOP_SEMANTICS.md).
+  compiled. **M1 remains failed/blocked**; the remaining work is the pixel-loop
+  path in [M4A_LOOP_SEMANTICS.md](M4A_LOOP_SEMANTICS.md) plus the startup
+  compute-pipeline preparation (M4b) seen in the 700 s diagnostic.
 - The title's `FPS:` value is presentation cadence, not rendered FPS; the
   parenthesized number is the presented frame count. Rendered FPS has not yet
   been measured separately.

@@ -1,16 +1,18 @@
 # Windows GCC non-LTO full build — 2026-12-08
 
-Status: **full guest build completed; compilation/static validation only. No
-Windows binary was executed.**
+Status: **full guest build completed from a `407ff7a97b`-dirty working tree
+(product source `ef21edba` plus the EXECZ regression test); compilation/static
+validation only. No Windows binary was executed.**
 
 ## Decision
 
 GCC MinGW is the portability validation toolchain. The maintainable result is a
 complete **non-LTO** GCC guest build. Both production LLVM toolchains keep
-ThinLTO/PGO unchanged:
+ThinLTO; the recorded build caches have an empty PGO profile, so this evidence
+does not claim PGO was applied:
 
-- `linux-clang`: `ANYPS5_LTO=ON`, `ANYPS5_KYTY_THIN_LTO=ON`, PGO unchanged.
-- `win-llvm`: `ANYPS5_LTO=ON`, `ANYPS5_KYTY_DLL_THIN_LTO=ON`, PGO unchanged.
+- `linux-clang`: `ANYPS5_LTO=ON`, `ANYPS5_KYTY_THIN_LTO=ON`, PGO profile empty.
+- `win-llvm`: `ANYPS5_LTO=ON`, `ANYPS5_KYTY_DLL_THIN_LTO=ON`, PGO profile empty/off.
 
 ## Toolchain
 
@@ -90,10 +92,10 @@ FFmpeg build; this is a reproducibility gap, not a GCC compile failure.
 
 - Parallel `llvm-readobj --file-headers --coff-imports --coff-exports --unwind`
   and `llvm-objdump -p` over the relinker, ABI executable and 413 unpatched
-  PRX files: **415 checked, 0 failures**. The same check is now part of
-  `scripts/ci/matrix.sh static win-gcc` (it includes `.prx` as well as
-  `.exe`/`.dll`), so the claim is reproducible from the repo. The recorded
-  manual run is in the build-tree evidence logs.
+  PRX files: **415 checked, 0 failures**. `scripts/ci/matrix.sh static win-gcc` now
+  scans all `.exe`/`.dll`/`.prx` artifacts (a superset of these 415); the exact
+  413 unpatched PRX + relinker + ABI check was rerun manually with 0 failures.
+  The recorded manual run is in the build-tree evidence logs.
 - ABI executable: COFF x86-64, console subsystem, 85 `.pdata`/`.xdata` entries,
   no export table, KERNEL32/UCRT/`libstdc++-6.dll` imports.
 - No Windows binary was executed.

@@ -43,7 +43,6 @@ struct Shader {
 	uint32_t              own       = 0;
 	uint32_t              vote      = 0;
 	uint32_t              condition = 0;
-	uint32_t              condition_zero = 0;
 };
 
 Shader Build(uint32_t wave_size) {
@@ -92,15 +91,11 @@ Shader Build(uint32_t wave_size) {
 		auto& condition_inst = condition_block.AppendNewInst(
 		    IR::ValueOpcode::ConditionRef, {IR::Value(&predicate_inst)},
 		    static_cast<uint64_t>(CFG::BranchCondition::ExecNonZero));
-		auto& condition_zero_inst = condition_block.AppendNewInst(
-		    IR::ValueOpcode::ConditionRef, {IR::Value(&predicate_inst)},
-		    static_cast<uint64_t>(CFG::BranchCondition::ExecZero));
 		Emit::ValueEmitContext condition_context(state);
 		condition_context.Define(predicate_inst,
 		                         Emit::Binary(state, spv::OpINotEqual, boolean, value,
 		                                      Emit::ConstantU32(state, 0)));
-		shader.condition      = Emit::EmitConditionRef(condition_context, condition_inst);
-		shader.condition_zero = Emit::EmitConditionRef(condition_context, condition_zero_inst);
+		shader.condition = Emit::EmitConditionRef(condition_context, condition_inst);
 	}
 	const auto ballot = builder.AllocateId();
 	builder.AddFunction(spv::OpGroupNonUniformBallot, Emit::TypeU32Vector(state, 4), ballot,
@@ -359,16 +354,6 @@ void HelpersDoNotHoldTheExecVote(const Shader& shader, uint32_t poison) {
 		Check(live_vote == expected,
 		      label + ": lane " + std::to_string(lane) + " votes " + std::to_string(live_vote) +
 		          " for a live lane, expected " + std::to_string(expected));
-		const auto zero_helper  = with_helpers.At(shader.condition_zero, lane);
-		const auto zero_control = control.At(shader.condition_zero, lane);
-		Check(zero_helper == zero_control,
-		      label + ": EXECZ lane " + std::to_string(lane) + " votes " + std::to_string(zero_helper) +
-		          " with a true helper lane, expected " + std::to_string(zero_control) + " without it");
-		const auto zero_live = with_live.At(shader.condition_zero, lane);
-		const auto zero_expected = any_live ? 1u : 0u;
-		Check(zero_live == zero_expected,
-		      label + ": EXECZ lane " + std::to_string(lane) + " votes " + std::to_string(zero_live) +
-		          " for live lanes, expected " + std::to_string(zero_expected));
 	}
 }
 

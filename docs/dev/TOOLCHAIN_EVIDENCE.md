@@ -7,18 +7,21 @@ counted as full passes. Separate debug-symbol packaging is still pending; the
 Windows GCC build is a portability build, not the shipped Windows artifact.
 
 The builds are not all at one revision. The Linux Clang tree was rebuilt at
-`ef21edba` (the EXECZ fix); Linux GCC and win-llvm are the earlier `1b0b6e9`
-full builds and therefore do not contain the EXECZ change; win-gcc is the
-`ef21edba` non-LTO build. Treat the four-build gate as complete for
-compile/link/static validation at those recorded revisions, and rebuild Linux
-GCC/win-llvm before claiming the EXECZ fix in them.
+`407ff7a97b` (documentation commit; product source `ef21edba`). Linux GCC and
+win-llvm are the earlier `1b0b6e9` full builds and therefore do not contain the
+EXECZ change. The win-gcc tree is a `407ff7a97b`-dirty working tree carrying the
+uncommitted test changes (product source `ef21edba`). Treat the four-build gate
+as complete for compile/link/static validation at those recorded revisions;
+rebuild Linux GCC/win-llvm before claiming the EXECZ fix in them. The recorded
+build caches have an empty LLVM PGO profile, so this evidence claims ThinLTO,
+not PGO application.
 
 | Build | Revision | LTO/PGO |
 |---|---|---|
-| Linux Clang | `ef21edba` | ThinLTO + PGO on |
+| Linux Clang | build `407ff7a97b`; product source `ef21edba` | ThinLTO on; PGO profile empty in the recorded cache |
 | Linux GCC | `1b0b6e9` | GCC LTO on |
-| win-llvm | `1b0b6e9` | ThinLTO + PGO on |
-| win-gcc | `ef21edba` | non-LTO; Kyty GPU Clang subproject, stale PGO profile |
+| win-llvm | `1b0b6e9` | ThinLTO on; PGO profile empty/off in the recorded cache |
+| win-gcc | build `407ff7a97b` + uncommitted test (`-dirty`); product source `ef21edba` | non-LTO; Kyty GPU Clang subproject, stale PGO profile |
 
 The `-dirty` strings in some revision headers come from the documented
 `3rdparty/jxrlib`/`tracy` build patches, not the runtime sources.
@@ -107,7 +110,7 @@ manifest.
 - Repo toolchain `cmake/toolchains/mingw-w64-x86_64-dwarf.cmake`;
   `MINGW_GCC_ROOT` exported for the whole build (ExternalProject included).
 - `ANYPS5_LTO=OFF` for the GCC guest build; root build has no `-flto`.
-  Both production LLVM toolchains keep ThinLTO/PGO unchanged.
+  Both production LLVM toolchains keep ThinLTO; the recorded build caches have an empty PGO profile, so no PGO application is claimed here.
 - Result: full default target exit 0; 413 patched/413 unpatched PRX, 2762 test
   executables, `relinker.exe`, `libkyty_gpu.a`.
 - Static check: 415 artifacts checked (relinker, ABI executable, all unpatched
