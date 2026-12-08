@@ -246,7 +246,7 @@ its actual loading screen:
 Preparing pipelines 27 / 86
 ```
 
-Screenshot: `$HOME/arch-work/winelib-loading-run/actual-loading2.png`
+Screenshot: [`winelib-actual-loading.png`](winelib-actual-loading.png)
 
 The same loader compiled as a winelib `.exe.so` still cannot map the guest:
 Wine reserves `00010000-7ffe0000` as `PROT_NONE`, and mapping at `0x400000`
