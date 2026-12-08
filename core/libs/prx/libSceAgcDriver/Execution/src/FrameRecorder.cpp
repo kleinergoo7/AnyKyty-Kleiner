@@ -352,14 +352,64 @@ void FrameRecorder::SparseBindThunk(const FrameCaptureHook::SparseBindState& sta
 }
 
 void FrameRecorder::SparseBind(const FrameCaptureHook::SparseBindState& event) {
-    std::lock_guard lock(mutex);
-    if (state == State::Done) return;
-    try {
-        emitMemory(false);
-        writeSparseBind(event);
-    } catch (const std::exception& failure) {
-        stop(failure.what());
+    // Called from the guest-mirror binder thread before it publishes the bind
+    // completion. Reading guest memory or waiting for the GPU here can block
+    // the binder while a GPU thread waits for it. Queue the event instead; the
+    // recording thread flushes it on the next write. This must not take the
+    // recorder mutex, which the recording thread can hold across a GPU settle.
+    std::lock_guard lock(sparseMutex);
+    if (state != State::Recording) return;
+    pendingSparse.push_back({event});
+}
+
+void FrameRecorder::flushSparseLocked() {
+    if (flushingSparse) return;
+    std::vector<PendingSparse> pending;
+    {
+        std::lock_guard lock(sparseMutex);
+        if (pendingSparse.empty()) return;
+        pending = std::move(pendingSparse);
+        pendingSparse.clear();
     }
+    flushingSparse = true;
+    try {
+        for (const auto& item : pending) writeSparseBind(item.state);
+    } catch (...) {
+        flushingSparse = false;
+        throw;
+    }
+    flushingSparse = false;
+}
+
+std::uint64_t FrameRecorder::Fingerprint(const std::vector<Range>& ranges) {
+    // FNV-1a over the range set that actually matters to replay. A no-op
+    // allocation generation bump (for example a protection-only change that
+    // does not alter the collected ranges) leaves this unchanged.
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    const auto mix = [&hash](std::uint64_t value) {
+        for (int byte = 0; byte < 8; ++byte) {
+            hash ^= (value >> (byte * 8)) & 0xffu;
+            hash *= 0x100000001b3ull;
+        }
+    };
+    for (const auto& range : ranges) {
+        mix(range.address);
+        mix(range.bytes);
+        mix(range.access);
+        mix(static_cast<std::uint64_t>(range.kind));
+    }
+    return hash;
+}
+
+bool FrameRecorder::MappingsChanged() {
+    std::vector<Range> current;
+    try {
+        collectRanges(current);
+    } catch (...) {
+        // A range that can no longer be collected is a real mapping change.
+        return true;
+    }
+    return Fingerprint(current) != mappingFingerprint;
 }
 
 void FrameRecorder::writeSparseBind(const FrameCaptureHook::SparseBindState& state, std::uint64_t supersededGroup) {
@@ -432,7 +482,7 @@ void FrameRecorder::HostCapture(const FrameCaptureHook::OperationState& state) {
         std::uint32_t argsBytes = state.argsBytes;
         std::uint32_t capturedWords = 0;
         std::uint32_t indirectFlags = state.indirectFlags;
-        std::array<std::uint32_t, 4> argsWords{state.args[0], state.args[1], state.args[2], state.args[3]};
+        std::array<std::uint32_t, 5> argsWords{state.args[0], state.args[1], state.args[2], state.args[3], state.args[4]};
         if (state.argsAddress != 0) {
             indirectFlags |= FrameIndirectFlags::SourceAddress;
             if (argsBytes == 0) {
@@ -440,7 +490,7 @@ void FrameRecorder::HostCapture(const FrameCaptureHook::OperationState& state) {
                     state.operation == FrameCaptureHook::Operation::ComputeIndirectThreads) {
                     argsBytes = 3u * sizeof(std::uint32_t);
                 } else if (state.operation == FrameCaptureHook::Operation::Draw) {
-                    argsBytes = 4u * sizeof(std::uint32_t);
+                    argsBytes = ((state.flags & 1u) != 0 ? 5u : 4u) * sizeof(std::uint32_t);
                 }
                 if (argsBytes != 0) indirectFlags |= FrameIndirectFlags::SourceBytesDerived;
             }
@@ -502,6 +552,7 @@ void FrameRecorder::record(FrameCall call, const std::function<void()>& accept) 
     try {
         if (state == State::Waiting) prologue.push_back(std::move(call));
         if (state == State::Recording) {
+            flushSparseLocked();
             if (call.kind != FrameCallKind::RegisterVideoOutput && call.kind != FrameCallKind::UnregisterVideoOutput) emitMemory(false);
             write(std::move(call));
         }
@@ -534,6 +585,7 @@ void FrameRecorder::handOff(FrameCall call, const std::function<bool()>& accept)
         return;
     }
     try {
+        flushSparseLocked();
         emitMemory(false);
         write(std::move(call));
     } catch (const std::exception& failure) {
@@ -588,7 +640,9 @@ void FrameRecorder::start() {
     references.clear();
     deviceIdentity = FrameCaptureHook::GetDeviceIdentity();
     allocationGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-    collectRanges();
+    ranges.clear();
+    collectRanges(ranges);
+    mappingFingerprint = Fingerprint(ranges);
     writer = std::make_unique<FrameCaptureWriter>(directory);
     emitMemory(true);
     for (auto& call : prologue) write(std::move(call));
@@ -607,10 +661,10 @@ void FrameRecorder::start() {
     startBoundary = boundaries;
     begin.values = {startBoundary};
     write(std::move(begin));
-    // The renderer has no safe sparse-bind seam in this tree. Record the guest
-    // ranges that are actually bound at the start of the capture as explicit
-    // guest-range bind records (RendererObserved clear) instead of pretending
-    // we saw driver sparse binding state.
+    // Record the guest ranges that are already bound at the start of the
+    // capture as explicit guest-range bind records (RendererObserved clear).
+    // Later bind/unbind events come from the guest-mirror binder and set
+    // RendererObserved through SparseBind().
     for (const auto& range : ranges) {
         if (range.kind == FrameRangeKind::Host) continue;
         FrameCaptureHook::SparseBindState state;
@@ -639,11 +693,17 @@ void FrameRecorder::finish() {
     if (!WaitForIdle()) throw std::runtime_error("the GPU did not go idle after the last frame");
     deviceIdentity = FrameCaptureHook::GetDeviceIdentity();
     if (!memoryStale && allocationGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {
-        handleGuestRemap();
+        if (!MappingsChanged()) {
+            allocationGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+        } else {
+            handleGuestRemap();
+        }
     }
     hostCapture.store(false, std::memory_order_release);
     FrameCaptureHook::SetSink(nullptr);
     FrameCaptureHook::SetSparseSink(nullptr);
+    // finish() runs from frameBoundaryLocked() with the recorder mutex held.
+    flushSparseLocked();
     auto end = make(FrameCallKind::End);
     write(std::move(end));
     std::map<std::uint64_t, DisplayBuffer> presented;
@@ -690,7 +750,7 @@ void FrameRecorder::finish() {
     }
     const auto identityJson = identity.available ? "{" + FrameDeviceIdentityJson(identity) + "}" : "null";
     const auto header = std::string("{\"magic\":\"aps5-frame-capture 1\"") +
-        ",\"calls_format\":3" +
+        ",\"calls_format\":4" +
         ",\"commit\":" + JsonString(APS5_TRACE_COMMIT) +
         ",\"dirty\":" + (dirty ? "true" : "false") +
         ",\"stamps\":{\"commit\":" + JsonString(APS5_TRACE_COMMIT) + ",\"dirty\":" + (dirty ? "true" : "false") + "}" +
@@ -727,7 +787,7 @@ void FrameRecorder::finish() {
                  static_cast<unsigned long long>(recordedFrames), static_cast<unsigned long long>(remaps));
 }
 
-void FrameRecorder::snapshotRanges() {
+void FrameRecorder::snapshotRanges(std::uint64_t group) {
     std::vector<std::byte> bytes;
     for (auto& range : ranges) {
         writer->WriteRange(range.address, range.bytes, range.kind, range.protection, range.access);
@@ -743,7 +803,7 @@ void FrameRecorder::snapshotRanges() {
                 offset += bytes.size();
                 continue;
             }
-            writer->WriteSnapshot(range.address + offset, bytes);
+            writer->WriteSnapshot(group, range.address + offset, bytes);
             for (std::size_t inChunk = 0; inChunk < bytes.size(); inChunk += PageBytes) {
                 const auto data = std::span<const std::byte>(bytes).subspan(inChunk, std::min(PageBytes, bytes.size() - inChunk));
                 range.hashes.push_back(Hash(data));
@@ -757,11 +817,27 @@ void FrameRecorder::handleGuestRemap() {
     const auto previousGeneration = allocationGeneration;
     const auto previousGroups = memoryGroups;
     const auto previousRanges = ranges;
+    const auto nextGroup = memoryGroups + 1;
+    std::vector<Range> nextRanges;
+    try {
+        collectRanges(nextRanges);
+        ranges = std::move(nextRanges);
+        // Snapshot the new backing before writing any boundary marker. If the
+        // snapshot fails the capture is marked incomplete and no remap marker
+        // is left behind describing a snapshot that does not exist.
+        snapshotRanges(nextGroup);
+    } catch (const std::exception& failure) {
+        ranges = previousRanges;
+        memoryStale = true;
+        std::fprintf(stderr, "[frame-capture] guest mappings changed but could not be snapshotted: %s\n", failure.what());
+        return;
+    }
     ++remaps;
     // Mark the old virtual pages unbound before replacing the snapshot. The
     // renderer did not call the sparse hook, so these records set
     // RendererObserved clear and identify the ranges as guest allocations.
     for (const auto& range : previousRanges) {
+        if (range.kind == FrameRangeKind::Host) continue;
         FrameCaptureHook::SparseBindState state;
         state.resource = FrameCaptureHook::SparseResourceKind::GuestRange;
         state.address = range.address;
@@ -780,36 +856,49 @@ void FrameRecorder::handleGuestRemap() {
     marker.rendererObserved = false;
     marker.flags = static_cast<std::uint32_t>(FrameSparseBindFlags::RemapBoundary);
     writeSparseBind(marker, previousGroups);
-    ranges.clear();
-    try {
-        collectRanges();
-        allocationGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-        memoryStale = false;
-        snapshotRanges();
-        ++memoryGroups;
-        auto call = make(FrameCallKind::Memory);
-        call.flags = static_cast<std::uint32_t>(FrameMemoryFlags::RemapSnapshot);
-        call.values = {memoryGroups, 0};
-        write(std::move(call));
-        std::fprintf(stderr, "[frame-capture] guest mappings changed; wrote remap snapshot group %llu\n",
-                     static_cast<unsigned long long>(memoryGroups));
-    } catch (const std::exception& failure) {
-        memoryStale = true;
-        std::fprintf(stderr, "[frame-capture] guest mappings changed but could not be snapshotted: %s\n", failure.what());
+    allocationGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    mappingFingerprint = Fingerprint(ranges);
+    ++memoryGroups;
+    // The new backing is reachable through the just-written snapshot group.
+    for (const auto& range : ranges) {
+        if (range.kind == FrameRangeKind::Host) continue;
+        FrameCaptureHook::SparseBindState state;
+        state.resource = FrameCaptureHook::SparseResourceKind::GuestRange;
+        state.address = range.address;
+        state.bytes = range.bytes;
+        state.pageSize = PageBytes;
+        state.bindingId = allocationGeneration;
+        state.bind = true;
+        state.rendererObserved = false;
+        writeSparseBind(state);
     }
+    auto call = make(FrameCallKind::Memory);
+    call.flags = static_cast<std::uint32_t>(FrameMemoryFlags::RemapSnapshot);
+    call.values = {memoryGroups, 0};
+    write(std::move(call));
+    std::fprintf(stderr, "[frame-capture] guest mappings changed; wrote remap snapshot group %llu\n",
+                 static_cast<unsigned long long>(memoryGroups));
 }
 
 void FrameRecorder::emitMemory(bool snapshot) {
     if (memoryStale) return;
-    if (allocationGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {
+    const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    if (allocationGeneration != generation) {
         if (!hostCapture.load(std::memory_order_acquire)) {
             throw std::runtime_error("guest memory mappings changed during capture");
         }
-        handleGuestRemap();
-        return;
+        if (!MappingsChanged()) {
+            // The generation advanced but the collected range set is unchanged
+            // (for example a protection-only mutation). Do not manufacture a
+            // remap boundary.
+            allocationGeneration = generation;
+        } else {
+            handleGuestRemap();
+            return;
+        }
     }
     if (snapshot) {
-        snapshotRanges();
+        snapshotRanges(0);
         return;
     }
     std::optional<SettledHold> hold;
@@ -855,11 +944,15 @@ void FrameRecorder::emitMemory(bool snapshot) {
         if (!hostCapture.load(std::memory_order_acquire)) {
             throw std::runtime_error("guest memory mappings changed while reading the capture");
         }
-        handleGuestRemap();
+        if (MappingsChanged()) {
+            handleGuestRemap();
+        } else {
+            allocationGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+        }
     }
 }
 
-void FrameRecorder::collectRanges() {
+void FrameRecorder::collectRanges(std::vector<Range>& target) {
     std::uintptr_t arenaBase = 0;
     std::size_t arenaBytes = 0;
     GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
@@ -886,7 +979,7 @@ void FrameRecorder::collectRanges() {
         const bool host = first < arenaBase || end > arenaBase + arenaBytes;
         if (host && allocation->gpu) throw UnsupportedRange(first);
         const auto add = [&](std::uint64_t begin, std::uint64_t stop, std::uint32_t protection, FrameRangeKind kind) {
-            if (begin < stop) ranges.push_back({begin, stop - begin, host ? FrameRangeKind::Host : kind, protection, access, {}});
+            if (begin < stop) target.push_back({begin, stop - begin, host ? FrameRangeKind::Host : kind, protection, access, {}});
         };
 #ifdef _WIN32
         for (auto address = first; address < end;) {
@@ -920,8 +1013,8 @@ void FrameRecorder::collectRanges() {
         throw std::runtime_error("frame capture requires Windows or Linux");
 #endif
     }
-    if (ranges.empty()) throw std::runtime_error("no committed guest ranges to capture");
-    std::ranges::sort(ranges, {}, &Range::address);
+    if (target.empty()) throw std::runtime_error("no committed guest ranges to capture");
+    std::ranges::sort(target, {}, &Range::address);
 }
 
 bool FrameRecorder::covers(std::uint64_t address, std::uint64_t bytes) const {
@@ -954,6 +1047,10 @@ void FrameRecorder::stop(const char* reason) noexcept {
     ranges.clear();
     prologue.clear();
     reservations.clear();
+    {
+        std::lock_guard sparseLock(sparseMutex);
+        pendingSparse.clear();
+    }
     {
         std::lock_guard hostLock(hostMutex);
         writer.reset();

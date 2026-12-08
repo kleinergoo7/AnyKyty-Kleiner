@@ -283,6 +283,8 @@ private:
     std::uint64_t hdrGeneration = 0;
     std::atomic<int> displayRefreshRate{0};
     std::atomic<std::uint32_t> displayResolution{VIDEO_OUT_RESOLUTION_1080P};
+    std::atomic<std::uint32_t> displayWidth{VIDEO_OUT_DEFAULT_WIDTH};
+    std::atomic<std::uint32_t> displayHeight{VIDEO_OUT_DEFAULT_HEIGHT};
     std::optional<HostDisplayMode> knownDisplayMode;
 
     std::jthread presentThread;

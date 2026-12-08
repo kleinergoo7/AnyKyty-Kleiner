@@ -411,10 +411,10 @@ void mapHostRanges(const FrameCaptureReader& reader, Skipped& skipped) {
 #endif
 }
 
-void restoreSnapshot(const FrameCaptureReader& reader, const Skipped& skipped) {
+void restoreSnapshot(const FrameCaptureReader& reader, const Skipped& skipped, std::uint64_t group) {
     std::vector<const FrameMemoryChunk*> snapshot;
     for (const auto& chunk : reader.Chunks()) {
-        if (chunk.kind == FrameMemoryKind::Snapshot && !skipped.Overlaps(chunk)) snapshot.push_back(&chunk);
+        if (chunk.kind == FrameMemoryKind::Snapshot && chunk.group == group && !skipped.Overlaps(chunk)) snapshot.push_back(&chunk);
     }
     const auto workers = std::max<std::size_t>(1, std::thread::hardware_concurrency());
     for (std::size_t first = 0; first < snapshot.size(); first += workers) {
@@ -477,7 +477,7 @@ void mapSharedRanges(const FrameCaptureReader& reader) {
     }
 }
 
-Skipped restoreMemory(const FrameCaptureReader& reader) {
+Skipped restoreMemory(const FrameCaptureReader& reader, std::uint64_t snapshotGroup) {
     if (reader.Version() < 2) throw std::runtime_error("frame replay: calls format 1 does not record whether GPU writes had landed before each memory delta was read; record the capture again");
     std::uintptr_t base = 0;
     std::size_t size = 0;
@@ -520,7 +520,7 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
         }
     }
     mapSharedRanges(reader);
-    restoreSnapshot(reader, skipped);
+    restoreSnapshot(reader, skipped, snapshotGroup);
     return skipped;
 }
 
@@ -539,7 +539,7 @@ std::uint64_t watchBaseline(const FrameCaptureReader&, const Skipped&) {
     return 0;
 }
 
-ResetResult resetMemory(const FrameCaptureReader& reader, const Skipped& skipped, std::uint64_t&, ResetFault, bool) {
+ResetResult resetMemory(const FrameCaptureReader& reader, const Skipped& skipped, std::uint64_t snapshotGroup, std::uint64_t&, ResetFault, bool) {
     AgcDriverWaitIdle_nid_postfix();
     ResetResult result;
     for (const auto& chunk : reader.Chunks()) {
@@ -548,7 +548,7 @@ ResetResult resetMemory(const FrameCaptureReader& reader, const Skipped& skipped
         result.rangeBytes += chunk.bytes;
     }
     result.rewritten = result.rangeBytes;
-    restoreSnapshot(reader, skipped);
+    restoreSnapshot(reader, skipped, snapshotGroup);
     return result;
 }
 
@@ -1283,8 +1283,8 @@ int listCapture(const Options& options) {
         default: continue;
         }
         if (call.values.size() < 26) continue;
-        const auto argsBytes = call.values.size() > 26 ? call.values[26] : 0;
-        const auto argsWords = call.values.size() > 27 ? call.values[27] : 0;
+        const auto argsBytes = reader.Version() >= 4 && call.values.size() > 26 ? call.values[26] : 0;
+        const auto argsWords = reader.Version() >= 4 && call.values.size() > 27 ? call.values[27] : 0;
         char entry[640];
         std::snprintf(entry, sizeof(entry),
                       "%s{\"ordinal\":%llu,\"operation\":%llu,\"stage\":%llu,\"shader\":\"%016llx\",\"module\":\"%016llx\","
@@ -1353,6 +1353,8 @@ std::uint64_t contentHash(const std::byte* bytes, std::size_t size);
 FrameCheck compareFrames(const FrameCaptureReader& reader, const Options& options) {
     FrameCheck check;
     check.referenceSource = headerString(reader.Header(), "source", "unknown");
+    const auto expected = AgcDriver::ParseFrameCaptureExpectedReferences(reader.Header());
+    std::set<std::uint64_t> expectedSeen;
     if (!options.frames.empty()) std::filesystem::create_directories(options.frames);
     for (const auto& call : reader.Calls()) {
         if (call.kind != FrameCallKind::DisplayBuffer || call.values.size() < 9) continue;
@@ -1368,9 +1370,20 @@ FrameCheck compareFrames(const FrameCaptureReader& reader, const Options& option
         buffer.alignment = static_cast<std::uint32_t>(call.values[8]);
         const auto chunk = std::find_if(reader.Chunks().begin(), reader.Chunks().end(), [&](const FrameMemoryChunk& candidate) { return candidate.kind == FrameMemoryKind::Reference && candidate.group == call.values[0]; });
         if (chunk == reader.Chunks().end()) {
-            if (options.frames.empty()) continue;
-            writeFrame(options.frames / ("replay-" + std::to_string(call.values[0]) + ".bmp"), buffer, AgcDriver::ReadDisplayBuffer(buffer));
-            ++check.written;
+            // A display call without its reference chunk is a failed comparison,
+            // not a reason to silently skip the frame.
+            ++check.compared;
+            check.maxDifference = 255;
+            check.identical = 0.0;
+            char entry[256];
+            std::snprintf(entry, sizeof(entry),
+                          "%s{\"index\":%llu,\"missing_reference\":true,\"identical\":false}",
+                          check.referenceOutputs.empty() ? "" : ",", static_cast<unsigned long long>(call.values[0]));
+            check.referenceOutputs += entry;
+            if (!options.frames.empty()) {
+                writeFrame(options.frames / ("replay-" + std::to_string(call.values[0]) + ".bmp"), buffer, AgcDriver::ReadDisplayBuffer(buffer));
+                ++check.written;
+            }
             continue;
         }
         const auto reference = reader.Read(*chunk);
@@ -1378,10 +1391,20 @@ FrameCheck compareFrames(const FrameCaptureReader& reader, const Options& option
         ++check.written;
         ++check.compared;
         ++check.references;
-        const auto comparison = AgcDriver::CompareFramePixels(reference, replayed);
+        auto comparison = AgcDriver::CompareFramePixels(reference, replayed);
+        const auto referenceHash = AgcDriver::FrameContentHash(reference);
+        for (const auto& entry : expected) {
+            if (entry.index != call.values[0]) continue;
+            expectedSeen.insert(entry.index);
+            if (entry.hash != referenceHash) {
+                comparison.maxChannelDifference = 255;
+                check.identical = 0.0;
+            }
+        }
         check.maxDifference = std::max(check.maxDifference, comparison.maxChannelDifference);
-        const auto total = std::max(reference.size(), replayed.size()) / 4;
-        check.identical = std::min(check.identical, total == 0 ? 1.0 : static_cast<double>(comparison.identicalPixels) / static_cast<double>(total));
+        const auto total = reference.size() / 4;
+        const auto ratio = total == 0 ? 0.0 : static_cast<double>(comparison.identicalPixels) / static_cast<double>(total);
+        check.identical = std::min(check.identical, ratio);
         char entry[320];
         std::snprintf(entry, sizeof(entry),
                       "%s{\"index\":%llu,\"compared_pixels\":%llu,\"identical_pixels\":%llu,\"max_channel_diff\":%d,"
@@ -1398,6 +1421,17 @@ FrameCheck compareFrames(const FrameCaptureReader& reader, const Options& option
         writeFrame(options.frames / ("reference-" + index + ".bmp"), buffer, reference);
         writeFrame(options.frames / ("replay-" + index + ".bmp"), buffer, replayed);
     }
+    for (const auto& entry : expected) {
+        if (expectedSeen.contains(entry.index)) continue;
+        // A manifest hash whose DisplayBuffer is absent is also a failure.
+        check.maxDifference = 255;
+        check.identical = 0.0;
+        char record[128];
+        std::snprintf(record, sizeof(record), "%s{\"index\":%llu,\"missing_display\":true,\"identical\":false}",
+                      check.referenceOutputs.empty() ? "" : ",", static_cast<unsigned long long>(entry.index));
+        check.referenceOutputs += record;
+    }
+    if (check.compared == 0) check.identical = 0.0;
     return check;
 }
 
@@ -1745,6 +1779,10 @@ int run(const Options& options) {
     if (reader.Truncated()) std::fprintf(stderr, "[frame-replay] the capture is truncated; replaying the complete records\n");
     std::uint64_t remapBoundaries = 0;
     std::uint64_t supersededGroups = 0;
+    std::set<std::uint64_t> snapshotGroups;
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind == FrameMemoryKind::Snapshot) snapshotGroups.insert(chunk.group);
+    }
     for (const auto& call : reader.Calls()) {
         if (call.kind != FrameCallKind::SparseBind) continue;
         const auto record = AgcDriver::DecodeSparseBind(call);
@@ -1752,16 +1790,26 @@ int run(const Options& options) {
         ++remapBoundaries;
         supersededGroups = std::max(supersededGroups, record.supersededGroup);
     }
+    if (reader.Header().find("\"memory_complete\":false") != std::string::npos) {
+        throw std::runtime_error("frame replay: the capture is marked incomplete (memory_complete=false) and cannot be replayed as a whole frame");
+    }
+    std::uint64_t snapshotGroup = snapshotGroups.empty() ? 0 : *snapshotGroups.begin();
     if (remapBoundaries != 0) {
         if (options.strict) {
             throw std::runtime_error("frame replay: the capture crosses " + std::to_string(remapBoundaries) +
                                      " guest remap boundar" + (remapBoundaries == 1 ? "y" : "ies") +
                                      "; a continuous strict replay from one snapshot would fabricate continuity");
         }
-        std::fprintf(stderr, "[frame-replay] the capture crosses %llu guest remap boundaries; replaying from the newest snapshot and ignoring %llu superseded memory deltas\n",
-                     static_cast<unsigned long long>(remapBoundaries), static_cast<unsigned long long>(supersededGroups));
+        if (remapBoundaries > 1) {
+            throw std::runtime_error("frame replay: the capture crosses " + std::to_string(remapBoundaries) +
+                                     " guest remap boundaries; replaying more than one remap is not supported");
+        }
+        snapshotGroup = *snapshotGroups.rbegin();
+        std::fprintf(stderr, "[frame-replay] the capture crosses %llu guest remap boundar%s; replaying from snapshot group %llu and ignoring %llu superseded memory deltas\n",
+                     static_cast<unsigned long long>(remapBoundaries), remapBoundaries == 1 ? "y" : "ies",
+                     static_cast<unsigned long long>(snapshotGroup), static_cast<unsigned long long>(supersededGroups));
     }
-    auto skipped = restoreMemory(reader);
+    auto skipped = restoreMemory(reader, snapshotGroup);
     applyShaderReplacements(reader, options);
     auto resetSince = options.repeat > 1 ? watchBaseline(reader, skipped) : 0;
     const auto loaded = Clock::now();
@@ -1790,7 +1838,7 @@ int run(const Options& options) {
         double resetSeconds = 0.0;
         if (pass > 0) {
             const auto resetStart = Clock::now();
-            reset = resetMemory(reader, replay.skipped, resetSince, options.resetFault, options.verifyReset);
+            reset = resetMemory(reader, replay.skipped, snapshotGroup, resetSince, options.resetFault, options.verifyReset);
             resetSeconds = std::chrono::duration<double>(Clock::now() - resetStart).count() - reset.verifySeconds;
             replay.pass = pass;
             replay.recording = false;

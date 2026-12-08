@@ -660,24 +660,16 @@ int VideoOutDriver::GetDisplayRefreshRate() {
 
 std::uint32_t VideoOutDriver::GetDisplayResolution() {
     if (const auto configured = configuredResolution()) return *configured;
-    static const bool hasParamJson = [] {
-        try {
-            return HasAppParamJson_nid_no_patch();
-        } catch (...) {
-            return false;
-        }
-    }();
-    static const std::optional<std::uint32_t> attribute3 = []() -> std::optional<std::uint32_t> {
-        if (!hasParamJson) return std::nullopt;
-        try {
-            return GetAppAttribute3_nid_no_patch();
-        } catch (...) {
-            return std::nullopt;
-        }
-    }();
+    std::optional<std::uint32_t> attribute3;
+    std::uint32_t value = 0;
+    try {
+        if (GetAppAttribute3IfPresent_nid_no_patch(&value)) attribute3 = value;
+    } catch (...) {
+    }
     static_assert(VideoOutDisplayResolution::Resolution1080p == VIDEO_OUT_RESOLUTION_1080P);
     static_assert(VideoOutDisplayResolution::Resolution2160p == VIDEO_OUT_RESOLUTION_2160P);
-    return VideoOutDisplayResolution::Select(std::nullopt, hasParamJson, attribute3, displayResolution.load());
+    return VideoOutDisplayResolution::Select(std::nullopt, attribute3,
+                                             displayWidth.load(), displayHeight.load());
 }
 
 HostDisplayMode KeepHostDisplayMode(const std::optional<HostDisplayMode>& known, const std::optional<HostDisplayMode>& measured, const std::string& failure) {
@@ -697,6 +689,8 @@ void VideoOutDriver::updateDisplayRefreshRate() {
         failure = std::string("SDL_GetCurrentDisplayMode failed: ") + SDL_GetError();
     } else {
         measured = HostDisplayMode{mode.refresh_rate, resolutionIndex(mode.w, mode.h)};
+        displayWidth.store(mode.w > 0 ? static_cast<std::uint32_t>(mode.w) : VIDEO_OUT_DEFAULT_WIDTH);
+        displayHeight.store(mode.h > 0 ? static_cast<std::uint32_t>(mode.h) : VIDEO_OUT_DEFAULT_HEIGHT);
     }
     const auto kept = KeepHostDisplayMode(knownDisplayMode, measured, failure);
     knownDisplayMode = kept;

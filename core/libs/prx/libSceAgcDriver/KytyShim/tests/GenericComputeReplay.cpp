@@ -1490,7 +1490,7 @@ int captureRecords(const std::filesystem::path& tool, const std::filesystem::pat
               .address = Output,
               .values = {0, 0x8000000022000000ull, 2, 2, 0, 0, 0, 0, 0}});
         emit({.kind = FrameCallKind::End, .values = {}});
-        writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"calls_format\":3,\"source\":\"synthetic\","
+        writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"calls_format\":4,\"source\":\"synthetic\","
                       "\"device\":\"synthetic RADV\",\"device_identity\":{\"vendor_id\":4098,\"device_id\":26591,"
                       "\"driver_version\":33562624,\"driver_id\":3,\"api_version\":4206592,\"queue_family\":1,"
                       "\"device_type\":2,\"subgroup_size\":64,\"capabilities\":27,"

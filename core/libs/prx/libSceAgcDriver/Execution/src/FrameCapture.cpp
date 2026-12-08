@@ -358,7 +358,7 @@ FrameMemoryRecord DecodeMemoryCall(const FrameCall& call) {
     return record;
 }
 
-FrameIndirectArguments DecodeShaderCaptureIndirect(const FrameCall& call) {
+FrameIndirectArguments DecodeShaderCaptureIndirect(const FrameCall& call, std::uint32_t callsVersion) {
     if (call.kind != FrameCallKind::ShaderCapture || call.values.size() < 26) {
         throw std::runtime_error("frame capture: a shader-capture record is missing its fixed fields");
     }
@@ -375,9 +375,16 @@ FrameIndirectArguments DecodeShaderCaptureIndirect(const FrameCall& call) {
         args.dispatchThreads != std::array<std::uint32_t, 3>{}) {
         args.flags |= FrameIndirectFlags::ResolvedShape;
     }
-    if (call.values.size() > 26) args.sourceBytes = call.values[26];
-    if (call.values.size() > 27) args.wordCount = std::min<std::uint32_t>(static_cast<std::uint32_t>(call.values[27]), 4u);
-    if (call.values.size() > 28) args.flags |= static_cast<std::uint32_t>(call.values[28]);
+    // Calls format 3 did not have the indirect extension. Its values[26+] are
+    // user-data, so they must not be interpreted as source length/word count.
+    if (callsVersion >= 4) {
+        if (call.values.size() > 26) args.sourceBytes = call.values[26];
+        if (call.values.size() > 27) args.wordCount = std::min<std::uint32_t>(static_cast<std::uint32_t>(call.values[27]), 5u);
+        if (call.values.size() > 28) args.flags |= static_cast<std::uint32_t>(call.values[28]);
+        for (std::size_t index = 3; index < args.words.size() && call.values.size() > 17 + index; ++index) {
+            args.words[index] = static_cast<std::uint32_t>(call.values[17 + index]);
+        }
+    }
     for (std::uint32_t index = 0; index < args.wordCount && 29 + index < call.values.size(); ++index) {
         args.words[index] = static_cast<std::uint32_t>(call.values[29 + index]);
     }
@@ -454,9 +461,58 @@ std::string FrameDeviceIdentityDisplayName(const FrameDeviceIdentity& identity) 
     return "unknown";
 }
 
+std::vector<FrameExpectedReference> ParseFrameCaptureExpectedReferences(std::string_view header) {
+    std::vector<FrameExpectedReference> result;
+    const auto expected = header.find("\"expected\"");
+    if (expected == std::string_view::npos) return result;
+    const auto refs = header.find("\"references\"", expected);
+    if (refs == std::string_view::npos) return result;
+    const auto open = header.find('[', refs);
+    if (open == std::string_view::npos) return result;
+    const auto close = header.find(']', open);
+    if (close == std::string_view::npos) throw std::runtime_error("frame capture: expected.references is not terminated");
+    const auto body = header.substr(open + 1, close - open - 1);
+    for (std::size_t at = 0;;) {
+        at = body.find('{', at);
+        if (at == std::string_view::npos) break;
+        const auto end = body.find('}', at);
+        if (end == std::string_view::npos) throw std::runtime_error("frame capture: expected.references has an unterminated object");
+        const auto object = body.substr(at, end - at + 1);
+        const auto indexKey = object.find("\"index\"");
+        const auto hashKey = object.find("\"hash\"");
+        if (indexKey == std::string_view::npos || hashKey == std::string_view::npos) {
+            throw std::runtime_error("frame capture: expected.references entry is missing index or hash");
+        }
+        const auto indexBegin = object.find_first_of("0123456789", indexKey);
+        const auto hashBegin = object.find('"', object.find(':', hashKey));
+        const auto hashEnd = hashBegin == std::string_view::npos ? hashBegin : object.find('"', hashBegin + 1);
+        if (indexBegin == std::string_view::npos || hashBegin == std::string_view::npos || hashEnd == std::string_view::npos) {
+            throw std::runtime_error("frame capture: expected.references entry is malformed");
+        }
+        FrameExpectedReference reference;
+        const auto indexEnd = object.find_first_not_of("0123456789", indexBegin);
+        const auto [parsedEnd, error] = std::from_chars(object.data() + indexBegin, object.data() + (indexEnd == std::string_view::npos ? object.size() : indexEnd), reference.index);
+        if (error != std::errc{} || parsedEnd == object.data() + indexBegin) {
+            throw std::runtime_error("frame capture: expected.references index is malformed");
+        }
+        const auto hex = object.substr(hashBegin + 1, hashEnd - hashBegin - 1);
+        const auto [hashParsedEnd, hashError] = std::from_chars(hex.data(), hex.data() + hex.size(), reference.hash, 16);
+        if (hashError != std::errc{} || hashParsedEnd != hex.data() + hex.size()) {
+            throw std::runtime_error("frame capture: expected.references hash is malformed");
+        }
+        result.push_back(reference);
+        at = end + 1;
+    }
+    return result;
+}
+
 FramePixelComparison CompareFramePixels(std::span<const std::byte> reference, std::span<const std::byte> candidate) {
     FramePixelComparison comparison;
-    const auto pixels = std::min(reference.size(), candidate.size()) / 4;
+    if (reference.size() != candidate.size() || reference.size() % 4 != 0) {
+        comparison.maxChannelDifference = 255;
+        return comparison;
+    }
+    const auto pixels = reference.size() / 4;
     for (std::size_t pixel = 0; pixel < pixels; ++pixel) {
         bool equal = true;
         for (std::size_t channel = 0; channel < 4; ++channel) {
@@ -533,7 +589,7 @@ void FrameCaptureWriter::WriteAlias(std::uint64_t address, std::uint64_t bytes, 
     writeChunk(chunk, {});
 }
 
-std::uint64_t FrameCaptureWriter::WriteSnapshot(std::uint64_t address, std::span<const std::byte> bytes) {
+std::uint64_t FrameCaptureWriter::WriteSnapshot(std::uint64_t group, std::uint64_t address, std::span<const std::byte> bytes) {
     std::vector<Run> runs;
     for (std::size_t at = 0; at < bytes.size();) {
         const auto block = bytes.subspan(at, std::min(BlockBytes, bytes.size() - at));
@@ -561,6 +617,7 @@ std::uint64_t FrameCaptureWriter::WriteSnapshot(std::uint64_t address, std::span
             const auto payload = compressed[index - first].get();
             FrameMemoryChunk chunk;
             chunk.kind = FrameMemoryKind::Snapshot;
+            chunk.group = group;
             chunk.address = runs[index].address;
             chunk.bytes = runs[index].bytes.size();
             chunk.compressedBytes = payload.size();
@@ -671,7 +728,10 @@ FrameCaptureReader::FrameCaptureReader(const std::filesystem::path& directory) :
     const auto callBytes = readFile(callsPath);
     std::string_view callsMagic = FrameCaptureWriter::CallsMagic;
     if (hasMagic(callBytes, FrameCaptureWriter::CallsMagic)) {
+        version = 4;
+    } else if (hasMagic(callBytes, FrameCaptureWriter::CallsMagicV3)) {
         version = 3;
+        callsMagic = FrameCaptureWriter::CallsMagicV3;
     } else if (hasMagic(callBytes, FrameCaptureWriter::CallsMagicV2)) {
         version = 2;
         callsMagic = FrameCaptureWriter::CallsMagicV2;

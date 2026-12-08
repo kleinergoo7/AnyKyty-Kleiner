@@ -87,7 +87,7 @@ void writeDiffCapture(const std::filesystem::path& path, std::uint32_t descripto
     capture.values  = {1, 0, 0x817d9d2f8e73938dull, 7, 64, 64, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0};
     capture.context = {{0, descriptorWord}};
     writer.WriteCall(capture);
-    writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"calls_format\":3}\n");
+    writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"calls_format\":4}\n");
 }
 
 void testCaptureDiff(const std::filesystem::path& root) {

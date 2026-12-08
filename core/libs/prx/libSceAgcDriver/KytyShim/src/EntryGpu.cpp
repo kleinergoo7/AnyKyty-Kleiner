@@ -197,8 +197,13 @@ void Initialize() {
         std::strncpy(identity.driverName.data(), props12.driverName, identity.driverName.size() - 1);
         std::strncpy(identity.driverInfo.data(), props12.driverInfo, identity.driverInfo.size() - 1);
         identity.capabilities = 0;
+        const auto features = graphics.physical_device.getFeatures();
         if (graphics.sparse_buffers_enabled)
             identity.capabilities |= static_cast<std::uint64_t>(AgcDriver::FrameCaptureHook::DeviceCapability::SparseBinding);
+        if (features.sparseResidencyBuffer)
+            identity.capabilities |= static_cast<std::uint64_t>(AgcDriver::FrameCaptureHook::DeviceCapability::SparseResidencyBuffer);
+        if (features.sparseResidencyImage2D || features.sparseResidencyImage3D)
+            identity.capabilities |= static_cast<std::uint64_t>(AgcDriver::FrameCaptureHook::DeviceCapability::SparseResidencyImage);
         if (graphics.compute_subgroup_size_control_enabled)
             identity.capabilities |= static_cast<std::uint64_t>(AgcDriver::FrameCaptureHook::DeviceCapability::SubgroupSizeControl);
         if (graphics.ray_query_enabled)

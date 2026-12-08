@@ -54,7 +54,7 @@ struct OperationState {
     // 12 bytes for a compute dispatch and records the source range explicitly;
     // it never invents values it could not observe.
     std::uint32_t argsBytes = 0;
-    std::uint32_t args[4] = {};
+    std::uint32_t args[5] = {};
     std::uint32_t indirectFlags = 0;
     std::uint32_t flags = 0;
     std::span<const Descriptor> descriptors;
@@ -108,11 +108,9 @@ enum class DeviceCapability : std::uint64_t {
     SparseBinding = 1ull << 0u,
     SparseResidencyBuffer = 1ull << 1u,
     SparseResidencyImage = 1ull << 2u,
-    BufferDeviceAddress = 1ull << 3u,
     SubgroupSizeControl = 1ull << 4u,
     RayQuery = 1ull << 5u,
     MeshShader = 1ull << 6u,
-    TimestampQuery = 1ull << 7u,
     ExternalMemoryHost = 1ull << 8u,
 };
 

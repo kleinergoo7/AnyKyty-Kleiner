@@ -34,9 +34,9 @@ enum class FrameCallKind : std::uint32_t {
     End = 13,
     DisplayBuffer = 14,
     UnregisterVideoOutput = 15,
-    // v3: deterministic shader replay state. The payload stays in the existing
-    // values/context/primitive channels so a v3 reader can keep using the
-    // v1/v2 call decoder unchanged.
+    // v3/v4: deterministic shader replay state. The payload stays in the
+    // existing values/context/primitive channels so the v1/v2 call decoder is
+    // unchanged; the ShaderCapture indirect fields require calls format 4.
     PipelineKey = 16,
     DescriptorState = 17,
     ResourceState = 18,
@@ -85,11 +85,12 @@ struct FrameMemoryChunk {
     std::uint64_t offset = 0;
 };
 
-// --- v3 extension records -------------------------------------------------
+// --- v3/v4 extension records ----------------------------------------------
 //
-// These records live inside the existing v3 call stream. They use only the
-// existing FrameCall fields (address/size/queue/flags/values/context) so a v3
-// reader keeps its v1/v2 call decoder unchanged and no format bump is needed.
+// These records use only the existing FrameCall fields
+// (address/size/queue/flags/values/context), so the v1/v2 call decoder stays
+// unchanged. ShaderCapture gained indirect fields at values[26..28] in calls
+// format 4; a v3 reader must not interpret those indices as indirect data.
 
 enum class FrameSparseResourceKind : std::uint64_t {
     GuestRange = 0,
@@ -112,10 +113,10 @@ struct FrameSparseBindFlags {
 // address/size/queue/flags are mirrored on the FrameCall for the existing
 // diff/filter/describe paths.
 //
-// Guest-derived records (the only kind this tree can produce without a
-// renderer sparse-bind seam) set GuestRange and clear RendererObserved. Their
-// resourceId/resourceKind identify a guest allocation range, not a Vulkan
-// buffer/image, and queueFamily is an explicit 0 meaning "not observed".
+// Records emitted by the guest-mirror binder set RendererObserved and carry the
+// mirror command cookie as resourceId/bindingId plus the byte offset of the run
+// within the mirror. Records synthesized by the recorder (initial bind and
+// remap boundaries) leave RendererObserved clear and use queueFamily 0.
 struct FrameSparseBindRecord {
     FrameSparseResourceKind resourceKind = FrameSparseResourceKind::GuestRange;
     std::uint64_t resourceId = 0;
@@ -157,7 +158,7 @@ struct FrameIndirectFlags {
 struct FrameIndirectArguments {
     std::uint64_t sourceAddress = 0;
     std::uint64_t sourceBytes = 0;
-    std::array<std::uint32_t, 4> words{};
+    std::array<std::uint32_t, 5> words{};
     std::uint32_t wordCount = 0;
     std::uint32_t flags = 0;
     std::array<std::uint32_t, 3> groups{};
@@ -169,7 +170,7 @@ struct FrameIndirectArguments {
 // ShaderCapture index 26 = source bytes, 27 = captured word count,
 // 28 = indirect flags, then the captured words precede the user-data and
 // flattened-SRT words.
-FrameIndirectArguments DecodeShaderCaptureIndirect(const FrameCall& call);
+FrameIndirectArguments DecodeShaderCaptureIndirect(const FrameCall& call, std::uint32_t callsVersion = 4);
 
 // Vulkan device identity recorded in capture.json. Older manifests have only
 // "device":"unknown"; ParseFrameCaptureDeviceIdentity reports unavailable for
@@ -197,13 +198,21 @@ FrameDeviceIdentity ParseFrameCaptureDeviceIdentity(std::string_view header);
 std::string FrameDeviceIdentityJson(const FrameDeviceIdentity& identity);
 std::string FrameDeviceIdentityDisplayName(const FrameDeviceIdentity& identity);
 
+struct FrameExpectedReference {
+    std::uint64_t index = 0;
+    std::uint64_t hash = 0;
+};
+// Parses expected.references from capture.json. Returns an empty vector when the
+// manifest has no expected references (older captures).
+std::vector<FrameExpectedReference> ParseFrameCaptureExpectedReferences(std::string_view header);
+
 struct FramePixelComparison {
     std::uint64_t comparedPixels = 0;
     std::uint64_t identicalPixels = 0;
     int maxChannelDifference = 0;
 
     [[nodiscard]] bool Identical() const {
-        return comparedPixels == identicalPixels && maxChannelDifference == 0;
+        return comparedPixels != 0 && comparedPixels == identicalPixels && maxChannelDifference == 0;
     }
 };
 FramePixelComparison CompareFramePixels(std::span<const std::byte> reference, std::span<const std::byte> candidate);
@@ -216,7 +225,8 @@ public:
     static constexpr std::string_view CallsName = "calls.bin";
     static constexpr std::string_view MemoryName = "memory.bin";
     static constexpr std::string_view HeaderName = "capture.json";
-    static constexpr std::string_view CallsMagic = "aps5-frame-calls 3\n";
+    static constexpr std::string_view CallsMagic = "aps5-frame-calls 4\n";
+    static constexpr std::string_view CallsMagicV3 = "aps5-frame-calls 3\n";
     static constexpr std::string_view CallsMagicV2 = "aps5-frame-calls 2\n";
     static constexpr std::string_view CallsMagicV1 = "aps5-frame-calls 1\n";
     static constexpr std::string_view MemoryMagic = "aps5-frame-memory 1\n";
@@ -230,7 +240,11 @@ public:
     void WriteCall(const FrameCall& call);
     void WriteRange(std::uint64_t address, std::uint64_t bytes, FrameRangeKind kind, std::uint32_t protection, std::uint32_t access);
     void WriteAlias(std::uint64_t address, std::uint64_t bytes, std::uint64_t target, std::uint32_t protection, std::uint32_t access);
-    std::uint64_t WriteSnapshot(std::uint64_t address, std::span<const std::byte> bytes);
+    std::uint64_t WriteSnapshot(std::uint64_t group, std::uint64_t address, std::span<const std::byte> bytes);
+    // Compatibility overload for callers that do not track snapshot groups.
+    std::uint64_t WriteSnapshot(std::uint64_t address, std::span<const std::byte> bytes) {
+        return WriteSnapshot(0, address, bytes);
+    }
     void WriteDelta(std::uint64_t group, std::uint64_t completed, std::uint64_t address, std::span<const std::byte> bytes);
     void WriteReference(std::uint64_t index, std::uint64_t address, std::span<const std::byte> pixels);
     void Finish(std::string_view header);

@@ -243,18 +243,23 @@ extern "C" [[gnu::used]] double APS5_VABI GenFp8__aps5_body(double first, double
 #if !APS5_SYSV_VA_EXPLICIT
 
 #if defined(_WIN32) && !defined(__clang__)
+// GCC MinGW's __builtin_sysv_va_* operate on the System V convention, so the
+// reader itself must be a System V variadic function rather than the default
+// Microsoft-ABI one. The other paths use the platform's native va_list and ABI.
+#define APS5_TEST_NATIVE_ABI APS5_VABI
 #define APS5_TEST_NATIVE_LIST __builtin_sysv_va_list
 #define APS5_TEST_NATIVE_START(list, last) __builtin_sysv_va_start(list, last)
 #define APS5_TEST_NATIVE_ARG(list, type) __builtin_va_arg(list, type)
 #define APS5_TEST_NATIVE_END(list) __builtin_sysv_va_end(list)
 #else
+#define APS5_TEST_NATIVE_ABI
 #define APS5_TEST_NATIVE_LIST va_list
 #define APS5_TEST_NATIVE_START(list, last) va_start(list, last)
 #define APS5_TEST_NATIVE_ARG(list, type) va_arg(list, type)
 #define APS5_TEST_NATIVE_END(list) va_end(list)
 #endif
 
-static long long NativeReaderMatches(int first, ...) {
+static long long APS5_TEST_NATIVE_ABI NativeReaderMatches(int first, ...) {
     APS5_TEST_NATIVE_LIST native;
     APS5_TEST_NATIVE_START(native, first);
     VaList shared;
@@ -270,7 +275,7 @@ static long long NativeReaderMatches(int first, ...) {
     return total;
 }
 
-static double NativeReaderMatchesDoubles(double first, ...) {
+static double APS5_TEST_NATIVE_ABI NativeReaderMatchesDoubles(double first, ...) {
     APS5_TEST_NATIVE_LIST native;
     APS5_TEST_NATIVE_START(native, first);
     VaList shared;
@@ -286,7 +291,7 @@ static double NativeReaderMatchesDoubles(double first, ...) {
     return total;
 }
 
-static long double NativeReaderMatchesLongDouble(long double first, ...) {
+static long double APS5_TEST_NATIVE_ABI NativeReaderMatchesLongDouble(long double first, ...) {
     APS5_TEST_NATIVE_LIST native;
     APS5_TEST_NATIVE_START(native, first);
     VaList shared;
