@@ -428,6 +428,10 @@ struct PipelineCache::ManifestState {
 	uint32_t checkpoint_compute_skipped = 0;
 	ManifestPromotion<GraphicsPipelineKey, GraphicsPipelineKeyHash> graphics_promotion;
 	ManifestPromotion<uint64_t>                                      compute_promotion;
+	// Large compute modules wait in a separate FIFO because they need a worker
+	// that is allowed to run them. A draw that needs one marks it here so the
+	// worker takes it before the unrelated large jobs queued earlier.
+	std::unordered_set<uint64_t>                                     demanded_compute;
 	uint32_t                                                         driver_waiting = 0;
 	// One token per draw/dispatch that actually waited for a manifest job.
 	// A manifest worker that is about to translate or compile a module may use
@@ -479,6 +483,12 @@ struct PipelineCache::ManifestState {
 		return defer_before_lookups &&
 		       ((restore_jobs != nullptr && !restore_jobs->empty()) || !large_compute.empty() ||
 		        !pipeline_jobs.empty() || active_lookups != 0);
+	}
+
+	[[nodiscard]] bool HoldsLargeCompute(uint64_t module_id) const {
+		return std::ranges::any_of(large_compute, [module_id](const ComputeJob& job) {
+			return job.module != nullptr && job.module->id == module_id;
+		});
 	}
 
 	struct TranslatingShape {
@@ -1377,7 +1387,29 @@ bool PipelineCache::WantManifestCompute(uint64_t module_id) {
 		state.admission_changed.notify_all();
 		state.available.notify_all();
 	}
-	return want != ManifestWant::Unknown;
+	if (want != ManifestWant::Unknown) return true;
+	// A large compute recipe waits in the large-compute FIFO without a
+	// promotion entry until a worker starts it. Remember the demand so that
+	// worker takes this module first, then serve the draw from the manifest.
+	if (state.HoldsLargeCompute(module_id)) {
+		state.demanded_compute.insert(module_id);
+		if (state.demand_tokens < 8) ++state.demand_tokens;
+		++state.admission_epoch;
+		state.admission_changed.notify_all();
+		state.available.notify_all();
+		return true;
+	}
+	return false;
+}
+
+bool PipelineCache::ManifestComputeQueued(uint64_t module_id) {
+	if (m_manifest == nullptr || module_id == 0) return false;
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	// Only the large-compute FIFO needs this check: jobs in the compile queue
+	// and promoted jobs already set m_async_pending_compute before they defer,
+	// so the handoff loop sees them through the normal path.
+	return state.HoldsLargeCompute(module_id);
 }
 
 std::optional<bool> PipelineCache::TakeQueuedManifestCompute(uint64_t module_id) {
@@ -4421,8 +4453,15 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				state.module_jobs.erase(module_job);
 				state.TakeModuleCode(index, code, back_code);
 			} else if (any_size() && !state.large_compute.empty()) {
-				compute = state.large_compute.front();
-				state.large_compute.pop_front();
+				if (const auto wanted = NextWantedJob(state.large_compute, [&](const ManifestState::ComputeJob& job) {
+					    return job.module != nullptr && state.demanded_compute.contains(job.module->id);
+				    })) {
+					compute = state.large_compute[*wanted];
+					state.large_compute.erase(state.large_compute.begin() + static_cast<std::ptrdiff_t>(*wanted));
+				} else {
+					compute = state.large_compute.front();
+					state.large_compute.pop_front();
+				}
 			} else if (restore_job != m_restore_jobs.end()) {
 				restore = *restore_job;
 				m_restore_jobs.erase(restore_job);
@@ -4516,7 +4555,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 	const bool            sampler_form    = record.generic_graphics && record.runtime_samplers;
 
 	const auto build_compute = [&](const ShaderModule* module) {
-		if (module == nullptr || module->info.stage != ShaderType::Compute) return;
+		if (!m_compile_compute_pipelines || module == nullptr || module->info.stage != ShaderType::Compute) return;
 		if (module->spirv_words <= LargeSpirvWords) {
 			CreateManifestComputePipeline(*module, record.from_assets, stop);
 			return;
@@ -5196,6 +5235,9 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 		m_async_pending_compute.insert(module.id);
 		std::scoped_lock manifest_lock(state.mutex);
 		state.compute_promotion.Begin(module.id);
+		// A draw may have asked for this large job while it was still in the
+		// large-compute FIFO, before it had a promotion entry.
+		if (state.demanded_compute.erase(module.id) != 0) state.compute_promotion.Ask(module.id);
 	}
 	const auto start = std::chrono::steady_clock::now();
 	Pipeline   pipeline;

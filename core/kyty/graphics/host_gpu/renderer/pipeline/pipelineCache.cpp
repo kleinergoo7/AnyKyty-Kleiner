@@ -696,7 +696,11 @@ std::filesystem::path ShaderStorePath() {
 	if (title_id.empty()) {
 		return {};
 	}
-	return PipelineCacheDirectory() / (title_id + ".shaders");
+	// A loop-guard diagnostic writes different SPIR-V. Keep its store in a
+	// distinct file so an unguarded run can never restore a guarded variant as an
+	// implicit cap. The recipes (kpm/code) stay shared because they describe the
+	// guest shader, not the emitted code.
+	return PipelineCacheDirectory() / (title_id + ShaderTranslationOptionsSuffix() + ".shaders");
 }
 
 void GuestReadLog::Append(uint64_t address, const void* data, uint32_t size, bool strict,
@@ -6768,6 +6772,18 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 				return &ready;
 			}
 			if (m_async_stopping || !m_async_pending_compute.contains(module.id)) {
+				if (!m_async_stopping && m_manifest_warm && m_compile_compute_pipelines &&
+				    !m_claimed_compute.contains(module.id) && ManifestComputeQueued(module.id)) {
+					// The manifest already has this module in its large-compute FIFO.
+					// Ask its worker to take this job first and wait for it instead of
+					// compiling a second, duplicate pipeline on this thread.
+					m_async_pending_compute.insert(module.id);
+					WantManifestCompute(module.id);
+					if (!stall) {
+						stall.emplace(*this, "compute-wait", module);
+					}
+					continue;
+				}
 				ClaimComputePipeline(module.id);
 				break;
 			}

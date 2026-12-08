@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/pipeline/binaryCaptureGate.h"
+#include "graphics/host_gpu/renderer/pipeline/manifestStartup.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/window.h"
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -380,6 +382,50 @@ int RunFallbackOnly(GraphicContext& graphics, Dispatcher& dispatcher, const Shad
 	return 0;
 }
 
+void TestTranslationOptionCacheKey() {
+	Check(ShaderTranslationOptionsHash("", "", "", "") == 0, "an unguarded run has no translation-option key");
+	const auto guarded = ShaderTranslationOptionsHash("16384", "", "", "");
+	const auto other   = ShaderTranslationOptionsHash("240", "", "", "");
+	const auto debug   = ShaderTranslationOptionsHash("", "4096", "", "");
+	Check(guarded != 0 && other != 0 && debug != 0, "a guard option produces a translation-option key");
+	Check(guarded != other, "two guard limits do not share a cache fingerprint");
+	Check(guarded != debug, "the pixel and compute guard options are distinct keys");
+	Check(ShaderTranslationOptionsSuffix(0).empty(), "no suffix is added for an unguarded run");
+	const auto suffix = ShaderTranslationOptionsSuffix(guarded);
+	Check(suffix.starts_with("-t") && suffix.size() == 18,
+	      "the guard suffix is a stable, path-safe token: " + suffix);
+	Check(suffix != ShaderTranslationOptionsSuffix(other), "different guard limits get different store paths");
+	Check(ShaderTranslationOptionsHash("16384", "", "", "") == guarded,
+	      "the translation-option key is deterministic");
+#if !defined(_WIN32)
+	// The runtime key must follow the same environment the recompiler reads.
+	const char* saved = std::getenv("KYTY_GUARD_PIXEL_LOOPS");
+	const std::string kept = saved != nullptr ? saved : "";
+	setenv("KYTY_GUARD_PIXEL_LOOPS", "16384", 1);
+	Check(ShaderTranslationOptionsHash() == guarded, "the runtime key reads KYTY_GUARD_PIXEL_LOOPS");
+	if (saved != nullptr) {
+		setenv("KYTY_GUARD_PIXEL_LOOPS", kept.c_str(), 1);
+	} else {
+		unsetenv("KYTY_GUARD_PIXEL_LOOPS");
+		Check(ShaderTranslationOptionsHash() == 0, "an unguarded environment has no translation-option key");
+	}
+#endif
+}
+
+void TestDemandQueueHelpers() {
+	std::deque<int> jobs {3, 8, 5};
+	const auto      wanted = NextWantedJob(jobs, [](int job) { return job == 8; });
+	Check(wanted.has_value() && *wanted == 1, "a demanded job is selected ahead of earlier unrelated jobs");
+	Check(!NextWantedJob(jobs, [](int job) { return job == 99; }).has_value(),
+	      "no job is selected when none is demanded");
+
+	ManifestCompileQueue<int> queue(1, 1);
+	queue.Push(7);
+	Check(queue.Any([](int job) { return job == 7; }), "the queue reports a matching job");
+	Check(!queue.Any([](int job) { return job == 8; }), "the queue does not report a missing job");
+	Check(!queue.Any([](int) { return false; }), "an empty predicate finds nothing");
+}
+
 void TestBinaryCaptureGate() {
 	BinaryCaptureGate<1> gate;
 	const fs::path       first  = "a.bin";
@@ -718,6 +764,12 @@ struct Device {
 
 extern "C" int RunKytyComputePipelineBinariesTest() {
 	try {
+		TestTranslationOptionCacheKey();
+		TestDemandQueueHelpers();
+		if (g_failures != 0) {
+			std::fprintf(stderr, "%s: %d CPU-only checks failed\n", Name, g_failures);
+			return 1;
+		}
 		const Common::SoftExitScope soft_exit;
 		KytyShim::StartRuntime();
 		std::string error;
