@@ -6,6 +6,39 @@
 > KI-21 and KI-22 still block publication. The v0.1.0 material below remains
 > the last public developer preview.
 
+## 2026-12-08 modernization status (M1–M2)
+
+The v0.1.0 snapshot below is still the last public developer preview. It is not
+the whole current state: the post-release `m1-correctness` and
+`m2-capture-replay` work is tracked in [dev/MILESTONES.md](dev/MILESTONES.md),
+which is the authoritative M1–M6 index.
+
+- **M1 — implemented and unit-verified; runtime acceptance outstanding.** The
+  three fixes are APR compact write-address completion (`bd2fbb8e58`), mirror use
+  on cached descriptor read views (`c0828d3a7f`) and live-lane values in quad
+  votes (`75bba53518`). Host units pass: 11/11 APR and 17/17
+  shader/recompiler. Runtime acceptance is not met: the 600 s pass used the
+  diagnostic guard and truncated four compute shaders, and the clean-build rerun
+  failed at 413 s with a ring timeout. The remaining runaway pixel/compute loops
+  are a pre-existing old-shader-model limitation; **M4a** is the proposed
+  dependency for the M1 runtime gate. This is not a 15-minute stability pass.
+- **M2 — implemented and pushed; acceptance incomplete.** Capture format v3,
+  replay/report tools, the capture diff and the shader differential are
+  committed on `m2-capture-replay`. The host strict round-trip and the
+  twin/mutant differential pass. A complete live GTA VI frame is still not
+  replayable: the recorder stops after a guest remap, the memory image is stale
+  and the warm-up never reaches a flip.
+- **M3–M6 — not milestone-started.** This includes M4a/M4b; M5 and M6 are out
+  of scope for the current phase.
+
+M2 test-count correction: the committed
+`gta6/evidence/2026-12-07/m2/ctest.txt` is 23/23 = 6 capture/replay + 17
+shader/recompiler. The 11 APR tests are separate in
+`gta6/evidence/2026-12-07/m1/apr-ctest.txt`; the combined distinct coverage is
+11 APR + 6 capture + 17 shader/recompiler = 34 tests.
+
+The v0.1.0 statements below remain accurate for that release; they are not
+superseded by the unit-level M1/M2 progress.
 
 **Snapshot date:** 2026-12-05  
 **Release:** v0.1.0 Experimental Developer Preview  
@@ -146,6 +179,8 @@ written. It is not a substitute for a fresh run.
 | Known CPU test failure | `kyty_shim_mirror_admission` is a pre-existing failure. | High that it is known; not fixed here |
 | GPU-backed tests | Many tests need a real Vulkan device and were excluded from CPU-only checks. | Not run in this session |
 | Reference rendering | Game 6 (GAME00000) reached real rendering on the reference machine. | One configuration, L3 only |
+| M1 modernization | APR, descriptor-mirror and quad-live-lane fixes on `m1-correctness`; 11/11 APR and 17/17 shader/recompiler units. | Unit-verified; runtime acceptance outstanding |
+| M2 modernization | Capture/replay v3, strict replay, capture diff and shader differential on `m2-capture-replay`. | Host/unit-verified; live acceptance incomplete |
 | Sustained gameplay | Not demonstrated. | Absent |
 | Other GPUs | Contributor/earlier-revision reports exist (AMD RDNA, NVIDIA), not revalidated on v0.1.0. | Weak for this release |
 | Windows | Builds/CI coverage; limited runtime reports. | Weak for runtime |
@@ -242,6 +277,10 @@ evidence. This is a software/mirror limitation, not a compiler or build-type
 issue.
 
 ## Roadmap (not promises)
+
+Post-release M1–M6 milestones, their evidence and gates are tracked separately in
+[dev/MILESTONES.md](dev/MILESTONES.md). The list below remains the v0.1.0 product
+roadmap.
 
 Near-term work, in rough priority order:
 

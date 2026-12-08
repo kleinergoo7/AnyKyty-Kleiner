@@ -16,6 +16,7 @@ revision history.
 |---|---|---|
 | 1.0 | 2026-12-08 | Initial approved Phase 0–8 plan. Windows validation restricted to offline compilation/static checks; native runtime testing Linux-only. |
 | 1.1 | 2026-12-08 | Plan saved as the authoritative roadmap; progress checklist and checkpoint table added. |
+| 1.2 | 2026-12-08 | Phase 0 documentation and milestone index completed. Four-toolchain matrix scaffold added; full win-gcc runtime configure blocked by the Fedora MinGW SEH/System-V check and will be validated through component/static builds. |
 
 ## 1. Goal and constraints
 
@@ -368,13 +369,13 @@ verified per-subsystem branch merged into it). Checkpoints:
 
 | Checkpoint | Scope | State |
 |---|---|---|
-| `modernization-baseline` | Baseline verification and Phase 0 docs | In progress |
+| `modernization-baseline` | Baseline verification and Phase 0 docs | Complete |
 | `m2-acceptance` | Phase 1 capture/replay acceptance | In progress |
 | `window-sizing` | Early Phase 7 independent sizing fixes | In progress |
 | `abi-sysv` | Phase 4 ABI consolidation | In progress |
 | `m4a-shader` | Phase 2 modern shader model and loop correctness | Blocked on upstream port |
 | `m3-validation` | Phase 3 independent validation | Pending M4a |
-| `toolchains` | Phase 5 four-toolchain matrix | Pending inventory/build |
+| `toolchains` | Phase 5 four-toolchain matrix | In progress: matrix scaffold and configure inventory; win-gcc full-runtime configure blocked on the host MinGW exception check |
 | `m4b-precook` | Phase 6 precook/pipeline binaries | Pending M4a/toolchains |
 | `window-presentation` | Phase 7 loading/presentation fixes | Pending M4a |
 | `final-validation` | Phase 8 builds/tests/runtime/reviews | Pending |
@@ -388,7 +389,7 @@ Checkpoint rules:
 
 ## 16. Progress checklist
 
-- [ ] Phase 0 — baseline verified, M1 record corrected, docs/milestone index updated
+- [x] Phase 0 — baseline verified, M1 record corrected, docs/milestone index updated
 - [ ] Phase 1 — M2 sparse-bind, device identity, remap-safe memory, indirect inputs, deterministic replay, references
 - [ ] Phase 2 — M4a modern shader model integrated; runaway loops corrected; M1 gate reattempted
 - [ ] Phase 3 — M3 Wave/EXEC/LDS/atomics/barriers/descriptors/DCC/sparse/pipeline validation
@@ -398,6 +399,16 @@ Checkpoint rules:
 - [ ] Phase 7 — window/viewport/aspect/swapchain/resolution and loading-corruption fixes
 - [ ] Phase 8 — final builds/tests/Linux runtime/FPS/two independent reviews
 - [ ] Post-Phase 8 — stop; do not begin M5 or M6
+
+## 16a. Current batch state
+
+- Phase 0: complete; `docs/dev/MILESTONES.md` and the corrected status docs are the current record.
+- Phase 1: M2 sparse-bind/device/remap/indirect/reference work is in progress.
+- Phase 2: M4a conflict map and first shader-model port batch are in progress; not complete.
+- Phase 4: System V ABI consolidation is in progress.
+- Phase 5: matrix scaffold exists; Linux Clang/GCC and Windows compile/static gates are not yet complete; full win-gcc guest-runtime configure is blocked by the host MinGW SEH/System-V ABI check.
+- Phase 7: early window-sizing audit/fix is in progress.
+- Phases 3, 6 and 8 are pending their dependencies.
 
 ## 17. Evidence and status language
 
