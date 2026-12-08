@@ -126,7 +126,7 @@ acceptance.
 
 ## Four-toolchain builds
 
-Source revision `0fdf3a0`.
+Source revision `ef21edba` (runtime/GCC evidence).
 
 - **Linux Clang/LLD/libc++:** full `ninja -j8` build completed; final
   incremental at the revision completed. Native 47-test selected suite passed
@@ -139,11 +139,11 @@ Source revision `0fdf3a0`.
   GCC-LTO retention fixes cover inline/global-asm symbols, and test translation
   units are compiled `-fno-lto` so their asm fixtures link. See
   [TOOLCHAIN_EVIDENCE.md](TOOLCHAIN_EVIDENCE.md).
-- **Windows GCC MinGW-w64/GNU ld/libstdc++:** a DWARF GCC 15.2.0 toolchain
-  full-configures and builds the ABI target, but the full guest build is
-  blocked by GNU ld's LTO PE export-symbol type check
-  (`libSceHttp.prx`, then `libSceAgcDriver.prx`). This is a genuine GCC/PE-LTO
-  blocker; no full pass or package is claimed.
+- **Windows GCC MinGW-w64/GNU ld/libstdc++:** **full non-LTO build completes**
+  with DWARF GCC 15.2.0; 415 static PE artifacts checked, 0 failures. LLVM
+  ThinLTO/PGO remain unchanged. GCC LTO is still affected by the GNU ld PE
+  export-symbol defect and is intentionally not used
+  (`docs/dev/WIN_GCC_EVIDENCE.md`).
 
 Windows binaries were not executed. Relinker-only builds are not counted as
 full passes. Separate debug-symbol packaging remains pending.
@@ -167,3 +167,18 @@ full passes. Separate debug-symbol packaging remains pending.
 
 Non-blocking follow-up recorded by Reviewer A: the live title runtime gate and
 real-compositor window evidence remain outstanding with the M4a loop blocker.
+
+## Runtime / M3 (2026-12-08)
+
+- Branch-exact Linux runtime staged/deployed at `ef21edba`; `libSceAgcDriver.prx`
+  and `libkernel.prx` embed the revision, `relinker --version` matches. See
+  [RUNTIME_DEPLOYMENT.md](RUNTIME_DEPLOYMENT.md).
+- Windowed runtime: 240 s session stable, window `1116x628` 16:9, guest
+  `1920x1080` presented at `1116x628`; no ring reset/device loss. Loading/start
+  artwork is half-size top-left and is still under investigation.
+- 15-minute M1 gate is running at `ef21edba`; result to be appended.
+- Host M3 Mesa 26.2.8: 9 pass / 2 capacity-fixture mirror failures / 2 hardware
+  skips. Mirror probe headroom fixed; details in
+  [M3_HOST_VALIDATION.md](M3_HOST_VALIDATION.md).
+- Semantic loop investigation and EXECZ helper-lane fix:
+  [M4A_LOOP_SEMANTICS.md](M4A_LOOP_SEMANTICS.md).

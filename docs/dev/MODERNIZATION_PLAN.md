@@ -19,6 +19,7 @@ revision history.
 | 1.2 | 2026-12-08 | Phase 0 documentation and milestone index completed. Four-toolchain matrix scaffold added; full win-gcc runtime configure blocked by the Fedora MinGW SEH/System-V check and will be validated through component/static builds. |
 | 1.4 | 2026-12-08 | Phase 0–4/7 batches committed: M2 capture b3377fea9c, ABI ab746e02dd, videoout 76facb6858; documentation 20abef19f5, 5c0fa12c28, e32c21432d, 8e58166276, cd5dcf48b0. M4a remains blocked; M4b unit/infrastructure verified. |
 | 1.5 | 2026-12-08 | Phase 8 execution plan: complete Windows GCC with priority on a maintainable non-LTO build; branch-exact Linux runtime packaging via the existing launcher/relinker/FPKG paths; semantic runaway-loop work; real loading/start-menu/window/compositor validation; M3 host validation; final four-build/regression/FPS/reviews. |
+| 1.6 | 2026-12-08 | Windows GCC non-LTO full build passes; branch-exact Linux runtime staged/deployed; EXECZ helper-lane fix; mirror probe headroom fixed; host M3 9/13; real windowed runtime screenshots captured; 15-minute M1 gate in progress. |
 
 | 1.3 | 2026-12-08 | Phase 5 inventory: Linux GCC and both Windows relinker components build; Windows PE static checks pass. Linux Clang must build in the Ubuntu noble rootfs (host Fedora clang lacks libc++ headers). M4a first batch reverted: upstream has no common ancestor and its diff removes local features; targeted model port required. |
 
@@ -389,9 +390,9 @@ verified per-subsystem branch merged into it). Checkpoints:
 | `m2-acceptance` | Phase 1 capture/replay acceptance | Host gate complete (`b3377fe`, `5b08aede`; evidence `20abef1`, `M2_VALIDATION.md`); live title frame and live remap replay pending M4a |
 | `window-sizing` | Early Phase 7 independent sizing fixes | Code/unit verified (`76facb6`, `5b08aede`); runtime pending |
 | `abi-sysv` | Phase 4 ABI consolidation | Complete native/static (`ab746e0`, `5b08aede`; `scripts/ci/windows-abi-static.sh`) |
-| `m4a-shader` | Phase 2 modern shader model and loop correctness | Partial: controlled donor IR port merged (`ab6e13b`, merge `9e03a0e`); donor has no loop model; semantic loop gate blocked |
-| `m3-validation` | Phase 3 independent validation | Pending M4a |
-| `toolchains` | Phase 5 four-toolchain matrix | Partial: Linux Clang, Linux GCC and win-llvm full builds pass; win-llvm 22-artifact static checks pass; win-gcc full guest blocked by GCC/PE-LTO export-symbol defect; separate-debug packaging pending |
+| `m4a-shader` | Phase 2 modern shader model and loop correctness | Partial: donor IR port merged; EXECZ helper-lane semantic fix; M1 gate running; BLAS/fb3ca work open |
+| `m3-validation` | Phase 3 independent validation | Host 9/13; mirror probe fixed; remaining capacity-fixture test issue documented |
+| `toolchains` | Phase 5 four-toolchain matrix | Four full builds: Linux Clang, Linux GCC, win-llvm, Windows GCC non-LTO. LLVM ThinLTO/PGO preserved; separate-debug packaging pending (`docs/dev/WIN_GCC_EVIDENCE.md`) |
 | `m4b-precook` | Phase 6 precook/pipeline binaries | Pending M4a/toolchains |
 | `window-presentation` | Phase 7 loading/presentation fixes | Pending M4a |
 | `final-validation` | Phase 8 builds/tests/runtime/reviews | Partial: full builds/tests/reviews recorded; live M1 runtime gate blocked by the local loop model |
@@ -407,13 +408,13 @@ Checkpoint rules:
 
 - [x] Phase 0 — baseline verified, M1 record corrected, docs/milestone index updated
 - [~] Phase 1 — M2 sparse-bind, device identity, group-tagged remap snapshots, multi-boundary strict replay, indirect inputs and enforced reference comparisons implemented; host 2-frame strict replay, differential and synthetic two-boundary remap replay pass; live title frame and live remap pending M4a
-- [~] Phase 2 — M4a controlled behavior-preserving donor IR port integrated; donor has no runaway-loop model; local semantic loop gate remains blocked
+- [~] Phase 2 — M4a donor IR port integrated; semantic EXECZ helper-lane loop fix implemented; 15-minute M1 gate running; BLAS-header/fb3ca loop work remains
 - [ ] Phase 3 — M3 Wave/EXEC/LDS/atomics/barriers/descriptors/DCC/sparse/pipeline validation
 - [x] Phase 4 — System V ABI consolidated; native Linux tests pass; `windows-abi-static.sh` compiles both Windows ABIs and checks static/assembly/unwind/PE metadata (no execution)
-- [~] Phase 5 — Linux Clang, Linux GCC and win-llvm full builds pass; win-gcc full guest build is blocked by a GCC/PE-LTO export-symbol defect. Separate debug-symbol packaging pending
+- [x] Phase 5 — four full builds produced: Linux Clang, Linux GCC, win-llvm, and Windows GCC non-LTO (maintainable portability build). LLVM ThinLTO/PGO preserved. Separate debug-symbol packaging pending
 - [ ] Phase 6 — M4b precook/async/pipeline binaries integrated; zero-compile audit
-- [~] Phase 7 — early window sizing, output-resolution class and aspect-fit fixed/unit-verified with software-surface scenarios; real display/title and loading-corruption evidence pending
-- [~] Phase 8 — full builds/tests and two independent reviews recorded; live M1/Linux runtime FPS remains blocked by the M4a loop model
+- [~] Phase 7 — window sizing/aspect fixed and verified on a branch-exact Linux runtime (`1116x628` 16:9 window, guest 1920x1080 → 1116x628); loading/start artwork composition still under investigation (`docs/dev/RUNTIME_DEPLOYMENT.md`)
+- [~] Phase 8 — four builds pass, branch-exact runtime deployed, real screenshots captured, 15-minute M1 gate running; final FPS and two post-integration reviews pending
 - [ ] Post-Phase 8 — stop; do not begin M5 or M6
 
 ## 16a. Batch log
@@ -458,11 +459,11 @@ Checkpoint rules:
 
 - Phase 0: complete; `docs/dev/MILESTONES.md` and the corrected status docs are the current record.
 - Phase 1: M2 sparse-bind, device identity, group-tagged remap snapshots, indirect inputs and enforced reference outputs are implemented (format 4). Host `kyty_shim_frame_capture_round_trip` passes with 2/2 frames pixel-identical on Mesa 26.2.8; the differential, capture-record and synthetic two-boundary strict replay gates pass. Live GTA capture and a live remap remain blocked/outstanding (`docs/dev/M2_VALIDATION.md`).
-- Phase 2: M4a controlled donor port merged on `m4a-donor-port` (`ab6e13b`, merge `9e03a0e`): constexpr opcode metadata, `SmallUseList`, ResourceTracking early-out/Phi filter, `needs_cleanup`, WaveSplit bound guards. All local features and the serialize/profile contract are preserved. The donor has no runaway-loop model (`LoopGuard`/`RayQueryOracle` are byte-identical), so the M1 runtime gate remains a local semantic blocker (`docs/dev/M4A_DONOR_PORT.md`).
+- Phase 2: M4a controlled donor port merged; semantic loop investigation found pixel EXECZ/EXECNZ helper-lane waterfalls and a data-driven BLAS-header loop. `spirvEmitterFlow.cpp` now masks helper lanes from EXECZ/EXECNZ ballots; the 15-minute M1 gate is running on runtime `ef21edba`. BLAS-header validation and the `fb3ca` capture remain (`docs/dev/M4A_LOOP_SEMANTICS.md`).
 - Phase 4: System V ABI consolidation implemented and native-unit-verified; `scripts/ci/windows-abi-static.sh` compiles both Windows ABIs and checks static/assembly/unwind/PE metadata, without execution.
 - Phase 5: Linux Clang, Linux GCC and win-llvm full builds pass (win-llvm plus 22-artifact static checks); the GCC full build required LTO asm-retention fixes and compiles test translation units `-fno-lto`. A DWARF GCC 15.2.0 win-gcc toolchain full-configures and builds the ABI target, but the full guest build is blocked by GNU ld's LTO PE export-symbol type check. Separate debug-symbol packaging remains outstanding (`docs/dev/TOOLCHAIN_EVIDENCE.md`).
-- Phase 7: early window sizing, output-resolution class and aspect-fit fixes implemented/unit-verified; the `video_out_window_visual` test evaluates six software-surface fit-rect scenarios (exact, letterbox, pillarbox, minimum clamp) and saves BMP evidence. Real display/title rendering and loading-corruption evidence remain pending.
-- Phase 3: baseline 13-test M3 run completed in the noble chroot (8 pass, 2 environment-sensitive mirror failures, 3 skipped); full A/B validation remains outstanding (`docs/dev/M3_VALIDATION.md`).
+- Phase 7: window sizing/aspect fixed and validated on the branch-exact runtime: window `1116x628` 16:9, guest output `1920x1080` presented at `1116x628`. Screenshots show the game loading/start artwork occupying a half-size top-left region with black right/bottom; that guest composition issue is under investigation. Software-surface fit-rect tests and BMP evidence also pass (`docs/dev/RUNTIME_DEPLOYMENT.md`).
+- Phase 3: host Mesa 26.2.8 13-test run completed (9 pass, 2 capacity-fixture mirror failures, 2 hardware skips); the per-buffer 40 GiB RADV probe cause is fixed. DCC/pipeline/wave/descriptor A/B groups recorded (`docs/dev/M3_HOST_VALIDATION.md`).
 - Phase 6: precook store/audit/startup-gate unit tests pass (54 + 6 + 14) and `kyty_shim_compute_pipeline_binaries` passes in the noble chroot; full M4b integration/zero-compile audit remains blocked on M4a.
 - Phases 8 final build/runtime matrix and two independent reviews are in progress/partial.
 
