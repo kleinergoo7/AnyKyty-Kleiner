@@ -413,11 +413,14 @@ GuestMirror::ProbeResult GuestMirror::Probe(const GraphicContext& graphics, std:
 	ProbeResult result;
 	result.refusal = Unsupported(graphics);
 	if (!result.refusal.empty()) return result;
-	uint64_t buffer_limit = UINT64_MAX;
-	if (storage_limit != 0) {
-		buffer_limit = PhysicalMaxBufferSize(graphics);
-		if (buffer_limit == 0) buffer_limit = UINT64_MAX;
-	}
+	// The probe's headroom is a real sparse buffer too. A driver may accept
+	// sparse buffers larger than maxBufferSize (RADV Polaris accepts 40 GiB)
+	// but it still refuses an allocation past its own per-buffer limit. Capping
+	// the probe room by the reported maxBufferSize keeps the capability probe
+	// from failing on a headroom-only allocation while still exercising the
+	// mirror layout it is meant to test.
+	uint64_t buffer_limit = PhysicalMaxBufferSize(graphics);
+	if (buffer_limit == 0) buffer_limit = UINT64_MAX;
 	const uint64_t mirror_limit = storage_limit == 0 ? UINT64_MAX : std::min(buffer_limit, storage_limit) & ~(WindowSize - 1);
 	const auto     start        = Now();
 	const uint64_t space        = graphics.physical_device_properties.limits.sparseAddressSpaceSize;
