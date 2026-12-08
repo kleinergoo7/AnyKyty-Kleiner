@@ -18,6 +18,8 @@ revision history.
 | 1.1 | 2026-12-08 | Plan saved as the authoritative roadmap; progress checklist and checkpoint table added. |
 | 1.2 | 2026-12-08 | Phase 0 documentation and milestone index completed. Four-toolchain matrix scaffold added; full win-gcc runtime configure blocked by the Fedora MinGW SEH/System-V check and will be validated through component/static builds. |
 | 1.4 | 2026-12-08 | Phase 0–4/7 batches committed: M2 capture b3377fea9c, ABI ab746e02dd, videoout 76facb6858; documentation 20abef19f5, 5c0fa12c28, e32c21432d, 8e58166276, cd5dcf48b0. M4a remains blocked; M4b unit/infrastructure verified. |
+| 1.5 | 2026-12-08 | Phase 8 execution plan: complete Windows GCC with priority on a maintainable non-LTO build; branch-exact Linux runtime packaging via the existing launcher/relinker/FPKG paths; semantic runaway-loop work; real loading/start-menu/window/compositor validation; M3 host validation; final four-build/regression/FPS/reviews. |
+
 | 1.3 | 2026-12-08 | Phase 5 inventory: Linux GCC and both Windows relinker components build; Windows PE static checks pass. Linux Clang must build in the Ubuntu noble rootfs (host Fedora clang lacks libc++ headers). M4a first batch reverted: upstream has no common ancestor and its diff removes local features; targeted model port required. |
 
 ## 1. Goal and constraints
@@ -482,6 +484,47 @@ Every milestone/batch report must distinguish:
 
 Never present a compilation or static check as runtime validation. Never
 present presentation FPS as rendered FPS.
+
+## 19. Phase 8 execution plan — 2026-12-08
+
+**Checkpoint:** `472f9f5d58`. **Goal:** finish the remaining M1–M4/Phase 8 work
+without starting M5/M6. Windows remains strictly offline/compilation/static.
+
+### Workstreams and owners
+
+| Stream | Owner | Deliverable | Gate |
+|---|---|---|---|
+| `win-gcc-nolto` | toolchain subagent + review | Full Windows GCC guest build with `ANYPS5_LTO=OFF` (accepted maintainability choice), DWARF GCC 15.2.0, ABI target, PE static checks and hashes. Preserve ThinLTO/PGO for both LLVM toolchains. | configure/build/static pass; no execution; no relinker-only claim |
+| `runtime-package` | runtime subagent + main | Branch-exact Linux runtime using the existing launcher, relinker and direct FPKG streaming. Stage, verify embedded revision and SHA-256, then deploy with backup. | `app.elf` and `libs/*.prx` match the branch; controlled startup |
+| `loop-semantics` | shader subagent + main | Semantic runaway-loop diagnosis from M2 capture/replay, guard refusals, descriptors/EXEC/synchronization and upstream revision research; fixes without caps | M2 differential + 15-minute M1 gate, or exact residual |
+| `presentation` | main + runtime operator | Loading-screen corruption, start-menu sizing, viewport/aspect/window/compositor fixes with actual Linux screenshots | screenshots + geometry checks; no desktop/device-loss regression |
+| `m3-host` | hardware subagent | Host-Mesa 26.2.8 rerun of the 13-test M3 set, mirror-windows failures, DCC/sparse/PRT and pipeline A/B where available | per-item A/B evidence; no resets/VM faults |
+| `final-gates` | reviewers A/B | Four-build evidence, regressions, rendered-vs-presentation FPS, two independent reviews | both reviews approve or blockers recorded |
+
+### Execution order
+
+1. Commit this plan and push a checkpoint.
+2. Start `win-gcc-nolto`, `runtime-package`, `loop-semantics` and `m3-host`
+   in parallel with disjoint file/build ownership.
+3. Land the win-gcc build evidence and connector fixes; do not let GCC LTO
+   failures block the maintainable non-LTO result.
+4. Deploy only a branch-exact runtime; verify hashes and revision before any
+   M1/visual run. Keep the old runtime as a rollback copy.
+5. Run loop/replay analysis and semantic fixes; rerun the M1 gate.
+6. Run presentation/compositor validation against the branch runtime and
+   capture screenshots.
+7. Run final four-build/regression/FPS gates and both independent reviews.
+8. Push the final checkpoint; stop after Phase 8.
+
+### Constraints
+
+- No arbitrary per-lane/global loop caps, skipped dispatches, truncated results
+  or fabricated output.
+- No Wine/Proton/Winelib/VM execution; Windows is compilation/static only.
+- Preserve the Ubuntu build userspace, Rust launcher/tooling, direct FPKG
+  streaming, cross-vendor capability gates and desktop stability.
+- Keep private captures and screenshots outside Git; commit text evidence,
+  hashes and commands.
 
 ## 18. Stop condition
 
