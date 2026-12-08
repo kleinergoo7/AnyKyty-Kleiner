@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/shader/recompiler/ir/passes/LoopGuardMark.h"
 
 #include <algorithm>
 #include <bit>
@@ -20,6 +21,7 @@
 #include <cinttypes>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -30,15 +32,14 @@ constexpr size_t MaxPageFaults = 1024;
 constexpr size_t MaxPageWrites = 16384;
 constexpr size_t MaxPageUses = 65536;
 
-struct HackMarkNotice {
-	const char* hack;
-	const char* site;
-	const char* what;
-};
-constexpr std::array<HackMarkNotice, static_cast<size_t>(HackMark::Count)> HackMarkNotices {{
-    {"compute loop left by the loop guard", "ShaderRecompiler::GuardComputeLoops",
-     "guest lanes left a loop after 1048576 complete iterations while it would have gone on"},
-}};
+constexpr bool HasHackMarks = static_cast<size_t>(HackMark::Count) != 0;
+
+std::string LoopGuardDetail(uint32_t count, uint32_t limit, bool alone) {
+	const auto iterations = limit != 0 ? fmt::format("after {} complete iterations", limit)
+	                                   : std::string("after an unrecorded number of complete iterations");
+	return fmt::format("{} guest lanes left a loop {} while it would have gone on{}", count, iterations,
+	                   alone ? "" : " (several shaders in the entry)");
+}
 
 }
 
@@ -122,7 +123,7 @@ void FaultManager::ProcessFaultBuffer() {
 }
 
 bool FaultManager::ProcessHackMarks() {
-	if ((HackMarkNotices.empty() && !Config::RayTracingStatsEnabled()) || m_marks_tick != 0 || ++m_marks_countdown < HackMarksPeriod) {
+	if ((!HasHackMarks && !Config::RayTracingStatsEnabled()) || m_marks_tick != 0 || ++m_marks_countdown < HackMarksPeriod) {
 		return false;
 	}
 	m_marks_countdown     = 0;
@@ -181,15 +182,24 @@ bool FaultManager::ProcessHackMarks() {
 			if (returned + served + candidates + rounds + waves != 0) {
 				RayTracing::NoteOracle(hash, {returned, served, candidates, rounds, waves});
 			}
-			for (size_t kind = 0; kind < HackMarkNotices.size(); kind++) {
+			for (size_t kind = 0; kind < static_cast<size_t>(HackMark::Count); kind++) {
 				const auto count = mark[BufferCache::HACK_MARK_COUNTS + kind];
 				if (count == 0) {
 					continue;
 				}
-				const auto& notice = HackMarkNotices[kind];
-				Common::HackNotice::Report(notice.hack, notice.site, hash, 0,
-				                           fmt::format("{} {}{}", count, notice.what,
-				                                       alone ? "" : " (several shaders in the entry)"));
+				if (kind == static_cast<size_t>(HackMark::LoopGuard)) {
+					// The guard mark records the stage and the limit its shader was
+					// compiled with; never label a pixel loop as compute or print 1M.
+					// A shared entry can hold several shaders, so its stage/limit are
+					// not attributable and stay unknown.
+					const auto stage =
+					    alone ? static_cast<ShaderType>(mark[ShaderRecompiler::IR::LoopGuardStageDword])
+					          : ShaderType::Unknown;
+					const auto limit = alone ? mark[ShaderRecompiler::IR::LoopGuardLimitDword] : 0u;
+					Common::HackNotice::Report(ShaderRecompiler::IR::LoopGuardHackName(stage),
+					                           "ShaderRecompiler::LoopGuard", hash, 0,
+					                           LoopGuardDetail(count, limit, alone));
+				}
 			}
 		}
 		m_marks_tick = 0;

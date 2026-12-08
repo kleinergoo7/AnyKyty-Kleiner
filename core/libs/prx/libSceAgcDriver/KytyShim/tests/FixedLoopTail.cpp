@@ -1,15 +1,18 @@
 #include "graphics/shader/recompiler/ir/passes/LoopGuard.h"
+#include "graphics/shader/recompiler/ir/passes/LoopGuardMark.h"
 
 #include <algorithm>
 #include <array>
 #include <stdexcept>
 #include <map>
 #include <memory>
+#include <string_view>
 
 namespace {
 
 using namespace Libs::Graphics::ShaderRecompiler;
 using namespace IR;
+using Libs::Graphics::ShaderType;
 using Op = ValueOpcode;
 using Wave = std::array<uint32_t, 64>;
 
@@ -210,5 +213,16 @@ bool TestFixedLoopTail() {
 	input.active.fill(0);
 	input.active[63] = 1;
 	const auto wrapped = Run(input, Variant::Plain);
-	return wrapped.turns == 5u && wrapped.marks == 0u && wrapped.cursor[63] == 1u && wrapped.cursor[0] == 23u;
+	if (wrapped.turns != 5u || wrapped.marks != 0u || wrapped.cursor[63] != 1u || wrapped.cursor[0] != 23u) return false;
+
+	// The host notice must take the stage from the mark, not a fixed label.
+	const std::string_view compute_name = IR::LoopGuardHackName(ShaderType::Compute);
+	const std::string_view pixel_name   = IR::LoopGuardHackName(ShaderType::Pixel);
+	if (compute_name.find("compute") == std::string_view::npos ||
+	    compute_name.find("pixel") != std::string_view::npos) return false;
+	if (pixel_name.find("pixel") == std::string_view::npos ||
+	    pixel_name.find("compute") != std::string_view::npos) return false;
+	if (std::string_view(IR::LoopGuardStageText(ShaderType::Compute)) != "compute" ||
+	    std::string_view(IR::LoopGuardStageText(ShaderType::Pixel)) != "pixel") return false;
+	return true;
 }

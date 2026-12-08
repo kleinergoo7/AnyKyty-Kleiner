@@ -16,6 +16,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -179,6 +180,16 @@ std::uint64_t MarkedLanes(const std::string& log) {
     return begin == end ? 0 : std::stoull(log.substr(begin, end - begin));
 }
 
+std::uint64_t GuardLimit(const std::string& log) {
+    constexpr std::string_view marker = " guest lanes left a loop after ";
+    const auto at = log.find(marker);
+    if (at == std::string::npos) return 0;
+    const auto begin = at + marker.size();
+    const auto end = log.find(' ', begin);
+    if (end == std::string::npos) return 0;
+    return std::stoull(log.substr(begin, end - begin));
+}
+
 int failures = 0;
 
 void check(bool condition, const std::string& what) {
@@ -214,6 +225,9 @@ int main(int argc, char** argv) {
         const auto marked = MarkedLanes(current.log);
         check(marked == std::uint64_t {Threads} * MarkFrames,
               "the loop guard marks of both exit paths reached the host (" + std::to_string(marked) + " lanes)");
+        check(GuardLimit(current.log) == std::uint64_t {1u << 20u},
+              "the guard notice names the configured limit, not the old hard-coded text (" +
+                  std::to_string(GuardLimit(current.log)) + ")");
         for (const auto& notice: current.notices) std::cout << notice << '\n';
         if (argc == 4) {
             const auto reference = replay(argv[3], root / "reference");

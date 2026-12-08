@@ -42,6 +42,7 @@
 #endif
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -1346,6 +1347,9 @@ private:
 	void StartManifestWorkers();
 	bool WantManifestGraphics(const GraphicsPipelineKey& key);
 	bool WantManifestCompute(uint64_t module_id);
+	// True when the manifest already holds a not-yet-started job for this
+	// module (a promotion, a deferred compile, or a large-compute FIFO entry).
+	[[nodiscard]] bool ManifestComputeQueued(uint64_t module_id);
 	std::optional<bool> TakeQueuedManifestCompute(uint64_t module_id);
 	void CompleteQueuedManifestCompute(bool counted, bool compiled);
 	[[nodiscard]] bool ManifestStartupLoading() const;
@@ -1436,6 +1440,18 @@ struct DriverCacheSavePolicy {
 	bool     rotate       = false;
 };
 
+// A session may grow the driver cache up to the configured budget by default.
+// Refusing to grow a warmed cache turns the first checkpoint into a permanent
+// cap: a 0.1 MiB stub then blocks a 78 MiB cache forever. The budget and the
+// driver payload limit remain the hard safety bounds. KYTY_PIPELINE_CACHE_KEEP_WARMED=1
+// restores the old no-clobber behaviour; KYTY_PIPELINE_CACHE_ALLOW_GROWTH=1 is
+// still accepted and forces growth.
+[[nodiscard]] constexpr DriverCacheSavePolicy DefaultDriverCacheSavePolicy(uint64_t budget, uint64_t hard_limit,
+                                                                           uint64_t rotation_cap, bool rotate) {
+	return {.budget = budget, .hard_limit = hard_limit, .rotation_cap = rotation_cap, .allow_growth = true,
+	        .rotate = rotate};
+}
+
 [[nodiscard]] inline constexpr DriverCacheSaveAction ClassifyDriverCacheSave(uint64_t payload_bytes,
                                                                             uint64_t existing_bytes,
                                                                             const DriverCacheSavePolicy& policy) {
@@ -1458,7 +1474,15 @@ std::string PipelineCacheTitleId();
 std::filesystem::path ShaderStorePath();
 std::filesystem::path PipelineCacheDirectory();
 std::string PipelineCacheTitleStem(const std::string& title);
-uint64_t ShaderStoreBuildStamp();
+// Options that change the SPIR-V the recompiler emits (loop guards) must not
+// share a translated store with a run that does not set them. The hash is 0
+// when every option is unset, so ordinary runs keep their existing paths.
+uint64_t ShaderTranslationOptionsHash(std::string_view guard_pixel_loops, std::string_view debug_loop_iterations,
+                                      std::string_view compute_loop_iterations, std::string_view compute_loop_targets);
+uint64_t    ShaderTranslationOptionsHash();
+std::string ShaderTranslationOptionsSuffix(uint64_t hash);
+std::string ShaderTranslationOptionsSuffix();
+uint64_t    ShaderStoreBuildStamp();
 std::filesystem::path SelectShaderStorePath(const std::filesystem::path& path, std::span<const uint8_t> header,
                                             uint64_t current_stamp);
 std::string StoreMismatch(std::span<const uint8_t> bytes, std::span<const uint8_t> header, uint64_t current_stamp);

@@ -232,11 +232,14 @@ uint64_t DriverCacheBudgetBytes() {
 }
 
 DriverCacheSavePolicy DriverCacheSavePolicyForRun() {
-	return {.budget       = DriverCacheBudgetBytes(),
-	        .hard_limit   = DriverCachePayloadLimit,
-	        .rotation_cap = DriverCacheCapBytes(),
-	        .allow_growth = CacheSwitch("KYTY_PIPELINE_CACHE_ALLOW_GROWTH"),
-	        .rotate       = CacheSwitch("KYTY_PIPELINE_CACHE_ROTATE")};
+	const bool keep_warmed  = CacheSwitch("KYTY_PIPELINE_CACHE_KEEP_WARMED");
+	const bool force_growth = CacheSwitch("KYTY_PIPELINE_CACHE_ALLOW_GROWTH");
+	auto       policy       = DefaultDriverCacheSavePolicy(DriverCacheBudgetBytes(), DriverCachePayloadLimit,
+	                                                       DriverCacheCapBytes(), CacheSwitch("KYTY_PIPELINE_CACHE_ROTATE"));
+	// Default: grow up to the budget. The old no-clobber behaviour is opt-in so a
+	// stub or a partially filled cache cannot freeze persistence for later runs.
+	policy.allow_growth = force_growth || !keep_warmed;
+	return policy;
 }
 
 // The load limit is separate from the save budget: an oversized warmed cache can
@@ -278,6 +281,17 @@ static_assert(ClassifyDriverCacheSave(150, 100, {.budget = 200, .hard_limit = 10
 static_assert(ClassifyDriverCacheSave(150, 100, {.budget = 200, .hard_limit = 1000, .allow_growth = true}) ==
               DriverCacheSaveAction::Write);
 static_assert(ClassifyDriverCacheSave(100, 100, {.budget = 200, .hard_limit = 1000}) == DriverCacheSaveAction::Write);
+// A stub must not permanently cap the persistent driver cache; growth within
+// the budget is the default, while the budget and driver limit still bound it.
+static_assert(DefaultDriverCacheSavePolicy(128 * Mib, DriverCachePayloadLimit, DriverCacheCapBytes(), false).allow_growth);
+static_assert(ClassifyDriverCacheSave(78 * Mib, 100 * 1024,
+                                      DefaultDriverCacheSavePolicy(128 * Mib, DriverCachePayloadLimit,
+                                                                   DriverCacheCapBytes(), false)) ==
+              DriverCacheSaveAction::Write);
+static_assert(ClassifyDriverCacheSave(129 * Mib, 100 * 1024,
+                                      DefaultDriverCacheSavePolicy(128 * Mib, DriverCachePayloadLimit,
+                                                                   DriverCacheCapBytes(), false)) ==
+              DriverCacheSaveAction::SkipOversize);
 
 // Eviction note: driver caches are opaque blobs with no per-entry removal API.
 // Compaction would need a fresh cache populated via vkMergePipelineCaches and
@@ -696,7 +710,11 @@ std::filesystem::path ShaderStorePath() {
 	if (title_id.empty()) {
 		return {};
 	}
-	return PipelineCacheDirectory() / (title_id + ".shaders");
+	// A loop-guard diagnostic writes different SPIR-V. Keep its store in a
+	// distinct file so an unguarded run can never restore a guarded variant as an
+	// implicit cap. The recipes (kpm/code) stay shared because they describe the
+	// guest shader, not the emitted code.
+	return PipelineCacheDirectory() / (title_id + ShaderTranslationOptionsSuffix() + ".shaders");
 }
 
 void GuestReadLog::Append(uint64_t address, const void* data, uint32_t size, bool strict,
@@ -3045,10 +3063,13 @@ bool PipelineCache::InitializeDriverCache() {
 	}
 	const auto load_policy = DriverCacheLoadPolicyForRun();
 	if (!m_driver_cache_path.empty()) {
-		PipelineCacheLog("Vulkan pipeline cache: save budget {:.0f} MiB, load limit {:.0f} MiB (driver cap {:.0f} MiB)",
-		                 static_cast<double>(DriverCacheBudgetBytes()) / 1024.0 / 1024.0,
+		const auto save_policy = DriverCacheSavePolicyForRun();
+		PipelineCacheLog("Vulkan pipeline cache: save budget {:.0f} MiB, load limit {:.0f} MiB (driver cap {:.0f} MiB), "
+		                 "growth {}",
+		                 static_cast<double>(save_policy.budget) / 1024.0 / 1024.0,
 		                 static_cast<double>(load_policy.limit) / 1024.0 / 1024.0,
-		                 static_cast<double>(DriverCacheCapBytes()) / 1024.0 / 1024.0);
+		                 static_cast<double>(save_policy.hard_limit) / 1024.0 / 1024.0,
+		                 save_policy.allow_growth ? "allowed up to the budget" : "kept warmed (KYTY_PIPELINE_CACHE_KEEP_WARMED=1)");
 	}
 	DriverCacheFile::Payload       initial_data;
 	MemoryTelemetry::PipelineBytes tracked_bytes;
@@ -3219,8 +3240,8 @@ void PipelineCache::WriteDriverCache(bool checkpoint) {
 		return;
 	}
 	if (action == DriverCacheSaveAction::SkipWouldGrow) {
-		PipelineCacheLog("Vulkan pipeline cache: skipped save of {:.1f} MiB (would grow the {:.1f} MiB on-disk cache; set KYTY_PIPELINE_CACHE_ALLOW_GROWTH=1 to allow)",
-		                 save_mib(measured), save_mib(existing));
+		PipelineCacheLog("Vulkan pipeline cache: kept the {:.1f} MiB on-disk cache instead of saving {:.1f} MiB (KYTY_PIPELINE_CACHE_KEEP_WARMED=1)",
+		                 save_mib(existing), save_mib(measured));
 		return;
 	}
 	if (action == DriverCacheSaveAction::Rotate && m_driver_cache_rotated) {
@@ -6768,6 +6789,18 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 				return &ready;
 			}
 			if (m_async_stopping || !m_async_pending_compute.contains(module.id)) {
+				if (!m_async_stopping && m_manifest_warm && m_compile_compute_pipelines &&
+				    !m_claimed_compute.contains(module.id) && ManifestComputeQueued(module.id)) {
+					// The manifest already has this module in its large-compute FIFO.
+					// Ask its worker to take this job first and wait for it instead of
+					// compiling a second, duplicate pipeline on this thread.
+					m_async_pending_compute.insert(module.id);
+					WantManifestCompute(module.id);
+					if (!stall) {
+						stall.emplace(*this, "compute-wait", module);
+					}
+					continue;
+				}
 				ClaimComputePipeline(module.id);
 				break;
 			}

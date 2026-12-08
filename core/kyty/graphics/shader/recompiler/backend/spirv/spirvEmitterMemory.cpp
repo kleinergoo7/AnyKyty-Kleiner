@@ -2,6 +2,7 @@
 
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
+#include "graphics/shader/recompiler/ir/passes/LoopGuardMark.h"
 
 #include <algorithm>
 #include <array>
@@ -3664,22 +3665,37 @@ void EmitRayMarkCount(EmitterState& state, uint32_t counter, uint32_t count) {
 	                   uint64_t {BufferCache::HackMarkEntry(hash)} * BufferCache::HACK_MARK_DWORDS;
 	const auto low   = static_cast<uint32_t>(hash);
 	const auto high  = static_cast<uint32_t>(hash >> 32u);
-	const std::array<std::pair<uint32_t, uint32_t>, 5> updates {{
+	std::array<std::pair<uint32_t, uint32_t>, 7> updates {{
 	    {0, ConstantU32(state, low)},
 	    {1, ConstantU32(state, high)},
 	    {2, ConstantU32(state, ~low)},
 	    {3, ConstantU32(state, ~high)},
 	    {counter, count},
+	    {0u, 0u},
+	    {0u, 0u},
 	}};
+	// A loop-guard mark also carries the stage and the configured limit. All
+	// invocations of the same compiled shader write the same values, so an
+	// atomic OR publishes them without accumulating.
+	size_t update_count = 5;
+	if (counter == BufferCache::HACK_MARK_COUNTS + static_cast<uint32_t>(HackMark::LoopGuard) &&
+	    state.program.loop_guard_limit != 0u) {
+		updates[5]  = {IR::LoopGuardStageDword, ConstantU32(state, static_cast<uint32_t>(state.program.stage))};
+		updates[6]  = {IR::LoopGuardLimitDword, ConstantU32(state, state.program.loop_guard_limit)};
+		update_count = 7;
+	}
 	const auto pointer_type = TypeStorageBufferElementPointer(state);
 	const auto scope        = ConstantU32(state, spv::ScopeDevice);
 	const auto relaxed      = ConstantU32(state, spv::MemorySemanticsMaskNone);
-	for (const auto& [dword, value]: updates) {
-		const auto pointer = state.builder.AllocateId();
+	for (size_t index = 0; index < update_count; ++index) {
+		const auto [dword, value] = updates[index];
+		const auto pointer        = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpAccessChain, pointer_type, pointer, state.fault_buffer_variable,
 		                          ConstantU32(state, 0), ConstantU32(state, static_cast<uint32_t>(first + dword)));
-		state.builder.AddFunction(dword < BufferCache::HACK_MARK_COUNTS ? spv::OpAtomicOr : spv::OpAtomicIAdd,
-		                          TypeU32(state), state.builder.AllocateId(), pointer, scope, relaxed, value);
+		const bool publish = dword < BufferCache::HACK_MARK_COUNTS || dword == IR::LoopGuardStageDword ||
+		                     dword == IR::LoopGuardLimitDword;
+		state.builder.AddFunction(publish ? spv::OpAtomicOr : spv::OpAtomicIAdd, TypeU32(state),
+		                          state.builder.AllocateId(), pointer, scope, relaxed, value);
 	}
 }
 

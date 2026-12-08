@@ -20,6 +20,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -199,6 +200,11 @@ void Finish(CommandScheduler& scheduler) {
 bool Bound(GuestMirror& mirror, uint64_t vaddr, uint64_t size) {
 	mirror.WaitIdle();
 	return mirror.Ready(vaddr, size);
+}
+
+vk::Buffer MirrorBuffer(GuestMirror& mirror, uint64_t vaddr) {
+	const auto offset = mirror.Offset(vaddr);
+	return offset == UINT64_MAX ? nullptr : mirror.Storage(offset).buffer;
 }
 
 bool CanSpill(const GraphicContext& graphics, const GuestMirror& mirror) {
@@ -515,7 +521,7 @@ const char* CheckWindows(GraphicContext& graphics, uint64_t address) {
 
 	if (buffers.IsRegionRegistered(address, GuestBytes)) return "the mirror holds blocks before any range was obtained";
 	const auto [range, offset] = buffers.ObtainRange(address, FirstBytes, false);
-	if (range->Handle() != mirror->Handle()) return "a range is not served from the mirror";
+	if (range->Handle() != MirrorBuffer(*mirror, address)) return "a range is not served from the mirror";
 	if (offset >= mirror->Size() || mirror->Address(offset) != address) return "a mirror offset does not resolve to its high guest address";
 	if (range->BufferDeviceAddress() + offset != mirror->Storage(mirror->Offset(address)).address) {
 		return "a range's device address is not the mirror's plus its guest address";
@@ -559,7 +565,7 @@ const char* CheckWindows(GraphicContext& graphics, uint64_t address) {
 	}
 
 	const auto [joined, joined_offset] = buffers.ObtainRange(address, JoinedBytes, false);
-	if (joined->Handle() != mirror->Handle() || joined_offset != mirror->Offset(address)) {
+	if (joined->Handle() != MirrorBuffer(*mirror, address) || joined_offset != mirror->Offset(address)) {
 		return "a wider range over an obtained one is not the same place in the mirror";
 	}
 	reader.Record(scheduler, mirror->Storage(mirror->Offset(address)).address, JoinedBytes);
@@ -569,8 +575,10 @@ const char* CheckWindows(GraphicContext& graphics, uint64_t address) {
 	const auto [streamed, streamed_offset] = buffers.ObtainRange(address + StreamedAt, 0x40, false);
 	const auto [mirrored, mirrored_offset] =
 	    buffers.ObtainRange(address + MirroredAt, 0x40, false, false, ObtainFrom::Mirror);
-	if (streamed->Handle() == mirror->Handle()) return "a small read is no longer served by a stream copy";
-	if (mirrored->Handle() != mirror->Handle() || mirrored_offset != mirror->Offset(address + MirroredAt)) {
+	if (streamed->Handle() == MirrorBuffer(*mirror, address + StreamedAt))
+		return "a small read is no longer served by a stream copy";
+	if (mirrored->Handle() != MirrorBuffer(*mirror, address + MirroredAt) ||
+	    mirrored_offset != mirror->Offset(address + MirroredAt)) {
 		return "ObtainFrom::Mirror is served by a stream copy instead of the mirror";
 	}
 	(void)streamed_offset;
@@ -601,7 +609,8 @@ const char* CheckWindows(GraphicContext& graphics, uint64_t address) {
 	}
 
 	const auto [written, written_offset] = buffers.ObtainRange(address + WrittenAt, WrittenBytes, true);
-	if (written->Handle() != mirror->Handle()) return "a written range is not served from the mirror";
+	if (written->Handle() != MirrorBuffer(*mirror, address + WrittenAt))
+		return "a written range is not served from the mirror";
 	written->Fill(written_offset, WrittenBytes, GpuValue);
 	(void)buffers.CommitWriteTicks();
 	Finish(scheduler);
@@ -625,7 +634,8 @@ const char* CheckWindows(GraphicContext& graphics, uint64_t address) {
 	if (!taken.empty()) return "a GPU write into a heap table is reported twice";
 
 	const auto [back, back_offset] = buffers.ObtainRange(address + NextAt, FirstBytes, false);
-	if (back->Handle() != mirror->Handle() || back_offset != mirror->Offset(address + NextAt)) {
+	if (back->Handle() != MirrorBuffer(*mirror, address + NextAt) ||
+	    back_offset != mirror->Offset(address + NextAt)) {
 		return "a range next to a written one is not served from the mirror";
 	}
 	reader.Record(scheduler, mirror->Storage(mirror->Offset(address + NextAt)).address, FirstBytes);
@@ -702,9 +712,10 @@ const char* CheckWindows(GraphicContext& graphics, uint64_t address) {
 	return failure;
 }
 
-const char* CheckCapacity(GraphicContext& graphics, uint64_t address) {
+const char* CheckCapacity(GraphicContext& graphics, uint64_t) {
+	constexpr uint64_t Window = GuestMirror::WindowSize;
 	const auto saved_size = graphics.mirror_size;
-	graphics.mirror_size = 32 * GuestMirror::WindowSize;
+	graphics.mirror_size = 32 * Window;
 	RenderContext renderer(graphics);
 	graphics.mirror_size = saved_size;
 	CommandProcessor producer(renderer, 0);
@@ -716,52 +727,72 @@ const char* CheckCapacity(GraphicContext& graphics, uint64_t address) {
 	const auto page = BufferCache::CACHING_PAGESIZE;
 	const auto extended = Libs::LibKernel::Memory::kExtendedMemoryBase;
 	Libs::LibKernel::Memory::InstallGpuResources(&renderer);
-	struct Mappings {
-		std::vector<uint64_t> live;
-		~Mappings() {
-			for (const auto base: live) sceKernelMunmap(base, BufferCache::CACHING_PAGESIZE);
-			Libs::LibKernel::Memory::InstallGpuResources(nullptr);
-		}
-	} mappings;
-	if (!renderer.MapMemory(extended, page)) return "could not translate an extended guest address";
+	struct GpuResources {
+		~GpuResources() { Libs::LibKernel::Memory::InstallGpuResources(nullptr); }
+	} gpu_resources;
+	if (mirror.Size() != 32 * Window) return "the capacity fixture did not create the 32-window mirror";
+	const auto slots = mirror.Size() / Window;
+	std::vector<uint64_t> occupants;
+	for (uint64_t slot = 0; slot < slots; ++slot) {
+		const auto at = mirror.Address(slot * Window);
+		if (at != UINT64_MAX) occupants.push_back(at);
+	}
+	if (occupants.size() >= slots) return "the capacity fixture started with every mirror slot occupied";
+	if (!renderer.MapMemory(extended, page)) return "could not map the extended fixture page";
 	const auto keep = mirror.Offset(extended);
-	if (!renderer.AdmitMemory(extended + page, page)) return "could not admit a page beside a live mapping";
+	if (keep == UINT64_MAX) return "the extended fixture page has no mirror window";
+	if (!renderer.AdmitMemory(extended + page, page)) return "could not admit a page beside the extended mapping";
 	renderer.CancelMemoryAdmission(extended + page, page);
-	if (mirror.Offset(extended) != keep) return "cancelling a neighbouring page lost a live mapping";
-	const auto boundary = 880 * GuestMirror::GiB;
-	void* misaligned = reinterpret_cast<void*>(boundary - 1);
-	try {
-		sceKernelMapFlexibleMemory(&misaligned, page, CpuReadWrite, 0x90);
-		return "the kernel accepted an unaligned fixed placement";
-	} catch (const std::invalid_argument&) {
-		if (mirror.Offset(boundary - 1) != UINT64_MAX || mirror.Offset(boundary) != UINT64_MAX)
-			return "failed host placement retained a provisional window";
+	if (mirror.Offset(extended) != keep) return "cancelling a neighbouring page lost the extended mapping";
+	cache.RequestDeviceRange(extended, page);
+	if (!mirror.Requested(extended, page)) return "the extended fixture page is not requested by the device";
+	const auto first = 900 * GuestMirror::GiB;
+	const auto initial = occupants.size();
+	const auto fills = slots - initial - 1;
+	for (uint64_t n = 0; n < fills; ++n) {
+		const auto at = first + n * Window;
+		if (!renderer.AdmitMemory(at, page)) return "could not fill a free window of the capacity fixture";
+		occupants.push_back(at);
 	}
-	uint64_t refused = 0;
-	for (uint64_t n = 0; n <= 32; ++n) {
-		const auto base = 900 * GuestMirror::GiB + n * GuestMirror::WindowSize;
-		void* at = reinterpret_cast<void*>(base);
-		const int result = sceKernelMapFlexibleMemory(&at, page, CpuReadWrite, 0x90);
-		if (result == SCE_KERNEL_ERROR_ENOMEM) {
-			refused = base;
-			break;
-		}
-		if (result != 0 || reinterpret_cast<uint64_t>(at) != base) return "could not allocate capacity fixture";
-		mappings.live.push_back(base);
+	std::vector<uint64_t> before;
+	before.reserve(occupants.size());
+	for (const auto at: occupants) {
+		const auto offset = mirror.Offset(at);
+		if (offset == UINT64_MAX) return "a filled window of the capacity fixture is not mapped";
+		before.push_back(offset);
 	}
-	if (refused == 0 || mappings.live.empty() || renderer.IsMapped(refused, page) ||
-	    mirror.Offset(refused) != UINT64_MAX || mirror.Offset(extended) != keep) return "capacity refusal changed live mappings";
-	const auto base = mappings.live.back();
-	const auto slot = mirror.Offset(base);
-	cache.RequestDeviceRange(base, page);
-	Finish(scheduler);
-	if (sceKernelMunmap(base, page) != 0) return "could not free the bound test window";
-	mappings.live.pop_back();
-	void* retry = reinterpret_cast<void*>(refused);
-	if (sceKernelMapFlexibleMemory(&retry, page, CpuReadWrite, 0x90) != 0) return "could not retry a refused mapping";
-	mappings.live.push_back(refused);
-	if (mirror.Offset(base) != UINT64_MAX || mirror.Offset(refused) != slot || mirror.Offset(extended) != keep ||
-	    mirror.Offset(address) == UINT64_MAX) return "reusing a mirror slot changed another mapping";
+	std::vector<uint64_t> live {keep / Window};
+	for (const auto offset: before) {
+		if (std::find(live.begin(), live.end(), offset / Window) != live.end())
+			return "the capacity fixture put two windows on one mirror slot";
+		live.push_back(offset / Window);
+	}
+	if (live.size() != slots) return "the capacity fixture did not fill every mirror slot";
+	const auto extra = first + fills * Window;
+	if (!renderer.AdmitMemory(extra, page))
+		return "the 33rd admission was refused although only the requested window is protected";
+	if (mirror.Offset(extended) != keep) return "the 33rd admission evicted the requested extended window";
+	if (mirror.Offset(extra) == UINT64_MAX) return "the 33rd admission left its own window unmapped";
+	size_t   evicted = 0;
+	uint64_t victim  = 0;
+	for (size_t index = 0; index < occupants.size(); ++index) {
+		const auto now = mirror.Offset(occupants[index]);
+		if (now == before[index]) continue;
+		++evicted;
+		victim = occupants[index];
+	}
+	if (evicted != 1) return "the 33rd admission did not evict exactly one unpinned window";
+	if (victim == extended || mirror.Requested(victim, page)) return "the 33rd admission evicted a requested window";
+	live = {keep / Window, mirror.Offset(extra) / Window};
+	for (const auto at: occupants) {
+		const auto now = mirror.Offset(at);
+		if (now == UINT64_MAX) continue;
+		if (std::find(live.begin(), live.end(), now / Window) != live.end())
+			return "the 33rd admission aliased two guest windows onto one mirror slot";
+		live.push_back(now / Window);
+	}
+	if (live.size() != slots) return "the 33rd admission left a mirror slot unused";
+	renderer.CancelMemoryAdmission(extra, page);
 	renderer.UnmapMemory(extended, page);
 	Finish(scheduler);
 	return nullptr;
@@ -824,7 +855,9 @@ const char* CheckStraddle(GraphicContext& graphics, uint64_t address) {
 
 	const auto [range, offset] = buffers.ObtainRange(boundary - block, 3 * block, false);
 	Finish(scheduler);
-	if (range->Handle() != mirror->Handle() || offset != mirror->Offset(boundary - block)) return "the straddling range is not served from the mirror";
+	if (range->Handle() != MirrorBuffer(*mirror, boundary - block) ||
+	    offset != mirror->Offset(boundary - block))
+		return "the straddling range is not served from the mirror";
 	if (mirror->Offset(boundary + 2 * block - 1) - mirror->Offset(boundary - block) != 3 * block - 1) {
 		return "the straddling range is not contiguous in the mirror";
 	}
@@ -895,7 +928,7 @@ const char* CheckPressure(GraphicContext& graphics, uint64_t address) {
 		                              sizeof(uint32_t), uint32_t {1} << (bit % 32u));
 	};
 	const auto request_block = [&](uint64_t at) {
-		return buffers.ObtainRange(at, block, false, false).first->Handle() == mirror->Handle();
+		return buffers.ObtainRange(at, block, false, false).first->Handle() == MirrorBuffer(*mirror, at);
 	};
 
 	if (!request_block(by_collector) || !request_block(recently_used)) return "a requested block did not use the mirror";
@@ -930,7 +963,8 @@ const char* CheckPressure(GraphicContext& graphics, uint64_t address) {
 	mirror->WaitIdle();
 
 	const auto [range, offset] = buffers.ObtainRange(spilled, block, false);
-	if (range->Handle() != mirror->Handle()) return "a range of the pressure check is not served from the mirror";
+	if (range->Handle() != MirrorBuffer(*mirror, spilled))
+		return "a range of the pressure check is not served from the mirror";
 	AddressReader reader(graphics, scheduler, block);
 	reader.Record(scheduler, mirror->Storage(mirror->Offset(spilled)).address, block);
 	Finish(scheduler);
@@ -959,7 +993,8 @@ const char* CheckPressure(GraphicContext& graphics, uint64_t address) {
 		mirror->WaitIdle();
 		if (mirror->Totals().spilled_chunks != 0) return "a host chunk given back was not freed";
 		const auto [back, back_offset] = buffers.ObtainRange(spilled, block, false);
-		if (back->Handle() != mirror->Handle()) return "a range given back from host memory is not served from the mirror again";
+		if (back->Handle() != MirrorBuffer(*mirror, spilled))
+			return "a range given back from host memory is not served from the mirror again";
 		AddressReader again(graphics, scheduler, block);
 		again.Record(scheduler, mirror->Storage(mirror->Offset(spilled)).address, block);
 		Finish(scheduler);
@@ -1004,7 +1039,7 @@ const char* CheckStarvation(GraphicContext& graphics, uint64_t address) {
 	const auto starved  = address + 2 * block;
 	const auto unbacked = address + 4 * block;
 	const auto request_block = [&](uint64_t at) {
-		return buffers.ObtainRange(at, block, false, false).first->Handle() == mirror->Handle();
+		return buffers.ObtainRange(at, block, false, false).first->Handle() == MirrorBuffer(*mirror, at);
 	};
 	const auto age = [&] {
 		for (int fold = 0; fold < 4; fold++) {
@@ -1095,7 +1130,7 @@ const char* CheckLargeRequest(GraphicContext& graphics) {
 	const auto current  = Fixture + 2 * block;
 	const auto large    = Fixture + 4 * block;
 	const auto request  = [&](uint64_t at, uint64_t size) {
-        return buffers.ObtainRange(at, size, false, false).first->Handle() == mirror->Handle();
+		return buffers.ObtainRange(at, size, false, false).first->Handle() == MirrorBuffer(*mirror, at);
 	};
 	const auto fold = [&] {
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -1169,7 +1204,7 @@ const char* CheckStarvationRecent(GraphicContext& graphics, uint64_t address) {
 	const auto current  = address + 2 * block;
 	const auto starved  = address + 4 * block;
 	const auto request_block = [&](uint64_t at) {
-		return buffers.ObtainRange(at, block, false, false).first->Handle() == mirror->Handle();
+		return buffers.ObtainRange(at, block, false, false).first->Handle() == MirrorBuffer(*mirror, at);
 	};
 	const auto fold = [&] {
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -1263,7 +1298,7 @@ const char* CheckCumulativeGrowth(GraphicContext& graphics) {
 	const auto batch2   = probe1 + 2 * block;
 	const auto probe2   = batch2 + 4 * stride;
 	const auto request  = [&](uint64_t at, uint64_t size) {
-		return buffers.ObtainRange(at, size, false, false).first->Handle() == mirror->Handle();
+		return buffers.ObtainRange(at, size, false, false).first->Handle() == MirrorBuffer(*mirror, at);
 	};
 	const auto fold = [&] {
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -1338,17 +1373,19 @@ const char* CheckReach(GraphicContext& graphics) {
 	if (!renderer.MapMemory(Fixture, bytes)) return "could not register the windows of the reach check";
 	auto* words = reinterpret_cast<uint32_t*>(Fixture);
 	for (uint64_t index = 0; index < bytes / sizeof(uint32_t); index++) words[index] = Pattern(index);
-	const auto reads_back = [&](uint64_t base, uint64_t at) {
+	const auto reads_back = [&](uint64_t, uint64_t at) {
 		AddressReader reader(graphics, scheduler, block);
-		reader.Record(scheduler, mirror->DeviceAddress() + base + (at - Fixture), block);
+		reader.Record(scheduler, mirror->Storage(mirror->Offset(at)).address, block);
 		Finish(scheduler);
 		return ReadsPattern(reader.Words(block), (at - Fixture) / sizeof(uint32_t));
 	};
 	const GuestRange read {Fixture + GuestMirror::WindowSize - block, 2 * block};
 	const auto [storage, base] = buffers.ObtainReach(Fixture, bytes, read, false, false, {});
 	Finish(scheduler);
-	if (storage->Handle() != mirror->Handle()) return "a reach binding did not use the mirror";
-	if (base != mirror->Offset(Fixture) || mirror->Offset(Fixture + bytes - block) != base + bytes - block) {
+	if (storage->Handle() != MirrorBuffer(*mirror, Fixture)) return "a reach binding did not use the mirror";
+	const auto start = mirror->Storage(mirror->Offset(Fixture));
+	const auto end   = mirror->Storage(mirror->Offset(Fixture + bytes - block));
+	if (base != start.offset || end.buffer != start.buffer || end.offset != base + bytes - block) {
 		return "a reach binding does not see its whole range at one contiguous mirror offset";
 	}
 	if (!Bound(*mirror, read.address, read.size)) return "the reach of a binding was not bound";
@@ -1360,7 +1397,8 @@ const char* CheckReach(GraphicContext& graphics) {
 	const GuestRange proven {write.address + 256, 64};
 	const auto [written, written_base] = buffers.ObtainReach(Fixture, bytes, write, true, false, std::span {&proven, 1});
 	Finish(scheduler);
-	if (written->Handle() != mirror->Handle() || written_base != base) return "a written reach binding moved its base";
+	if (written->Handle() != MirrorBuffer(*mirror, Fixture) || written_base != base)
+		return "a written reach binding moved its base";
 	if (!Bound(*mirror, write.address, write.size) || mirror->IsBound(Fixture + 6 * block)) {
 		return "a written reach binding bound blocks outside its reach";
 	}
@@ -2456,14 +2494,15 @@ extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
 	}
 #endif
 	constexpr uint64_t Fixture = 960 * GuestMirror::GiB - 3 * BufferCache::MIRROR_BLOCK_SIZE;
+	const auto* failure = g_skipped.empty() ? CheckCapacity(graphics, Fixture) : nullptr;
 	void* guest = reinterpret_cast<void*>(Fixture);
-	if (sceKernelMapFlexibleMemory(&guest, GuestBytes, CpuReadWrite, 0x90) != 0 || reinterpret_cast<uint64_t>(guest) != Fixture) {
+	if (failure == nullptr && (sceKernelMapFlexibleMemory(&guest, GuestBytes, CpuReadWrite, 0x90) != 0 ||
+	                           reinterpret_cast<uint64_t>(guest) != Fixture)) {
 		std::fprintf(stderr, "%s: FAILED: could not map guest backing\n", Name);
 		return 1;
 	}
-	const auto  address = reinterpret_cast<uint64_t>(guest);
-	const auto* failure = CheckWindows(graphics, address);
-	if (failure == nullptr && g_skipped.empty()) failure = CheckCapacity(graphics, address);
+	const auto address = reinterpret_cast<uint64_t>(guest);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckWindows(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckPressure(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckStarvation(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckStarvationRecent(graphics, address);

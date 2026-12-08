@@ -67,6 +67,17 @@ inline auto NextManifestModule(std::deque<uint32_t>& jobs, std::span<const uint3
 	return jobs.begin();
 }
 
+// A draw or dispatch that waits for a compute pipeline must not sit behind
+// unrelated large jobs that were queued earlier. The queue keeps FIFO order for
+// everything else; this returns the first job the caller marks as wanted.
+template <class Jobs, class Wanted>
+[[nodiscard]] std::optional<std::size_t> NextWantedJob(const Jobs& jobs, Wanted&& wanted) {
+	for (std::size_t i = 0; i < jobs.size(); ++i) {
+		if (wanted(jobs[i])) return i;
+	}
+	return std::nullopt;
+}
+
 inline constexpr uint8_t ManifestPipelineFailed  = UINT8_MAX;
 inline constexpr uint8_t ManifestPipelineSkipped = UINT8_MAX - 1;
 
@@ -270,6 +281,14 @@ public:
 			}
 		}
 		return std::nullopt;
+	}
+
+	template <class Matches>
+	[[nodiscard]] bool Any(Matches&& matches) const {
+		for (const auto& job: m_jobs) {
+			if (matches(job)) return true;
+		}
+		return false;
 	}
 
 	void Done() {

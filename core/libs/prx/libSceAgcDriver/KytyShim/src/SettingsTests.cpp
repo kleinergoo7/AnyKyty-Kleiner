@@ -30,6 +30,10 @@ void Names() {
     Expect(Read("KYTY_HDR"), "a shim option is read");
     Expect(Read("KYTY_AB") && Read("KYTY_AB_START") && Read("KYTY_AB_SETTLE"), "the in-run A/B settings are read");
     Expect(Read("KYTY_GENERIC_COMPUTE_VARIANT"), "the runtime switch is read");
+    Expect(Read("KYTY_GUARD_PIXEL_LOOPS") && Read("KYTY_DEBUG_LOOP_ITERATIONS"),
+           "the loop-guard diagnostic switches are read");
+    Expect(Read("KYTY_COMPUTE_LOOP_ITERATIONS") && Read("KYTY_COMPUTE_LOOP_ITERATIONS_TARGET"),
+           "the compute loop-override switches are read");
     Expect(Read("KYTY_DIRECT_MEMORY_PAGES"), "a name libkernel reads is read");
     Expect(Read("KYTY_PGO_DIR"), "a name kyty_gpu.prx reads is read");
     Expect(!Read("KYTY_FLAT_DEFER"), "a removed switch is not read");
@@ -51,6 +55,9 @@ void Lines() {
     };
     Expect(lines == expected, "each unread KYTY_* name gets one line, in name order");
     Expect(UnreadLines({"KYTY_HDR=1", "KYTY_SHADER_CACHE=0", "KYTY_AB=40:KYTY_GENERIC_COMPUTE_VARIANT", "ANYPS5_GPU=RTX"}).empty(), "known names print nothing");
+    Expect(UnreadLines({"KYTY_GUARD_PIXEL_LOOPS=16384", "KYTY_DEBUG_LOOP_ITERATIONS=16384",
+                        "KYTY_COMPUTE_LOOP_ITERATIONS=16384", "KYTY_COMPUTE_LOOP_ITERATIONS_TARGET=0x0d33"}).empty(),
+           "the loop-guard switches do not warn about being unread");
 #ifdef _WIN32
     Expect(UnreadLines({"KyTy_HDR=1", "KYTY_Native_RT=1"}).empty(), "mixed-case Windows settings do not warn");
 #else

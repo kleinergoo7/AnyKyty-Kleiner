@@ -21,6 +21,8 @@
 #include <memory>
 #include <mutex>
 #include <ranges>
+#include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <unordered_set>
@@ -46,17 +48,69 @@ using ShaderRecompiler::IR::IoAll;
 using ShaderRecompiler::IR::Reader;
 using ShaderRecompiler::IR::Writer;
 
+uint64_t ShaderTranslationOptionsHash(std::string_view guard_pixel_loops, std::string_view debug_loop_iterations,
+                                      std::string_view compute_loop_iterations, std::string_view compute_loop_targets) {
+	// The recompiler writes different SPIR-V when these options are set: the pixel
+	// and compute loop guards cap a loop at the configured iteration count. A store
+	// written with a guard must never be read by a run without it, so the options
+	// are part of the store identity exactly like the build stamp.
+	if (guard_pixel_loops.empty() && debug_loop_iterations.empty() && compute_loop_iterations.empty() &&
+	    compute_loop_targets.empty()) {
+		return 0;
+	}
+	std::string text;
+	const auto  append = [&](std::string_view name, std::string_view value) {
+		text.append(name);
+		text.push_back('=');
+		text.append(value);
+		text.push_back('\0');
+	};
+	append("KYTY_GUARD_PIXEL_LOOPS", guard_pixel_loops);
+	append("KYTY_DEBUG_LOOP_ITERATIONS", debug_loop_iterations);
+	append("KYTY_COMPUTE_LOOP_ITERATIONS", compute_loop_iterations);
+	append("KYTY_COMPUTE_LOOP_ITERATIONS_TARGET", compute_loop_targets);
+	return XXH3_64bits(text.data(), text.size()) | 1u;
+}
+
+namespace {
+
+std::string_view TranslationOption(const char* name) {
+	const char* value = std::getenv(name);
+	return value != nullptr ? std::string_view(value) : std::string_view {};
+}
+
+}
+
+uint64_t ShaderTranslationOptionsHash() {
+	return ShaderTranslationOptionsHash(TranslationOption("KYTY_GUARD_PIXEL_LOOPS"),
+	                                    TranslationOption("KYTY_DEBUG_LOOP_ITERATIONS"),
+	                                    TranslationOption("KYTY_COMPUTE_LOOP_ITERATIONS"),
+	                                    TranslationOption("KYTY_COMPUTE_LOOP_ITERATIONS_TARGET"));
+}
+
+std::string ShaderTranslationOptionsSuffix(uint64_t hash) {
+	return hash == 0 ? std::string {} : fmt::format("-t{:016x}", hash);
+}
+
+std::string ShaderTranslationOptionsSuffix() {
+	return ShaderTranslationOptionsSuffix(ShaderTranslationOptionsHash());
+}
+
 #if defined(ANYPS5_KYTY)
 uint64_t ShaderStoreBuildStamp() {
 	static const uint64_t stamp = [] {
+		uint64_t base = static_cast<uint64_t>(KYTY_SHADER_STORE_STAMP);
 		if (const char* value = std::getenv("KYTY_SHADER_CACHE_STAMP"); value != nullptr) {
 			char*      end    = nullptr;
 			const auto parsed = std::strtoull(value, &end, 0);
 			if (end != value && *end == '\0') {
-				return static_cast<uint64_t>(parsed);
+				base = static_cast<uint64_t>(parsed);
 			}
 		}
-		return static_cast<uint64_t>(KYTY_SHADER_STORE_STAMP);
+		// Mix the code-changing translation options into the stamp so a guarded
+		// store is also self-describing if it is ever copied to another folder.
+		const auto options = ShaderTranslationOptionsHash();
+		return options == 0 ? base : (base ^ options);
 	}();
 	return stamp;
 }
@@ -76,7 +130,9 @@ uint64_t ShaderStoreBuildStamp() {
 #endif
 	std::error_code error;
 	const auto      time = std::filesystem::last_write_time(path, error).time_since_epoch().count();
-	return error ? 0 : static_cast<uint64_t>(time);
+	const auto      base = error ? 0 : static_cast<uint64_t>(time);
+	const auto      options = ShaderTranslationOptionsHash();
+	return options == 0 ? base : (base ^ options);
 }
 #endif
 
