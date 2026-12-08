@@ -280,6 +280,13 @@ bool MirrorWindowTable::Relocate(uint32_t first, uint32_t count, uint64_t low, u
 	for (const auto holder: m_guest_windows) free_slots += holder == 0 ? 1 : 0;
 	const auto usable = [&](uint32_t base, bool evict, bool drop) {
 		if (base > slots - count || (uint64_t{base} << WindowBits) + low > m_capacity - size) return false;
+		if (droppable) {
+			for (uint32_t n = 0; n < count; ++n) {
+				const auto entry = m_windows[first + n];
+				if (entry == 0 || entry - 1 == base + n) continue;
+				if (!droppable(first + n)) return false;
+			}
+		}
 		uint32_t available = free_slots;
 		uint32_t evictees = 0;
 		for (uint32_t n = 0; n < count; ++n) {
