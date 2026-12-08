@@ -498,7 +498,7 @@ void FrameRecorder::HostCapture(const FrameCaptureHook::OperationState& state) {
                 capturedWords = (argsBytes + sizeof(std::uint32_t) - 1) / sizeof(std::uint32_t);
                 capturedWords = std::min<std::uint32_t>(capturedWords, argsWords.size());
                 indirectFlags |= FrameIndirectFlags::CapturedBytes;
-            } else if (argsBytes != 0) {
+            } else if (argsBytes != 0 && covers(state.argsAddress, argsBytes)) {
                 indirectFlags |= FrameIndirectFlags::BytesInMemory;
             }
         }

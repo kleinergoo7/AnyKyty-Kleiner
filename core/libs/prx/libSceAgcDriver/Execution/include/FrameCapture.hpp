@@ -139,7 +139,6 @@ FrameSparseBindRecord DecodeSparseBind(const FrameCall& call);
 
 struct FrameMemoryFlags {
     static constexpr std::uint32_t RemapSnapshot = 1u << 0u; // Memory call wrote a fresh snapshot
-    static constexpr std::uint32_t Superseded = 1u << 1u;    // deltas before a remap boundary
 };
 struct FrameMemoryRecord {
     std::uint64_t group = 0;

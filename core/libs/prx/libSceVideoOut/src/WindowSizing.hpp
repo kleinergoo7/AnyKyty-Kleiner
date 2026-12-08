@@ -20,6 +20,16 @@ inline WindowExtent Initial(std::uint32_t sourceWidth, std::uint32_t sourceHeigh
                             std::uint32_t usableWidth, std::uint32_t usableHeight,
                             std::uint32_t percent,
                             const std::optional<HostWindowSize>& requested) {
+    if (requested.has_value()) {
+        // Apply the user override before touching the display bounds, so a
+        // zero/tiny bounds value cannot throw before the override is used.
+        WindowExtent requestedSize;
+        requestedSize.width = std::max(static_cast<std::uint32_t>(requested->width),
+                                       DisplayWindowMinimumWidth);
+        requestedSize.height = std::max(static_cast<std::uint32_t>(requested->height),
+                                        DisplayWindowMinimumHeight);
+        return requestedSize;
+    }
     const auto boundsWidth = static_cast<std::uint32_t>(
         static_cast<std::uint64_t>(usableWidth) * percent / 100);
     const auto boundsHeight = static_cast<std::uint32_t>(
@@ -27,13 +37,6 @@ inline WindowExtent Initial(std::uint32_t sourceWidth, std::uint32_t sourceHeigh
     const auto fitted = AgcDriver::ComputeContainSize_nid_postfix(
         sourceWidth, sourceHeight, boundsWidth, boundsHeight, true);
     WindowExtent size {fitted.width, fitted.height};
-    if (requested.has_value()) {
-        size.width = std::max(static_cast<std::uint32_t>(requested->width),
-                              DisplayWindowMinimumWidth);
-        size.height = std::max(static_cast<std::uint32_t>(requested->height),
-                               DisplayWindowMinimumHeight);
-        return size;
-    }
     // Grow the fitted extent uniformly to meet the minimum window size. Clamping
     // each axis independently would distort the initial window on a display
     // smaller than the minimum.
