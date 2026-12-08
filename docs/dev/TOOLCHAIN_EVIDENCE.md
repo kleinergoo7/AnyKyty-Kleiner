@@ -4,8 +4,10 @@ Status: **component/static validation only.** Windows binaries were not
 executed, and no Wine/Proton/Winelib/VM was used. This is not a four full-runtime
 build claim.
 
-Source revision for this batch: `5b08aedef126b7520a59694424acffcb76e567c8`
-(`modernization/m3-m4`). The `-dirty` revision strings on the GCC builds come
+Source revision for the relinker batch:
+`5b08aedef126b7520a59694424acffcb76e567c8` (`modernization/m3-m4`); the final
+branch tip is `c6bcf736f4`, which only changes window/capture code and the
+documentation, not the relinker sources. The `-dirty` revision strings on the GCC builds come
 from the documented `3rdparty/jxrlib` and `3rdparty/tracy` submodule build
 changes, not from the relinker sources.
 

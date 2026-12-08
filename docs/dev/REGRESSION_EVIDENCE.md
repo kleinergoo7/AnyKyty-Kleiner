@@ -1,8 +1,9 @@
 # Regression evidence — 2026-12-08
 
 Status: **partial final validation.** Linux native tests are real; Windows checks
-are compilation/static only and no Windows binary was executed. Source revision
-`5b08aedef126b7520a59694424acffcb76e567c8` on `modernization/m3-m4`.
+are compilation/static only and no Windows binary was executed. Most gates were
+collected at `5b08aedef126b7520a59694424acffcb76e567c8`; the final window/capture
+tweak is `c6bcf736f4` on `modernization/m3-m4`.
 
 ## M1 unit gate — 29/29
 
