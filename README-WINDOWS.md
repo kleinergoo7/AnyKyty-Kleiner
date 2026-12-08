@@ -29,8 +29,9 @@ No game data, keys or FPKG are included. You must own the game and provide the
 2. Double-click **AnyKyty.exe**.
 3. Choose the game's `.pkg`/`.zar`, an extracted game folder, or drag a folder
    onto the executable.
-4. Wait while only the executable, bundled modules and small `sce_sys`
-   metadata are streamed or extracted. The game data is never fully extracted.
+4. Wait while only the executable, bundled modules and `sce_sys` metadata
+   (including trophy data) are streamed or extracted. The game data is never
+   fully extracted.
 5. AnyKyty starts `app.exe` directly; the log is `run.log` in the same folder.
    A console window shows preparation progress and stays open while the game
    runs; keep it open. Do not start a second AnyKyty instance at the same time.
@@ -84,8 +85,8 @@ of GB of free disk. Use the `.pkg` or `.zar` input to avoid that copy.
 
 Select `app0.zar` in AnyKyty, or put it in the game folder and choose the
 folder. If `eboot.bin`/`sce_module` are not already on disk, AnyKyty extracts
-only those and the small `sce_sys` metadata; the large `.rpf`/`.ttpf` data stays
-in the archive. The archive is opened in place through `ANYPS5_APP0_ZAR`; when selected
+only those and the `sce_sys` metadata (including trophy data); the large
+`.rpf`/`.ttpf` data stays in the archive. The archive is opened in place through `ANYPS5_APP0_ZAR`; when selected
 explicitly its name does not matter and it is not copied. Folder auto-detection
 looks for `app0.zar`.
 
@@ -133,9 +134,16 @@ AnyKyty launches `app.exe` directly. For a manual prepare and launch, add `--run
 - **`relinker: The input is a SELF container, not an ELF`**: use the current
   `AnyKyty.exe`; it unwraps the executable and every SELF module before
   relinking.
+- **`reading /app0/sce_sys/... in app0.zar not implemented`**: the title opens
+  `sce_sys` files through stdio, so those files must be on disk. v0.2.4 extracts
+  the full `sce_sys` tree, including `trophy00.ucp`; older builds skipped files
+  over 1 MiB. Re-prepare with v0.2.4, or extract `sce_sys` next to `app0.zar`.
 - **`not a readable ZArchive`**: run `AnyKytyCheck.exe` and send
   `zar-diag.log`. A ZIP/7z/FPKG renamed to `.zar` is not a ZArchive, and a
   `.zar` packed with an extra `app0/` prefix cannot be used as `app0.zar`.
+- **Save data**: the launcher creates the two GTA VI save directories under
+  `_sd` automatically. If they are missing, create `_sd\SAVEDATAPlayer` and
+  `_sd\SAVEDATASettingsProfileSettings`.
 - **Logs**: `prepare.log` (launcher decisions), `zar-diag.log` (archive and
   folder layout), `run.log` (the emulator's own log), `console.log`
   (stdout/stderr), and `error.log` (a short crash summary written when the game

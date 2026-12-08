@@ -1,6 +1,6 @@
 [package]
 name = "anykyty"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2021"
 description = "AnyKyty Windows quickstart: archive inspection, extraction, SELF unwrapping and relinker orchestration"
 

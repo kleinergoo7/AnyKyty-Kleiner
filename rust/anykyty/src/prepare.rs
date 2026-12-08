@@ -51,6 +51,7 @@ pub fn run(
     to_intel: bool,
 ) -> Result<LaunchProfile> {
     let root = root_dir()?;
+    create_save_directories(&root);
     let pkg = pkg.map(|path| std::path::absolute(&path).unwrap_or(path));
     if let Some(pkg) = pkg {
         let mut logger = Logger::new(&root);
@@ -102,6 +103,12 @@ pub fn run(
     }
     log_environment(&mut logger, to_intel);
     prepare_folder(&root, &folder, archive.as_deref(), to_intel, &mut logger)
+}
+
+fn create_save_directories(root: &Path) {
+    for relative in ["_sd/SAVEDATAPlayer", "_sd/SAVEDATASettingsProfileSettings"] {
+        let _ = fs::create_dir_all(root.join(relative));
+    }
 }
 
 fn log_environment(logger: &mut Logger, to_intel: bool) {
@@ -620,8 +627,13 @@ fn stage_app0(root: &Path, source_root: &Path, archive: Option<&Path>, work: &Pa
         }
         let mut zar = ZArchive::open(archive)?;
         if zar.has("sce_sys") {
-            zar.extract_tree("sce_sys", &sce_sys, Some(1024 * 1024))?;
-            logger.log("extracted small sce_sys metadata from app0.zar");
+            // The runtime opens sce_sys files directly through stdio.  They
+            // must therefore exist on disk; the archive-only path cannot
+            // service those reads.  This includes trophy00.ucp (~10 MiB) and
+            // imagedigs.dat, so the old 1 MiB per-file limit skipped files the
+            // title actually opens.
+            zar.extract_tree("sce_sys", &sce_sys, None)?;
+            logger.log("extracted sce_sys metadata from app0.zar");
         }
     }
     Ok(())
