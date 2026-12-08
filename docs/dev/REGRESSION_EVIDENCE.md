@@ -34,7 +34,7 @@ Host environment: RX 580 / RADV POLARIS10, Mesa 26.2.8, `KYTY_GUEST_MIRROR=0`,
 | `kyty_shim_frame_capture_round_trip` | `kyty_shim_frame_capture_round_trip_tests ../core/libs/prx/libSceAgcDriver/agc_frame_replay` with `APS5_FRAME_CAPTURE*` | passed; `frames_compared 2`, `pixels_identical 1.000000`, `max_channel_diff 0`, both live reference hashes matched |
 | `kyty_shim_shader_differential` | `... --shader-differential` | passed: capture report, identical twin, changed input detected |
 | `kyty_shim_frame_capture_records` | `... --capture-records` | passed: sparse bind/unbind, remap boundary, device identity, indirect arguments, reference manifest |
-| `kyty_shim_remap_replay` | `... --remap-replay` | passed on host: group 0 loaded, groups 1 and 2 restored at two boundaries, a group-1 delta applied, all three address/hash pairs matched; chroot skips (sparse VA) |
+| `kyty_shim_remap_replay` | `... --remap-replay` | passed on host: two increasing group-tagged boundaries, a group-1 delta, an all-zero boundary page cleared, and a duplicate group refused in strict mode; chroot skips (sparse VA) |
 
 `agc_frame_capture_filter` also covers snapshot group tagging, rejection of a
 shorter candidate image, and parsing of `expected.references` hashes.
@@ -85,9 +85,12 @@ constants.
 `video_out_window_visual` passed and painted six software-surface fit-rect
 scenarios (1080p/720p exact, 16:10 letterbox, ultrawide pillarbox, 21:9
 letterbox, 4:3 minimum clamp) to BMPs under
-`<data-disk>/anykyty-test/window-visual` (outside Git). The test asserts the
-initial extent, SDL window extent, image rect, bar pixels and exact fills. It
-does not capture the real compositor or a title frame; that remains pending.
+`<data-disk>/anykyty-test/window-visual-final` (outside Git). Observed extents:
+`1152x648`, `1536x864`, `1920x1200` with image `1920x1080` at `0,60`,
+`2560x1080` with image `1920x1080` at `320,0`, `1920x1080` with image
+`1920x810` at `0,135`, and clamped `320x240`. The test asserts the initial
+extent, SDL window extent, image rect, bar pixels and exact fills. It does not
+capture the real compositor or a title frame; that remains pending.
 
 ## M4a controlled donor port
 
@@ -117,13 +120,27 @@ integration remains blocked on M4a.
 environment-sensitive mirror failures, 3 skipped/device-gated. Not M3
 acceptance.
 
-## Four-toolchain components
+## Four-toolchain builds
 
-`docs/dev/TOOLCHAIN_EVIDENCE.md`: Linux Clang/GCC and Windows LLVM-MinGW/GCC
-MinGW relinker components rebuilt at `5b08aede`; Windows PE
-headers/imports/exports/unwind static checks pass. Full guest-runtime builds and
-packaged separate debug symbols remain pending; win-gcc guest-library configure
-is blocked by its host toolchain exception check.
+Source revision `0fdf3a0`.
+
+- **Linux Clang/LLD/libc++:** full `ninja -j8` build completed; final
+  incremental at the revision completed. Native 47-test selected suite passed
+  (one environment skip) and the host M2 GPU gates passed.
+- **Windows LLVM-MinGW/LLD/libc++:** full default build plus explicit
+  `libSceAgcDriver`/`libSceVideoOut` targets completed; `matrix.sh static`
+  checked 22 PE artifacts (headers, imports, exports, unwind). No execution.
+- **Linux GCC/GNU ld/libstdc++:** full build is recorded in
+  [TOOLCHAIN_EVIDENCE.md](TOOLCHAIN_EVIDENCE.md). Two GCC-LTO retention fixes
+  were required for inline-asm/global-asm symbols; see that file.
+- **Windows GCC MinGW-w64/GNU ld/libstdc++:** a DWARF GCC 15.2.0 toolchain
+  full-configures and builds the ABI target, but the full guest build is
+  blocked by GNU ld's LTO PE export-symbol type check
+  (`libSceHttp.prx`, then `libSceAgcDriver.prx`). This is a genuine GCC/PE-LTO
+  blocker; no full pass or package is claimed.
+
+Windows binaries were not executed. Relinker-only builds are not counted as
+full passes. Separate debug-symbol packaging remains pending.
 
 ## Not yet run
 

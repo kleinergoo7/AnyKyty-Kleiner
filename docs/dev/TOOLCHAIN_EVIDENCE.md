@@ -1,102 +1,116 @@
 # Four-toolchain evidence — 2026-12-08
 
-Status: **component/static validation only.** Windows binaries were not
-executed, and no Wine/Proton/Winelib/VM was used. This is not a four full-runtime
-build claim.
+Status: **Linux native and Windows LLVM-MinGW full builds pass; Windows GCC
+full guest build is blocked by a GCC/PE-LTO linker defect.** Windows artifacts
+were not executed; no Wine/Proton/Winelib/VM was used. Relinker-only builds are
+not counted as full passes.
 
-Source revision for the relinker batch:
-`5b08aedef126b7520a59694424acffcb76e567c8` (`modernization/m3-m4`); later branch tips through `8328b9c6d3` only change window/capture code,
-tests and the documentation, not the relinker sources. The `-dirty` revision strings on the GCC builds come
-from the documented `3rdparty/jxrlib` and `3rdparty/tracy` submodule build
-changes, not from the relinker sources.
+Source revision: `0fdf3a00c5c2d050aa4aa066d2a9dec1f7dcb2d5`
+(`modernization/m3-m4`). The `-dirty` revision strings on GCC builds come from
+the documented `3rdparty/jxrlib`/`tracy` build patches, not the runtime sources.
 
-All host configurations use `CMAKE_BUILD_TYPE=Release`, `-O3 -DNDEBUG`,
-`-march=x86-64-v3`, `-mtune=generic`, compiler-appropriate LTO and PGO options
-preserved. The Windows configurations are configured by
-`scripts/ci/matrix.sh`.
+## Linux Clang/LLD/libc++ (production, native)
 
-## Linux Clang/LLD/libc++ (production)
+- Build root: `/work/linux-pristine` in the Ubuntu 24.04 noble rootfs (Clang
+  20.1.2, libc++, LLD).
+- Full build: `ninja -j8` completed (`9730/9730`).
+- Final incremental at the revision above: `ninja -j8` completed.
+- Artifacts / SHA-256:
+  - `core/relinker/relinker`: `d735c2246401a12dd0446f7c24a36f99c95e020aa93d7e314c5818dc3ea10e6a`
+  - `core/libs/libs/unpatched/libkernel.prx`: `f0087bb582813d3eb7d9f2cda3da688f8893935fc1c0e00944d6cca81c8c5624`
+  - `core/libs/libs/unpatched/libc.prx`: `7f0f5cef0f2fe0a2fe38418dcae9ce480ad13cc3f585c1893cadae76bf2e1754`
+  - `core/libs/libs/unpatched/libSceAgcDriver.prx`: `af9487092bd4a75e8c78e39b7dd7c062f858534d7768537bfc54de23ba8feb70`
+  - `core/libs/libs/unpatched/libSceVideoOut.prx`: `00d0f686f9e27918b22f40b089289fa7ad1097612d5d670c068de06d30df8f40`
+- Native tests used this tree; 47/47 selected unit tests passed (one
+  environment skip), plus the host M2 GPU gates below.
 
-- Build root: `/work/linux-pristine` inside the Ubuntu 24.04 noble rootfs
-  (Clang 20.1.2, libc++, LLD).
-- Command: `ninja relinker`.
-- Artifact: `$HOME/arch-work/noble-linux-pristine/core/relinker/relinker`
-- SHA-256: `4dd4ac66985305d0ab774e326fa1eb810e4841bd6342b29b3bfa39d16786b8e1`
-- `file`: ELF 64-bit LSB pie, x86-64, not stripped, no `.debug_info`.
-- Native tests for M1/M2/ABI/window sizing used this tree.
+## Linux GCC/GNU ld/libstdc++ (portability, native)
 
-## Linux GCC/GNU ld/libstdc++ (portability)
+- Build root: `<data-disk>/anykyty-builds/linux-gcc` (GCC 16.2.1), Release/O3,
+  `x86-64-v3`, generic tuning, full LTO.
+- Full build: see the final result in this file; the build required two
+  GCC-LTO retention fixes:
+  - `Aps5ReturnSavesVectors` referenced only from inline asm in
+    `libkernel/System/src/Exception.cpp`;
+  - `LibcCaptureRegisters`/`LibcRestoreRegisters` and the
+    `_thread_autoinit_dummy_decl_stub` aliases in `libc`, whose translation
+    units are now compiled with `-fno-lto` (global-asm definitions are not
+    carried by GCC's LTO plugin).
+- Without those fixes, `libkernel.prx`/`libc.prx` and the `kyty_rt_probe` /
+  `guest_standard_stream_tests` links fail with undefined asm symbols. These
+  are correctness/build fixes, not LTO exclusions for feature targets.
 
-- Build root: `<data-disk>/anykyty-builds/linux-gcc` (GCC 16.2.1, clean rebuild).
-- Commands:
-
-```sh
-rm -rf <data-disk>/anykyty-builds/linux-gcc
-BUILD_ROOT=<data-disk>/anykyty-builds scripts/ci/matrix.sh configure linux-gcc
-BUILD_ROOT=<data-disk>/anykyty-builds scripts/ci/matrix.sh build linux-gcc --target relinker --jobs 8
-```
-
-- Artifact: `<data-disk>/anykyty-builds/linux-gcc/core/relinker/relinker`
-- SHA-256: `4911379e28728171dadbbddab6fdf139f8e0afcd32b30124f63f46fe79660ab1`
-- `file` reports `with debug_info`. This is **not** a project debug build: the
-  compile commands contain no `-g` (verified with `ninja -t commands`), and the
-  DWARF producer strings name Fedora's `libstdc++-v3/libsupc++` sources. The
-  executable links `libstdc++` statically, so the distribution archive's debug
-  info is carried into the final ELF. Release/O3/LTO flags are the matrix flags.
-- `ldd`: `libm`, `libc`, `ld-linux` (libstdc++ is static).
-- Packaging `--split-debug` would move/strip that DWARF; it is not part of this
-  component build.
-
-## Windows LLVM-MinGW/LLD/libc++ (compilation/static only)
+## Windows LLVM-MinGW/LLD/libc++ (full build, compilation/static only)
 
 - Build root: `<data-disk>/anykyty-builds/win-llvm` (LLVM-MinGW 20.1.2 UCRT).
-- Command: `BUILD_ROOT=<data-disk>/anykyty-builds scripts/ci/matrix.sh build win-llvm --target relinker --jobs 8`.
-- Artifact: `<data-disk>/anykyty-builds/win-llvm/core/relinker/relinker.exe`
-- SHA-256: `b0ae404cd50f43b4be870e7ec70dec16575258581716ff8343f749461920e85f`
-- PE32+ console, x86-64, 14 sections, no `.debug_info`.
-- Static imports: `KERNEL32.dll`, `libc++.dll`, UCRT API sets
-  (`api-ms-win-crt-*`).
-- `llvm-readobj --file-headers --coff-exports --coff-imports --unwind` and
-  `llvm-objdump -p`: pass.
+- Commands: `scripts/ci/matrix.sh build win-llvm`; then explicit
+  `libSceAgcDriver` and `libSceVideoOut` targets (they are `EXCLUDE_FROM_ALL`).
+- Full default build completed (`663/663` in the first run; incremental relinks
+  at the final revision).
+- `scripts/ci/matrix.sh static win-llvm`: 22 PE artifacts checked for COFF
+  headers, imports, exports and unwind metadata.
+- Artifacts / SHA-256:
+  - `core/relinker/relinker.exe`: `d533fc19f6cfc4e34ba9e27b69c85b0c71e06b54fb424c86de311cbef0fb4160`
+  - `libkernel.prx`: `4f95c37493e85e09d8ddc2ae1b6c39d92495324b95f5d4507a8ccd6e4b43667b`
+  - `libc.prx`: `c52909d94531358e6b69997b74008bea935afbc556aec8c8c9004a81f58c1a0a`
+  - `libSceAgcDriver.prx`: `59a708b78fe0f5696e45439be278c946e80eeceeee1b7a7fbc9c93c25bed7138`
+  - `libSceVideoOut.prx`: `c5012f543ddb5259ef8c0099471a966175a014cfc20f1ac815d5b749a32ae249`
+- `.debug_info` is present in these PE files from the MinGW CRT startup
+  objects; the project objects themselves carry no `-g`. The earlier blanket
+  “no debug info” statement was wrong.
 
-## Windows GCC MinGW-w64/GNU ld/libstdc++ (compilation/static only)
+## Windows GCC MinGW-w64/GNU ld/libstdc++ (full build blocked)
 
-- Build root: `<data-disk>/anykyty-builds/win-gcc`
-  (Fedora MinGW-w64 GCC 16.2.1).
-- Full guest-library configure is blocked by the toolchain's
-  `sysv_abi`/SEH assembler check. `matrix.sh` configures this ID with
-  `ANYPS5_RELINKER_ONLY=ON`; it is a component/static validation, not a
-  guest-runtime claim.
-- Command: `BUILD_ROOT=<data-disk>/anykyty-builds scripts/ci/matrix.sh build win-gcc --target relinker --jobs 8`.
-- Artifact: `<data-disk>/anykyty-builds/win-gcc/core/relinker/relinker.exe`
-- SHA-256: `2ca141ed028506867bf20b93317df843111a44f4756471e89338bbd5d3debc0c`
-- PE32+ console, x86-64, 19 sections.
-- Static imports: `KERNEL32.dll`, `msvcrt.dll`, `libwinpthread-1.dll`.
-- `llvm-readobj --file-headers --coff-exports --coff-imports --unwind` and
-  `llvm-objdump -p`: pass.
+- Fedora `x86_64-w64-mingw32-g++` 16.2.1 uses SEH and cannot full-configure the
+  guest libraries (`sysv_abi`/SEH check). It remains the component/static path.
+- A Linux-hosted DWARF MinGW-w64 GCC 15.2.0 was built at
+  `<data-disk>/anykyty-toolchains/mingw-15.2.0` (GCC 15.2.0, binutils 2.46.0,
+  MinGW-w64 14.0.0 UCRT; `--disable-sjlj-exceptions --with-dwarf2`). The
+  repo toolchain file is
+  `cmake/toolchains/mingw-w64-x86_64-dwarf.cmake`; set `MINGW_GCC_ROOT` to use
+  it. The toolchain was built from GNU GCC 15.2.0
+  (`438fd996826b0c82485a29da03a72d71d6e3541a83ec702df4271f6fe025d24e`) and
+  binutils 2.46.0 (`d75a94f4d73e7a4086f7513e67e439e8fcdcbb726ffe63f4661744e6256b2cf2`)
+  with `--disable-sjlj-exceptions --with-dwarf2 --enable-threads=posix
+  --enable-languages=c,c++,lto` against MinGW-w64 14.0.0 UCRT headers/CRT;
+  the MSYS2 `TARGET_SEH` patch is deliberately not applied.
+- Full configure succeeds with `ANYPS5_RELINKER_ONLY=OFF`,
+  `BUILD_TESTING=ON`, `ANYPS5_LTO=ON`; the ABI target
+  `guest_sysv_variadic_abi_tests` builds and passes static PE/unwind checks.
+- Full guest build does **not** finish. GNU ld aborts under GCC full LTO while
+  auto-exporting local C++ lambda/template symbols:
+  `cannot export ...: symbol wrong type (4 vs 3)`. First failure:
+  `libSceHttp.prx`; after per-library LTO exclusion it fails at
+  `libSceAgcDriver.prx` the same way. This is a GCC 15.2 MinGW LTO/PE-export
+  defect, not an exception-model failure. Logs:
+  `<data-disk>/anykyty-builds/win-gcc-full-build*.log`.
+- This is a genuine blocker. The GCC Windows guest runtime is compilation/
+  component-only; it is not a full pass and is not packaged.
 
-## Windows ABI regression tests (compilation/static only)
+## Windows ABI static gate
 
-`scripts/ci/windows-abi-static.sh` (also `scripts/ci/matrix.sh abi-static`)
-compiles `GuestSysvVariadicAbi.cpp` and `GuestSysvVariadicAbiThrow.cpp` with
-both Windows compilers, emits LLVM IR, and checks the PE/unwind metadata. It
-never executes a Windows binary.
+`scripts/ci/windows-abi-static.sh` compiles both ABI sources with each Windows
+compiler, emits LLVM IR and GCC assembly, and checks COFF headers,
+imports/exports, unwind metadata and SysV register capture. It never executes a
+Windows binary. It probes the DWARF unwind model and adds
+`-fno-asynchronous-unwind-tables` only when the compiler selects it.
 
-- Source revision: `5b08aedef126b7520a59694424acffcb76e567c8`
-- Evidence directory: `<data-disk>/anykyty-builds/windows-abi-static`
-- GCC MinGW-w64 executable SHA-256:
-  `befd113448fb3b141d9007d8420e76604bde5493e573c98bff5e172bf7b07826`
-- LLVM-MinGW executable SHA-256:
-  `cfe20bcee42155f8f1ebc4c19c97a4bcdaf89864cfb93f4d4916bf1c285fece5`
-- Checks: COFF-x86-64 headers, `KERNEL32.dll` import, `.pdata`/`.xdata`
-  unwind, `x86_64_sysvcc` and `__aps5_body` in LLVM IR, minimal register
-  capture. No execution.
+Final revision `0fdf3a0`:
+
+| Compiler | Flags | Executable SHA-256 |
+|---|---|---|
+| Fedora GCC MinGW 16.2.1 | SEH path | `0625738909df3a192a47e372578233ff93011b1e83f7538549e2c8bd9e334ad0` |
+| LLVM-MinGW 20.1.2 | libc++ | `aad9ea4c3270c5ae2064e1b8554e5f5f83a8e4e2170a76fed0ac7bcc0549da19` |
+| DWARF GCC 15.2.0 | `-fno-asynchronous-unwind-tables` | `b602a4f61e7890a473765fc70177fd3aa03e222193ba6f3233a39170122ac4f1` |
+
+The PE hashes are build-time-specific because PE timestamps are not
+deterministic; the source revision and build-info are recorded with them.
 
 ## Gaps
 
-- Full guest-runtime builds for all four toolchains were not attempted; the
-  Windows GCC guest-library path is blocked by the host MinGW exception check.
-- Separate debug symbols require a debug-info build plus the packaging
-  `--split-debug` step; the component builds above are not packaged that way.
-- Windows runtime validation (including SEH and generated wrappers) is deferred
-  by design and is labeled compilation-verified/statically validated.
+- Windows GCC full guest runtime and packaging are blocked by the LTO/PE export
+  defect above. GCC remains a portability/compilation path only.
+- Separate debug symbols are produced by the packaging `--split-debug` step;
+  the component/full build trees here are not packaged.
+- Windows runtime validation (SEH and generated wrappers) is deferred by
+  design.
