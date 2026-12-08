@@ -147,12 +147,16 @@ void Inst::AddPhiOperand(Block* predecessor, Value value) {
 
 void Inst::ReplaceUsesWith(Value replacement, bool preserve) {
 	Invalidate();
-	const auto old_uses = std::exchange(uses, {});
+	auto old_uses = std::move(uses);
 	for (const auto& use: old_uses) {
 		ArgSlot(*use.user, use.operand) = replacement;
 	}
 	if (auto* target = replacement.TryInstruction(); target != nullptr) {
-		target->uses.insert(target->uses.end(), old_uses.begin(), old_uses.end());
+		if (target->uses.empty()) {
+			target->uses = std::move(old_uses);
+		} else {
+			target->uses.append(old_uses.data(), old_uses.size());
+		}
 	}
 	if (preserve) {
 		opcode = ValueOpcode::Identity;

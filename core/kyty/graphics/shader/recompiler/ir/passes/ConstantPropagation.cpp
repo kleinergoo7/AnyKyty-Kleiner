@@ -5,6 +5,7 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <span>
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
@@ -76,7 +77,7 @@ public:
 		}
 	}
 
-	void QueueUsers(const std::vector<Use>& users) {
+	void QueueUsers(std::span<const Use> users) {
 		for (const auto& use: users) affected.push_back(use.user);
 	}
 
