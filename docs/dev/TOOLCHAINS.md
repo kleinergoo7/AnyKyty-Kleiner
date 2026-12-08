@@ -13,9 +13,11 @@ Authority: [MODERNIZATION_PLAN.md](MODERNIZATION_PLAN.md) Phase 5
 | `win-llvm` | Windows x86-64, Linux-hosted | LLVM-MinGW, LLD, libc++ | Compilation/static only (production Windows) |
 | `win-gcc` | Windows x86-64, Linux-hosted | GCC MinGW-w64, GNU ld, libstdc++ | Compilation/static only (portability) |
 
-All configurations use Release, O3, `x86-64-v3`, generic tuning,
-compiler-appropriate LTO and separate debug symbols. PGO options are preserved
-(`ANYPS5_PGO=generate|use`).
+All configurations use Release, O3, `x86-64-v3`, generic tuning and
+compiler-appropriate LTO. PGO options are preserved
+(`ANYPS5_PGO=generate|use`). Separate debug symbols are produced by the
+packaging `--split-debug` step; that packaging step is still pending for the
+component builds in [TOOLCHAIN_EVIDENCE.md](TOOLCHAIN_EVIDENCE.md).
 
 ## Driver
 
@@ -24,6 +26,8 @@ scripts/ci/matrix.sh list
 scripts/ci/matrix.sh configure linux-clang linux-gcc win-llvm win-gcc
 scripts/ci/matrix.sh build linux-clang --jobs 8
 scripts/ci/matrix.sh static win-llvm win-gcc
+scripts/ci/matrix.sh test linux-clang        # native ctest in the build tree
+scripts/ci/matrix.sh abi-static              # Windows ABI compile/static checks
 ```
 
 `BUILD_ROOT` defaults to `<data-disk>/anykyty-builds` to avoid exhausting the
@@ -31,18 +35,22 @@ source filesystem. `LLVM_MINGW_ROOT` defaults to `/opt/llvm-mingw`.
 
 ## Windows validation policy
 
-Windows binaries are **never executed**. Validation is limited to:
+Windows binaries are **never executed**. Validation performed by
+`matrix.sh static` and `windows-abi-static.sh` is limited to:
 
 - compilation and linking;
-- PE imports/exports (`llvm-readobj`, `llvm-objdump`);
-- runtime dependency closure;
-- generated assembly and System V calling conventions;
-- unwind metadata;
-- compiler-appropriate LTO;
-- packaging layout and cache/stamp compatibility.
+- PE headers, imports and exports (`llvm-readobj`, `llvm-objdump`);
+- the runtime DLL dependency list;
+- unwind metadata (`llvm-readobj --unwind`);
+- System V calling convention and `__aps5_body` retention in LLVM IR for the
+  ABI tests;
+- compiler-appropriate LTO as part of the build/link result.
 
-Native Windows runtime validation is deferred to future manual testing. No
-Wine, Proton, Winelib, VM or other compatibility layer is used.
+Packaging layout, cache/stamp compatibility and runtime dependency closure are
+documented as pending or explicitly out of scope for this batch; they are not
+claimed by the static checks above. Native Windows runtime validation is
+deferred to future manual testing. No Wine, Proton, Winelib, VM or other
+compatibility layer is used.
 
 ## Toolchain inventory
 

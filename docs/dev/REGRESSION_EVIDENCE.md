@@ -1,71 +1,106 @@
 # Regression evidence — 2026-12-08
 
 Status: **partial final validation.** Linux native tests are real; Windows checks
-are compilation/static only and no Windows binary was executed.
+are compilation/static only and no Windows binary was executed. Source revision
+`5b08aedef126b7520a59694424acffcb76e567c8` on `modernization/m3-m4`.
 
 ## M1 unit gate — 29/29
 
-Ran in the Ubuntu noble rootfs against `/work/linux-pristine`:
-
-```text
-guest_apr_read_* (11) + shader/recompiler/descriptor (18) = 29/29 passed
+```sh
+NOBLE_BINDS="$HOME/arch-work/AnyKyty-Public:/work/src \
+  $HOME/arch-work/noble-linux-pristine:/work/linux-pristine" \
+  $HOME/arch-work/noble-run.sh sh -lc \
+  'cd /work/linux-pristine && ctest -R "^(guest_apr_read_.*|shader_scan|gnm_shader_writers|agc_kyty_shaders|kyty_shader_bundle|kyty_shader_store_stamp_boundaries|kyty_shim_shader_store_sources|kyty_shim_shader_store_encode|kyty_shim_atomic_divergent_barrier|kyty_shim_recompiler_loop_guard_barriers|kyty_shim_descriptor_tables.*|kyty_shim_wave_split_codegen|kyty_shim_wqm_exec_active_lanes|kyty_shim_quad_live_value)$" --output-on-failure --timeout 60'
 ```
 
-This re-confirms the M1 APR, quad-live-value, wave/EXEC, descriptor and loop
-guard unit gates on the current modernization branch.
+Result: **100% tests passed, 0 failed out of 29** (11 APR reads + 18
+shader/recompiler/descriptor tests).
 
-## M2 capture/replay — host gates
+Count reconciliation: the historical M2 gate log is 23/23 = 6 capture/replay +
+17 shader/recompiler tests. The 11 APR tests are a separate M1 run. The combined
+distinct coverage is 11 APR + 6 capture/replay + 17 shader/recompiler = 34. The
+current M1 regression above includes 18 shader/recompiler/descriptor tests (the
+extra test is `kyty_shim_quad_live_value`), so it is 11 + 18 = 29, not the
+historical 23/23 log.
 
-| Gate | Result |
-|---|---|
-| `agc_frame_capture_filter` | passed |
-| `kyty_shim_frame_capture_round_trip` | passed on host Mesa 26.2.8: 2/2 frames, `pixels_identical 1.000000`, `max_channel_diff 0`, live reference hashes |
-| `kyty_shim_shader_differential` | passed: capture report, identical twin, changed input detected |
+## M2 capture/replay
 
-The live two-frame capture is private evidence outside Git. A complete title
-frame is still blocked by the warm-up loops (M4a).
+Host environment: RX 580 / RADV POLARIS10, Mesa 26.2.8, `KYTY_GUEST_MIRROR=0`,
+`ANYPS5_NO_SHADER_CACHE=1`.
+
+| Gate | Command | Result |
+|---|---|---|
+| `kyty_shim_frame_capture_round_trip` | `kyty_shim_frame_capture_round_trip_tests ../core/libs/prx/libSceAgcDriver/agc_frame_replay` with `APS5_FRAME_CAPTURE*` | passed; `frames_compared 2`, `pixels_identical 1.000000`, `max_channel_diff 0`, both live reference hashes matched |
+| `kyty_shim_shader_differential` | `... --shader-differential` | passed: capture report, identical twin, changed input detected |
+| `kyty_shim_frame_capture_records` | `... --capture-records` | passed: sparse bind/unbind, remap boundary, device identity, indirect arguments, reference manifest |
+
+Noble-chroot unit gates: `agc_frame_capture_filter`, `frame_capture_minimize`,
+`agc_driver_frame_replay_submits`, `agc_driver_frame_replay_shader_output`,
+`kyty_shim_generic_compute_replay`, `frame_replay_report`, `frame_replay_compare`
+passed. Mirror-heavy replay tests fail or skip under the chroot's ~4 GiB sparse
+VA; that is an environment limit.
+
+The live round-trip capture is private evidence under
+`<data-disk>/anykyty-test/capture-rt3`; it is outside Git. A complete title frame is
+still blocked by the warm-up loops (M4a).
 
 ## System V ABI — native
 
 | Gate | Result |
 |---|---|
 | `guest_sysv_variadic_abi` | passed in the noble rootfs |
-| Subagent native matrix | Clang/GCC -O0/-O2/-O3, ASan/UBSan; exception unwinding through generated wrapper |
 
-Windows: ABI tests compile with LLVM-MinGW and GCC MinGW-w64; LLVM IR shows
-`x86_64_sysvcc`, `.pdata`/`.xdata` unwind metadata and minimal register capture;
-no execution.
+The test itself covers `-O0/-O2/-O3`, ASan/UBSan and cross-TU exception
+unwinding through the generated wrapper; the committed matrix uses the project's
+ThinLTO path for Clang (see `SYSV_VARIADIC_ABI.md`).
+
+## Windows ABI — compilation/static only
+
+`scripts/ci/matrix.sh abi-static` compiled and linked both ABI test sources with
+GCC MinGW-w64 16.2.1 and LLVM-MinGW 20.1.2 at revision `5b08aede`; no binary was
+executed. Evidence: `<data-disk>/anykyty-builds/windows-abi-static`.
+
+- GCC executable SHA-256:
+  `befd113448fb3b141d9007d8420e76604bde5493e573c98bff5e172bf7b07826`
+- LLVM executable SHA-256:
+  `cfe20bcee42155f8f1ebc4c19c97a4bcdaf89864cfb93f4d4916bf1c285fece5`
+- Checks: COFF-x86-64 headers, `KERNEL32.dll` import, `.pdata`/`.xdata` unwind,
+  `x86_64_sysvcc` and `__aps5_body` in LLVM IR.
 
 ## Window/videoout
 
-| Gate | Result |
-|---|---|
-| `kyty_shim_presentation_upscale` | passed |
-| `video_out_host_display_mode` | passed |
-| `video_out_host_fullscreen` | passed; two window-creation variants skipped by environment |
-| Standalone `window sizing` test | passed (subagent-run) |
+```sh
+ctest -R "^(video_out_host_fullscreen|kyty_shim_presentation_upscale|video_out_host_display_mode|guest_sysv_variadic_abi)$"
+```
+
+Result: 4/4 passed. The resolution-selection test uses volatile runtime inputs,
+so it exercises `VideoOutDisplayResolution::Select` rather than being folded to
+constants.
 
 ## M4b precook/pipeline-binaries infrastructure
 
-- `tools/tests/test_precache_store.py`: 54 passed.
-- `tools/tests/test_kyty_precook_audit.py`: 6 passed.
-- `tools/tests/test_startup_gate.py`: 14 passed.
-- `kyty_shim_compute_pipeline_binaries`: passed in the noble chroot.
+`python3 -m unittest discover -s tools/tests -p <file>`:
+
+- `test_precache_store.py`: 54 passed.
+- `test_kyty_precook_audit.py`: 6 passed.
+- `test_startup_gate.py`: 14 passed.
 
 This is unit/infrastructure evidence, not a zero-compile title run. Full M4b
 integration remains blocked on M4a.
 
 ## M3 baseline
 
-`docs/dev/M3_VALIDATION.md`: 13 selected tests, 8 passed, 2 mirror failures from
-the chroot sparse-VA limit, 3 skipped/device-gated. Not M3 acceptance.
+`docs/dev/M3_VALIDATION.md`: explicit 13-test set at `5b08aede`, 8 passed, 2
+environment-sensitive mirror failures, 3 skipped/device-gated. Not M3
+acceptance.
 
 ## Four-toolchain components
 
 `docs/dev/TOOLCHAIN_EVIDENCE.md`: Linux Clang/GCC and Windows LLVM-MinGW/GCC
-MinGW relinker components built; Windows PE imports/exports static checks pass.
-Full guest-runtime builds and packaged separate debug symbols remain pending;
-win-gcc guest-library configure is blocked by its host toolchain exception check.
+MinGW relinker components rebuilt at `5b08aede`; Windows PE
+headers/imports/exports/unwind static checks pass. Full guest-runtime builds and
+packaged separate debug symbols remain pending; win-gcc guest-library configure
+is blocked by its host toolchain exception check.
 
 ## Not yet run
 

@@ -30,8 +30,10 @@ The wrapper is not written by hand. `APS5_SYSV_VA_WRAPPER(name, namedGp,
 namedFp)` emits the assembly from the number of named integer and vector
 arguments, so the offsets, register range and context register come from one
 reviewed implementation. The body is marked `used` so LTO keeps it even though
-the only reference is the wrapper's inline assembly; both Clang LTO and ThinLTO
-link the ABI test with the body present.
+the only reference is the wrapper's inline assembly; the project's Clang
+ThinLTO path links the ABI test with the body present. A manual full `-flto`
+link can elide the landing pad around a throwing wrapper and is not a verified
+configuration.
 
 The body never declares `...`. It consumes arguments through
 `APS5_SYSV_VA_ARG`, so the frontend sees a normal non-variadic function.

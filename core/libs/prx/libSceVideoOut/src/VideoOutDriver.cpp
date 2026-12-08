@@ -659,16 +659,18 @@ int VideoOutDriver::GetDisplayRefreshRate() {
 }
 
 std::uint32_t VideoOutDriver::GetDisplayResolution() {
-    if (const auto configured = configuredResolution()) return *configured;
+    const auto configured = configuredResolution();
     std::optional<std::uint32_t> attribute3;
-    std::uint32_t value = 0;
-    try {
-        if (GetAppAttribute3IfPresent_nid_no_patch(&value)) attribute3 = value;
-    } catch (...) {
+    if (!configured.has_value()) {
+        std::uint32_t value = 0;
+        try {
+            if (GetAppAttribute3IfPresent_nid_no_patch(&value)) attribute3 = value;
+        } catch (...) {
+        }
     }
     static_assert(VideoOutDisplayResolution::Resolution1080p == VIDEO_OUT_RESOLUTION_1080P);
     static_assert(VideoOutDisplayResolution::Resolution2160p == VIDEO_OUT_RESOLUTION_2160P);
-    return VideoOutDisplayResolution::Select(std::nullopt, attribute3,
+    return VideoOutDisplayResolution::Select(configured, attribute3,
                                              displayWidth.load(), displayHeight.load());
 }
 

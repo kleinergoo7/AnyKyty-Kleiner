@@ -26,7 +26,7 @@ still outstanding. Do not collapse those states into "done".
 | Milestone | Status | Branch / refs | Evidence | Dependency / blocker | Next gate |
 |---|---|---|---|---|---|
 | **M1** — APR, shader correctness, synchronization | **Implemented; unit-verified; runtime acceptance outstanding** | `m1-correctness` from `pristine` @ `c3527df7f6`; commits `bd2fbb8e58`, `c0828d3a7f`, `75bba53518`; tag `m1-checkpoint-7724b45f6a`; `origin/m1-correctness` | `gta6/evidence/2026-12-07/m1/`; [M1 report](research/M1-2026-12-07.md) | Pre-existing runaway pixel/compute loops; M4a is the proposed dependency | A 15-minute async-off run with no ring reset/device loss and no truncated-compute `SIGSEGV`, or a recorded scope decision that accepts the loops as M4a work |
-| **M2** — capture/replay and differential testing | **Implemented; host/unit-verified; live frame capture incomplete** | `m2-capture-replay` from M1 checkpoint `7724b45f6a`; implementation `71133cc147`, `eb5b8fd524`, `a390ac5c48`; support `4503f1e478`, `98a897c785`, `7a2625be53`, `0a1181c11b`; pushed as `origin/m2-capture-replay` @ `37ab98e2d8` (local tip `d5376a0a7d` adds a later launcher commit; both also carry later v0.3.0 work) | `gta6/evidence/2026-12-07/m2/`; [M2 report](research/M2-2026-12-07.md); [2026-12-08 acceptance evidence](M2_VALIDATION.md) | A complete live frame is blocked by the same warm-up loops and by the recorder stopping at a pre-existing submit rejection after a guest remap | Golden-frame/back-end replay on a complete live capture: deterministic same-device replay, mutation fails, twin passes |
+| **M2** — capture/replay and differential testing | **Implemented; host/unit-verified; live frame capture incomplete** | `modernization/m3-m4`; original `m2-capture-replay` from M1 checkpoint `7724b45f6a`; v4 capture/remap fixes `b3377fea9c`, `5b08aedef1`; pushed as `origin/modernization/m3-m4` | M2 report `research/M2-2026-12-07.md`; [2026-12-08 acceptance evidence](M2_VALIDATION.md); [regression evidence](REGRESSION_EVIDENCE.md) | A complete live frame is blocked by the same warm-up loops; live remap replay is outstanding | Golden-frame/back-end replay on a complete live capture: deterministic same-device replay, mutation fails, twin passes |
 | **M3** — Polaris validation and hardware workarounds | **Outstanding; baseline tests only** | None | Proposal §7; `research/06-radv-aco-nir-shaders.md`, `research/07-radv-amdgpu-ttm-vma-memory.md`; [baseline run](M3_VALIDATION.md); [toolchain evidence](TOOLCHAIN_EVIDENCE.md) | M1 runtime gate and the M2 replay safety net | Per-item A/B plans for DCC, sparse/PRT, wave/EXEC, pipeline/GPL and fp16; no assumed upstream gains |
 | **M4** — modern shader model (M4a) and precook/pipeline binaries (M4b) | **Outstanding; not milestone-started. M4a is the proposed dependency for the M1 runtime gate.** | None | Proposal §3 (M4) and §5; M1 report; [modernization plan](MODERNIZATION_PLAN.md) | M1 scope decision; M4a must replace the runaway-loop behaviour without an arbitrary cap | Land M4a, reattempt the M1 runtime gate, then M4b precook/pipeline-binary integration and zero-compile audit |
 | **M5** — memory policy and tiering | **Out of scope for the current phase; not started** | None | Proposal §3 (M5) and §8 | M1–M4 stability and a working replay/differential harness | Deferred: no OOM/refusal abort and a stable 30-minute run |
@@ -66,13 +66,15 @@ log `gta6/evidence/2026-12-07/m2/ctest.txt` is **23/23 = 6 capture/replay tests 
 **11 APR + 6 capture + 17 shader/recompiler = 34 tests**; the 23/23 log does not
 include the APR run.
 
-What is verified: the v3 capture format and replay tools, the capture-diff
-mutation cases, the host strict round-trip (`frames_compared 2`,
-`pixels_identical 1.000000`), and the shader differential twin/mutant test on the
-host GPU. What is incomplete: the live GTA VI captures stop after a guest remap,
-their memory image is stale, and `capture.json` is absent because the warm-up
-never reaches a flip. A 400 s capture records the known failing shader states,
-but it is a shader-state record, not a complete deterministic frame replay.
+What is verified: the v4 capture format and replay tools, group-tagged remap
+snapshots, the capture-diff mutation cases, the host strict round-trip
+(`frames_compared 2`, `pixels_identical 1.000000`), manifest-hash enforcement,
+and the shader differential twin/mutant test on the host GPU. What is
+incomplete: the live GTA VI warm-up never reaches a flip, so a complete live
+title frame and a live remap round-trip are still outstanding. Strict replay
+refuses a remap; non-strict replay supports one remap from the newest snapshot
+and refuses more. A 400 s capture records the known failing shader states, but
+it is a shader-state record, not a complete deterministic frame replay.
 
 The acceptance gate therefore remains: a complete captured frame replays
 deterministically on the same device; a backend change that alters sparse
