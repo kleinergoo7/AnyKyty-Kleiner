@@ -2019,7 +2019,7 @@ if(BUILD_TESTING)
     add_test(NAME guest_division_prx_abi COMMAND guest_division_prx_abi_tests $<TARGET_FILE:libc> ${PATCHED_DIR}/libc.prx)
     set_tests_properties(guest_division_prx_abi PROPERTIES TIMEOUT 20)
 
-    add_test_executable(guest_sysv_variadic_abi_tests tests/GuestSysvVariadicAbi.cpp)
+    add_test_executable(guest_sysv_variadic_abi_tests tests/GuestSysvVariadicAbi.cpp tests/GuestSysvVariadicAbiThrow.cpp)
     target_include_directories(guest_sysv_variadic_abi_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     configure_windows_unwind(guest_sysv_variadic_abi_tests)
     add_test(NAME guest_sysv_variadic_abi COMMAND guest_sysv_variadic_abi_tests)
