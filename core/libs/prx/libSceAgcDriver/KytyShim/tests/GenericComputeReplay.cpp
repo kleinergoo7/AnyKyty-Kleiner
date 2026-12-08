@@ -200,7 +200,7 @@ void makeCapture(const std::filesystem::path& path, std::span<const Dispatch> di
     emit({.kind = FrameCallKind::Submit, .address = Commands, .size = commands.size()});
     emit({.kind = FrameCallKind::Flip, .accepted = 1, .cpuFlip = true, .values = {7, UINT64_MAX, 1, 0}});
     emit({.kind = FrameCallKind::End, .accepted = 2});
-    writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"arena_base\":65536,\"arena_bytes\":1082331693056,"
+    writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"source\":\"synthetic\",\"arena_base\":65536,\"arena_bytes\":1082331693056,"
                   "\"start_boundary\":1,\"frames\":1,\"calls\":2,\"prologue_calls\":3,\"ranges\":1,"
                   "\"snapshot_bytes\":" + std::to_string(snapshot) +
                   ",\"unreadable_bytes\":0,\"host_only_sample_bytes\":0,\"warnings\":[]}\n");
@@ -297,7 +297,7 @@ void makeDirectCapture(const std::filesystem::path& path, std::span<const std::u
               .primitive = ranges});
     }
     const auto prologue = readback.empty() ? 3 : 4;
-    writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"arena_base\":65536,\"arena_bytes\":1082331693056,"
+    writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"source\":\"synthetic\",\"arena_base\":65536,\"arena_bytes\":1082331693056,"
                   "\"start_boundary\":1,\"frames\":1,\"calls\":2,\"prologue_calls\":" + std::to_string(prologue) +
                   ",\"ranges\":1,\"snapshot_bytes\":" + std::to_string(snapshot) +
                   ",\"unreadable_bytes\":0,\"host_only_sample_bytes\":0,\"warnings\":[]}\n");
@@ -673,7 +673,7 @@ int run(const std::filesystem::path& tool, const std::filesystem::path& root) {
         emit({.kind = FrameCallKind::Submit, .address = Commands, .size = commands.size()});
         emit({.kind = FrameCallKind::Flip, .accepted = 1, .cpuFlip = true, .values = {7, UINT64_MAX, 1, 0}});
         emit({.kind = FrameCallKind::End, .accepted = 2});
-        writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"arena_base\":65536,\"arena_bytes\":1082331693056,"
+        writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"source\":\"synthetic\",\"arena_base\":65536,\"arena_bytes\":1082331693056,"
                       "\"start_boundary\":1,\"frames\":1,\"calls\":2,\"prologue_calls\":" +
                       std::to_string(ProgramCount + 2u) + ",\"ranges\":1,\"snapshot_bytes\":" + std::to_string(snapshot) +
                       ",\"unreadable_bytes\":0,\"host_only_sample_bytes\":0,\"warnings\":[]}\n");
@@ -972,7 +972,7 @@ int forms(const std::filesystem::path& tool, const std::filesystem::path& root) 
         emit({.kind = FrameCallKind::Submit, .address = Commands, .size = commands.size()});
         emit({.kind = FrameCallKind::Flip, .accepted = 1, .cpuFlip = true, .values = {7, UINT64_MAX, 1, 0}});
         emit({.kind = FrameCallKind::End, .accepted = 2});
-        writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"arena_base\":65536,\"arena_bytes\":1082331693056,"
+        writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"source\":\"synthetic\",\"arena_base\":65536,\"arena_bytes\":1082331693056,"
                       "\"start_boundary\":1,\"frames\":1,\"calls\":2,\"prologue_calls\":" +
                       std::to_string(FormProgramCount + 2u) + ",\"ranges\":1,\"snapshot_bytes\":" + std::to_string(snapshot) +
                       ",\"unreadable_bytes\":0,\"host_only_sample_bytes\":0,\"warnings\":[]}\n");
@@ -1432,6 +1432,96 @@ DirectReplay replayDirect(const std::filesystem::path& tool, const std::filesyst
     return {status, readFile(log)};
 }
 
+int captureRecords(const std::filesystem::path& tool, const std::filesystem::path& root) {
+    using AgcDriver::FrameCallKind;
+    const auto directory = root / "capture-records";
+    const auto capture = directory / "capture";
+    std::filesystem::create_directories(directory);
+    {
+        AgcDriver::FrameCaptureWriter writer(capture);
+        const std::vector<std::byte> page(0x1000, std::byte{0x5a});
+        writer.WriteRange(GuestBase, page.size(), AgcDriver::FrameRangeKind::Watched, 3,
+                          AgcDriver::FrameRangeAccess::Readable | AgcDriver::FrameRangeAccess::Writable);
+        writer.WriteSnapshot(GuestBase, page);
+        writer.WriteReference(0, Output, std::span<const std::byte>(page).first(16));
+        std::uint64_t ordinal = 0;
+        const auto emit = [&](AgcDriver::FrameCall call) {
+            call.ordinal = ++ordinal;
+            call.thread = 1;
+            writer.WriteCall(call);
+        };
+        emit({.kind = FrameCallKind::FrameStart, .values = {1}});
+        AgcDriver::FrameCall bind;
+        bind.kind = FrameCallKind::SparseBind;
+        bind.address = GuestBase;
+        bind.size = page.size();
+        bind.queue = 2;
+        bind.values = {static_cast<std::uint64_t>(AgcDriver::FrameSparseResourceKind::GuestRange), 9, GuestBase,
+                       page.size(), 4096, 3, 0, 1, 2,
+                       AgcDriver::FrameSparseBindFlags::Bind | AgcDriver::FrameSparseBindFlags::RendererObserved |
+                           AgcDriver::FrameSparseBindFlags::GuestRange | AgcDriver::FrameSparseBindFlags::VirtualPages,
+                       0};
+        emit(bind);
+        AgcDriver::FrameCall captureCall;
+        captureCall.kind = FrameCallKind::ShaderCapture;
+        captureCall.values = {2, 0, 0x817d9d2f8e73938dull, 7, 64, 64, 0,
+                              4, 2, 1,
+                              8, 1, 1,
+                              16, 1, 1,
+                              GuestBase + 0x800, 5, 2, 1, 0,
+                              2, 1, 0, 0, 0,
+                              12, 3,
+                              AgcDriver::FrameIndirectFlags::SourceAddress | AgcDriver::FrameIndirectFlags::CapturedBytes};
+        captureCall.values.push_back(5);
+        captureCall.values.push_back(2);
+        captureCall.values.push_back(1);
+        emit(captureCall);
+        AgcDriver::FrameCall remap;
+        remap.kind = FrameCallKind::SparseBind;
+        remap.values = {0, 0, GuestBase, page.size(), 4096, 4, 0, 1, 0,
+                        AgcDriver::FrameSparseBindFlags::RemapBoundary | AgcDriver::FrameSparseBindFlags::GuestRange, 1};
+        emit(remap);
+        AgcDriver::FrameCall memory;
+        memory.kind = FrameCallKind::Memory;
+        memory.flags = AgcDriver::FrameMemoryFlags::RemapSnapshot;
+        memory.values = {2, 0};
+        emit(memory);
+        emit({.kind = FrameCallKind::DisplayBuffer,
+              .address = Output,
+              .values = {0, 0x8000000022000000ull, 2, 2, 0, 0, 0, 0, 0}});
+        emit({.kind = FrameCallKind::End, .values = {}});
+        writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"calls_format\":3,\"source\":\"synthetic\","
+                      "\"device\":\"synthetic RADV\",\"device_identity\":{\"vendor_id\":4098,\"device_id\":26591,"
+                      "\"driver_version\":33562624,\"driver_id\":3,\"api_version\":4206592,\"queue_family\":1,"
+                      "\"device_type\":2,\"subgroup_size\":64,\"capabilities\":27,"
+                      "\"pipeline_cache_uuid\":\"000102030405060708090a0b0c0d0e0f\","
+                      "\"name\":\"synthetic RADV\",\"driver_name\":\"radv\",\"driver_info\":\"synthetic\"},"
+                      "\"expected\":{\"references\":[{\"index\":0,\"address\":131072,\"width\":2,\"height\":2,"
+                      "\"bytes\":16,\"hash\":\"0000000000000000\"}]},\"remaps\":1}\n");
+    }
+    const auto log = directory / "report.log";
+    const auto command = quote(tool) + " " + quote(capture) + " --capture-report > " + quote(log) + " 2>&1";
+    std::fflush(nullptr);
+#ifdef _WIN32
+    const int status = std::system(('"' + command + '"').c_str());
+#else
+    const int status = std::system(command.c_str());
+#endif
+    const auto report = readFile(log);
+    if (status != 0 || report.find("\"sparse_binds\":2") == std::string::npos ||
+        report.find("\"remap_boundaries\":1") == std::string::npos ||
+        report.find("\"vendor_id\":4098") == std::string::npos ||
+        report.find("\"args_bytes\":12") == std::string::npos ||
+        report.find("\"args_words\":3") == std::string::npos ||
+        report.find("\"renderer_observed\":true") == std::string::npos) {
+        std::cerr << "capture record replay files: " << directory << '\n' << report << '\n';
+        throw std::runtime_error("the capture report omitted sparse, remap, device or indirect records");
+    }
+    if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) std::filesystem::remove_all(root);
+    std::cout << "kyty_shim_frame_capture_records: ok (sparse bind/unbind, remap boundary, device identity, indirect arguments, reference manifest)\n";
+    return 0;
+}
+
 int shaderDifferential(const std::filesystem::path& tool, const std::filesystem::path& root) {
     setVariable("KYTY_GUEST_MIRROR", "0");
     const auto directory = root / "shader-differential";
@@ -1502,9 +1592,10 @@ int main(int argc, char** argv) {
                                           std::strcmp(argv[2], "--warmup-release") != 0 &&
                                           std::strcmp(argv[2], "--heap-images") != 0 &&
                                           std::strcmp(argv[2], "--heap-forms") != 0 &&
+                                          std::strcmp(argv[2], "--capture-records") != 0 &&
                                           std::strcmp(argv[2], "--shader-differential") != 0))) {
             throw std::runtime_error("usage: kyty_shim_generic_compute_replay_tests <agc_frame_replay> "
-                                     "[--prepared|--rt-stats-cache|--warmup-release|--heap-images|--heap-forms|--shader-differential]");
+                                     "[--prepared|--rt-stats-cache|--warmup-release|--heap-images|--heap-forms|--capture-records|--shader-differential]");
         }
         const std::filesystem::path tool = argv[1];
         const auto root = std::filesystem::temp_directory_path() /
@@ -1516,6 +1607,7 @@ int main(int argc, char** argv) {
             if (std::strcmp(argv[2], "--heap-forms") == 0) return heap_images::forms(tool, root);
             if (std::strcmp(argv[2], "--prepared") == 0) return prepared(tool, root);
             if (std::strcmp(argv[2], "--warmup-release") == 0) return warmupRelease(tool, root);
+            if (std::strcmp(argv[2], "--capture-records") == 0) return captureRecords(tool, root);
             if (std::strcmp(argv[2], "--shader-differential") == 0) return shaderDifferential(tool, root);
             return rtStatsCache(tool, root);
         }

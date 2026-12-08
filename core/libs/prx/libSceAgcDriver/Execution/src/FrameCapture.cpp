@@ -3,10 +3,14 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <iterator>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 #include <thread>
 
@@ -203,6 +207,277 @@ std::string_view FrameCallName(FrameCallKind kind) {
     case FrameCallKind::ShaderCapture: return "shader-capture";
     }
     throw std::runtime_error("frame capture: unknown call kind " + std::to_string(static_cast<std::uint32_t>(kind)));
+}
+
+namespace {
+
+constexpr std::size_t SparseFixedValues = 10;
+
+std::uint64_t ValueOr(const FrameCall& call, std::size_t index) {
+    return index < call.values.size() ? call.values[index] : 0;
+}
+
+std::string_view TrimJson(std::string_view value) {
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\n' || value.front() == '\r' || value.front() == '\t')) value.remove_prefix(1);
+    while (!value.empty() && (value.back() == ',' || value.back() == ' ' || value.back() == '\n' || value.back() == '\r' || value.back() == '\t')) value.remove_suffix(1);
+    return value;
+}
+
+std::string_view JsonField(std::string_view object, std::string_view key) {
+    const std::string quoted = "\"" + std::string(key) + "\":";
+    const auto at = object.find(quoted);
+    if (at == std::string_view::npos) return {};
+    return TrimJson(object.substr(at + quoted.size()));
+}
+
+std::optional<std::uint64_t> JsonNumber(std::string_view object, std::string_view key) {
+    auto value = JsonField(object, key);
+    if (value.empty()) return std::nullopt;
+    std::uint64_t parsed = 0;
+    const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
+    if (result.ec != std::errc{}) return std::nullopt;
+    return parsed;
+}
+
+std::string JsonString(std::string_view object, std::string_view key) {
+    auto value = JsonField(object, key);
+    if (value.size() < 2 || value.front() != '"') return {};
+    std::string result;
+    for (std::size_t at = 1; at < value.size(); ++at) {
+        const char character = value[at];
+        if (character == '"') break;
+        if (character == '\\' && at + 1 < value.size()) {
+            ++at;
+            switch (value[at]) {
+            case 'n': result += '\n'; break;
+            case 'r': result += '\r'; break;
+            case 't': result += '\t'; break;
+            default: result += value[at]; break;
+            }
+            continue;
+        }
+        result += character;
+    }
+    return result;
+}
+
+std::string_view JsonObject(std::string_view text, std::string_view key) {
+    const std::string quoted = "\"" + std::string(key) + "\":";
+    const auto at = text.find(quoted);
+    if (at == std::string_view::npos) return {};
+    auto value = TrimJson(text.substr(at + quoted.size()));
+    if (value.empty() || value.front() != '{') return {};
+    bool inString = false;
+    bool escaped = false;
+    int depth = 0;
+    for (std::size_t index = 0; index < value.size(); ++index) {
+        const char character = value[index];
+        if (inString) {
+            if (escaped) escaped = false;
+            else if (character == '\\') escaped = true;
+            else if (character == '"') inString = false;
+            continue;
+        }
+        if (character == '"') inString = true;
+        else if (character == '{') ++depth;
+        else if (character == '}') {
+            if (--depth == 0) return value.substr(1, index - 1);
+        }
+    }
+    return {};
+}
+
+std::array<std::uint8_t, 16> ParseUuid(std::string_view text) {
+    std::array<std::uint8_t, 16> uuid{};
+    if (text.size() < uuid.size() * 2) return uuid;
+    for (std::size_t index = 0; index < uuid.size(); ++index) {
+        const auto hex = [](char character) -> int {
+            if (character >= '0' && character <= '9') return character - '0';
+            if (character >= 'a' && character <= 'f') return character - 'a' + 10;
+            if (character >= 'A' && character <= 'F') return character - 'A' + 10;
+            return -1;
+        };
+        const auto high = hex(text[index * 2]);
+        const auto low = hex(text[index * 2 + 1]);
+        if (high < 0 || low < 0) return {};
+        uuid[index] = static_cast<std::uint8_t>((high << 4) | low);
+    }
+    return uuid;
+}
+
+std::string EscapeJson(std::string_view value) {
+    std::string out;
+    for (const auto character : value) {
+        switch (character) {
+        case '\\': out += "\\\\"; break;
+        case '"': out += "\\\""; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (static_cast<unsigned char>(character) < 0x20) break;
+            out += character;
+            break;
+        }
+    }
+    return out;
+}
+
+}
+
+FrameSparseBindRecord DecodeSparseBind(const FrameCall& call) {
+    if (call.kind != FrameCallKind::SparseBind || call.values.size() < SparseFixedValues) {
+        throw std::runtime_error("frame capture: a sparse-bind record is missing its payload");
+    }
+    FrameSparseBindRecord record;
+    record.resourceKind = static_cast<FrameSparseResourceKind>(ValueOr(call, 0));
+    if (static_cast<std::uint64_t>(record.resourceKind) > static_cast<std::uint64_t>(FrameSparseResourceKind::Image)) {
+        throw std::runtime_error("frame capture: a sparse-bind record has an unknown resource kind");
+    }
+    record.resourceId = ValueOr(call, 1);
+    record.address = ValueOr(call, 2);
+    record.bytes = ValueOr(call, 3);
+    record.pageSize = ValueOr(call, 4);
+    record.bindingId = ValueOr(call, 5);
+    record.offset = ValueOr(call, 6);
+    record.virtualPages = ValueOr(call, 7);
+    record.queueFamily = static_cast<std::uint32_t>(ValueOr(call, 8));
+    record.flags = static_cast<std::uint32_t>(ValueOr(call, 9));
+    record.supersededGroup = ValueOr(call, 10);
+    return record;
+}
+
+FrameMemoryRecord DecodeMemoryCall(const FrameCall& call) {
+    if (call.kind != FrameCallKind::Memory || call.values.empty()) {
+        throw std::runtime_error("frame capture: a memory call is missing its group");
+    }
+    FrameMemoryRecord record;
+    record.group = call.values[0];
+    record.completed = call.values.size() > 1 ? call.values[1] : 0;
+    record.flags = call.flags;
+    return record;
+}
+
+FrameIndirectArguments DecodeShaderCaptureIndirect(const FrameCall& call) {
+    if (call.kind != FrameCallKind::ShaderCapture || call.values.size() < 26) {
+        throw std::runtime_error("frame capture: a shader-capture record is missing its fixed fields");
+    }
+    FrameIndirectArguments args;
+    args.sourceAddress = call.values[16];
+    for (std::size_t index = 0; index < 3; ++index) {
+        args.words[index] = static_cast<std::uint32_t>(call.values[17 + index]);
+        args.groups[index] = static_cast<std::uint32_t>(call.values[7 + index]);
+        args.threads[index] = static_cast<std::uint32_t>(call.values[10 + index]);
+        args.dispatchThreads[index] = static_cast<std::uint32_t>(call.values[13 + index]);
+    }
+    if (args.sourceAddress != 0) args.flags |= FrameIndirectFlags::SourceAddress;
+    if (args.groups != std::array<std::uint32_t, 3>{} || args.threads != std::array<std::uint32_t, 3>{} ||
+        args.dispatchThreads != std::array<std::uint32_t, 3>{}) {
+        args.flags |= FrameIndirectFlags::ResolvedShape;
+    }
+    if (call.values.size() > 26) args.sourceBytes = call.values[26];
+    if (call.values.size() > 27) args.wordCount = std::min<std::uint32_t>(static_cast<std::uint32_t>(call.values[27]), 4u);
+    if (call.values.size() > 28) args.flags |= static_cast<std::uint32_t>(call.values[28]);
+    for (std::uint32_t index = 0; index < args.wordCount && 29 + index < call.values.size(); ++index) {
+        args.words[index] = static_cast<std::uint32_t>(call.values[29 + index]);
+    }
+    if (args.wordCount != 0) args.flags |= FrameIndirectFlags::CapturedBytes;
+    if (args.sourceBytes != 0 && args.wordCount == 0) args.flags |= FrameIndirectFlags::BytesInMemory;
+    return args;
+}
+
+std::string FrameDeviceIdentity::PipelineCacheUuid() const {
+    static constexpr char Hex[] = "0123456789abcdef";
+    std::string text;
+    text.reserve(pipelineCacheUuid.size() * 2);
+    for (const auto byte : pipelineCacheUuid) {
+        text += Hex[byte >> 4u];
+        text += Hex[byte & 0x0fu];
+    }
+    return text;
+}
+
+FrameDeviceIdentity ParseFrameCaptureDeviceIdentity(std::string_view header) {
+    FrameDeviceIdentity identity;
+    const auto object = JsonObject(header, "device_identity");
+    if (!object.empty()) {
+        identity.available = true;
+        if (const auto value = JsonNumber(object, "vendor_id")) identity.vendorId = static_cast<std::uint32_t>(*value);
+        if (const auto value = JsonNumber(object, "device_id")) identity.deviceId = static_cast<std::uint32_t>(*value);
+        if (const auto value = JsonNumber(object, "driver_version")) identity.driverVersion = static_cast<std::uint32_t>(*value);
+        if (const auto value = JsonNumber(object, "driver_id")) identity.driverId = static_cast<std::uint32_t>(*value);
+        if (const auto value = JsonNumber(object, "api_version")) identity.apiVersion = static_cast<std::uint32_t>(*value);
+        if (const auto value = JsonNumber(object, "queue_family")) identity.queueFamily = static_cast<std::uint32_t>(*value);
+        if (const auto value = JsonNumber(object, "device_type")) identity.deviceType = static_cast<std::uint32_t>(*value);
+        if (const auto value = JsonNumber(object, "subgroup_size")) identity.subgroupSize = static_cast<std::uint32_t>(*value);
+        if (const auto value = JsonNumber(object, "capabilities")) identity.capabilities = *value;
+        identity.pipelineCacheUuid = ParseUuid(JsonString(object, "pipeline_cache_uuid"));
+        identity.name = JsonString(object, "name");
+        identity.driverName = JsonString(object, "driver_name");
+        identity.driverInfo = JsonString(object, "driver_info");
+        return identity;
+    }
+    // Backward-compatible fallback: old manifests may carry a human-readable
+    // device string instead of the structured object.
+    const auto name = JsonString(header, "device");
+    if (!name.empty() && name != "unknown") {
+        identity.available = true;
+        identity.name = name;
+    }
+    return identity;
+}
+
+std::string FrameDeviceIdentityJson(const FrameDeviceIdentity& identity) {
+    std::string out = "\"vendor_id\":" + std::to_string(identity.vendorId) +
+        ",\"device_id\":" + std::to_string(identity.deviceId) +
+        ",\"driver_version\":" + std::to_string(identity.driverVersion) +
+        ",\"driver_id\":" + std::to_string(identity.driverId) +
+        ",\"api_version\":" + std::to_string(identity.apiVersion) +
+        ",\"queue_family\":" + std::to_string(identity.queueFamily) +
+        ",\"device_type\":" + std::to_string(identity.deviceType) +
+        ",\"subgroup_size\":" + std::to_string(identity.subgroupSize) +
+        ",\"capabilities\":" + std::to_string(identity.capabilities) +
+        ",\"pipeline_cache_uuid\":\"" + identity.PipelineCacheUuid() + "\"" +
+        ",\"name\":\"" + EscapeJson(identity.name) + "\"" +
+        ",\"driver_name\":\"" + EscapeJson(identity.driverName) + "\"" +
+        ",\"driver_info\":\"" + EscapeJson(identity.driverInfo) + "\"";
+    return out;
+}
+
+std::string FrameDeviceIdentityDisplayName(const FrameDeviceIdentity& identity) {
+    if (!identity.name.empty()) return identity.name;
+    if (identity.available && (identity.vendorId != 0 || identity.deviceId != 0)) {
+        char text[64];
+        std::snprintf(text, sizeof(text), "vulkan-%04x:%04x", identity.vendorId, identity.deviceId);
+        return text;
+    }
+    return "unknown";
+}
+
+FramePixelComparison CompareFramePixels(std::span<const std::byte> reference, std::span<const std::byte> candidate) {
+    FramePixelComparison comparison;
+    const auto pixels = std::min(reference.size(), candidate.size()) / 4;
+    for (std::size_t pixel = 0; pixel < pixels; ++pixel) {
+        bool equal = true;
+        for (std::size_t channel = 0; channel < 4; ++channel) {
+            const auto difference = std::abs(static_cast<int>(reference[pixel * 4 + channel]) -
+                                             static_cast<int>(candidate[pixel * 4 + channel]));
+            comparison.maxChannelDifference = std::max(comparison.maxChannelDifference, difference);
+            equal = equal && difference == 0;
+        }
+        ++comparison.comparedPixels;
+        comparison.identicalPixels += equal ? 1u : 0u;
+    }
+    return comparison;
+}
+
+std::uint64_t FrameContentHash(std::span<const std::byte> bytes) {
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    for (const auto byte : bytes) {
+        hash ^= static_cast<std::uint64_t>(byte);
+        hash *= 0x100000001b3ull;
+    }
+    return hash;
 }
 
 FrameCaptureWriter::FrameCaptureWriter(const std::filesystem::path& directory, int level) : directory(directory), level(level) {

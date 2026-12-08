@@ -2,12 +2,14 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_FRAMECAPTURE_HPP
 
 #include "SceShaders.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -82,6 +84,132 @@ struct FrameMemoryChunk {
     std::uint64_t compressedBytes = 0;
     std::uint64_t offset = 0;
 };
+
+// --- v3 extension records -------------------------------------------------
+//
+// These records live inside the existing v3 call stream. They use only the
+// existing FrameCall fields (address/size/queue/flags/values/context) so a v3
+// reader keeps its v1/v2 call decoder unchanged and no format bump is needed.
+
+enum class FrameSparseResourceKind : std::uint64_t {
+    GuestRange = 0,
+    Buffer = 1,
+    Image = 2,
+};
+
+struct FrameSparseBindFlags {
+    static constexpr std::uint64_t Bind = 1u << 0u;             // 1 bind, 0 unbind
+    static constexpr std::uint64_t RendererObserved = 1u << 1u; // renderer called the hook
+    static constexpr std::uint64_t RemapBoundary = 1u << 2u;    // guest mapping changed here
+    static constexpr std::uint64_t GuestRange = 1u << 3u;       // identity is a guest address range
+    static constexpr std::uint64_t VirtualPages = 1u << 4u;     // virtualPages is meaningful
+};
+
+// Payload of a SparseBind (call kind 19) record. values[] layout:
+//   0 resourceKind, 1 resourceId, 2 address, 3 bytes, 4 pageSize,
+//   5 bindingId, 6 offset, 7 virtualPages, 8 queueFamily, 9 flags,
+//   10 supersededGroup (remap marker only, optional).
+// address/size/queue/flags are mirrored on the FrameCall for the existing
+// diff/filter/describe paths.
+//
+// Guest-derived records (the only kind this tree can produce without a
+// renderer sparse-bind seam) set GuestRange and clear RendererObserved. Their
+// resourceId/resourceKind identify a guest allocation range, not a Vulkan
+// buffer/image, and queueFamily is an explicit 0 meaning "not observed".
+struct FrameSparseBindRecord {
+    FrameSparseResourceKind resourceKind = FrameSparseResourceKind::GuestRange;
+    std::uint64_t resourceId = 0;
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t pageSize = 0;
+    std::uint64_t bindingId = 0;
+    std::uint64_t offset = 0;
+    std::uint64_t virtualPages = 0;
+    std::uint64_t supersededGroup = 0;
+    std::uint32_t queueFamily = 0;
+    std::uint32_t flags = 0;
+
+    [[nodiscard]] bool Bind() const { return (flags & FrameSparseBindFlags::Bind) != 0; }
+    [[nodiscard]] bool RendererObserved() const { return (flags & FrameSparseBindFlags::RendererObserved) != 0; }
+    [[nodiscard]] bool Remap() const { return (flags & FrameSparseBindFlags::RemapBoundary) != 0; }
+    [[nodiscard]] bool Guest() const { return (flags & FrameSparseBindFlags::GuestRange) != 0; }
+};
+FrameSparseBindRecord DecodeSparseBind(const FrameCall& call);
+
+struct FrameMemoryFlags {
+    static constexpr std::uint32_t RemapSnapshot = 1u << 0u; // Memory call wrote a fresh snapshot
+    static constexpr std::uint32_t Superseded = 1u << 1u;    // deltas before a remap boundary
+};
+struct FrameMemoryRecord {
+    std::uint64_t group = 0;
+    std::uint64_t completed = 0;
+    std::uint32_t flags = 0; // FrameMemoryFlags, stored on FrameCall::flags
+};
+FrameMemoryRecord DecodeMemoryCall(const FrameCall& call);
+
+struct FrameIndirectFlags {
+    static constexpr std::uint32_t SourceAddress = 1u << 0u;   // source address recorded
+    static constexpr std::uint32_t SourceBytesDerived = 1u << 1u; // source length derived from the operation
+    static constexpr std::uint32_t CapturedBytes = 1u << 2u;   // raw argument words copied here
+    static constexpr std::uint32_t ResolvedShape = 1u << 3u;   // groups/threads are the resolved launch
+    static constexpr std::uint32_t BytesInMemory = 1u << 4u;   // argument bytes are in memory.bin at the source range
+};
+struct FrameIndirectArguments {
+    std::uint64_t sourceAddress = 0;
+    std::uint64_t sourceBytes = 0;
+    std::array<std::uint32_t, 4> words{};
+    std::uint32_t wordCount = 0;
+    std::uint32_t flags = 0;
+    std::array<std::uint32_t, 3> groups{};
+    std::array<std::uint32_t, 3> threads{};
+    std::array<std::uint32_t, 3> dispatchThreads{};
+
+    [[nodiscard]] bool Recorded() const { return sourceAddress != 0 || wordCount != 0; }
+};
+// ShaderCapture index 26 = source bytes, 27 = captured word count,
+// 28 = indirect flags, then the captured words precede the user-data and
+// flattened-SRT words.
+FrameIndirectArguments DecodeShaderCaptureIndirect(const FrameCall& call);
+
+// Vulkan device identity recorded in capture.json. Older manifests have only
+// "device":"unknown"; ParseFrameCaptureDeviceIdentity reports unavailable for
+// them so v1/v2/v3 captures stay readable.
+struct FrameDeviceIdentity {
+    bool available = false;
+    std::uint32_t vendorId = 0;
+    std::uint32_t deviceId = 0;
+    std::uint32_t driverVersion = 0;
+    std::uint32_t driverId = 0;
+    std::uint32_t apiVersion = 0;
+    std::uint32_t queueFamily = 0;
+    std::uint32_t deviceType = 0;
+    std::uint32_t subgroupSize = 0;
+    std::uint64_t capabilities = 0;
+    std::array<std::uint8_t, 16> pipelineCacheUuid{};
+    std::string name;
+    std::string driverName;
+    std::string driverInfo;
+
+    [[nodiscard]] std::string PipelineCacheUuid() const;
+};
+FrameDeviceIdentity ParseFrameCaptureDeviceIdentity(std::string_view header);
+// Returns the body of the "device_identity" manifest object (without braces).
+std::string FrameDeviceIdentityJson(const FrameDeviceIdentity& identity);
+std::string FrameDeviceIdentityDisplayName(const FrameDeviceIdentity& identity);
+
+struct FramePixelComparison {
+    std::uint64_t comparedPixels = 0;
+    std::uint64_t identicalPixels = 0;
+    int maxChannelDifference = 0;
+
+    [[nodiscard]] bool Identical() const {
+        return comparedPixels == identicalPixels && maxChannelDifference == 0;
+    }
+};
+FramePixelComparison CompareFramePixels(std::span<const std::byte> reference, std::span<const std::byte> candidate);
+// Byte-wise FNV-1a. Used for manifest/replay reference-output hashes so the
+// recorder and replay tool agree on the same value.
+std::uint64_t FrameContentHash(std::span<const std::byte> bytes);
 
 class FrameCaptureWriter {
 public:

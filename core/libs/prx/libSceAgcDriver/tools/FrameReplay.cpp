@@ -280,6 +280,16 @@ std::uint64_t headerNumber(const std::string& header, std::string_view key) {
     return std::strtoull(header.c_str() + at + quoted.size(), nullptr, 10);
 }
 
+std::string headerString(const std::string& header, std::string_view key, std::string fallback = {}) {
+    const auto quoted = "\"" + std::string(key) + "\":\"";
+    const auto at = header.find(quoted);
+    if (at == std::string::npos) return fallback;
+    const auto begin = at + quoted.size();
+    const auto end = header.find('"', begin);
+    if (end == std::string::npos) return fallback;
+    return header.substr(begin, end - begin);
+}
+
 void restore(const FrameCaptureReader& reader, const FrameMemoryChunk& chunk) {
     reader.Read(chunk, std::span(reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(chunk.address)), static_cast<std::size_t>(chunk.bytes)));
 }
@@ -576,6 +586,9 @@ struct Replay {
     std::uint64_t unfinished = 0;
     std::size_t threads = 0;
     std::size_t pass = 0;
+    bool hasRemap = false;
+    std::uint64_t remapBoundaries = 0;
+    std::uint64_t supersededGroups = 0;
     bool recording = false;
     Clock::time_point startedAt{};
     Clock::time_point endedAt{};
@@ -709,6 +722,13 @@ struct Replay {
             traced(call, [] { AgcDriverSuspendPoint_nid_postfix(); });
             return;
         case FrameCallKind::Memory: {
+            const auto record = AgcDriver::DecodeMemoryCall(call);
+            if (hasRemap && record.group <= supersededGroups && (record.flags & AgcDriver::FrameMemoryFlags::RemapSnapshot) == 0) {
+                // The capture crossed a guest remap. Deltas from before the
+                // last remap describe memory that no longer has the same
+                // backing; the newest snapshot already replaced it.
+                return;
+            }
             const std::unique_lock lock(memoryMutex);
             const bool pacing = options.pace && recording;
             bool parkedAsCaptured = true;
@@ -1227,6 +1247,9 @@ int listCapture(const Options& options) {
     std::size_t descriptorStates = 0;
     std::size_t resourceStates = 0;
     std::size_t syncStates = 0;
+    std::size_t sparseBinds = 0;
+    std::size_t remapBoundaries = 0;
+    std::string sparseRecords;
     std::string captures;
     for (const auto& call : reader.Calls()) {
         switch (call.kind) {
@@ -1234,15 +1257,40 @@ int listCapture(const Options& options) {
         case FrameCallKind::DescriptorState: ++descriptorStates; continue;
         case FrameCallKind::ResourceState: ++resourceStates; continue;
         case FrameCallKind::SyncState: ++syncStates; continue;
+        case FrameCallKind::SparseBind: {
+            ++sparseBinds;
+            const auto record = AgcDriver::DecodeSparseBind(call);
+            remapBoundaries += record.Remap() ? 1 : 0;
+            char entry[512];
+            std::snprintf(entry, sizeof(entry),
+                          "%s{\"ordinal\":%llu,\"resource\":%llu,\"resource_id\":%llu,\"address\":%llu,\"bytes\":%llu,"
+                          "\"page_size\":%llu,\"binding_id\":%llu,\"offset\":%llu,\"virtual_pages\":%llu,"
+                          "\"queue_family\":%u,\"flags\":%u,\"bind\":%s,\"renderer_observed\":%s,\"remap\":%s,"
+                          "\"superseded_group\":%llu}",
+                          sparseRecords.empty() ? "" : ",", static_cast<unsigned long long>(call.ordinal),
+                          static_cast<unsigned long long>(record.resourceKind),
+                          static_cast<unsigned long long>(record.resourceId),
+                          static_cast<unsigned long long>(record.address), static_cast<unsigned long long>(record.bytes),
+                          static_cast<unsigned long long>(record.pageSize), static_cast<unsigned long long>(record.bindingId),
+                          static_cast<unsigned long long>(record.offset), static_cast<unsigned long long>(record.virtualPages),
+                          record.queueFamily, record.flags, record.Bind() ? "true" : "false",
+                          record.RendererObserved() ? "true" : "false", record.Remap() ? "true" : "false",
+                          static_cast<unsigned long long>(record.supersededGroup));
+            sparseRecords += entry;
+            continue;
+        }
         case FrameCallKind::ShaderCapture: break;
         default: continue;
         }
         if (call.values.size() < 26) continue;
-        char entry[512];
+        const auto argsBytes = call.values.size() > 26 ? call.values[26] : 0;
+        const auto argsWords = call.values.size() > 27 ? call.values[27] : 0;
+        char entry[640];
         std::snprintf(entry, sizeof(entry),
                       "%s{\"ordinal\":%llu,\"operation\":%llu,\"stage\":%llu,\"shader\":\"%016llx\",\"module\":\"%016llx\","
                       "\"wave\":%llu,\"subgroup\":%llu,\"lane_pairs\":%llu,\"groups\":[%llu,%llu,%llu],"
                       "\"threads\":[%llu,%llu,%llu],\"dispatch_threads\":[%llu,%llu,%llu],\"args\":\"%llx\","
+                      "\"args_bytes\":%llu,\"args_words\":%llu,"
                       "\"flags\":%llu,\"descriptors\":%llu,\"ranges\":%llu,\"user_data\":%llu,\"flattened_srt\":%llu,"
                       "\"shader_data_dwords\":%llu,\"descriptor_words\":%zu,\"range_words\":%zu,"
                       "\"accepted\":%llu,\"completed\":%llu}",
@@ -1255,16 +1303,22 @@ int listCapture(const Options& options) {
                       static_cast<unsigned long long>(call.values[10]), static_cast<unsigned long long>(call.values[11]),
                       static_cast<unsigned long long>(call.values[12]), static_cast<unsigned long long>(call.values[13]),
                       static_cast<unsigned long long>(call.values[14]), static_cast<unsigned long long>(call.values[15]),
-                      static_cast<unsigned long long>(call.values[16]), static_cast<unsigned long long>(call.values[20]),
+                      static_cast<unsigned long long>(call.values[16]),
+                      static_cast<unsigned long long>(argsBytes), static_cast<unsigned long long>(argsWords),
+                      static_cast<unsigned long long>(call.values[20]),
                       static_cast<unsigned long long>(call.values[21]), static_cast<unsigned long long>(call.values[22]),
                       static_cast<unsigned long long>(call.values[23]), static_cast<unsigned long long>(call.values[24]),
                       static_cast<unsigned long long>(call.values[25]), call.context.size(), call.primitive.size(),
                       static_cast<unsigned long long>(call.accepted), static_cast<unsigned long long>(call.completed));
         captures += entry;
     }
+    const auto identity = AgcDriver::ParseFrameCaptureDeviceIdentity(reader.Header());
+    const auto identityJson = identity.available ? "{" + AgcDriver::FrameDeviceIdentityJson(identity) + "}" : "null";
     std::printf("{\"pipeline_keys\":%zu,\"descriptor_states\":%zu,\"resource_states\":%zu,\"sync_states\":%zu,"
-                "\"shader_captures\":[%s]}\n",
-                pipelineKeys, descriptorStates, resourceStates, syncStates, captures.c_str());
+                "\"sparse_binds\":%zu,\"remap_boundaries\":%zu,\"device_identity\":%s,"
+                "\"sparse_bind_records\":[%s],\"shader_captures\":[%s]}\n",
+                pipelineKeys, descriptorStates, resourceStates, syncStates, sparseBinds, remapBoundaries,
+                identityJson.c_str(), sparseRecords.c_str(), captures.c_str());
     return 0;
 }
 
@@ -1283,6 +1337,9 @@ struct FrameCheck {
     std::size_t written = 0;
     double identical = 1.0;
     int maxDifference = 0;
+    std::size_t references = 0;
+    std::string referenceSource = "unknown";
+    std::string referenceOutputs;
 };
 
 void writeFrame(const std::filesystem::path& path, const AgcDriver::DisplayBuffer& buffer, std::span<const std::byte> pixels) {
@@ -1291,8 +1348,11 @@ void writeFrame(const std::filesystem::path& path, const AgcDriver::DisplayBuffe
     if (failure) std::fprintf(stderr, "[frame-replay] cannot write %s (%s failed)\n", path.string().c_str(), failure.operation);
 }
 
+std::uint64_t contentHash(const std::byte* bytes, std::size_t size);
+
 FrameCheck compareFrames(const FrameCaptureReader& reader, const Options& options) {
     FrameCheck check;
+    check.referenceSource = headerString(reader.Header(), "source", "unknown");
     if (!options.frames.empty()) std::filesystem::create_directories(options.frames);
     for (const auto& call : reader.Calls()) {
         if (call.kind != FrameCallKind::DisplayBuffer || call.values.size() < 9) continue;
@@ -1317,19 +1377,22 @@ FrameCheck compareFrames(const FrameCaptureReader& reader, const Options& option
         const auto replayed = AgcDriver::ReadDisplayBuffer(buffer);
         ++check.written;
         ++check.compared;
-        std::size_t same = 0;
-        const auto pixels = std::min(reference.size(), replayed.size()) / 4;
-        for (std::size_t pixel = 0; pixel < pixels; ++pixel) {
-            bool equal = true;
-            for (std::size_t channel = 0; channel < 4; ++channel) {
-                const auto difference = std::abs(static_cast<int>(reference[pixel * 4 + channel]) - static_cast<int>(replayed[pixel * 4 + channel]));
-                check.maxDifference = std::max(check.maxDifference, difference);
-                equal = equal && difference == 0;
-            }
-            same += equal ? 1 : 0;
-        }
+        ++check.references;
+        const auto comparison = AgcDriver::CompareFramePixels(reference, replayed);
+        check.maxDifference = std::max(check.maxDifference, comparison.maxChannelDifference);
         const auto total = std::max(reference.size(), replayed.size()) / 4;
-        check.identical = std::min(check.identical, total == 0 ? 1.0 : static_cast<double>(same) / static_cast<double>(total));
+        check.identical = std::min(check.identical, total == 0 ? 1.0 : static_cast<double>(comparison.identicalPixels) / static_cast<double>(total));
+        char entry[320];
+        std::snprintf(entry, sizeof(entry),
+                      "%s{\"index\":%llu,\"compared_pixels\":%llu,\"identical_pixels\":%llu,\"max_channel_diff\":%d,"
+                      "\"reference_hash\":\"%016llx\",\"replay_hash\":\"%016llx\",\"identical\":%s}",
+                      check.referenceOutputs.empty() ? "" : ",", static_cast<unsigned long long>(call.values[0]),
+                      static_cast<unsigned long long>(comparison.comparedPixels),
+                      static_cast<unsigned long long>(comparison.identicalPixels), comparison.maxChannelDifference,
+                      static_cast<unsigned long long>(AgcDriver::FrameContentHash(reference)),
+                      static_cast<unsigned long long>(AgcDriver::FrameContentHash(replayed)),
+                      comparison.Identical() ? "true" : "false");
+        check.referenceOutputs += entry;
         if (options.frames.empty()) continue;
         const auto index = std::to_string(call.values[0]);
         writeFrame(options.frames / ("reference-" + index + ".bmp"), buffer, reference);
@@ -1680,11 +1743,32 @@ int run(const Options& options) {
     relaunchIfHostRegionBlocks(reader);
 #endif
     if (reader.Truncated()) std::fprintf(stderr, "[frame-replay] the capture is truncated; replaying the complete records\n");
+    std::uint64_t remapBoundaries = 0;
+    std::uint64_t supersededGroups = 0;
+    for (const auto& call : reader.Calls()) {
+        if (call.kind != FrameCallKind::SparseBind) continue;
+        const auto record = AgcDriver::DecodeSparseBind(call);
+        if (!record.Remap()) continue;
+        ++remapBoundaries;
+        supersededGroups = std::max(supersededGroups, record.supersededGroup);
+    }
+    if (remapBoundaries != 0) {
+        if (options.strict) {
+            throw std::runtime_error("frame replay: the capture crosses " + std::to_string(remapBoundaries) +
+                                     " guest remap boundar" + (remapBoundaries == 1 ? "y" : "ies") +
+                                     "; a continuous strict replay from one snapshot would fabricate continuity");
+        }
+        std::fprintf(stderr, "[frame-replay] the capture crosses %llu guest remap boundaries; replaying from the newest snapshot and ignoring %llu superseded memory deltas\n",
+                     static_cast<unsigned long long>(remapBoundaries), static_cast<unsigned long long>(supersededGroups));
+    }
     auto skipped = restoreMemory(reader);
     applyShaderReplacements(reader, options);
     auto resetSince = options.repeat > 1 ? watchBaseline(reader, skipped) : 0;
     const auto loaded = Clock::now();
     Replay replay{options, reader};
+    replay.hasRemap = remapBoundaries != 0;
+    replay.remapBoundaries = remapBoundaries;
+    replay.supersededGroups = supersededGroups;
     replay.skipped = std::move(skipped);
     for (const auto& chunk : reader.Chunks()) {
         if (chunk.kind == FrameMemoryKind::Delta) replay.groups[chunk.group].push_back(&chunk);
@@ -1815,7 +1899,7 @@ int run(const Options& options) {
         std::snprintf(steadyDraws, sizeof(steadyDraws), "%.1f", static_cast<double>(steady.Draws()) / static_cast<double>(steady.frames));
     }
     const auto steadyCounters = steady.frames ? "{" + steady.PerFrame() + "}" : "null";
-    std::printf("{\"frames\":%zu,\"replay_s\":%.3f,\"fps\":%.3f,\"frame_ms\":{\"p50\":%.3f,\"p90\":%.3f,\"max\":%.3f,\"each\":[%s]},\"passes\":[%s],\"kept_reservations\":%llu,\"submits\":%llu,\"delta_mib\":%.1f,\"kept_words\":%llu,\"park_restores\":%llu,\"pace_timeouts\":%llu,\"pace_wait_s\":%.3f,\"stale_registrations\":%llu,\"failed_registrations\":%llu,\"skipped_mib\":%.1f,\"skipped_bytes\":%llu,\"threads\":%zu,\"released_waits\":%llu,\"of_them_from_earlier_writes\":%llu,\"of_them_synthesized\":%llu,\"unfinished\":%llu,\"frames_compared\":%zu,\"pixels_identical\":%.6f,\"max_channel_diff\":%d,\"load_s\":%.3f,\"journal_s\":%.3f,\"draws\":%llu,\"draws_per_frame\":%.1f,\"frames_written\":%zu,\"stages\":[%s],\"counters_per_frame\":{%s},\"steady\":{\"frames\":%zu,\"draws_per_frame\":%s,\"counters_per_frame\":%s,\"stages\":[%s],\"sample_coverage\":{\"expected_intervals\":%zu,\"missing_intervals\":%zu,\"late_intervals\":%zu}},\"output_hashes\":[%s]}\n",
+    std::printf("{\"frames\":%zu,\"replay_s\":%.3f,\"fps\":%.3f,\"frame_ms\":{\"p50\":%.3f,\"p90\":%.3f,\"max\":%.3f,\"each\":[%s]},\"passes\":[%s],\"kept_reservations\":%llu,\"submits\":%llu,\"delta_mib\":%.1f,\"kept_words\":%llu,\"park_restores\":%llu,\"pace_timeouts\":%llu,\"pace_wait_s\":%.3f,\"stale_registrations\":%llu,\"failed_registrations\":%llu,\"skipped_mib\":%.1f,\"skipped_bytes\":%llu,\"threads\":%zu,\"released_waits\":%llu,\"of_them_from_earlier_writes\":%llu,\"of_them_synthesized\":%llu,\"unfinished\":%llu,\"frames_compared\":%zu,\"pixels_identical\":%.6f,\"max_channel_diff\":%d,\"reference_source\":\"%s\",\"reference_outputs\":[%s],\"remap_boundaries\":%llu,\"load_s\":%.3f,\"journal_s\":%.3f,\"draws\":%llu,\"draws_per_frame\":%.1f,\"frames_written\":%zu,\"stages\":[%s],\"counters_per_frame\":{%s},\"steady\":{\"frames\":%zu,\"draws_per_frame\":%s,\"counters_per_frame\":%s,\"stages\":[%s],\"sample_coverage\":{\"expected_intervals\":%zu,\"missing_intervals\":%zu,\"late_intervals\":%zu}},\"output_hashes\":[%s]}\n",
                 frames, seconds, seconds > 0 ? static_cast<double>(frames) / seconds : 0.0, percentile(frameMs, 0.5), percentile(frameMs, 0.9), slowest, frameList.c_str(), passList.c_str(),
                 static_cast<unsigned long long>(replay.keptReservations.load()),
                 static_cast<unsigned long long>(replay.submits.load()), static_cast<double>(replay.deltaBytes.load()) / (1024.0 * 1024.0), static_cast<unsigned long long>(replay.keptWords.load()), static_cast<unsigned long long>(replay.parkRestores.load()), static_cast<unsigned long long>(replay.paceTimeouts.load()),
@@ -1823,7 +1907,9 @@ int run(const Options& options) {
                 static_cast<double>(replay.skipped.bytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(replay.skipped.bytes),
                 replay.threads, static_cast<unsigned long long>(replay.earlyReleases.load()), static_cast<unsigned long long>(replay.lateReleases.load()),
                 static_cast<unsigned long long>(replay.syntheticReleases.load()),
-                static_cast<unsigned long long>(replay.unfinished), check.compared, check.identical, check.maxDifference, std::chrono::duration<double>(loaded - loadStart).count(), journalSeconds,
+                static_cast<unsigned long long>(replay.unfinished), check.compared, check.identical, check.maxDifference,
+                check.referenceSource.c_str(), check.referenceOutputs.c_str(),
+                static_cast<unsigned long long>(replay.remapBoundaries), std::chrono::duration<double>(loaded - loadStart).count(), journalSeconds,
                 static_cast<unsigned long long>(whole.Draws()), frames > 0 ? static_cast<double>(whole.Draws()) / static_cast<double>(frames) : 0.0, check.written, whole.Stages().c_str(), whole.PerFrame().c_str(),
                 steady.frames, steadyDraws, steadyCounters.c_str(), steady.Stages().c_str(), expectedIntervals, missingIntervals, lateIntervals,
                 outputHashes.c_str());

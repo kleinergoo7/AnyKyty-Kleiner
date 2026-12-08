@@ -36,6 +36,7 @@ public:
     void Suspend(const std::function<void()>& accept);
     void PresentBuffer(const DisplayBuffer& buffer);
     void HostCapture(const FrameCaptureHook::OperationState& state);
+    void SparseBind(const FrameCaptureHook::SparseBindState& state);
 
 private:
     enum class State { Waiting, Recording, Done };
@@ -49,6 +50,15 @@ private:
         std::vector<std::uint64_t> hashes;
     };
 
+    struct Reference {
+        std::uint64_t index;
+        std::uint64_t address;
+        std::uint32_t width;
+        std::uint32_t height;
+        std::uint64_t bytes;
+        std::uint64_t hash;
+    };
+
     FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, std::uint64_t atBoundary, std::uint64_t frames);
     FrameCall make(FrameCallKind kind) const;
     void write(FrameCall call);
@@ -60,11 +70,15 @@ private:
     void start();
     void finish();
     void emitMemory(bool snapshot);
+    void snapshotRanges();
+    void handleGuestRemap();
+    void writeSparseBind(const FrameCaptureHook::SparseBindState& state, std::uint64_t supersededGroup = 0);
     void collectRanges();
     bool covers(std::uint64_t address, std::uint64_t bytes) const;
     void checkDisk() const;
     void stop(const char* reason) noexcept;
     static void HostCaptureThunk(const FrameCaptureHook::OperationState& state);
+    static void SparseBindThunk(const FrameCaptureHook::SparseBindState& state);
 
     const std::filesystem::path directory;
     const std::filesystem::path trigger;
@@ -94,6 +108,9 @@ private:
     bool          memoryStale = false;
     std::uint64_t allocationGeneration = 0;
     std::uint64_t unrecordedAccepts = 0;
+    std::uint64_t remaps = 0;
+    std::vector<Reference> references;
+    FrameCaptureHook::DeviceIdentity deviceIdentity;
 };
 
 }
