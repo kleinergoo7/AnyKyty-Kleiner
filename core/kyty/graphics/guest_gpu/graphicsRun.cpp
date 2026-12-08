@@ -509,6 +509,13 @@ HW::FsrState GuestGpu::GetFsrState() const {
 	return m_gfx_cp->GetFsrState();
 }
 
+HW::FsrRect GuestGpu::TakeFsrWindow(uint32_t target_width, uint32_t target_height) const {
+	if (m_gfx_cp == nullptr) {
+		return {};
+	}
+	return m_gfx_cp->TakeFsrWindow(target_width, target_height);
+}
+
 CommandProcessor& GuestGpu::GetProcessor(uint32_t queue_id) {
 	if (queue_id == 0) {
 		return *m_gfx_cp;
@@ -1052,6 +1059,7 @@ void CommandProcessor::Reset() {
 	m_sh_ctx.Reset();
 	m_ucfg.Reset();
 	m_ctx.Reset();
+	ResetFsrState();
 	m_ctx_dirty    = true;
 	m_ucfg_dirty   = true;
 	m_sh_ctx_dirty = true;
@@ -1076,6 +1084,7 @@ void CommandProcessor::ResetQueue(uint32_t op) {
 	}
 	if ((op & Pm4::ResetQueueOp::CxState) != 0) {
 		m_ctx.Reset();
+		ResetFsrState();
 	}
 	if ((op & Pm4::ResetQueueOp::ShState) != 0) {
 		m_sh_ctx.Reset();
@@ -1104,6 +1113,7 @@ void CommandProcessor::ApplyContextStateOperation(ContextStateOperation operatio
 			m_ctx.Reset();
 			break;
 	}
+	PublishFsrState();
 }
 
 GpuOperation CommandProcessor::MakeOperation(GpuOperationKind kind) {

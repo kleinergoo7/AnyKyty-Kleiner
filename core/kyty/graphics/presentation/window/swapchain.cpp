@@ -25,6 +25,7 @@
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
+#include "graphics/presentation/window/presentFilter.h"
 #include "graphics/presentation/window/surfaceCopy.h"
 #include "graphics/presentation/window/windowInternal.h"
 
@@ -1649,18 +1650,18 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	                               ? PresentationFitAspect(aspect_source->image.extent, m_extent)
 	                               : vk::Rect2D {{0, 0}, m_extent};
 	const auto  fsr_window    = source != nullptr ? source->fsr_window : std::nullopt;
-	const bool  fsr_window_upscale = fsr_window.has_value();
-	const bool  upscaled      = (fsr_window_upscale || m_upscale_mode.fsr) && source != nullptr &&
-	                            !convert_source &&
-	                            (fsr_window_upscale ||
-	                             game_rect.extent.width > source->image.extent.width ||
-	                             game_rect.extent.height > source->image.extent.height);
-	const bool native_1_1 = source != nullptr && !convert_source &&
-	                        game_rect.extent.width == source->image.extent.width &&
-	                        game_rect.extent.height == source->image.extent.height;
-	const bool native_rcas     = m_upscale_mode.rcas && native_1_1;
-	const bool native_cmaa2    = m_upscale_mode.cmaa2 && native_1_1;
-	const bool filter_source   = upscaled || native_rcas || native_cmaa2;
+	const auto  source_extent = source != nullptr
+	                                ? vk::Extent2D {source->image.extent.width,
+	                                                source->image.extent.height}
+	                                : vk::Extent2D {};
+	const auto  filter_plan =
+	    PlanPresentFilters(m_upscale_mode.fsr, m_upscale_mode.rcas, m_upscale_mode.cmaa2,
+	                       fsr_window.has_value(), source != nullptr, convert_source,
+	                       source_extent, game_rect);
+	const bool  upscaled       = filter_plan.fsr;
+	const bool  native_rcas    = filter_plan.native_rcas;
+	const bool  native_cmaa2   = filter_plan.native_cmaa2;
+	const bool  filter_source  = filter_plan.UsesFilter();
 	const bool blit_source     = source != nullptr && !convert_source && !filter_source;
 	const bool draw_overlay    = overlay.frame != nullptr;
 	const bool draw_attachment =
@@ -1932,8 +1933,10 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	frame->Configure(m_impl->window.graphic_ctx, {copy.extent.width, copy.extent.height}, frame_format);
 	frame->CopyFrom(buffer, image, copy);
 	frame->fsr_window.reset();
-	const auto fsr = m_impl->renderer.GetGpu().GetFsrState();
-	const auto window = fsr.Window(frame->image.extent.width, frame->image.extent.height);
+	// Consume the guest window for this prepared frame.  A later frame cannot
+	// reuse it, and a frame with a different extent drops it as stale.
+	const auto window = m_impl->renderer.GetGpu().TakeFsrWindow(
+	    frame->image.extent.width, frame->image.extent.height);
 	if (window.Valid()) {
 		frame->fsr_window = vk::Rect2D {
 		    {static_cast<int32_t>(window.left), static_cast<int32_t>(window.top)},
