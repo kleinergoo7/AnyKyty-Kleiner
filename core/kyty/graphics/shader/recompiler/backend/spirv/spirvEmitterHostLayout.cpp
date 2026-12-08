@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/guestHostView.h"
+#include "graphics/shader/recompiler/ir/passes/LoopGuardMark.h"
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 namespace {
@@ -39,7 +40,8 @@ constexpr bool HostMarkLayout() {
 	       BufferCache::HACK_MARK_GUEST_RAYS == 5 && BufferCache::HACK_MARK_ORACLE_RETURNED == 6 &&
 	       BufferCache::HACK_MARK_ORACLE_RAYS == 7 && BufferCache::HACK_MARK_ORACLE_CANDIDATES == 8 &&
 	       BufferCache::HACK_MARK_ORACLE_ROUNDS == 9 && BufferCache::HACK_MARK_ORACLE_WAVES == 10 &&
-	       BufferCache::HackMarkEntry(0x0123456789abcdefull) == 136 &&
+	       IR::LoopGuardStageDword == 11 && IR::LoopGuardLimitDword == 12 &&
+	       BufferCache::HACK_MARK_DWORDS == 16 && BufferCache::HackMarkEntry(0x0123456789abcdefull) == 136 &&
 	       static_cast<uint32_t>(HackMark::LoopGuard) == 0;
 }
 

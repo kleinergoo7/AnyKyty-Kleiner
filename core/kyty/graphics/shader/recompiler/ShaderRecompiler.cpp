@@ -698,6 +698,7 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		const auto guards = IR::GuardComputeLoops(ir, loop_limit, group == nullptr || threads > ir.wave_size,
 		                                          bounded_walks);
 		ir.loop_guards    = guards.guarded;
+		if (guards.guarded != 0) ir.loop_guard_limit = loop_limit;
 		if (guards.unguarded != 0 || loop_limit != ComputeLoopIterations) {
 			LOGF("ShaderRecompiler %s loop guard: hash=0x%016" PRIx64 " %u loops guarded after %u iterations, %u left "
 			     "unguarded%s%s\n",
@@ -722,6 +723,7 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		if (loop_limit != ComputeLoopIterations && loop_limit != NoLoopGuard) {
 			const auto guards = IR::GuardComputeLoops(ir, loop_limit, true, bounded_walks);
 			ir.loop_guards    = guards.guarded;
+			if (guards.guarded != 0) ir.loop_guard_limit = loop_limit;
 			LOGF("ShaderRecompiler %s debug loop guard: hash=0x%016" PRIx64
 			     " %u loops guarded after %u iterations, %u left unguarded\n",
 			     stage, ir.shader_hash, guards.guarded, loop_limit, guards.unguarded);

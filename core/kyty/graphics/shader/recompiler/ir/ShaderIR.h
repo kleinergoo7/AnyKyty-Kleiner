@@ -1131,6 +1131,9 @@ struct Program: ResourcePlan {
 	uint32_t                      relative_vgpr_dwords = 0;
 	bool                          dispatcher_fallback = false;
 	uint32_t                      loop_guards = 0;
+	// Configured iteration limit of the guards in loop_guards, 0 when none were
+	// installed. The mark records it so the host notice can print the real cap.
+	uint32_t                      loop_guard_limit = 0;
 	std::vector<uint32_t>         inlined_call_entries;
 	struct ScalarWrite { uint32_t pc; ScalarReg reg; Value value; };
 	std::vector<ScalarWrite>      scalar_writes;
