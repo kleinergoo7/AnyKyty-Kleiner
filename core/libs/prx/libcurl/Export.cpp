@@ -1029,8 +1029,7 @@ char* APS5_VABI curl_pushheader_byname_nid_postfix(struct curl_pushheaders* h, c
 
 #if APS5_SYSV_VA_EXPLICIT
 std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** httppost, struct guest_curl_httppost** last_post, ...) __attribute__((naked)) {
-    __asm__ __volatile__(
-        ".seh_proc curl_formadd_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $16, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rdx\n\tcall curl_formadd_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+    APS5_SYSV_VA_WRAPPER(curl_formadd_nid_postfix, 2, 0);
 }
 #endif
 APS5_VA_BODY_INTRO std::int32_t APS5_VABI APS5_VA_BODY(curl_formadd_nid_postfix)(struct guest_curl_httppost** httppost, struct guest_curl_httppost** last_post APS5_VA_TAIL) {
@@ -1162,8 +1161,7 @@ int APS5_VABI curl_mvfprintf_nid_postfix(std::FILE* whereto, const char* format,
 
 #if APS5_SYSV_VA_EXPLICIT
 int APS5_VABI curl_mfprintf_nid_postfix(std::FILE* whereto, const char* format, ...) __attribute__((naked)) {
-    __asm__ __volatile__(
-        ".seh_proc curl_mfprintf_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $16, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rdx\n\tcall curl_mfprintf_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+    APS5_SYSV_VA_WRAPPER(curl_mfprintf_nid_postfix, 2, 0);
 }
 #endif
 APS5_VA_BODY_INTRO int APS5_VABI APS5_VA_BODY(curl_mfprintf_nid_postfix)(std::FILE* whereto, const char* format APS5_VA_TAIL) {
@@ -1176,8 +1174,7 @@ int APS5_VABI curl_mvsprintf_nid_postfix(char* buffer, const char* format, VaLis
 
 #if APS5_SYSV_VA_EXPLICIT
 int APS5_VABI curl_msprintf_nid_postfix(char* buffer, const char* format, ...) __attribute__((naked)) {
-    __asm__ __volatile__(
-        ".seh_proc curl_msprintf_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $16, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rdx\n\tcall curl_msprintf_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+    APS5_SYSV_VA_WRAPPER(curl_msprintf_nid_postfix, 2, 0);
 }
 #endif
 APS5_VA_BODY_INTRO int APS5_VABI APS5_VA_BODY(curl_msprintf_nid_postfix)(char* buffer, const char* format APS5_VA_TAIL) {
@@ -1190,8 +1187,7 @@ int APS5_VABI curl_mvsnprintf_nid_postfix(char* buffer, size_t maxlength, const 
 
 #if APS5_SYSV_VA_EXPLICIT
 int APS5_VABI curl_msnprintf_nid_postfix(char* buffer, size_t maxlength, const char* format, ...) __attribute__((naked)) {
-    __asm__ __volatile__(
-        ".seh_proc curl_msnprintf_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $24, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rcx\n\tcall curl_msnprintf_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+    APS5_SYSV_VA_WRAPPER(curl_msnprintf_nid_postfix, 3, 0);
 }
 #endif
 APS5_VA_BODY_INTRO int APS5_VABI APS5_VA_BODY(curl_msnprintf_nid_postfix)(char* buffer, size_t maxlength, const char* format APS5_VA_TAIL) {
@@ -1204,8 +1200,7 @@ int APS5_VABI curl_mvprintf_nid_postfix(const char* format, VaList* args) {
 
 #if APS5_SYSV_VA_EXPLICIT
 int APS5_VABI curl_mprintf_nid_postfix(const char* format, ...) __attribute__((naked)) {
-    __asm__ __volatile__(
-        ".seh_proc curl_mprintf_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $8, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rsi\n\tcall curl_mprintf_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+    APS5_SYSV_VA_WRAPPER(curl_mprintf_nid_postfix, 1, 0);
 }
 #endif
 APS5_VA_BODY_INTRO int APS5_VABI APS5_VA_BODY(curl_mprintf_nid_postfix)(const char* format APS5_VA_TAIL) {
@@ -1218,8 +1213,7 @@ char* APS5_VABI curl_mvaprintf_nid_postfix(const char* format, VaList* args) {
 
 #if APS5_SYSV_VA_EXPLICIT
 char* APS5_VABI curl_maprintf_nid_postfix(const char* format, ...) __attribute__((naked)) {
-    __asm__ __volatile__(
-        ".seh_proc curl_maprintf_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $8, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rsi\n\tcall curl_maprintf_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+    APS5_SYSV_VA_WRAPPER(curl_maprintf_nid_postfix, 1, 0);
 }
 #endif
 APS5_VA_BODY_INTRO char* APS5_VABI APS5_VA_BODY(curl_maprintf_nid_postfix)(const char* format APS5_VA_TAIL) {
@@ -1314,8 +1308,7 @@ const char* APS5_VABI curl_share_strerror_nid_postfix(std::int32_t guestError) {
 
 #if APS5_SYSV_VA_EXPLICIT
 std::int32_t APS5_VABI curl_easy_setopt_nid_postfix(CURL* handle, std::int32_t guestOption, ...) __attribute__((naked)) {
-    __asm__ __volatile__(
-        ".seh_proc curl_easy_setopt_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $16, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rdx\n\tcall curl_easy_setopt_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+    APS5_SYSV_VA_WRAPPER(curl_easy_setopt_nid_postfix, 2, 0);
 }
 #endif
 APS5_VA_BODY_INTRO std::int32_t APS5_VABI APS5_VA_BODY(curl_easy_setopt_nid_postfix)(CURL* handle, std::int32_t guestOption APS5_VA_TAIL) {
@@ -1352,8 +1345,7 @@ APS5_VA_BODY_INTRO std::int32_t APS5_VABI APS5_VA_BODY(curl_easy_setopt_nid_post
 
 #if APS5_SYSV_VA_EXPLICIT
 std::int32_t APS5_VABI curl_easy_getinfo_nid_postfix(CURL* handle, std::int32_t guestInfo, ...) __attribute__((naked)) {
-    __asm__ __volatile__(
-        ".seh_proc curl_easy_getinfo_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $16, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rdx\n\tcall curl_easy_getinfo_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+    APS5_SYSV_VA_WRAPPER(curl_easy_getinfo_nid_postfix, 2, 0);
 }
 #endif
 APS5_VA_BODY_INTRO std::int32_t APS5_VABI APS5_VA_BODY(curl_easy_getinfo_nid_postfix)(CURL* handle, std::int32_t guestInfo APS5_VA_TAIL) {
@@ -1522,8 +1514,7 @@ void APS5_VABI curl_global_cleanup_nid_postfix() {
 
 #if APS5_SYSV_VA_EXPLICIT
 std::int32_t APS5_VABI curl_share_setopt_nid_postfix(CURLSH* share_handle, std::int32_t guestOption, ...) __attribute__((naked)) {
-    __asm__ __volatile__(
-        ".seh_proc curl_share_setopt_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $16, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rdx\n\tcall curl_share_setopt_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+    APS5_SYSV_VA_WRAPPER(curl_share_setopt_nid_postfix, 2, 0);
 }
 #endif
 APS5_VA_BODY_INTRO std::int32_t APS5_VABI APS5_VA_BODY(curl_share_setopt_nid_postfix)(CURLSH* share_handle, std::int32_t guestOption APS5_VA_TAIL) {
@@ -1589,8 +1580,7 @@ std::int32_t APS5_VABI curl_easy_upkeep_nid_postfix(CURL* handle) {
 
 #if APS5_SYSV_VA_EXPLICIT
 std::int32_t APS5_VABI curl_multi_setopt_nid_postfix(CURLM* multi_handle, std::int32_t guestOption, ...) __attribute__((naked)) {
-    __asm__ __volatile__(
-        ".seh_proc curl_multi_setopt_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $16, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rdx\n\tcall curl_multi_setopt_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+    APS5_SYSV_VA_WRAPPER(curl_multi_setopt_nid_postfix, 2, 0);
 }
 #endif
 APS5_VA_BODY_INTRO std::int32_t APS5_VABI APS5_VA_BODY(curl_multi_setopt_nid_postfix)(CURLM* multi_handle, std::int32_t guestOption APS5_VA_TAIL) {
