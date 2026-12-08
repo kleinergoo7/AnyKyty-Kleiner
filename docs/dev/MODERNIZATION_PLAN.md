@@ -391,13 +391,13 @@ Checkpoint rules:
 ## 16. Progress checklist
 
 - [x] Phase 0 — baseline verified, M1 record corrected, docs/milestone index updated
-- [ ] Phase 1 — M2 sparse-bind, device identity, remap-safe memory, indirect inputs, deterministic replay, references
+- [~] Phase 1 — M2 sparse-bind, device identity, remap-safe memory, indirect inputs and references implemented; host 2-frame strict replay and differential pass; live title frame pending M4a
 - [ ] Phase 2 — M4a modern shader model integrated; runaway loops corrected; M1 gate reattempted
 - [ ] Phase 3 — M3 Wave/EXEC/LDS/atomics/barriers/descriptors/DCC/sparse/pipeline validation
-- [ ] Phase 4 — System V ABI consolidated; Linux runtime + Windows compile/static validation
+- [x] Phase 4 — System V ABI consolidated; native Linux tests pass; Windows ABI compiles with static/assembly/unwind/PE validation (no execution)
 - [ ] Phase 5 — four toolchains built and validated (Linux native, Windows compile/static)
 - [ ] Phase 6 — M4b precook/async/pipeline binaries integrated; zero-compile audit
-- [ ] Phase 7 — window/viewport/aspect/swapchain/resolution and loading-corruption fixes
+- [~] Phase 7 — early window sizing, output-resolution class and aspect-fit fixed/unit-verified; runtime and loading-corruption evidence pending
 - [ ] Phase 8 — final builds/tests/Linux runtime/FPS/two independent reviews
 - [ ] Post-Phase 8 — stop; do not begin M5 or M6
 
