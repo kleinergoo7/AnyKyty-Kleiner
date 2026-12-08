@@ -31,11 +31,21 @@ struct Descriptor {
     std::uint32_t index = 0;
     std::uint32_t count = 0;
     std::uint32_t words[8] = {};
+    // Optional access metadata. 0 means the emit site did not supply it and
+    // the recorder infers a conservative direction. Bit 0 = read, bit 1 =
+    // write; FrameRecorder maps those to FrameRangeDirection values.
+    std::uint32_t access = 0;
 };
 
 struct Range {
     std::uint64_t address = 0;
     std::uint64_t size = 0;
+    // Optional descriptor identity and access metadata for targeted
+    // producer/consumer tracking. A default-constructed Range keeps the old
+    // {address, size} aggregate initialization working.
+    std::uint32_t descriptorKind = 0;
+    std::uint32_t descriptorIndex = 0;
+    std::uint32_t access = 0;
 };
 
 struct OperationState {

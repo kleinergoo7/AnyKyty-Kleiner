@@ -9,6 +9,7 @@
 #include <cstring>
 #include <future>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -124,7 +125,7 @@ FrameCall decodeCall(FrameCallKind kind, std::span<const std::byte> payload) {
 }
 
 bool knownCall(std::uint32_t kind) {
-    return kind >= static_cast<std::uint32_t>(FrameCallKind::RegisterShader) && kind <= static_cast<std::uint32_t>(FrameCallKind::ShaderCapture);
+    return kind >= static_cast<std::uint32_t>(FrameCallKind::RegisterShader) && kind <= static_cast<std::uint32_t>(FrameCallKind::Present);
 }
 
 std::vector<std::byte> readFile(const std::filesystem::path& path) {
@@ -205,6 +206,10 @@ std::string_view FrameCallName(FrameCallKind kind) {
     case FrameCallKind::SparseBind: return "sparse-bind";
     case FrameCallKind::SyncState: return "sync-state";
     case FrameCallKind::ShaderCapture: return "shader-capture";
+    case FrameCallKind::RangeAccess: return "range-access";
+    case FrameCallKind::RegisterWrite: return "register-write";
+    case FrameCallKind::CommandBuffer: return "command-buffer";
+    case FrameCallKind::Present: return "present";
     }
     throw std::runtime_error("frame capture: unknown call kind " + std::to_string(static_cast<std::uint32_t>(kind)));
 }
@@ -391,6 +396,201 @@ FrameIndirectArguments DecodeShaderCaptureIndirect(const FrameCall& call, std::u
     if (args.wordCount != 0) args.flags |= FrameIndirectFlags::CapturedBytes;
     if (args.sourceBytes != 0 && args.wordCount == 0) args.flags |= FrameIndirectFlags::BytesInMemory;
     return args;
+}
+
+namespace {
+
+std::uint64_t CaptureRangeNumber(std::string_view text, const char* what) {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.remove_prefix(1);
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) text.remove_suffix(1);
+    if (text.empty()) throw std::runtime_error(std::string("frame capture: empty ") + what);
+    int base = 10;
+    if (text.size() > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        base = 16;
+        text.remove_prefix(2);
+    }
+    if (text.empty()) throw std::runtime_error(std::string("frame capture: invalid ") + what);
+    std::uint64_t value = 0;
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value, base);
+    if (result.ec != std::errc{} || result.ptr != text.data() + text.size()) {
+        throw std::runtime_error(std::string("frame capture: invalid ") + what + " " + std::string(text));
+    }
+    return value;
+}
+
+std::vector<FrameCaptureRange> MergeCaptureRanges(std::vector<FrameCaptureRange> ranges) {
+    std::ranges::sort(ranges, {}, &FrameCaptureRange::address);
+    std::vector<FrameCaptureRange> merged;
+    for (const auto& range : ranges) {
+        if (range.bytes == 0) continue;
+        if (!merged.empty() && range.address <= merged.back().address + merged.back().bytes) {
+            const auto end = std::max(merged.back().address + merged.back().bytes, range.address + range.bytes);
+            merged.back().bytes = end - merged.back().address;
+            continue;
+        }
+        merged.push_back(range);
+    }
+    return merged;
+}
+
+}
+
+std::vector<FrameCaptureRange> ParseFrameCaptureRanges(std::string_view text) {
+    std::vector<FrameCaptureRange> ranges;
+    while (!text.empty()) {
+        const auto separator = text.find(';');
+        auto entry = text.substr(0, separator);
+        text = separator == std::string_view::npos ? std::string_view{} : text.substr(separator + 1);
+        while (!entry.empty() && (entry.front() == ' ' || entry.front() == '\t')) entry.remove_prefix(1);
+        while (!entry.empty() && (entry.back() == ' ' || entry.back() == '\t')) entry.remove_suffix(1);
+        if (entry.empty()) continue;
+        const auto plus = entry.find('+');
+        if (plus == std::string_view::npos) {
+            throw std::runtime_error("frame capture: APS5_FRAME_CAPTURE_RANGES entry is not address+size");
+        }
+        FrameCaptureRange range;
+        range.address = CaptureRangeNumber(entry.substr(0, plus), "capture range address");
+        range.bytes = CaptureRangeNumber(entry.substr(plus + 1), "capture range size");
+        if (range.bytes == 0) throw std::runtime_error("frame capture: APS5_FRAME_CAPTURE_RANGES has a zero-sized range");
+        if (range.address > std::numeric_limits<std::uint64_t>::max() - range.bytes) {
+            throw std::runtime_error("frame capture: APS5_FRAME_CAPTURE_RANGES range overflows");
+        }
+        ranges.push_back(range);
+    }
+    return ranges;
+}
+
+std::optional<FrameCaptureRange> IntersectFrameCaptureRange(const FrameCaptureRange& first, const FrameCaptureRange& second) {
+    if (first.bytes == 0 || second.bytes == 0) return std::nullopt;
+    if (first.address > std::numeric_limits<std::uint64_t>::max() - first.bytes ||
+        second.address > std::numeric_limits<std::uint64_t>::max() - second.bytes) {
+        return std::nullopt;
+    }
+    const auto begin = std::max(first.address, second.address);
+    const auto end = std::min(first.address + first.bytes, second.address + second.bytes);
+    if (begin >= end) return std::nullopt;
+    return FrameCaptureRange{begin, end - begin};
+}
+
+std::vector<FrameCaptureRange> WatchedFrameCaptureOverlaps(std::uint64_t address, std::uint64_t bytes,
+                                                           std::span<const FrameCaptureRange> watched) {
+    std::vector<FrameCaptureRange> overlaps;
+    if (bytes == 0 || address > std::numeric_limits<std::uint64_t>::max() - bytes) return overlaps;
+    const auto merged = MergeCaptureRanges(std::vector<FrameCaptureRange>(watched.begin(), watched.end()));
+    for (const auto& range : merged) {
+        if (const auto overlap = IntersectFrameCaptureRange({address, bytes}, range)) overlaps.push_back(*overlap);
+    }
+    return overlaps;
+}
+
+void AppendUncoveredFrameCaptureRanges(std::span<const FrameCaptureRange> watched,
+                                       std::span<const FrameCaptureRange> covered,
+                                       std::vector<FrameCaptureRange>& result) {
+    const auto mergedCovered = MergeCaptureRanges(std::vector<FrameCaptureRange>(covered.begin(), covered.end()));
+    for (const auto& range : MergeCaptureRanges(std::vector<FrameCaptureRange>(watched.begin(), watched.end()))) {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> gaps{{range.address, range.address + range.bytes}};
+        for (const auto& cover : mergedCovered) {
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> next;
+            const auto coverEnd = cover.address + cover.bytes;
+            for (const auto& [begin, end] : gaps) {
+                if (coverEnd <= begin || cover.address >= end) {
+                    next.emplace_back(begin, end);
+                    continue;
+                }
+                if (cover.address > begin) next.emplace_back(begin, cover.address);
+                if (coverEnd < end) next.emplace_back(coverEnd, end);
+            }
+            gaps = std::move(next);
+            if (gaps.empty()) break;
+        }
+        for (const auto& [begin, end] : gaps) {
+            if (end > begin) result.push_back({begin, end - begin});
+        }
+    }
+}
+
+FrameRangeAccessRecord DecodeRangeAccess(const FrameCall& call) {
+    if (call.kind != FrameCallKind::RangeAccess || call.values.size() < 11) {
+        throw std::runtime_error("frame capture: a range-access record is missing its payload");
+    }
+    FrameRangeAccessRecord record;
+    record.shaderHash = ValueOr(call, 0);
+    record.moduleId = ValueOr(call, 1);
+    record.operation = static_cast<std::uint32_t>(ValueOr(call, 2));
+    record.stage = static_cast<std::uint32_t>(ValueOr(call, 3));
+    record.descriptorKind = static_cast<std::uint32_t>(ValueOr(call, 4));
+    record.descriptorIndex = static_cast<std::uint32_t>(ValueOr(call, 5));
+    record.address = ValueOr(call, 6);
+    record.bytes = ValueOr(call, 7);
+    record.direction = static_cast<FrameRangeDirection>(ValueOr(call, 8));
+    if (static_cast<std::uint32_t>(record.direction) > static_cast<std::uint32_t>(FrameRangeDirection::ReadWrite)) {
+        throw std::runtime_error("frame capture: a range-access record has an unknown direction");
+    }
+    record.flags = static_cast<std::uint32_t>(ValueOr(call, 9));
+    record.shaderOrdinal = ValueOr(call, 10);
+    return record;
+}
+
+bool FrameRegisterIsFsr(FrameRegisterSpace space, std::uint32_t offset) {
+    if (space == FrameRegisterSpace::Context) {
+        return offset == FrameRegisterOffsets::PaScFsrEnable || offset == FrameRegisterOffsets::FsrRecursions0 ||
+               offset == FrameRegisterOffsets::FsrRecursions1;
+    }
+    if (space != FrameRegisterSpace::Uconfig) return false;
+    return (offset >= FrameRegisterOffsets::FsrWindowLeft && offset <= FrameRegisterOffsets::FsrWindowLeft + 1) ||
+           (offset >= FrameRegisterOffsets::FsrControlPointsLeftX && offset <= FrameRegisterOffsets::FsrControlPointsLeftX + 3) ||
+           (offset >= FrameRegisterOffsets::FsrControlPointsLeftY && offset <= FrameRegisterOffsets::FsrControlPointsLeftY + 3) ||
+           (offset >= FrameRegisterOffsets::FsrAlphaLeftX && offset <= FrameRegisterOffsets::FsrAlphaLeftX + 1) ||
+           (offset >= FrameRegisterOffsets::FsrAlphaLeftY && offset <= FrameRegisterOffsets::FsrAlphaLeftY + 1);
+}
+
+bool FrameRegisterIsFsrWindow(FrameRegisterSpace space, std::uint32_t offset) {
+    return space == FrameRegisterSpace::Uconfig &&
+           (offset == FrameRegisterOffsets::FsrWindowLeft || offset == FrameRegisterOffsets::FsrWindowRight);
+}
+
+FrameRegisterWriteRecord DecodeRegisterWrite(const FrameCall& call) {
+    if (call.kind != FrameCallKind::RegisterWrite || call.values.size() < 6) {
+        throw std::runtime_error("frame capture: a register-write record is missing its payload");
+    }
+    FrameRegisterWriteRecord record;
+    record.space = static_cast<FrameRegisterSpace>(ValueOr(call, 0));
+    if (static_cast<std::uint32_t>(record.space) > static_cast<std::uint32_t>(FrameRegisterSpace::Queue)) {
+        throw std::runtime_error("frame capture: a register-write record has an unknown register space");
+    }
+    record.offset = static_cast<std::uint32_t>(ValueOr(call, 1));
+    record.value = static_cast<std::uint32_t>(ValueOr(call, 2));
+    record.opcode = static_cast<std::uint32_t>(ValueOr(call, 3));
+    record.index = static_cast<std::uint32_t>(ValueOr(call, 4));
+    record.submitOrdinal = ValueOr(call, 5);
+    record.flags = call.flags;
+    return record;
+}
+
+FrameCommandBufferRecord DecodeCommandBuffer(const FrameCall& call) {
+    if (call.kind != FrameCallKind::CommandBuffer || call.values.size() < 4) {
+        throw std::runtime_error("frame capture: a command-buffer record is missing its payload");
+    }
+    FrameCommandBufferRecord record;
+    record.submitOrdinal = ValueOr(call, 0);
+    record.dwords = ValueOr(call, 1);
+    record.registerCount = ValueOr(call, 2);
+    record.flags = static_cast<std::uint32_t>(ValueOr(call, 3));
+    return record;
+}
+
+FramePresentRecord DecodePresent(const FrameCall& call) {
+    if (call.kind != FrameCallKind::Present || call.values.size() < 4) {
+        throw std::runtime_error("frame capture: a present record is missing its payload");
+    }
+    FramePresentRecord record;
+    record.address = call.address;
+    record.pixelFormat = ValueOr(call, 0);
+    record.width = static_cast<std::uint32_t>(ValueOr(call, 1));
+    record.height = static_cast<std::uint32_t>(ValueOr(call, 2));
+    record.tilingMode = static_cast<std::uint32_t>(ValueOr(call, 3));
+    record.flags = static_cast<std::uint32_t>(ValueOr(call, 4));
+    return record;
 }
 
 std::string FrameDeviceIdentity::PipelineCacheUuid() const {

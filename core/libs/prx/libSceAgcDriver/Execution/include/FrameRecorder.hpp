@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameCaptureHook.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameCaptureTrigger.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "SceTypes.hpp"
 #include <atomic>
@@ -10,6 +11,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <vector>
 
 namespace AgcDriver {
 
@@ -40,6 +42,7 @@ public:
 
 private:
     enum class State { Waiting, Recording, Done };
+    enum class RegisterCaptureMode { Off, Targeted, All };
 
     struct Range {
         std::uint64_t address;
@@ -59,13 +62,16 @@ private:
         std::uint64_t hash;
     };
 
-    FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, std::uint64_t atBoundary, std::uint64_t frames);
+    FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, FrameCaptureTriggerConfig triggerConfig,
+                  std::vector<FrameCaptureRange> watchedRanges, std::uint64_t durationMs, RegisterCaptureMode registerMode);
     FrameCall make(FrameCallKind kind) const;
-    void write(FrameCall call);
-    void record(FrameCall call, const std::function<void()>& accept = {});
+    std::uint64_t write(FrameCall call);
+    std::uint64_t record(FrameCall call, const std::function<void()>& accept = {});
     void reserveEopFlipLocked(const FlipInfo& info, std::uint32_t token);
     void handOff(FrameCall call, const std::function<bool()>& accept);
-    void maybeStartAtFirstSubmit();
+    bool shouldStartLocked(FrameCaptureStartEvent event);
+    void maybeStartAtEvent(FrameCaptureStartEvent event);
+    void maybeStopAtDurationLocked();
     void frameBoundaryLocked();
     void start();
     void finish();
@@ -74,10 +80,14 @@ private:
     void handleGuestRemap();
     void writeSparseBind(const FrameCaptureHook::SparseBindState& state, std::uint64_t supersededGroup = 0);
     void flushSparseLocked();
+    void emitRangeAccess(const FrameCaptureHook::OperationState& state, std::uint64_t shaderOrdinal);
+    void resolvePendingRangeAccess(std::span<const std::pair<std::uint64_t, std::uint64_t>> changed);
+    void writeCommandBufferRecords(const FrameCall& submit);
     static std::uint64_t Fingerprint(const std::vector<Range>& ranges);
     bool MappingsChanged();
     void collectRanges(std::vector<Range>& target);
     bool covers(std::uint64_t address, std::uint64_t bytes) const;
+    bool watched(std::uint64_t address, std::uint64_t bytes) const;
     void checkDisk() const;
     void stop(const char* reason) noexcept;
     static void HostCaptureThunk(const FrameCaptureHook::OperationState& state);
@@ -85,7 +95,10 @@ private:
 
     const std::filesystem::path directory;
     const std::filesystem::path trigger;
-    const std::uint64_t atBoundary;
+    FrameCaptureTriggerConfig triggerConfig;
+    const std::vector<FrameCaptureRange> watchedRanges;
+    const std::uint64_t durationMs;
+    const RegisterCaptureMode registerMode;
     const std::chrono::steady_clock::time_point origin;
     std::uint64_t frames;
     std::mutex mutex;
@@ -93,6 +106,7 @@ private:
     std::atomic<bool> done{false};
     std::unique_ptr<FrameCaptureWriter> writer;
     std::vector<FrameCall> prologue;
+    bool writingPrologue = false;
     std::optional<FrameCall> initialTessellationRing;
     std::map<std::uint32_t, FrameCall> reservations;
     std::vector<Range> ranges;
@@ -114,6 +128,13 @@ private:
     std::uint64_t remaps = 0;
     std::vector<Reference> references;
     FrameCaptureHook::DeviceIdentity deviceIdentity;
+    FrameCaptureStartReason startReason = FrameCaptureStartReason::None;
+    std::uint64_t startedAtMs = 0;
+    bool stoppedAtDuration = false;
+    struct PendingRangeAccess {
+        FrameCall call;
+    };
+    std::vector<PendingRangeAccess> pendingRangeAccess;
     struct PendingSparse {
         FrameCaptureHook::SparseBindState state;
     };

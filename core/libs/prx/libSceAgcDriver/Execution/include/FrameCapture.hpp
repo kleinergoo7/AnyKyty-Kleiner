@@ -3,6 +3,7 @@
 
 #include "SceShaders.hpp"
 #include <array>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -43,6 +44,13 @@ enum class FrameCallKind : std::uint32_t {
     SparseBind = 19,
     SyncState = 20,
     ShaderCapture = 21,
+    // Phase 8 targeted-capture records. They stay inside the existing
+    // calls.bin/memory.bin format and only add kinds; replay treats them as
+    // observation-only records.
+    RangeAccess = 22,
+    RegisterWrite = 23,
+    CommandBuffer = 24,
+    Present = 25,
 };
 
 struct FrameCall {
@@ -170,6 +178,166 @@ struct FrameIndirectArguments {
 // 28 = indirect flags, then the captured words precede the user-data and
 // flattened-SRT words.
 FrameIndirectArguments DecodeShaderCaptureIndirect(const FrameCall& call, std::uint32_t callsVersion = 4);
+
+// --- Phase 8 targeted capture ---------------------------------------------
+//
+// A targeted capture can watch guest ranges that no GuestAllocations entry
+// covers (APS5_FRAME_CAPTURE_RANGES). Producer/consumer records correlate one
+// shader reference with those watched ranges so the front-end loading pass can
+// be attributed without guessing from raw memory deltas.
+struct FrameCaptureRange {
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+
+    auto operator<=>(const FrameCaptureRange&) const = default;
+};
+
+// Parses "address+size;address+size;..." in hexadecimal (0x-prefixed) or
+// decimal. Empty/whitespace-only input returns an empty vector. Zero-sized,
+// overflowing or malformed entries throw std::runtime_error.
+std::vector<FrameCaptureRange> ParseFrameCaptureRanges(std::string_view text);
+std::optional<FrameCaptureRange> IntersectFrameCaptureRange(const FrameCaptureRange& first, const FrameCaptureRange& second);
+// Every overlap between [address, address+bytes) and the watched ranges, in
+// watched-range order. Adjacent/overlapping watched ranges are merged first.
+std::vector<FrameCaptureRange> WatchedFrameCaptureOverlaps(std::uint64_t address, std::uint64_t bytes,
+                                                           std::span<const FrameCaptureRange> watched);
+// Adds the parts of `watched` not already covered by `covered` to `result`.
+void AppendUncoveredFrameCaptureRanges(std::span<const FrameCaptureRange> watched,
+                                       std::span<const FrameCaptureRange> covered,
+                                       std::vector<FrameCaptureRange>& result);
+
+enum class FrameRangeDirection : std::uint32_t {
+    Unknown = 0,
+    Producer = 1,
+    Consumer = 2,
+    ReadWrite = 3,
+};
+
+struct FrameRangeAccessFlags {
+    static constexpr std::uint32_t Supplied = 1u << 0u;   // direction came from the hook
+    static constexpr std::uint32_t Inferred = 1u << 1u;   // recorder inferred a default
+    static constexpr std::uint32_t Watched = 1u << 2u;    // intersects a watched range
+    static constexpr std::uint32_t Descriptor = 1u << 3u; // descriptor kind/index are valid
+    static constexpr std::uint32_t Image = 1u << 4u;      // descriptor is an image
+    static constexpr std::uint32_t Buffer = 1u << 5u;     // descriptor is a buffer
+    static constexpr std::uint32_t ObservedWrite = 1u << 6u; // memory changed after the access
+    static constexpr std::uint32_t ObservedRead = 1u << 7u;  // no change in the next interval
+};
+
+// RangeAccess (call kind 22) payload. values[] layout:
+//   0 shaderHash, 1 moduleId, 2 operation, 3 stage, 4 descriptorKind,
+//   5 descriptorIndex, 6 address, 7 bytes, 8 direction, 9 flags,
+//   10 shaderOrdinal. address/size/flags are mirrored on the FrameCall.
+struct FrameRangeAccessRecord {
+    std::uint64_t shaderHash = 0;
+    std::uint64_t moduleId = 0;
+    std::uint32_t operation = 0;
+    std::uint32_t stage = 0;
+    std::uint32_t descriptorKind = 0;
+    std::uint32_t descriptorIndex = 0;
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+    FrameRangeDirection direction = FrameRangeDirection::Unknown;
+    std::uint32_t flags = 0;
+    std::uint64_t shaderOrdinal = 0;
+
+    [[nodiscard]] bool Producer() const {
+        return direction == FrameRangeDirection::Producer || direction == FrameRangeDirection::ReadWrite;
+    }
+    [[nodiscard]] bool Consumer() const {
+        return direction == FrameRangeDirection::Consumer || direction == FrameRangeDirection::ReadWrite;
+    }
+};
+FrameRangeAccessRecord DecodeRangeAccess(const FrameCall& call);
+
+enum class FrameRegisterSpace : std::uint32_t {
+    Context = 0,
+    Uconfig = 1,
+    Shader = 2,
+    Config = 3,
+    Queue = 4,
+};
+
+// AMD FSR registers carried by the front-end loading command buffer.
+struct FrameRegisterOffsets {
+    static constexpr std::uint32_t PaScFsrEnable = 0xF0;
+    static constexpr std::uint32_t FsrRecursions0 = 0xF1;
+    static constexpr std::uint32_t FsrRecursions1 = 0xF2;
+    static constexpr std::uint32_t FsrWindowLeft = 0x2BC;
+    static constexpr std::uint32_t FsrWindowRight = 0x2BD;
+    static constexpr std::uint32_t FsrControlPointsLeftX = 0x2C4;
+    static constexpr std::uint32_t FsrControlPointsLeftY = 0x2CC;
+    static constexpr std::uint32_t FsrAlphaLeftX = 0x2E4;
+    static constexpr std::uint32_t FsrAlphaLeftY = 0x2E8;
+};
+[[nodiscard]] bool FrameRegisterIsFsr(FrameRegisterSpace space, std::uint32_t offset);
+[[nodiscard]] bool FrameRegisterIsFsrWindow(FrameRegisterSpace space, std::uint32_t offset);
+
+struct FrameRegisterWriteFlags {
+    static constexpr std::uint32_t Fsr = 1u << 0u;
+    static constexpr std::uint32_t FsrWindow = 1u << 1u;
+    static constexpr std::uint32_t OutOfBand = 1u << 2u;
+    static constexpr std::uint32_t Targeted = 1u << 3u;
+    static constexpr std::uint32_t Indirect = 1u << 4u;
+};
+
+// RegisterWrite (call kind 23) payload. values[] layout:
+//   0 space, 1 offset, 2 value, 3 packet opcode, 4 index in packet,
+//   5 submitOrdinal. address/size mirror the command buffer; queue is the
+//   submission queue; flags carry FrameRegisterWriteFlags.
+struct FrameRegisterWriteRecord {
+    FrameRegisterSpace space = FrameRegisterSpace::Context;
+    std::uint32_t offset = 0;
+    std::uint32_t value = 0;
+    std::uint32_t opcode = 0;
+    std::uint32_t index = 0;
+    std::uint64_t submitOrdinal = 0;
+    std::uint32_t flags = 0;
+
+    [[nodiscard]] bool Fsr() const { return (flags & FrameRegisterWriteFlags::Fsr) != 0; }
+    [[nodiscard]] bool FsrWindow() const { return (flags & FrameRegisterWriteFlags::FsrWindow) != 0; }
+    [[nodiscard]] bool OutOfBand() const { return (flags & FrameRegisterWriteFlags::OutOfBand) != 0; }
+};
+FrameRegisterWriteRecord DecodeRegisterWrite(const FrameCall& call);
+
+struct FrameCommandBufferFlags {
+    static constexpr std::uint32_t OutOfBand = 1u << 0u;
+    static constexpr std::uint32_t Targeted = 1u << 1u;
+    static constexpr std::uint32_t RegisterWrites = 1u << 2u;
+    static constexpr std::uint32_t Truncated = 1u << 3u;
+    static constexpr std::uint32_t Unreadable = 1u << 4u;
+};
+
+// CommandBuffer (call kind 24) payload. values[] layout:
+//   0 submitOrdinal, 1 dwords, 2 registerCount, 3 flags. address/size/queue
+//   mirror the recorded Submit call.
+struct FrameCommandBufferRecord {
+    std::uint64_t submitOrdinal = 0;
+    std::uint64_t dwords = 0;
+    std::uint64_t registerCount = 0;
+    std::uint32_t flags = 0;
+};
+FrameCommandBufferRecord DecodeCommandBuffer(const FrameCall& call);
+
+struct FramePresentFlags {
+    static constexpr std::uint32_t OutOfBand = 1u << 0u;
+    static constexpr std::uint32_t Trigger = 1u << 1u;
+};
+
+// Present (call kind 25) payload. values[] layout:
+//   0 pixelFormat, 1 width, 2 height, 3 tilingMode, 4 flags.
+// address mirrors the displayed guest buffer.
+struct FramePresentRecord {
+    std::uint64_t address = 0;
+    std::uint64_t pixelFormat = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t tilingMode = 0;
+    std::uint32_t flags = 0;
+
+    [[nodiscard]] bool OutOfBand() const { return (flags & FramePresentFlags::OutOfBand) != 0; }
+};
+FramePresentRecord DecodePresent(const FrameCall& call);
 
 // Vulkan device identity recorded in capture.json. Older manifests have only
 // "device":"unknown"; ParseFrameCaptureDeviceIdentity reports unavailable for
