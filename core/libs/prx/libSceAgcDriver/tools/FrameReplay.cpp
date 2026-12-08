@@ -587,6 +587,7 @@ struct Replay {
     std::size_t threads = 0;
     std::size_t pass = 0;
     bool hasRemap = false;
+    bool remapFromNewestSnapshot = false;
     std::uint64_t remapBoundaries = 0;
     std::uint64_t supersededGroups = 0;
     bool recording = false;
@@ -723,13 +724,20 @@ struct Replay {
             return;
         case FrameCallKind::Memory: {
             const auto record = AgcDriver::DecodeMemoryCall(call);
-            if (hasRemap && record.group <= supersededGroups && (record.flags & AgcDriver::FrameMemoryFlags::RemapSnapshot) == 0) {
-                // The capture crossed a guest remap. Deltas from before the
-                // last remap describe memory that no longer has the same
-                // backing; the newest snapshot already replaced it.
+            if (hasRemap && remapFromNewestSnapshot && record.group <= supersededGroups &&
+                (record.flags & AgcDriver::FrameMemoryFlags::RemapSnapshot) == 0) {
+                // Old v3 remap captures have no group-tagged snapshot at the
+                // boundary, so replay starts from the newest snapshot and
+                // ignores superseded deltas.
                 return;
             }
             const std::unique_lock lock(memoryMutex);
+            if ((record.flags & AgcDriver::FrameMemoryFlags::RemapSnapshot) != 0) {
+                // The new backing is valid from this call onward. Restore its
+                // group before applying the group's later deltas.
+                AgcDriverWaitIdle_nid_postfix();
+                restoreSnapshot(reader, skipped, record.group);
+            }
             const bool pacing = options.pace && recording;
             bool parkedAsCaptured = true;
             std::vector<StagedWord> staged;
@@ -1794,20 +1802,34 @@ int run(const Options& options) {
         throw std::runtime_error("frame replay: the capture is marked incomplete (memory_complete=false) and cannot be replayed as a whole frame");
     }
     std::uint64_t snapshotGroup = snapshotGroups.empty() ? 0 : *snapshotGroups.begin();
+    bool remapFromNewestSnapshot = false;
     if (remapBoundaries != 0) {
-        if (options.strict) {
-            throw std::runtime_error("frame replay: the capture crosses " + std::to_string(remapBoundaries) +
-                                     " guest remap boundar" + (remapBoundaries == 1 ? "y" : "ies") +
-                                     "; a continuous strict replay from one snapshot would fabricate continuity");
-        }
         if (remapBoundaries > 1) {
             throw std::runtime_error("frame replay: the capture crosses " + std::to_string(remapBoundaries) +
                                      " guest remap boundaries; replaying more than one remap is not supported");
         }
-        snapshotGroup = *snapshotGroups.rbegin();
-        std::fprintf(stderr, "[frame-replay] the capture crosses %llu guest remap boundar%s; replaying from snapshot group %llu and ignoring %llu superseded memory deltas\n",
+        std::uint64_t remapGroup = 0;
+        for (const auto& call : reader.Calls()) {
+            if (call.kind != FrameCallKind::Memory) continue;
+            const auto record = AgcDriver::DecodeMemoryCall(call);
+            if ((record.flags & AgcDriver::FrameMemoryFlags::RemapSnapshot) != 0) remapGroup = record.group;
+        }
+        const bool boundary = snapshotGroups.contains(remapGroup) && remapGroup != 0;
+        if (!boundary) {
+            remapFromNewestSnapshot = true;
+            snapshotGroup = *snapshotGroups.rbegin();
+            if (options.strict) {
+                throw std::runtime_error("frame replay: the capture crosses a guest remap without a group-tagged snapshot for its boundary; a strict replay would fabricate continuity");
+            }
+        } else {
+            // Group 0 is the implicit initial state. It may have no snapshot
+            // chunk when every captured page was zero.
+            snapshotGroup = 0;
+        }
+        std::fprintf(stderr, "[frame-replay] the capture crosses %llu guest remap boundar%s; loading snapshot group %llu%s\n",
                      static_cast<unsigned long long>(remapBoundaries), remapBoundaries == 1 ? "y" : "ies",
-                     static_cast<unsigned long long>(snapshotGroup), static_cast<unsigned long long>(supersededGroups));
+                     static_cast<unsigned long long>(snapshotGroup),
+                     remapFromNewestSnapshot ? " (newest; superseded deltas ignored)" : " and restoring the boundary group");
     }
     auto skipped = restoreMemory(reader, snapshotGroup);
     applyShaderReplacements(reader, options);
@@ -1815,6 +1837,7 @@ int run(const Options& options) {
     const auto loaded = Clock::now();
     Replay replay{options, reader};
     replay.hasRemap = remapBoundaries != 0;
+    replay.remapFromNewestSnapshot = remapFromNewestSnapshot;
     replay.remapBoundaries = remapBoundaries;
     replay.supersededGroups = supersededGroups;
     replay.skipped = std::move(skipped);

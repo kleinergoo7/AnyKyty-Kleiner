@@ -99,6 +99,21 @@ if(BUILD_TESTING)
     configure_windows_unwind(video_out_host_display_mode_tests)
     add_test(NAME video_out_host_display_mode COMMAND video_out_host_display_mode_tests)
     set_tests_properties(video_out_host_display_mode PROPERTIES TIMEOUT 20 PASS_REGULAR_EXPRESSION "video_out_host_display_mode: ok")
+    add_test_executable(video_out_window_visual_tests tests/WindowVisual.cpp)
+    target_include_directories(video_out_window_visual_tests PRIVATE ${LIBS_INCLUDE_DIR}
+            ${ANYPS5_SDL2_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/core/kyty
+            ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+    if(APPLE)
+        target_link_libraries(video_out_window_visual_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc)
+    else()
+        target_link_libraries(video_out_window_visual_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc SDL2-static)
+    endif()
+    configure_windows_unwind(video_out_window_visual_tests)
+    add_test(NAME video_out_window_visual COMMAND video_out_window_visual_tests)
+    set_tests_properties(video_out_window_visual PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
+            ENVIRONMENT "SDL_VIDEODRIVER=dummy"
+            PASS_REGULAR_EXPRESSION "video_out_window_visual: ok")
+
     add_test_executable(video_out_window_title_update_tests tests/WindowTitleUpdate.cpp)
     target_include_directories(video_out_window_title_update_tests PRIVATE ${LIBS_INCLUDE_DIR})
     configure_windows_unwind(video_out_window_title_update_tests)
