@@ -387,10 +387,10 @@ verified per-subsystem branch merged into it). Checkpoints:
 | `abi-sysv` | Phase 4 ABI consolidation | Complete native/static (`ab746e0`, `5b08aede`; `scripts/ci/windows-abi-static.sh`) |
 | `m4a-shader` | Phase 2 modern shader model and loop correctness | Partial: controlled donor IR port merged (`ab6e13b`, merge `9e03a0e`); donor has no loop model; semantic loop gate blocked |
 | `m3-validation` | Phase 3 independent validation | Pending M4a |
-| `toolchains` | Phase 5 four-toolchain matrix | Partial: four relinker components rebuilt at `5b08aede`; Windows PE headers/imports/exports/unwind checks pass; full win-gcc guest runtime and separate-debug packaging pending |
+| `toolchains` | Phase 5 four-toolchain matrix | Partial: Linux Clang, Linux GCC and win-llvm full builds pass; win-llvm 22-artifact static checks pass; win-gcc full guest blocked by GCC/PE-LTO export-symbol defect; separate-debug packaging pending |
 | `m4b-precook` | Phase 6 precook/pipeline binaries | Pending M4a/toolchains |
 | `window-presentation` | Phase 7 loading/presentation fixes | Pending M4a |
-| `final-validation` | Phase 8 builds/tests/runtime/reviews | Pending |
+| `final-validation` | Phase 8 builds/tests/runtime/reviews | Partial: full builds/tests/reviews recorded; live M1 runtime gate blocked by the local loop model |
 
 Checkpoint rules:
 
@@ -409,7 +409,7 @@ Checkpoint rules:
 - [~] Phase 5 — Linux Clang, Linux GCC and win-llvm full builds pass; win-gcc full guest build is blocked by a GCC/PE-LTO export-symbol defect. Separate debug-symbol packaging pending
 - [ ] Phase 6 — M4b precook/async/pipeline binaries integrated; zero-compile audit
 - [~] Phase 7 — early window sizing, output-resolution class and aspect-fit fixed/unit-verified with software-surface scenarios; real display/title and loading-corruption evidence pending
-- [ ] Phase 8 — final builds/tests/Linux runtime/FPS/two independent reviews
+- [~] Phase 8 — full builds/tests and two independent reviews recorded; live M1/Linux runtime FPS remains blocked by the M4a loop model
 - [ ] Post-Phase 8 — stop; do not begin M5 or M6
 
 ## 16a. Batch log
