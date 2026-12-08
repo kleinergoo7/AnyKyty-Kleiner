@@ -205,3 +205,31 @@ relocations. A correct winelib build therefore needs the guest executable
 itself emitted as a winelib main module (a `relinker --winelib` target), with
 main-image TLS and process parameters, rather than a host that maps the Linux
 `ET_EXEC` as a side module.
+
+### Winelib target status
+
+`relinker --winelib` now emits a position-independent eager Linux ELF
+(`ET_DYN`, `BIND_NOW`) with converted guest modules.  It is still not enough
+for the title runtime: the guest image keeps absolute addressing that the
+current conversion does not rebase, and the result crashes in
+`GuestHostView::DropHolesLocked` before the first present.
+
+The fixed-base variants fail for two independent reasons:
+
+- `--linux-fixed-base 0x10000000` produces a rebased `ET_EXEC`, but it still
+  crashes in the same guest-host path.  The title depends on more than the ELF
+  load address being rebased.
+- Wine reserves the low address range:
+
+  ```text
+  00010000-7ffe0000 ---p
+  ```
+
+  A loader that maps the guest at `0x400000` with `MAP_FIXED` instead of
+  `MAP_FIXED_NOREPLACE` gets past the reservation but crashes inside
+  `ntdll.dll`; carving into Wine's low-memory reservation is not safe.
+
+A real solution needs guest-image rebasing/PIE code generation (rewriting
+absolute addressing, not only ELF headers), or a winelib loader that does not
+conflict with Wine's low-memory reservation.  Neither is a local host-side
+loader change.
