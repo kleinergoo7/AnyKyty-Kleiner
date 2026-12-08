@@ -4948,6 +4948,7 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 			}
 			job = m_rehydrate_jobs.front();
 			m_rehydrate_jobs.pop_front();
+			if (job.compute && job.module != nullptr) m_async_running_compute.insert(job.module->id);
 		}
 		Pipeline pipeline;
 		bool     cache_hit = false;
@@ -4965,6 +4966,7 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 				} else {
 					m_claimed_compute.erase(job.module->id);
 				}
+				m_async_running_compute.erase(job.module->id);
 				m_async_pending_compute.erase(job.module->id);
 			}
 		} else {
@@ -5029,6 +5031,8 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 					m_claimed_graphics.erase(job.key);
 				}
 				m_async_abandoned.fetch_add(1, std::memory_order_relaxed);
+			} else if (job.compute) {
+				m_async_running_compute.insert(job.module->id);
 			}
 		}
 		if (!wanted) {
@@ -5057,7 +5061,18 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 #endif
 		if (!cache_hit) {
 			const auto ticket = AdmitWorker(stop, words, true, job.awaited, false, !job.awaited);
-			if (!ticket) return;
+			if (!ticket) {
+				// The worker could not start the job. Release ownership so a
+				// waiting dispatch falls back to compiling instead of hanging.
+				if (job.compute) {
+					std::lock_guard lock(m_async_mutex);
+					m_async_running_compute.erase(job.module->id);
+					m_async_pending_compute.erase(job.module->id);
+					m_claimed_compute.erase(job.module->id);
+				}
+				m_async_finished.notify_all();
+				return;
+			}
 			if (job.compute) {
 #if defined(ANYPS5_KYTY)
 				CreatePipelineInternal(m_graphics, pipeline, *job.module, m_driver_cache,
@@ -5095,6 +5110,7 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 				if (created) {
 					m_async_ready_compute.try_emplace(job.module->id, pipeline);
 				}
+				m_async_running_compute.erase(job.module->id);
 				m_async_pending_compute.erase(job.module->id);
 			} else {
 				if (created) {
@@ -6788,6 +6804,21 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 				NoteUse(ready, stages);
 				return &ready;
 			}
+			const auto drop_queued = [&] {
+				AsyncPipelineJob dropped {};
+				if (TakeQueuedAsyncPipeline(
+				        [&](const AsyncPipelineJob& job) {
+					        return job.compute && job.module != nullptr && job.module->id == module.id;
+				        },
+				        &dropped)) {
+#if defined(ANYPS5_KYTY)
+					if (dropped.released) {
+						m_rehydrating_compute.erase(module.id);
+						m_released_compute.insert(module.id);
+					}
+#endif
+				}
+			};
 			if (m_async_stopping || !m_async_pending_compute.contains(module.id)) {
 				if (!m_async_stopping && m_manifest_warm && m_compile_compute_pipelines &&
 				    !m_claimed_compute.contains(module.id) && ManifestComputeQueued(module.id)) {
@@ -6800,6 +6831,12 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 						stall.emplace(*this, "compute-wait", module);
 					}
 					continue;
+				}
+				if (m_async_stopping) {
+					// Cancellation/shutdown must never leave a demand behind.
+					drop_queued();
+					m_async_pending_compute.erase(module.id);
+					AbandonDemandedCompute(module.id);
 				}
 				ClaimComputePipeline(module.id);
 				break;
@@ -6827,6 +6864,24 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 				m_async_finished.notify_all();
 				break;
 			}
+			const auto liveness = ComputeDemandState(module.id);
+			if (ComputeDemandNext(liveness) == ComputeDemandAction::CompileFallback) {
+				// The demanded job vanished, errored, or has no worker left that
+				// can take it. Release our pending entry and queue copies, then
+				// compile here instead of waiting forever.
+				drop_queued();
+				m_async_pending_compute.erase(module.id);
+				AbandonDemandedCompute(module.id);
+				PipelineCacheLog("[kyty-demand] compute pipeline {:016x} fallback=foreground reason={} "
+				                 "manifest_queued={} manifest_running={} manifest_serviceable={} async_queued={} "
+				                 "async_running={} async_serviceable={}",
+				                 module.info.shader_hash, ComputeDemandFallbackReason(liveness),
+				                 liveness.manifest_queued, liveness.manifest_running, liveness.manifest_serviceable,
+				                 liveness.async_queued, liveness.async_running, liveness.async_serviceable);
+				ClaimComputePipeline(module.id);
+				m_async_finished.notify_all();
+				break;
+			}
 			if (!stall) {
 #if defined(ANYPS5_KYTY)
 				stall.emplace(*this, "compute-wait", module);
@@ -6835,9 +6890,12 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 #endif
 			}
 			if (m_manifest_warm) WantManifestCompute(module.id);
-			while (!m_async_finished.wait_for(lock, WaitEasePeriod, [&] {
-				return m_foreground_compile.Cancelled() || m_async_stopping || !m_async_pending_compute.contains(module.id);
-			})) {
+			// One bounded nap, then re-evaluate the owner liveness above. A
+			// vanished job keeps m_async_pending_compute set, so waiting only
+			// for that flag would still wedge the render thread.
+			if (!m_async_finished.wait_for(lock, WaitEasePeriod, [&] {
+				    return m_foreground_compile.Cancelled() || m_async_stopping || !m_async_pending_compute.contains(module.id);
+			    })) {
 				EaseMemoryWhileWaiting(lock);
 			}
 		}

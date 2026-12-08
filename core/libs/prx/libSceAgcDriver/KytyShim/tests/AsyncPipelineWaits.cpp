@@ -128,6 +128,28 @@ struct PipelineCacheTestAccess {
 	static void QueueStartupCompute(PipelineCache& cache, const ShaderModule& module) {
 		cache.m_restore_jobs.push_back({.compute = true, .module = &module});
 	}
+	static void QueueLargeCompute(PipelineCache& cache, const ShaderModule& module) {
+		cache.QueueLargeComputeForTest(module);
+	}
+	static size_t LargeComputeQueued(const PipelineCache& cache) { return cache.LargeComputeForTest(); }
+	static bool DemandedCompute(const PipelineCache& cache, uint64_t id) { return cache.DemandedComputeForTest(id); }
+	static void RemoveLargeCompute(PipelineCache& cache, uint64_t id) { cache.RemoveLargeComputeForTest(id); }
+	static void SetManifestWorkers(PipelineCache& cache, uint32_t workers, uint32_t drivers, bool stopping) {
+		cache.SetManifestWorkersForTest(workers, drivers, stopping);
+	}
+	static void MarkManifestWarm(PipelineCache& cache) {
+		cache.m_manifest_warm = true;
+		cache.m_async_handoff = true;
+	}
+	static void MarkComputePending(PipelineCache& cache, uint64_t id) {
+		std::lock_guard lock(cache.m_async_mutex);
+		cache.m_async_pending_compute.insert(id);
+	}
+	static bool ComputeRunning(PipelineCache& cache, uint64_t id) {
+		std::lock_guard lock(cache.m_async_mutex);
+		return cache.m_async_running_compute.contains(id);
+	}
+	static void WakeAsyncWaits(PipelineCache& cache) { cache.m_async_finished.notify_all(); }
 	static void QueueStartupGraphics(PipelineCache& cache, const GraphicsPipelineKey& key,
 	                                 const std::array<const ShaderModule*, 4>& stages) {
 		cache.m_restore_jobs.push_back({.key = key, .stages = stages});
@@ -286,6 +308,7 @@ struct Gate {
 	bool                           open    = true;
 	uint32_t                       entered = 0;
 	std::vector<std::thread::id>   creators;
+	std::vector<VkShaderModule>    modules;
 };
 
 Gate g_gate;
@@ -333,6 +356,7 @@ VKAPI_ATTR VkResult VKAPI_CALL GatedCreateComputePipelines(VkDevice device, VkPi
 		std::unique_lock lock(g_gate.mutex);
 		g_gate.entered++;
 		g_gate.creators.push_back(std::this_thread::get_id());
+		for (uint32_t i = 0; i < count; ++i) g_gate.modules.push_back(infos[i].stage.module);
 		g_gate.changed.notify_all();
 		g_gate.changed.wait(lock, [] { return g_gate.open; });
 	}
@@ -575,6 +599,19 @@ struct OpenGates {
 bool Created(std::thread::id thread) {
 	std::lock_guard lock(g_gate.mutex);
 	return std::ranges::find(g_gate.creators, thread) != g_gate.creators.end();
+}
+
+std::optional<size_t> ComputeCreateIndex(VkShaderModule module) {
+	std::lock_guard lock(g_gate.mutex);
+	const auto      found = std::ranges::find(g_gate.modules, module);
+	if (found == g_gate.modules.end()) return std::nullopt;
+	return static_cast<size_t>(std::distance(g_gate.modules.begin(), found));
+}
+
+void ResetComputeOrder() {
+	std::lock_guard lock(g_gate.mutex);
+	g_gate.modules.clear();
+	g_gate.creators.clear();
 }
 
 std::vector<uint32_t> Assemble(const char* source, const char* what) {
@@ -858,6 +895,159 @@ void StopWakesEveryWait(PipelineCache& cache, GraphicContext& graphics, const st
 	      "the compute wait woken by the stop did not create its pipeline");
 	Check(compute.cpu_ms < MaxCpuMs + 200.0,
 	      "the compute wait woken by the stop used " + std::to_string(compute.cpu_ms) + " ms of CPU");
+}
+
+void DemandHandoffTakesQueuedLargeJob(GraphicContext& graphics, const std::vector<uint32_t>& code) {
+	NoImageHeap heap;
+	Module      unrelated(graphics, code, 0xd4a0001u);
+	Module      earlier_a(graphics, code, 0xd4a0002u);
+	Module      earlier_b(graphics, code, 0xd4a0003u);
+	Module      demanded(graphics, code, 0xd4a0004u);
+	unrelated.module.info.shader_hash = 0xd4a0001u;
+	earlier_a.module.info.shader_hash = 0xd4a0002u;
+	earlier_b.module.info.shader_hash = 0xd4a0003u;
+	demanded.module.info.shader_hash  = 0xd4a0004u;
+
+	PipelineCache cache(graphics, &heap, {}, true, 1, 1);
+	Access::StartStartupJobs(cache);
+	struct GateReset {
+		~GateReset() { SetGate(true); }
+	} gate_reset;
+	ResetComputeOrder();
+	SetGate(false);
+	Access::QueueLargeCompute(cache, unrelated.module);
+	{
+		std::unique_lock lock(g_gate.mutex);
+		const auto unrelated_handle = static_cast<VkShaderModule>(unrelated.module.module);
+		Require(g_gate.changed.wait_for(lock, Woken, [&] {
+			        return std::ranges::find(g_gate.modules, unrelated_handle) != g_gate.modules.end();
+		        }),
+		        "the manifest worker did not start the first large job");
+	}
+
+	// Three jobs are now queued behind the blocked worker; the demanded one is
+	// last in FIFO order.
+	Access::QueueLargeCompute(cache, earlier_a.module);
+	Access::QueueLargeCompute(cache, earlier_b.module);
+	Access::QueueLargeCompute(cache, demanded.module);
+	auto waiter = WaitCompute(cache, demanded);
+	const auto demand_deadline = std::chrono::steady_clock::now() + Woken;
+	while (!Access::DemandedCompute(cache, demanded.module.id) &&
+	       std::chrono::steady_clock::now() < demand_deadline) {
+		std::this_thread::sleep_for(1ms);
+	}
+	Require(Access::DemandedCompute(cache, demanded.module.id),
+	        "the waiting dispatch did not mark its large compute job as demanded");
+	Check(waiter.wait_for(Asleep) == std::future_status::timeout,
+	      "the demanded dispatch returned while its worker was still busy");
+
+	SetGate(true);
+	Require(waiter.wait_for(Woken) == std::future_status::ready,
+	        "the demanded dispatch did not complete after the worker was released");
+	const auto wait = waiter.get();
+	Check(wait.pipeline != nullptr && wait.pipeline->pipeline != nullptr,
+	      "the demanded dispatch received no pipeline");
+	const auto demanded_index = ComputeCreateIndex(static_cast<VkShaderModule>(demanded.module.module));
+	Require(demanded_index.has_value(), "the demanded pipeline was never created");
+	if (const auto earlier_a_index = ComputeCreateIndex(static_cast<VkShaderModule>(earlier_a.module.module));
+	    earlier_a_index) {
+		Check(*demanded_index < *earlier_a_index,
+		      "the worker created an earlier large job before the demanded one");
+	}
+	if (const auto earlier_b_index = ComputeCreateIndex(static_cast<VkShaderModule>(earlier_b.module.module));
+	    earlier_b_index) {
+		Check(*demanded_index < *earlier_b_index,
+		      "the worker created an earlier large job before the demanded one");
+	}
+	Check(!Access::DemandedCompute(cache, demanded.module.id),
+	      "the demanded_compute entry survived a successful handoff");
+	Check(!Access::ComputePending(cache, demanded.module.id),
+	      "the pending entry survived a successful handoff");
+}
+
+void DemandFallsBackWithoutDriverWorkers(GraphicContext& graphics, const std::vector<uint32_t>& code) {
+	NoImageHeap heap;
+	Module      job(graphics, code, 0xd4a0010u);
+	job.module.info.shader_hash = 0xd4a0010u;
+	PipelineCache cache(graphics, &heap, {}, true, 1, 1);
+	Access::CloseManifest(cache);
+	Access::MarkManifestWarm(cache);
+	// No worker may take large jobs, but the manifest is not cancelling either.
+	Access::SetManifestWorkers(cache, 0, 0, false);
+	Access::QueueLargeCompute(cache, job.module);
+	auto waiter = WaitCompute(cache, job);
+	Require(waiter.wait_for(Woken) == std::future_status::ready,
+	        "a demand with no driver worker hung instead of compiling on the foreground");
+	const auto wait = waiter.get();
+	Check(wait.pipeline != nullptr && wait.pipeline->pipeline != nullptr,
+	      "the no-worker fallback returned no pipeline");
+	Check(!Access::DemandedCompute(cache, job.module.id), "the no-worker fallback left a demanded_compute entry");
+	Check(!Access::ComputePending(cache, job.module.id), "the no-worker fallback left a pending entry");
+	Check(Access::LargeComputeQueued(cache) == 0, "the no-worker fallback left the large job queued");
+}
+
+void DemandFallsBackOnCancellation(GraphicContext& graphics, const std::vector<uint32_t>& code) {
+	NoImageHeap heap;
+	Module      job(graphics, code, 0xd4a0015u);
+	job.module.info.shader_hash = 0xd4a0015u;
+	PipelineCache cache(graphics, &heap, {}, true, 1, 1);
+	Access::CloseManifest(cache);
+	Access::MarkManifestWarm(cache);
+	// A live worker owns the queue, so the demand waits until cancellation.
+	Access::SetManifestWorkers(cache, 1, 1, false);
+	Access::QueueLargeCompute(cache, job.module);
+	Access::MarkComputePending(cache, job.module.id);
+	auto waiter = WaitCompute(cache, job);
+	Check(waiter.wait_for(Asleep) == std::future_status::timeout,
+	      "the demand returned before the async stop was requested");
+	Access::StopAsync(cache);
+	Require(waiter.wait_for(Woken) == std::future_status::ready,
+	        "m_async_stopping did not break the demanded-compute wait");
+	const auto wait = waiter.get();
+	Check(wait.pipeline != nullptr && wait.pipeline->pipeline != nullptr,
+	      "the cancelled demand fallback returned no pipeline");
+	Check(!Access::DemandedCompute(cache, job.module.id), "cancellation left a demanded_compute entry");
+	Check(!Access::ComputePending(cache, job.module.id), "cancellation left a pending entry");
+	Check(Access::LargeComputeQueued(cache) == 0, "cancellation left the large job queued");
+}
+
+void DemandFallsBackOnVanishedJob(GraphicContext& graphics, const std::vector<uint32_t>& code) {
+	NoImageHeap heap;
+	Module      vanished(graphics, code, 0xd4a0020u);
+	Module      errored(graphics, code, 0xd4a0021u);
+	vanished.module.info.shader_hash = 0xd4a0020u;
+	errored.module.info.shader_hash  = 0xd4a0021u;
+	PipelineCache cache(graphics, &heap, {}, true, 1, 1);
+	Access::CloseManifest(cache);
+	Access::MarkManifestWarm(cache);
+	// Pretend a worker is available so the demand waits first, then remove the
+	// queued job as if its worker had failed.
+	Access::SetManifestWorkers(cache, 1, 1, false);
+	Access::QueueLargeCompute(cache, vanished.module);
+	Access::MarkComputePending(cache, vanished.module.id);
+	auto waiter = WaitCompute(cache, vanished);
+	Check(waiter.wait_for(Asleep) == std::future_status::timeout,
+	      "the demand returned before its queued job vanished");
+	Access::RemoveLargeCompute(cache, vanished.module.id);
+	Access::WakeAsyncWaits(cache);
+	Require(waiter.wait_for(Woken) == std::future_status::ready,
+	        "a vanished demanded job hung the waiting dispatch");
+	const auto wait = waiter.get();
+	Check(wait.pipeline != nullptr && wait.pipeline->pipeline != nullptr,
+	      "the vanished-job fallback returned no pipeline");
+	Check(!Access::DemandedCompute(cache, vanished.module.id),
+	      "the vanished demanded job left a demanded_compute entry");
+	Check(!Access::ComputePending(cache, vanished.module.id), "the vanished demanded job left a pending entry");
+
+	// An errored worker can leave a pending entry with no queue owner at all.
+	Access::MarkComputePending(cache, errored.module.id);
+	auto leaked = WaitCompute(cache, errored);
+	Require(leaked.wait_for(Woken) == std::future_status::ready,
+	        "a pending compute entry with no owner hung the waiting dispatch");
+	const auto leaked_wait = leaked.get();
+	Check(leaked_wait.pipeline != nullptr && leaked_wait.pipeline->pipeline != nullptr,
+	      "the leaked-pending fallback returned no pipeline");
+	Check(!Access::ComputePending(cache, errored.module.id), "the leaked-pending fallback left a pending entry");
 }
 
 void CancelForegroundCompile(PipelineCache& cache, const Module& module) {
@@ -1945,7 +2135,7 @@ void DriverCacheHitOnGraphicsCreateIsRestored(GraphicContext& graphics) {
 	      "recorded shader library defects did not match the number of full driver creates");
 }
 
-int Run(GraphicContext& graphics) {
+int Run(GraphicContext& graphics, bool demand_only = false) {
 	Require(Config::AsyncPipelinesEnabled(), "the test needs KYTY_ASYNC_PIPELINES on");
 	const auto code = EmptyComputeShader();
 	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics);
@@ -1955,6 +2145,16 @@ int Run(GraphicContext& graphics) {
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = GatedCreateComputePipelines;
 	g_create_graphics_pipelines = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = GatedCreateGraphicsPipelines;
+	if (demand_only) {
+		DemandHandoffTakesQueuedLargeJob(graphics, code);
+		DemandFallsBackWithoutDriverWorkers(graphics, code);
+		DemandFallsBackOnCancellation(graphics, code);
+		DemandFallsBackOnVanishedJob(graphics, code);
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = g_create_graphics_pipelines;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = g_gate.real;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule = g_create_shader_module;
+		return g_failures != 0 ? 1 : 0;
+	}
 	PrecookedDispatchDoesNotWait(graphics, code);
 	{
 		NoImageHeap   heap;
@@ -1968,6 +2168,10 @@ int Run(GraphicContext& graphics) {
 		SaveDriverCache(cache, graphics);
 		CancelForegroundCompile(cache, foreground);
 	}
+	DemandHandoffTakesQueuedLargeJob(graphics, code);
+	DemandFallsBackWithoutDriverWorkers(graphics, code);
+	DemandFallsBackOnCancellation(graphics, code);
+	DemandFallsBackOnVanishedJob(graphics, code);
 	BoundedShutdownDefersOnBlockedCompiles(graphics, code);
 	CancelWakesWorkerWaits(graphics, code);
 	CancelWakesTranslationWait(graphics);
@@ -2128,6 +2332,34 @@ extern "C" int RunKytyAsyncPipelineSigtermTest() {
 	std::puts("kyty_shim_async_pipeline_sigterm: skipped, SIGTERM is a Linux signal");
 	return 77;
 #endif
+}
+
+extern "C" int RunKytyPipelineDemandHandoffTest() {
+	try {
+		const Common::SoftExitScope soft_exit;
+		Common::InitializeThreads();
+		KytyShim::StartRuntime();
+		BoundedRendererShutdown();
+		if (g_failures != 0) return 1;
+		{
+			Device      device;
+			std::string error;
+			if (!CreateHeadlessVulkan(device.graphics, nullptr, error)) {
+				const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr &&
+				                      !error.starts_with("missing required Vulkan device extension ");
+				std::fprintf(stderr, "%s: %s, no usable Vulkan device (%s)\n",
+				             "kyty_shim_pipeline_demand_handoff", required ? "FAILED" : "skipped", error.c_str());
+				return required ? 1 : 77;
+			}
+			if (Run(device.graphics, true) != 0) return 1;
+		}
+		if (g_failures != 0) return 1;
+		std::printf("%s: ok\n", "kyty_shim_pipeline_demand_handoff");
+		return 0;
+	} catch (const std::exception& error) {
+		std::fprintf(stderr, "FAILED: %s: %s\n", "kyty_shim_pipeline_demand_handoff", error.what());
+		return 1;
+	}
 }
 
 extern "C" int RunKytyAsyncPipelineWaitsTest() {

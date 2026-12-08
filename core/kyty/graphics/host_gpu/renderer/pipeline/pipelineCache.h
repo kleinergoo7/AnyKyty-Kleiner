@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCacheLoadPolicy.h"
+#include "graphics/host_gpu/renderer/pipeline/manifestStartup.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreTypes.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineWaitCause.h"
 #include "graphics/host_gpu/renderer/pipeline/compileScheduling.h"
@@ -1031,6 +1032,10 @@ private:
 	                              bool from_assets, const std::stop_token& stop, bool resumed);
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_async_pending_graphics;
 	std::unordered_set<uint64_t>                                     m_async_pending_compute;
+	// Compute jobs an async/rehydrate worker has taken off the queue. The
+	// foreground demand wait treats these as owned work instead of falling
+	// back and compiling a second copy.
+	std::unordered_set<uint64_t>                                     m_async_running_compute;
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_async_failed_graphics;
 	CacheMap<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_async_ready;
 	struct AsyncNativePipeline {
@@ -1350,6 +1355,10 @@ private:
 	// True when the manifest already holds a not-yet-started job for this
 	// module (a promotion, a deferred compile, or a large-compute FIFO entry).
 	[[nodiscard]] bool ManifestComputeQueued(uint64_t module_id);
+	// Liveness of a foreground demand. The caller holds m_async_mutex.
+	[[nodiscard]] ComputeDemandLiveness ComputeDemandState(uint64_t module_id);
+	// Drop a demand/queued large job after the foreground takes the work over.
+	void AbandonDemandedCompute(uint64_t module_id);
 	std::optional<bool> TakeQueuedManifestCompute(uint64_t module_id);
 	void CompleteQueuedManifestCompute(bool counted, bool compiled);
 	[[nodiscard]] bool ManifestStartupLoading() const;
@@ -1377,6 +1386,13 @@ private:
 	void ManifestProgress(bool force);
 	void SaveManifestRecording();
 	void RecordManifestModuleForTest(const std::filesystem::path& path, ManifestModule module);
+	// Deterministic hooks for the demand-handoff integration test. They drive
+	// the same queue/liveness state a real manifest worker uses.
+	void   QueueLargeComputeForTest(const ShaderModule& module, bool from_assets = false);
+	size_t LargeComputeForTest() const;
+	bool   DemandedComputeForTest(uint64_t module_id) const;
+	void   RemoveLargeComputeForTest(uint64_t module_id);
+	void   SetManifestWorkersForTest(uint32_t workers, uint32_t drivers, bool stopping);
 	struct ManifestBacklog {
 		uint32_t modules         = 0;
 		uint32_t compute_modules = 0;

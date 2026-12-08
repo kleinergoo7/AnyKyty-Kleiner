@@ -22,6 +22,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -424,6 +425,42 @@ void TestDemandQueueHelpers() {
 	Check(queue.Any([](int job) { return job == 7; }), "the queue reports a matching job");
 	Check(!queue.Any([](int job) { return job == 8; }), "the queue does not report a missing job");
 	Check(!queue.Any([](int) { return false; }), "an empty predicate finds nothing");
+
+	ComputeDemandLiveness demand;
+	Check(ComputeDemandNext(demand) == ComputeDemandAction::CompileFallback,
+	      "a pending compute job with no owner falls back to the foreground");
+	Check(std::string_view(ComputeDemandFallbackReason(demand)) == "job-vanished",
+	      "a vanished compute job reports its exact reason");
+	demand.manifest_queued = true;
+	demand.manifest_serviceable = true;
+	Check(ComputeDemandNext(demand) == ComputeDemandAction::Wait, "a queued manifest job with a worker is waited for");
+	demand.manifest_serviceable = false;
+	Check(ComputeDemandNext(demand) == ComputeDemandAction::CompileFallback,
+	      "a queued manifest job with no driver worker falls back");
+	Check(std::string_view(ComputeDemandFallbackReason(demand)) == "manifest-worker-unavailable",
+	      "a missing manifest worker reports its exact reason");
+	demand.manifest_queued = false;
+	demand.manifest_running = true;
+	demand.manifest_serviceable = true;
+	Check(ComputeDemandNext(demand) == ComputeDemandAction::Wait, "a running manifest job is waited for");
+	demand.stopping = true;
+	Check(ComputeDemandNext(demand) == ComputeDemandAction::CompileFallback, "cancellation always falls back");
+	Check(std::string_view(ComputeDemandFallbackReason(demand)) == "async-stopping",
+	      "cancellation reports its exact reason");
+	demand = {};
+	demand.async_queued = true;
+	demand.async_serviceable = true;
+	Check(ComputeDemandNext(demand) == ComputeDemandAction::Wait, "a queued async job with a worker is waited for");
+	demand.async_serviceable = false;
+	demand.manifest_queued = true;
+	demand.manifest_serviceable = true;
+	Check(ComputeDemandNext(demand) == ComputeDemandAction::Wait,
+	      "a manifest job wins over an unserviceable async copy");
+	demand = {};
+	demand.async_running = true;
+	demand.async_serviceable = false;
+	Check(ComputeDemandNext(demand) == ComputeDemandAction::CompileFallback,
+	      "an async job with no worker left falls back");
 }
 
 void TestDriverCacheSavePolicy() {
