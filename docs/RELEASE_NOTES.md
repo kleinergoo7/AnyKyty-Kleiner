@@ -1,5 +1,12 @@
 # AnyKyty v0.1.0 — Experimental Developer Preview
 
+> **v0.3.0 test builds.** The `m2-capture-replay` integration branch produces
+> v0.3.0 Linux and Windows test artifacts with a shared Rust core, Linux
+> `.zar`/folder input and Windows parity. They are **not public releases**;
+> KI-21 and KI-22 still block publication. The v0.1.0 material below remains
+> the last public developer preview.
+
+
 Release date: 2026-12-05
 Licence: GPL-2.0
 Status: experimental developer preview. Not a stable release.

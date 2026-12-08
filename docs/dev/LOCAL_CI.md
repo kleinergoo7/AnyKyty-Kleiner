@@ -42,7 +42,7 @@ Individual steps mirror the workflow step names:
 | `scripts/ci/setup.sh` | Install CPU-only build tools |
 | `scripts/ci/configure.sh` | Configure |
 | `scripts/ci/build.sh` | Build |
-| `scripts/ci/test.sh` | Launcher / pkgstream / CPU tests |
+| `scripts/ci/test.sh` | Launcher / pkgstream / CPU tests, plus the shared Rust core when Cargo is available |
 | `scripts/ci/package.sh` | Package compiled builds |
 | `scripts/ci/winelib.sh` | Build/test Windows `pkgstream` source as winelib |
 | `scripts/ci/build-rust-linux.sh` | Build the shared Rust `anykyty-tool` helper |
