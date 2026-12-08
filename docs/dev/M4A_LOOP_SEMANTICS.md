@@ -92,6 +92,15 @@ both poison values pass.
   body values used after the loop. `KYTY_GUARD_PIXEL_LOOPS` is off by default,
   so none of the pixel loops are protected in the live runtime.
 
+## Pipeline-cache caveat for the guard diagnostic
+
+The 700 s `KYTY_GUARD_PIXEL_LOOPS=16384` run used the same pipeline cache as the
+unguarded runs. `KYTY_SHADER_CACHE_STAMP` was not changed, so the cache may now
+contain the guarded variants of `4b11`/`3506`/`02de` (and `0d33`). A later
+unguarded run must not reuse those variants as an implicit cap: set a distinct
+`KYTY_SHADER_CACHE_STAMP` for the guard and unguarded configurations, or clear
+`_PipelineCache`, before an M1 rerun.
+
 ## Next steps
 
 1. Rebuild `kyty_rt_probe` at the current source (done for this investigation),

@@ -133,6 +133,10 @@ Both attempts are recorded; neither is M1 acceptance.
 - The title's `FPS:` value is presentation cadence, not rendered FPS; the
   parenthesized number is the presented frame count. Rendered FPS has not yet
   been measured separately.
+- **Cache caveat:** the 700 s guard diagnostic shared `_PipelineCache` with the
+  unguarded runs and did not set a distinct `KYTY_SHADER_CACHE_STAMP`. Before the
+  next M1 run, use a distinct stamp (or clear the cache) so a guarded pipeline
+  cannot be served as an implicit cap.
 
 ## Remaining visual work
 
