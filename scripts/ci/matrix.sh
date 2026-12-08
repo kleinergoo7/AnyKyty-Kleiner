@@ -57,6 +57,11 @@ configure_one() {
   fi
   case "$config" in
     linux-clang)
+      if [ ! -d /usr/include/c++/v1 ]; then
+        echo "[matrix] linux-clang requires the Ubuntu noble rootfs (Clang 20 + libc++ headers)." >&2
+        echo "[matrix] Run this command through $HOME/arch-work/noble-run.sh with /work/src and /work/linux-pristine bound." >&2
+        exit 2
+      fi
       extra+=(
         -DCMAKE_C_COMPILER=clang
         -DCMAKE_CXX_COMPILER=clang++
@@ -83,10 +88,14 @@ configure_one() {
       )
       ;;
     win-gcc)
+      # Distribution GCC MinGW-w64 cannot configure the guest libraries on this
+      # host (its sysv_abi/SEH check fails). Validate the relinker and ABI
+      # components, not a guest-runtime claim.
       extra+=(
         --toolchain "$ROOT_DIR/cmake/toolchains/mingw-w64-x86_64.cmake"
         -DANYPS5_USE_LIBCXX=OFF
         -DANYPS5_USE_LLD=OFF
+        -DANYPS5_RELINKER_ONLY=ON
         -DBUILD_TESTING=OFF
       )
       ;;
