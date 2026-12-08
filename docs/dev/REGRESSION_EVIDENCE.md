@@ -125,9 +125,11 @@ integration remains blocked on M4a.
 
 ## M3 baseline
 
-`docs/dev/M3_VALIDATION.md`: explicit 13-test set rerun at `1b0b6e9`, 8 passed, 2
-environment-sensitive mirror failures, 3 skipped/device-gated. Not M3
-acceptance.
+`docs/dev/M3_VALIDATION.md`: chroot baseline at `1b0b6e9`, 8 passed, 2
+environment-sensitive mirror failures, 3 skipped/device-gated. The host Mesa
+26.2.8 post-fix rerun is 9 passed / 2 capacity-fixture mirror failures / 2
+hardware skips (`docs/dev/M3_HOST_VALIDATION.md`, `/tmp/opencode/m3-host-final.log`).
+Not M3 acceptance.
 
 ## Four-toolchain builds
 
