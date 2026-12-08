@@ -1440,6 +1440,18 @@ struct DriverCacheSavePolicy {
 	bool     rotate       = false;
 };
 
+// A session may grow the driver cache up to the configured budget by default.
+// Refusing to grow a warmed cache turns the first checkpoint into a permanent
+// cap: a 0.1 MiB stub then blocks a 78 MiB cache forever. The budget and the
+// driver payload limit remain the hard safety bounds. KYTY_PIPELINE_CACHE_KEEP_WARMED=1
+// restores the old no-clobber behaviour; KYTY_PIPELINE_CACHE_ALLOW_GROWTH=1 is
+// still accepted and forces growth.
+[[nodiscard]] constexpr DriverCacheSavePolicy DefaultDriverCacheSavePolicy(uint64_t budget, uint64_t hard_limit,
+                                                                           uint64_t rotation_cap, bool rotate) {
+	return {.budget = budget, .hard_limit = hard_limit, .rotation_cap = rotation_cap, .allow_growth = true,
+	        .rotate = rotate};
+}
+
 [[nodiscard]] inline constexpr DriverCacheSaveAction ClassifyDriverCacheSave(uint64_t payload_bytes,
                                                                             uint64_t existing_bytes,
                                                                             const DriverCacheSavePolicy& policy) {

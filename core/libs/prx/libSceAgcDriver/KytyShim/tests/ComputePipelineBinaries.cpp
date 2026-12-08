@@ -426,6 +426,29 @@ void TestDemandQueueHelpers() {
 	Check(!queue.Any([](int) { return false; }), "an empty predicate finds nothing");
 }
 
+void TestDriverCacheSavePolicy() {
+	constexpr uint64_t MiB    = 1ull << 20;
+	constexpr uint64_t Stub   = 100 * 1024; // the observed 0.1 MiB on-disk file
+	constexpr uint64_t Wanted = 78 * MiB;
+	constexpr uint64_t Budget = 128 * MiB;
+	constexpr uint64_t Hard   = 0xffff'ffffull; // driver payload limit
+
+	const auto policy = DefaultDriverCacheSavePolicy(Budget, Hard, Hard, false);
+	Check(policy.allow_growth, "the default driver-cache policy allows growth");
+	Check(policy.budget == Budget && policy.hard_limit == Hard, "the default policy keeps the configured bounds");
+	Check(ClassifyDriverCacheSave(Wanted, Stub, policy) == DriverCacheSaveAction::Write,
+	      "a 78 MiB cache may grow a 0.1 MiB stub within the budget");
+	Check(ClassifyDriverCacheSave(Wanted, 0, policy) == DriverCacheSaveAction::Write,
+	      "a first save is never blocked by growth");
+	Check(ClassifyDriverCacheSave(Budget + 1, Stub, policy) == DriverCacheSaveAction::SkipOversize,
+	      "the save budget still bounds growth");
+	Check(ClassifyDriverCacheSave(Hard + 1, Stub, policy) == DriverCacheSaveAction::SkipTooLarge,
+	      "the driver payload limit is still enforced");
+	Check(ClassifyDriverCacheSave(Wanted, Stub, {.budget = Budget, .hard_limit = Hard}) ==
+	          DriverCacheSaveAction::SkipWouldGrow,
+	      "the opt-in KEEP_WARMED policy preserves the old no-clobber behaviour");
+}
+
 void TestBinaryCaptureGate() {
 	BinaryCaptureGate<1> gate;
 	const fs::path       first  = "a.bin";
@@ -766,6 +789,7 @@ extern "C" int RunKytyComputePipelineBinariesTest() {
 	try {
 		TestTranslationOptionCacheKey();
 		TestDemandQueueHelpers();
+		TestDriverCacheSavePolicy();
 		if (g_failures != 0) {
 			std::fprintf(stderr, "%s: %d CPU-only checks failed\n", Name, g_failures);
 			return 1;
