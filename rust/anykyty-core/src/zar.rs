@@ -403,13 +403,15 @@ impl ZArchive {
             if entry.is_dir {
                 continue;
             }
-            let Some(head) = entry.path.get(..prefix_len) else {
-                continue;
-            };
-            if !head.eq_ignore_ascii_case(prefix)
-                || (entry.path.len() > prefix_len && entry.path.as_bytes()[prefix_len] != b'/')
-            {
-                continue;
+            if !prefix.is_empty() {
+                let Some(head) = entry.path.get(..prefix_len) else {
+                    continue;
+                };
+                if !head.eq_ignore_ascii_case(prefix)
+                    || (entry.path.len() > prefix_len && entry.path.as_bytes()[prefix_len] != b'/')
+                {
+                    continue;
+                }
             }
             if let Some(limit) = max_size {
                 if entry.size > limit {
@@ -478,6 +480,20 @@ mod tests {
         assert!(entries.iter().any(|entry| entry.path == "sce_sys/trophy2/trophy00.ucp"));
         assert_eq!(archive.read_file("sce_sys/param.json", 0, 2).unwrap(), b"{}");
         assert_eq!(archive.read_file("sce_sys/param.json", 1, 1).unwrap(), b"}");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn extracts_every_file_for_an_empty_tree() {
+        let path = fixture();
+        let output = std::env::temp_dir().join(format!("anykyty-zar-all-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&output);
+        let mut archive = ZArchive::open(&path).unwrap();
+        let count = archive.extract_tree("", &output, None).unwrap();
+        assert_eq!(count, 6);
+        assert!(output.join("eboot.bin").is_file());
+        assert!(output.join("データ/メモ.txt").is_file());
+        fs::remove_dir_all(output).unwrap();
         fs::remove_file(path).unwrap();
     }
 
