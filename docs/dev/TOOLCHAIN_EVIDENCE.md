@@ -5,9 +5,8 @@ executed, and no Wine/Proton/Winelib/VM was used. This is not a four full-runtim
 build claim.
 
 Source revision for the relinker batch:
-`5b08aedef126b7520a59694424acffcb76e567c8` (`modernization/m3-m4`); the final
-branch tip is `c6bcf736f4`, which only changes window/capture code and the
-documentation, not the relinker sources. The `-dirty` revision strings on the GCC builds come
+`5b08aedef126b7520a59694424acffcb76e567c8` (`modernization/m3-m4`); later branch tips through `8328b9c6d3` only change window/capture code,
+tests and the documentation, not the relinker sources. The `-dirty` revision strings on the GCC builds come
 from the documented `3rdparty/jxrlib` and `3rdparty/tracy` submodule build
 changes, not from the relinker sources.
 
