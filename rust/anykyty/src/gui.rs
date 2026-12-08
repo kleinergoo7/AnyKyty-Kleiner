@@ -13,6 +13,7 @@ pub fn run() -> Result<()> {
 #[cfg(windows)]
 fn run_inner() -> Result<()> {
     use rfd::FileDialog;
+    crate::cpu::CpuInfo::detect().require_avx2()?;
     let Some(path) = FileDialog::new()
         .set_title("Select a game package or archive (Cancel to choose a folder)")
         .add_filter("Game package or archive", &["pkg", "zar"])
@@ -65,35 +66,75 @@ pub fn run_path_dialog(path: PathBuf) -> Result<()> {
 
 #[cfg(windows)]
 pub fn run_path(path: PathBuf) -> Result<()> {
+    let cpu = crate::cpu::CpuInfo::detect();
+    cpu.require_avx2()?;
+    let to_intel = cpu.to_intel_requested();
     let extension = path
         .extension()
         .and_then(|value| value.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     let profile = if path.is_dir() {
-        crate::prepare::run(None, Some(path), None, false)?
+        crate::prepare::run(None, Some(path), None, to_intel)?
     } else if extension == "pkg" {
-        crate::prepare::run(Some(path), None, None, false)?
+        crate::prepare::run(Some(path), None, None, to_intel)?
     } else if extension == "zar" || is_zar(&path) {
         let folder = path.parent().map(|parent| parent.to_path_buf());
-        crate::prepare::run(None, folder, Some(path), false)?
+        crate::prepare::run(None, folder, Some(path), to_intel)?
     } else {
         let folder = path.parent().map(|parent| parent.to_path_buf());
-        crate::prepare::run(None, folder, None, false)?
+        crate::prepare::run(None, folder, None, to_intel)?
     };
-    let code = crate::prepare::launch(&profile)?;
-    if code != 0 {
-        anyhow::bail!("the game exited with code {code}");
+    let outcome = crate::prepare::launch(&profile)?;
+    if let Some(error) = outcome.error {
+        show_launch_error(&error);
+        return Ok(());
+    }
+    if outcome.code != 0 {
+        anyhow::bail!("the game exited with code {}", outcome.code);
     }
     Ok(())
 }
 
 #[cfg(windows)]
-fn show_error(message: &str) {
-    use rfd::{MessageButtons, MessageDialog, MessageLevel};
+fn show_launch_error(error: &crate::report::ErrorSummary) {
+    use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
     let _ = MessageDialog::new()
         .set_title("AnyKyty")
-        .set_description(message)
+        .set_description(error.message.as_str())
+        .set_level(MessageLevel::Error)
+        .set_buttons(MessageButtons::Ok)
+        .show();
+    let answer = MessageDialog::new()
+        .set_title("AnyKyty")
+        .set_description(format!(
+            "Open the folder containing the logs?\n\n{}",
+            error
+                .path
+                .parent()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "(unknown)".to_string())
+        ))
+        .set_level(MessageLevel::Info)
+        .set_buttons(MessageButtons::YesNo)
+        .show();
+    if answer == MessageDialogResult::Yes {
+        if let Some(folder) = error.path.parent() {
+            let _ = std::process::Command::new("explorer.exe").arg(folder).spawn();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn show_error(message: &str) {
+    use rfd::{MessageButtons, MessageDialog, MessageLevel};
+    let mut description = message.to_string();
+    if let Ok(root) = crate::prepare::root_dir() {
+        description.push_str(&format!("\n\nLogs: {}", root.display()));
+    }
+    let _ = MessageDialog::new()
+        .set_title("AnyKyty")
+        .set_description(description)
         .set_level(MessageLevel::Error)
         .set_buttons(MessageButtons::Ok)
         .show();

@@ -16,6 +16,12 @@ pub struct LaunchProfile {
     pub pkg: Option<PathBuf>,
     pub archive: Option<PathBuf>,
     pub pkgstream: Option<PathBuf>,
+    pub to_intel: bool,
+}
+
+pub struct LaunchOutcome {
+    pub code: i32,
+    pub error: Option<crate::report::ErrorSummary>,
 }
 
 struct Logger {
@@ -51,6 +57,7 @@ pub fn run(
         logger.log("AnyKyty prepare 2");
         logger.log(format!("root={}", root.display()));
         logger.log(format!("package={}", pkg.display()));
+        log_environment(&mut logger, to_intel);
         return prepare_pkg(&root, &pkg, to_intel, &mut logger);
     }
     let mut folder = game_dir;
@@ -93,7 +100,14 @@ pub fn run(
     if let Some(archive) = archive.as_deref() {
         logger.log(format!("archive={}", archive.display()));
     }
+    log_environment(&mut logger, to_intel);
     prepare_folder(&root, &folder, archive.as_deref(), to_intel, &mut logger)
+}
+
+fn log_environment(logger: &mut Logger, to_intel: bool) {
+    let cpu = crate::cpu::CpuInfo::detect();
+    logger.log(format!("cpu={}", cpu.describe()));
+    logger.log(format!("to-intel={}", if to_intel { "yes" } else { "no" }));
 }
 
 pub fn root_dir() -> Result<PathBuf> {
@@ -218,6 +232,7 @@ fn prepare_pkg(root: &Path, package: &Path, to_intel: bool, logger: &mut Logger)
         pkg: Some(package.to_path_buf()),
         archive: None,
         pkgstream: Some(library),
+        to_intel,
     })
 }
 
@@ -500,6 +515,7 @@ fn prepare_folder(
         pkg: None,
         archive: archive.map(Path::to_path_buf),
         pkgstream: None,
+        to_intel,
     })
 }
 
@@ -611,7 +627,7 @@ fn stage_app0(root: &Path, source_root: &Path, archive: Option<&Path>, work: &Pa
     Ok(())
 }
 
-pub fn launch(profile: &LaunchProfile) -> Result<i32> {
+pub fn launch(profile: &LaunchProfile) -> Result<LaunchOutcome> {
     let root = &profile.root;
     let executable = root.join("app.exe");
     if !executable.is_file() {
@@ -663,7 +679,26 @@ pub fn launch(profile: &LaunchProfile) -> Result<i32> {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     let status = command.status()?;
-    Ok(status.code().unwrap_or(1))
+    let code = status.code().unwrap_or(1);
+    let error = if code != 0 {
+        let cpu = crate::cpu::CpuInfo::detect();
+        match crate::report::write(root, code, profile.to_intel, &cpu) {
+            Ok(summary) => Some(summary),
+            Err(write_error) => Some(crate::report::ErrorSummary {
+                path: root.join("error.log"),
+                message: format!(
+                    "The game exited with code {code} (0x{:08X}).\n\n\
+                     Could not write error.log: {write_error}\n\n\
+                     Please send run.log, console.log and prepare.log from:\n{}",
+                    code as u32,
+                    root.display()
+                ),
+            }),
+        }
+    } else {
+        None
+    };
+    Ok(LaunchOutcome { code, error })
 }
 
 fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
