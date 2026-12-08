@@ -175,7 +175,7 @@ void FilterFrameCapture(const std::filesystem::path& source, const std::filesyst
             if (plan.chunks.contains(index) || (chunk.kind == AgcDriver::FrameMemoryKind::Delta && removedGroups.contains(chunk.group))) continue;
             if (chunk.kind == AgcDriver::FrameMemoryKind::Range) {
                 if (chunk.rangeKind == AgcDriver::FrameRangeKind::Alias) writer.WriteAlias(chunk.address, chunk.bytes, chunk.group, chunk.protection, chunk.access);
-                else writer.WriteRange(chunk.address, chunk.bytes, chunk.rangeKind, chunk.protection, chunk.access);
+                else writer.WriteRange(chunk.address, chunk.bytes, chunk.rangeKind, chunk.protection, chunk.access, chunk.group);
                 continue;
             }
             const auto bytes = reader.Read(chunk);

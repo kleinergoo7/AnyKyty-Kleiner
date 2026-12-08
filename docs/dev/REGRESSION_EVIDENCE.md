@@ -1,9 +1,9 @@
 # Regression evidence — 2026-12-08
 
 Status: **partial final validation.** Linux native tests are real; Windows checks
-are compilation/static only and no Windows binary was executed. Most gates were
-collected at `5b08aedef126b7520a59694424acffcb76e567c8`; the later window/capture
-tips through `8328b9c6d3` are on `modernization/m3-m4`.
+are compilation/static only and no Windows binary was executed. Correctness and
+build evidence was collected at `1b0b6e98501b5de04912040c210c81c9b235c896`;
+the documentation tip is `71ae553867` on `modernization/m3-m4`.
 
 ## M1 unit gate — 29/29
 
@@ -34,7 +34,7 @@ Host environment: RX 580 / RADV POLARIS10, Mesa 26.2.8, `KYTY_GUEST_MIRROR=0`,
 | `kyty_shim_frame_capture_round_trip` | `kyty_shim_frame_capture_round_trip_tests ../core/libs/prx/libSceAgcDriver/agc_frame_replay` with `APS5_FRAME_CAPTURE*` | passed; `frames_compared 2`, `pixels_identical 1.000000`, `max_channel_diff 0`, both live reference hashes matched |
 | `kyty_shim_shader_differential` | `... --shader-differential` | passed: capture report, identical twin, changed input detected |
 | `kyty_shim_frame_capture_records` | `... --capture-records` | passed: sparse bind/unbind, remap boundary, device identity, indirect arguments, reference manifest |
-| `kyty_shim_remap_replay` | `... --remap-replay` | passed on host: group 0 loaded, group 1 restored at the boundary, post-remap output hash matched; chroot skips (sparse VA) |
+| `kyty_shim_remap_replay` | `... --remap-replay` | passed on host: two increasing group-tagged boundaries, a group-1 delta, an all-zero boundary page cleared, and a duplicate group refused in strict mode; chroot skips (sparse VA) |
 
 `agc_frame_capture_filter` also covers snapshot group tagging, rejection of a
 shorter candidate image, and parsing of `expected.references` hashes.
@@ -62,15 +62,19 @@ ThinLTO path for Clang (see `SYSV_VARIADIC_ABI.md`).
 ## Windows ABI — compilation/static only
 
 `scripts/ci/matrix.sh abi-static` compiled and linked both ABI test sources with
-GCC MinGW-w64 16.2.1 and LLVM-MinGW 20.1.2 at revision `5b08aede`; no binary was
-executed. Evidence: `<data-disk>/anykyty-builds/windows-abi-static`.
+GCC MinGW-w64 16.2.1 and LLVM-MinGW 20.1.2 at revision `1b0b6e9`; no binary was
+executed. Evidence: `<data-disk>/anykyty-builds/windows-abi-static` (Fedora SEH)
+and `<data-disk>/anykyty-builds/windows-abi-static-gcc15` (DWARF GCC 15.2.0).
 
-- GCC executable SHA-256:
-  `befd113448fb3b141d9007d8420e76604bde5493e573c98bff5e172bf7b07826`
+- Fedora GCC executable SHA-256:
+  `d154a94dac53c8f65af9ae543e4a7e4beb05aae732d7c7ddaad6e83988a50e15`
 - LLVM executable SHA-256:
-  `cfe20bcee42155f8f1ebc4c19c97a4bcdaf89864cfb93f4d4916bf1c285fece5`
-- Checks: COFF-x86-64 headers, `KERNEL32.dll` import, `.pdata`/`.xdata` unwind,
-  `x86_64_sysvcc` and `__aps5_body` in LLVM IR.
+  `dfcd150da20b12c9df6c81015df20c75d003b87324141773f406eae4d3245952`
+- DWARF GCC 15.2.0 executable SHA-256:
+  `e76f651993a36acca3e092dc754f4dc32a728f33d48481f2aeb4e45093fd8efe`
+- Checks: COFF-x86-64 headers, `KERNEL32.dll` import, unwind metadata,
+  `x86_64_sysvcc`/`__aps5_body`, SysV register capture, and a DWARF unwind-model
+  probe. PE hashes are timestamp-specific.
 
 ## Window/videoout
 
@@ -82,11 +86,26 @@ Result: 4/4 passed. The resolution-selection test uses volatile runtime inputs,
 so it exercises `VideoOutDisplayResolution::Select` rather than being folded to
 constants.
 
-`video_out_window_visual` passed and rendered six Linux scenarios (1080p/720p
-exact, 16:10 letterbox, ultrawide pillarbox, 21:9 letterbox, 4:3 minimum clamp)
-to BMPs under `<data-disk>/anykyty-test/window-visual` (outside Git). The test
-asserts the initial extent, SDL window extent, image rect, bar pixels and exact
-fills.
+`video_out_window_visual` passed and painted six software-surface fit-rect
+scenarios (1080p/720p exact, 16:10 letterbox, ultrawide pillarbox, 21:9
+letterbox, 4:3 minimum clamp) to BMPs under
+`<data-disk>/anykyty-test/window-visual-final` (outside Git). Observed extents:
+`1152x648`, `1536x864`, `1920x1200` with image `1920x1080` at `0,60`,
+`2560x1080` with image `1920x1080` at `320,0`, `1920x1080` with image
+`1920x810` at `0,135`, and clamped `320x240`. The test asserts the initial
+extent, SDL window extent, image rect, bar pixels and exact fills. It does not
+capture the real compositor or a title frame; that remains pending.
+
+## M4a controlled donor port
+
+`m4a-donor-port` / merge `9e03a0e`: 26/26 shader/recompiler/descriptor/wave/EXEC
+tests passed in the noble chroot; `kyty_shim_shader_differential`,
+`kyty_shim_remap_replay` and `kyty_shim_frame_capture_round_trip` passed on host
+Mesa 26.2.8. The port is behavior-preserving (opcode metadata, `SmallUseList`,
+ResourceTracking early-out, cleanup, WaveSplit bounds); `Serialize.h`/`Profile`
+and local wave32/mesh/mirror/descriptor features are preserved. The donor has
+no runaway-loop model, so the M1 runtime gate remains blocked
+(`docs/dev/M4A_DONOR_PORT.md`).
 
 ## M4b precook/pipeline-binaries infrastructure
 
@@ -101,17 +120,33 @@ integration remains blocked on M4a.
 
 ## M3 baseline
 
-`docs/dev/M3_VALIDATION.md`: explicit 13-test set at `5b08aede`, 8 passed, 2
+`docs/dev/M3_VALIDATION.md`: explicit 13-test set rerun at `1b0b6e9`, 8 passed, 2
 environment-sensitive mirror failures, 3 skipped/device-gated. Not M3
 acceptance.
 
-## Four-toolchain components
+## Four-toolchain builds
 
-`docs/dev/TOOLCHAIN_EVIDENCE.md`: Linux Clang/GCC and Windows LLVM-MinGW/GCC
-MinGW relinker components rebuilt at `5b08aede`; Windows PE
-headers/imports/exports/unwind static checks pass. Full guest-runtime builds and
-packaged separate debug symbols remain pending; win-gcc guest-library configure
-is blocked by its host toolchain exception check.
+Source revision `0fdf3a0`.
+
+- **Linux Clang/LLD/libc++:** full `ninja -j8` build completed; final
+  incremental at the revision completed. Native 47-test selected suite passed
+  (one environment skip) and the host M2 GPU gates passed.
+- **Windows LLVM-MinGW/LLD/libc++:** full default build plus explicit
+  `libSceAgcDriver`/`libSceVideoOut` targets completed; `matrix.sh static`
+  checked 22 PE artifacts (headers, imports, exports, unwind). No execution.
+- **Linux GCC/GNU ld/libstdc++:** full `6116/6116` build completed; final
+  incremental `3452/3452` at the revision above. Product libraries are LTO;
+  GCC-LTO retention fixes cover inline/global-asm symbols, and test translation
+  units are compiled `-fno-lto` so their asm fixtures link. See
+  [TOOLCHAIN_EVIDENCE.md](TOOLCHAIN_EVIDENCE.md).
+- **Windows GCC MinGW-w64/GNU ld/libstdc++:** a DWARF GCC 15.2.0 toolchain
+  full-configures and builds the ABI target, but the full guest build is
+  blocked by GNU ld's LTO PE export-symbol type check
+  (`libSceHttp.prx`, then `libSceAgcDriver.prx`). This is a genuine GCC/PE-LTO
+  blocker; no full pass or package is claimed.
+
+Windows binaries were not executed. Relinker-only builds are not counted as
+full passes. Separate debug-symbol packaging remains pending.
 
 ## Not yet run
 
@@ -120,3 +155,15 @@ is blocked by its host toolchain exception check.
 - A complete live title frame capture/replay.
 - M3 A/B matrix and M5/M6 (out of scope).
 - Windows runtime (deferred by design).
+
+## Independent reviews
+
+- Reviewer A (correctness/runtime/shader/model): **approve** after re-checking
+  the multi-remap policy, group-scoped clearing, zero-page test, duplicate
+  refusal and M4a local-feature preservation.
+- Reviewer B (ABI/toolchains/packaging/licensing): **approve** after the
+  evidence-table re-check; all documented Linux Clang/GCC/win-llvm/ABI hashes
+  match the artifacts and the embedded revision `1b0b6e9`.
+
+Non-blocking follow-up recorded by Reviewer A: the live title runtime gate and
+real-compositor window evidence remain outstanding with the M4a loop blocker.

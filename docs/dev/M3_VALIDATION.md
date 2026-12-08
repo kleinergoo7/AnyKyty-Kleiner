@@ -10,8 +10,8 @@ close M3.
 - Chroot: Ubuntu 24.04, Mesa 25.2.8 (about 4 GiB sparse VA).
 - Build tree: `/work/linux-pristine` (host bind
   `$HOME/arch-work/noble-linux-pristine`), `BUILD_TESTING=ON`, rebuilt at
-  source revision `5b08aedef126b7520a59694424acffcb76e567c8` (M3 tests
-  unaffected by the later window/capture-only tips through `8328b9c6d3`).
+  source revision `1b0b6e98501b5de04912040c210c81c9b235c896` (rerun after the
+  M4a donor port).
 - Command (exact test list):
 
 ```sh

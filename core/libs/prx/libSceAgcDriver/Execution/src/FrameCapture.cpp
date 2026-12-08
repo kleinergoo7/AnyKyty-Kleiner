@@ -563,13 +563,14 @@ void FrameCaptureWriter::WriteCall(const FrameCall& call) {
     requireCapture(calls.good(), "cannot write " + (directory / CallsName).string());
 }
 
-void FrameCaptureWriter::WriteRange(std::uint64_t address, std::uint64_t bytes, FrameRangeKind kind, std::uint32_t protection, std::uint32_t access) {
+void FrameCaptureWriter::WriteRange(std::uint64_t address, std::uint64_t bytes, FrameRangeKind kind, std::uint32_t protection, std::uint32_t access, std::uint64_t group) {
     requireCapture(kind != FrameRangeKind::Alias, "an alias range needs the address of the range it maps: use WriteAlias");
     FrameMemoryChunk chunk;
     chunk.kind = FrameMemoryKind::Range;
     chunk.rangeKind = kind;
     chunk.protection = protection;
     chunk.access = access;
+    chunk.group = group;
     chunk.address = address;
     chunk.bytes = bytes;
     std::lock_guard lock(mutex);

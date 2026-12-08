@@ -76,6 +76,7 @@ if(WIN32)
         get_filename_component(anyps5KytySysroot "${anyps5KytyGccBin}" DIRECTORY)
         set(ANYPS5_KYTY_SYSROOT "${anyps5KytySysroot}" CACHE PATH "MinGW-w64 installation whose headers and libstdc++ Clang compiles kyty_gpu against")
         set(anyps5KytyPlatformArgs
+            -DCMAKE_SYSTEM_NAME=Windows
             -DCMAKE_C_COMPILER_TARGET=x86_64-w64-windows-gnu
             -DCMAKE_CXX_COMPILER_TARGET=x86_64-w64-windows-gnu
             -DCMAKE_SYSROOT=${ANYPS5_KYTY_SYSROOT}

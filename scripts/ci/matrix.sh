@@ -21,6 +21,7 @@
 # Environment:
 #   BUILD_ROOT   build root (default <data-disk>/anykyty-builds)
 #   LLVM_MINGW_ROOT  llvm-mingw installation (default /opt/llvm-mingw)
+#   MINGW_GCC_ROOT   DWARF MinGW-w64 GCC for the full win-gcc guest build
 #   CCACHE       enabled when ccache is on PATH
 set -euo pipefail
 
@@ -91,16 +92,26 @@ configure_one() {
       )
       ;;
     win-gcc)
-      # Distribution GCC MinGW-w64 cannot configure the guest libraries on this
-      # host (its sysv_abi/SEH check fails). Validate the relinker and ABI
-      # components, not a guest-runtime claim.
-      extra+=(
-        --toolchain "$ROOT_DIR/cmake/toolchains/mingw-w64-x86_64.cmake"
-        -DANYPS5_USE_LIBCXX=OFF
-        -DANYPS5_USE_LLD=OFF
-        -DANYPS5_RELINKER_ONLY=ON
-        -DBUILD_TESTING=OFF
-      )
+      if [ -n "${MINGW_GCC_ROOT:-}" ]; then
+        # A DWARF-configured Linux-hosted GCC can build the full guest runtime.
+        extra+=(
+          --toolchain "$ROOT_DIR/cmake/toolchains/mingw-w64-x86_64-dwarf.cmake"
+          -DANYPS5_USE_LIBCXX=OFF
+          -DANYPS5_USE_LLD=OFF
+          -DBUILD_TESTING=ON
+        )
+      else
+        # The distribution GCC MinGW-w64 cannot configure the guest libraries
+        # on this host (its sysv_abi/SEH check fails). Validate the relinker and
+        # ABI components, not a guest-runtime claim.
+        extra+=(
+          --toolchain "$ROOT_DIR/cmake/toolchains/mingw-w64-x86_64.cmake"
+          -DANYPS5_USE_LIBCXX=OFF
+          -DANYPS5_USE_LLD=OFF
+          -DANYPS5_RELINKER_ONLY=ON
+          -DBUILD_TESTING=OFF
+        )
+      fi
       ;;
     *) echo "unknown config: $config" >&2; exit 2 ;;
   esac
@@ -131,7 +142,7 @@ static_one() {
   # PE inspection is compile-time/static only. Never execute the binaries.
   local files=()
   while IFS= read -r -d '' file; do files+=("$file"); done \
-    < <(find "$dir" -maxdepth 4 -type f \( -name '*.exe' -o -name '*.dll' \) -print0)
+    < <(find "$dir" -maxdepth 5 -type f \( -name '*.exe' -o -name '*.dll' \) -not -path '*/CMakeFiles/*' -print0)
   if ((${#files[@]} == 0)); then
     echo "[matrix] $config: no PE artifacts; build the configuration before static validation" >&2
     return 1
@@ -158,7 +169,9 @@ while (($#)); do
     *) SELECTED+=("$1"); shift ;;
   esac
 done
-if ((${#SELECTED[@]} == 0)); then SELECTED=("${CONFIGS[@]}"); fi
+if ((${#SELECTED[@]} == 0)); then
+  if [ "$ACTION" = "test" ]; then SELECTED=(linux-clang linux-gcc); else SELECTED=("${CONFIGS[@]}"); fi
+fi
 for config in "${SELECTED[@]}"; do
   case " ${CONFIGS[*]} " in
     *" $config "*) ;;

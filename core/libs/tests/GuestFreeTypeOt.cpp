@@ -36,7 +36,8 @@ using FreeType::GuestVector;
 
 extern "C" {
 
-int (APS5_VABI *FreeTypeOtValidatorSetjmpTarget)(std::uint64_t*) = nullptr;
+// Referenced only from the inline assembly below; GCC full LTO would drop it.
+[[gnu::used]] int (APS5_VABI *FreeTypeOtValidatorSetjmpTarget)(std::uint64_t*) = nullptr;
 [[gnu::returns_twice]] int APS5_VABI FreeTypeOtValidatorSetjmp(std::uint64_t* buffer);
 
 }

@@ -20,7 +20,7 @@ Therefore this branch ports only the behavior-preserving donor subset. It does
 
 | Stage | Files | Purpose |
 |---|---|---|
-| P1 | `ir/opcodes/ValueOpcodes.h/.cpp` | constexpr opcode metadata; removes duplicate runtime tables |
+| P1 | `ir/opcodes/ValueOpcodes.h/.cpp` | constexpr opcode metadata; keeps the runtime name table |
 | P2 | `ir/Value.h/.cpp` | `SmallUseList` (24-byte inline use list) and move-aware `ReplaceUsesWith`; adapters in `ConstantPropagation`, `DeadCodeElimination`, `RayQueryTraversal` |
 | P3 | `ir/passes/ResourceTracking.cpp` | empty-scalar-read early-out and non-Phi induction filter |
 | P3 | `recompiler/ShaderRecompiler.cpp` | `needs_cleanup` around ray-query traversal/masked-select cleanup; all local guard knobs retained |
@@ -60,3 +60,10 @@ pixel/compute loop behaviour. The donor does not contain the fix and an
 arbitrary cap is forbidden. The remaining work is a local semantic loop model
 (uniform guards, empty-walk bounds, pointer/range validation, cycle detection)
 with runtime iteration; it cannot be resolved by importing this donor.
+
+The live gate was not reattempted in this batch: the prepared runtime's
+`app.elf` and guest library set are produced by the separate runtime packaging
+tree, not by this repository's CMake targets. Rebuilding `kyty_gpu`/the guest
+PRX here does not produce a deployable `app.elf`, and executing an old app would
+not validate this branch. This is recorded as a genuine environment blocker,
+not as a pass.
