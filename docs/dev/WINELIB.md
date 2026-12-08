@@ -233,3 +233,23 @@ A real solution needs guest-image rebasing/PIE code generation (rewriting
 absolute addressing, not only ELF headers), or a winelib loader that does not
 conflict with Wine's low-memory reservation.  Neither is a local host-side
 loader change.
+
+### Process-parameter/auxv finding
+
+The fixed-base loader needed more than `dl_iterate_phdr`: the guest runtime also
+reads `AT_PHDR`, `AT_PHNUM`, `AT_ENTRY` and `AT_PHENT` through `getauxval`.
+Interposing `getauxval` so those values describe the mapped guest image fixed
+the native fixed-base run.  With that interposer the real prepared guest reaches
+its actual loading screen:
+
+```text
+Preparing pipelines 27 / 86
+```
+
+Screenshot: `$HOME/arch-work/winelib-loading-run/actual-loading2.png`
+
+The same loader compiled as a winelib `.exe.so` still cannot map the guest:
+Wine reserves `00010000-7ffe0000` as `PROT_NONE`, and mapping at `0x400000`
+(including `munmap` first or `MAP_FIXED`) crashes inside `ntdll.dll`.  A winelib
+build therefore needs either guest PIE rebasing or a Wine loader change that
+does not reserve the guest's low address range.
