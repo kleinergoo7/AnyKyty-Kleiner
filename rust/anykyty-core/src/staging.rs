@@ -74,11 +74,7 @@ fn stage_pkg_directory(stream: &PkgStream, directory: &str, target: &Path) -> Re
             .strip_prefix(directory)
             .unwrap_or(&entry.path)
             .trim_start_matches('/');
-        if relative.is_empty()
-            || relative
-                .split('/')
-                .any(|part| part.is_empty() || part == "." || part == ".." || part.contains('\\'))
-        {
+        if !crate::paths::is_safe_relative(relative) {
             continue;
         }
         let destination = target.join(relative);

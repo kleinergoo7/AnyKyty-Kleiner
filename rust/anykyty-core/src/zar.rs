@@ -419,7 +419,7 @@ impl ZArchive {
                 }
             }
             let relative = entry.path[prefix_len..].trim_start_matches('/');
-            if relative.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+            if !crate::paths::is_safe_relative(relative) {
                 continue;
             }
             let destination = if relative.is_empty() {

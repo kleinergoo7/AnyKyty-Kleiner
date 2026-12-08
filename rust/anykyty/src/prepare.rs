@@ -162,11 +162,7 @@ fn prepare_pkg(root: &Path, package: &Path, to_intel: bool, logger: &mut Logger)
                     .path
                     .strip_prefix(&format!("{directory}/"))
                     .unwrap_or_else(|| entry.path.rsplit_once('/').map(|(_, name)| name).unwrap_or(&entry.path));
-                if nested.is_empty()
-                    || nested
-                        .split('/')
-                        .any(|part| part.is_empty() || part == "." || part == ".." || part.contains('\\'))
-                {
+                if !anykyty_core::paths::is_safe_relative(nested) {
                     logger.log(format!("skipped unsafe module path {}", entry.path));
                     continue;
                 }
