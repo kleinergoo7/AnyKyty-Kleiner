@@ -11,6 +11,7 @@ while (($#)); do
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
+export PATH="$HOME/.cargo/bin:$PATH"
 cd launcher
 if command -v cargo >/dev/null 2>&1; then
   ( cd .. && ./scripts/ci/build-rust-linux.sh )
