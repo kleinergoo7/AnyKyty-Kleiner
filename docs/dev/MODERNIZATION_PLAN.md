@@ -17,6 +17,7 @@ revision history.
 | 1.0 | 2026-12-08 | Initial approved Phase 0–8 plan. Windows validation restricted to offline compilation/static checks; native runtime testing Linux-only. |
 | 1.1 | 2026-12-08 | Plan saved as the authoritative roadmap; progress checklist and checkpoint table added. |
 | 1.2 | 2026-12-08 | Phase 0 documentation and milestone index completed. Four-toolchain matrix scaffold added; full win-gcc runtime configure blocked by the Fedora MinGW SEH/System-V check and will be validated through component/static builds. |
+| 1.4 | 2026-12-08 | Phase 0–4/7 batches committed: M2 capture b3377fea9c, ABI ab746e02dd, videoout 76facb6858; documentation 20abef19f5, 5c0fa12c28, e32c21432d, 8e58166276, cd5dcf48b0. M4a remains blocked; M4b unit/infrastructure verified. |
 | 1.3 | 2026-12-08 | Phase 5 inventory: Linux GCC and both Windows relinker components build; Windows PE static checks pass. Linux Clang must build in the Ubuntu noble rootfs (host Fedora clang lacks libc++ headers). M4a first batch reverted: upstream has no common ancestor and its diff removes local features; targeted model port required. |
 
 ## 1. Goal and constraints
@@ -370,10 +371,10 @@ verified per-subsystem branch merged into it). Checkpoints:
 
 | Checkpoint | Scope | State |
 |---|---|---|
-| `modernization-baseline` | Baseline verification and Phase 0 docs | Complete |
-| `m2-acceptance` | Phase 1 capture/replay acceptance | In progress |
-| `window-sizing` | Early Phase 7 independent sizing fixes | In progress |
-| `abi-sysv` | Phase 4 ABI consolidation | In progress |
+| `modernization-baseline` | Baseline verification and Phase 0 docs | Complete (`112f2c2`, `7ca2c6a`, `b1ea427`) |
+| `m2-acceptance` | Phase 1 capture/replay acceptance | Host gate complete (`b3377fe`, evidence `20abef1`); live title frame pending M4a |
+| `window-sizing` | Early Phase 7 independent sizing fixes | Code/unit verified (`76facb6`); runtime pending |
+| `abi-sysv` | Phase 4 ABI consolidation | Complete native/static (`ab746e0`) |
 | `m4a-shader` | Phase 2 modern shader model and loop correctness | Blocked on upstream port |
 | `m3-validation` | Phase 3 independent validation | Pending M4a |
 | `toolchains` | Phase 5 four-toolchain matrix | Partial: four relinker components built; Windows PE static checks pass; full win-gcc guest runtime and separate-debug packaging pending |
