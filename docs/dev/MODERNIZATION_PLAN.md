@@ -17,6 +17,7 @@ revision history.
 | 1.0 | 2026-12-08 | Initial approved Phase 0–8 plan. Windows validation restricted to offline compilation/static checks; native runtime testing Linux-only. |
 | 1.1 | 2026-12-08 | Plan saved as the authoritative roadmap; progress checklist and checkpoint table added. |
 | 1.2 | 2026-12-08 | Phase 0 documentation and milestone index completed. Four-toolchain matrix scaffold added; full win-gcc runtime configure blocked by the Fedora MinGW SEH/System-V check and will be validated through component/static builds. |
+| 1.3 | 2026-12-08 | Phase 5 inventory: Linux GCC and both Windows relinker components build; Windows PE static checks pass. Linux Clang must build in the Ubuntu noble rootfs (host Fedora clang lacks libc++ headers). M4a first batch reverted: upstream has no common ancestor and its diff removes local features; targeted model port required. |
 
 ## 1. Goal and constraints
 
@@ -400,15 +401,42 @@ Checkpoint rules:
 - [ ] Phase 8 — final builds/tests/Linux runtime/FPS/two independent reviews
 - [ ] Post-Phase 8 — stop; do not begin M5 or M6
 
-## 16a. Current batch state
+## 16a. Batch log
+
+### 2026-12-08 — baseline, docs and toolchain inventory
+
+- `modernization/m3-m4` created from `9485e88573`; plan and Phase 0 docs pushed.
+- M1/M2 status corrected; `docs/dev/MILESTONES.md` is the authoritative index.
+- Four-toolchain matrix scaffold added (`scripts/ci/matrix.sh`, `docs/dev/TOOLCHAINS.md`).
+- Linux GCC relinker built: `<data-disk>/anykyty-builds/linux-gcc/core/relinker/relinker`.
+- LLVM-MinGW relinker built: `<data-disk>/anykyty-builds/win-llvm/core/relinker/relinker.exe`;
+  PE imports/exports static checks pass. Imports `libc++.dll` and UCRT API sets.
+- GCC MinGW-w64 relinker built with `ANYPS5_RELINKER_ONLY=ON`:
+  `<data-disk>/anykyty-builds/win-gcc-relinker/core/relinker/relinker.exe`;
+  PE imports/exports static checks pass. Imports `KERNEL32.dll`, `msvcrt.dll`,
+  `libwinpthread-1.dll`.
+- Full `win-gcc` guest-library configure is blocked by the Fedora MinGW
+  `[[gnu::sysv_abi]]`/SEH assembler check; GCC remains a component/static
+  portability toolchain in this environment, not a full guest-runtime claim.
+- Linux Clang host configure cannot find libc++ headers; the production
+  `linux-clang` build must run inside the Ubuntu noble rootfs (where Clang
+  20.1.2 and `/usr/include/c++/v1` are present).
+- M4a donor fetched at `e5477b82bfc7`; no common ancestor. The upstream diff is
+  bidirectional and would delete local mesh-fallback, wave32, segmented-mirror
+  and descriptor hardening. A wholesale apply was rejected. The first
+  debug-loop-knob removal batch was reverted to preserve existing diagnostic
+  behavior; M4a remains blocked on a targeted modern-model port.
+
+## 16b. Current batch state
 
 - Phase 0: complete; `docs/dev/MILESTONES.md` and the corrected status docs are the current record.
 - Phase 1: M2 sparse-bind/device/remap/indirect/reference work is in progress.
-- Phase 2: M4a conflict map and first shader-model port batch are in progress; not complete.
+- Phase 2: M4a conflict map complete; wholesale upstream apply rejected because it removes local features. Targeted model port remains blocked; no semantic M4a change is merged.
 - Phase 4: System V ABI consolidation is in progress.
-- Phase 5: matrix scaffold exists; Linux Clang/GCC and Windows compile/static gates are not yet complete; full win-gcc guest-runtime configure is blocked by the host MinGW SEH/System-V ABI check.
+- Phase 5: matrix scaffold exists. Linux GCC and both Windows relinker components built and PE-validated. Linux Clang production build must use the noble rootfs. Full win-gcc guest-runtime configure is blocked by the host MinGW SEH/System-V ABI check.
 - Phase 7: early window-sizing audit/fix is in progress.
-- Phases 3, 6 and 8 are pending their dependencies.
+- Phase 3: baseline 13-test M3 run completed in the noble chroot (8 pass, 2 environment-sensitive mirror failures, 3 skipped); full A/B validation remains outstanding (`docs/dev/M3_VALIDATION.md`).
+- Phases 6 and 8 are pending their dependencies.
 
 ## 17. Evidence and status language
 
