@@ -1938,12 +1938,18 @@ static constexpr auto MakeContextIndirectTable() {
 	table[Pm4::DB_RENDER_OVERRIDE] = HwCtxSetDepthMetadataRegister;
 
 	table[Pm4::PA_SC_FSR_ENABLE] = [](KYTY_HW_REG_ARGS) {
+		cp.GetCtx().SetFsrEnable(value);
+		cp.PublishFsrState();
 		FsrTrace::Record(cp, FsrTrace::Space::Context, cmd_offset, value);
 	};
 	table[Pm4::FSR_RECURSIONS0] = [](KYTY_HW_REG_ARGS) {
+		cp.GetCtx().SetFsrRecursion(cmd_offset - Pm4::FSR_RECURSIONS0, value);
+		cp.PublishFsrState();
 		FsrTrace::Record(cp, FsrTrace::Space::Context, cmd_offset, value);
 	};
 	table[Pm4::FSR_RECURSIONS1] = [](KYTY_HW_REG_ARGS) {
+		cp.GetCtx().SetFsrRecursion(cmd_offset - Pm4::FSR_RECURSIONS0, value);
+		cp.PublishFsrState();
 		FsrTrace::Record(cp, FsrTrace::Space::Context, cmd_offset, value);
 	};
 
@@ -2586,20 +2592,34 @@ static constexpr auto MakeUconfigIndirectTable() {
 	std::array<hw_reg_func_t, Pm4::UC_NUM> table {};
 	for (uint32_t i = 0; i < 4; ++i) {
 		table[Pm4::FSR_CONTROL_POINTS_LEFT_X + i] = [](KYTY_HW_REG_ARGS) {
+			cp.GetCtx().SetFsrControlPointX(cmd_offset - Pm4::FSR_CONTROL_POINTS_LEFT_X, value);
+			cp.PublishFsrState();
 			FsrTrace::Record(cp, FsrTrace::Space::Uconfig, cmd_offset, value);
 		};
 		table[Pm4::FSR_CONTROL_POINTS_LEFT_Y + i] = [](KYTY_HW_REG_ARGS) {
+			cp.GetCtx().SetFsrControlPointY(cmd_offset - Pm4::FSR_CONTROL_POINTS_LEFT_Y, value);
+			cp.PublishFsrState();
 			FsrTrace::Record(cp, FsrTrace::Space::Uconfig, cmd_offset, value);
 		};
 	}
 	for (uint32_t i = 0; i < 2; ++i) {
 		table[Pm4::FSR_ALPHA_LEFT_X + i] = [](KYTY_HW_REG_ARGS) {
+			cp.GetCtx().SetFsrAlphaX(cmd_offset - Pm4::FSR_ALPHA_LEFT_X, value);
+			cp.PublishFsrState();
 			FsrTrace::Record(cp, FsrTrace::Space::Uconfig, cmd_offset, value);
 		};
 		table[Pm4::FSR_ALPHA_LEFT_Y + i] = [](KYTY_HW_REG_ARGS) {
+			cp.GetCtx().SetFsrAlphaY(cmd_offset - Pm4::FSR_ALPHA_LEFT_Y, value);
+			cp.PublishFsrState();
 			FsrTrace::Record(cp, FsrTrace::Space::Uconfig, cmd_offset, value);
 		};
 		table[Pm4::FSR_WINDOW_LEFT + i] = [](KYTY_HW_REG_ARGS) {
+			if (cmd_offset == Pm4::FSR_WINDOW_LEFT) {
+				cp.GetCtx().SetFsrWindowLeft(value);
+			} else {
+				cp.GetCtx().SetFsrWindowRight(value);
+			}
+			cp.PublishFsrState();
 			FsrTrace::Record(cp, FsrTrace::Space::Uconfig, cmd_offset, value);
 		};
 	}

@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <memory>
 #include <span>
@@ -126,6 +127,14 @@ public:
 	HW::Context& GetCtx() {
 		m_ctx_dirty = true;
 		return m_ctx;
+	}
+	[[nodiscard]] HW::FsrState GetFsrState() const {
+		std::lock_guard lock(m_fsr_mutex);
+		return m_fsr_snapshot;
+	}
+	void PublishFsrState() {
+		std::lock_guard lock(m_fsr_mutex);
+		m_fsr_snapshot = m_ctx.GetFsr();
 	}
 	HW::UserConfig& GetUcfg() {
 		m_ucfg_dirty = true;
@@ -282,6 +291,8 @@ private:
 	const int      m_interrupt_event_id;
 
 	alignas(64) HW::Context m_ctx;
+	mutable std::mutex m_fsr_mutex;
+	HW::FsrState       m_fsr_snapshot;
 	std::optional<HW::Context> m_saved_ctx;
 	HW::UserConfig m_ucfg;
 	HW::Shader     m_sh_ctx;

@@ -9,6 +9,8 @@ layout(set = 0, binding = 0) uniform sampler2D source;
 layout(push_constant) uniform Parameters {
 	vec2 sourceSize;
 	vec2 outputSize;
+	vec2 windowOrigin;
+	vec2 windowSize;
 } parameters;
 layout(location = 0) out vec4 color;
 
@@ -29,9 +31,9 @@ AF4 FsrEasuBF(AF2 p) {
 
 void main() {
 	AU4 con0, con1, con2, con3;
-	FsrEasuCon(con0, con1, con2, con3, parameters.sourceSize.x, parameters.sourceSize.y,
-	           parameters.sourceSize.x, parameters.sourceSize.y, parameters.outputSize.x,
-	           parameters.outputSize.y);
+	FsrEasuConOffset(con0, con1, con2, con3, parameters.windowSize.x, parameters.windowSize.y,
+	                 parameters.sourceSize.x, parameters.sourceSize.y, parameters.outputSize.x,
+	                 parameters.outputSize.y, parameters.windowOrigin.x, parameters.windowOrigin.y);
 	AF3 upscaled;
 	FsrEasuF(upscaled, AU2(gl_FragCoord.xy), con0, con1, con2, con3);
 	color = vec4(upscaled, 1.0);

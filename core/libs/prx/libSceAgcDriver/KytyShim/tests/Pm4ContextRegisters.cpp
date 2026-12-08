@@ -135,6 +135,32 @@ extern "C" int RunKytyPm4FsrTraceTest() {
 		check(9, Libs::Graphics::FsrTrace::Space::Uconfig,
 		      Libs::Graphics::Pm4::FSR_WINDOW_LEFT, 0x960);
 
+		// The setters must retain a coherent FSR window so the present path can
+		// upscale the 960x540 source rect into a 1920x1080 target.
+		send_context(Libs::Graphics::Pm4::PA_SC_FSR_ENABLE, 1);
+		send_uconfig(Libs::Graphics::Pm4::FSR_WINDOW_LEFT, 0);
+		send_uconfig(Libs::Graphics::Pm4::FSR_WINDOW_LEFT + 1, 960);
+		send_uconfig(Libs::Graphics::Pm4::FSR_CONTROL_POINTS_LEFT_Y + 0, 0);
+		send_uconfig(Libs::Graphics::Pm4::FSR_CONTROL_POINTS_LEFT_Y + 1, 540);
+		{
+			const auto& fsr    = cp.GetCtx().GetFsr();
+			const auto  window = fsr.Window(1920, 1080);
+			if (!fsr.Enabled() || !window.Valid() || window.left != 0 || window.top != 0 ||
+			    window.Width() != 960 || window.Height() != 540) {
+				throw std::runtime_error(
+				    "FSR window was not resolved to the 960x540 source rect");
+			}
+			if (fsr.Window(960, 540).Valid()) {
+				throw std::runtime_error("FSR window requested an upscale to the same extent");
+			}
+		}
+
+		// PA_SC_FSR_ENABLE=0 must leave the current path untouched.
+		send_context(Libs::Graphics::Pm4::PA_SC_FSR_ENABLE, 0);
+		if (cp.GetCtx().GetFsr().Window(1920, 1080).Valid()) {
+			throw std::runtime_error("disabled FSR still requested a window upscale");
+		}
+
 		std::printf("%s: ok\n", name);
 		return 0;
 	} catch (const std::exception& error) {

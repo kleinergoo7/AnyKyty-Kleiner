@@ -502,6 +502,13 @@ int GuestGpu::GetFrameNum() const {
 	return m_done_num;
 }
 
+HW::FsrState GuestGpu::GetFsrState() const {
+	if (m_gfx_cp == nullptr) {
+		return {};
+	}
+	return m_gfx_cp->GetFsrState();
+}
+
 CommandProcessor& GuestGpu::GetProcessor(uint32_t queue_id) {
 	if (queue_id == 0) {
 		return *m_gfx_cp;
