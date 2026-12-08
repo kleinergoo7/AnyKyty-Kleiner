@@ -1,7 +1,7 @@
 # Windows GCC non-LTO full build — 2026-12-08
 
-Status: **full guest build completed from a `407ff7a97b`-dirty working tree
-(product source `ef21edba` plus the EXECZ regression test); compilation/static
+Status: **full guest build completed at source `20c03238f3` (product source
+`ef21edba` plus the EXECZ regression test and documentation); compilation/static
 validation only. No Windows binary was executed.**
 
 ## Decision
@@ -49,10 +49,9 @@ Result: the final full default target completed (exit 0, `[636/637]` then the
 post-build step). The earlier `...-build-complete.log` ends at `[15/16]` and is
 not the exit proof; the full-build log is
 `/tmp/opencode/win-gcc-nolto-build4.log` (last line `[636/637]`), and
-`cmake --build ... -- -n` reports no work. A final incremental build after both EXECZ
-regression variants (`/tmp/opencode/win-gcc-final2.log`, `[17/18]`, exit 0)
-rebuilt the changed test; the PRX hashes below are unchanged from the preceding
-incremental build. Root `build.ninja` has zero `-flto`
+`cmake --build ... -- -n` reports no work. The final incremental build at `20c03238f3`
+(`/tmp/opencode/win-gcc-final4.log`, `[53/54]`, exit 0) rebuilt the test and the
+revision-bearing PRX; the hashes below are from that tree. Root `build.ninja` has zero `-flto`
 flags for the GCC guest build.
 
 The final link failure was `video_out_window_visual_tests.exe` selecting the GUI
@@ -76,15 +75,15 @@ FFmpeg build; this is a reproducibility gap, not a GCC compile failure.
   produced.
 - Key SHA-256:
   - `core/relinker/relinker.exe`
-    `556ca352f8b6302fafb6863a0bfe615875586cd5a0420a8f1602d88e672a2455`
+    `21beb27b5402554acf47bda908748e9e55d2fc1adf004eeb330642576b81ba16`
   - `core/libs/libs/libkernel.prx`
-    `684678b4aaa3f8ff86542e5ae383744a1bee8fb3b7e75999c2878b5ebce69448`
+    `639acdfc24887b1e15d24756043dacaf81506aacaf86989da5d9cfb8fa9cf596`
   - `core/libs/libs/libc.prx`
-    `8c14e55e7ca14d8c5aa5d3300ea8f8da5981f281d924ce2ccab0e4fe9d90578b`
+    `e76512e21ca226196e2d56736094e2b7418990c570442ebc30e3ddbe4ae443fb`
   - `core/libs/libs/libSceAgcDriver.prx`
-    `1eaf15b6308ec0a04dd18f99208b8d8c12a8edec66757234e990c3730f523dca`
+    `45af6b286dd94e88a95bbdb92734c75c6be59a120636328f9ebd8ec00384b14a`
   - `core/libs/libs/libSceVideoOut.prx`
-    `569690154d5e26dc14e4b09402bd7c6eb34a1cb0d29c39d5ae81d9043303fb33`
+    `7dd6d460d4bb02b44c62716e00eabed1a2d2a3d78b4cc0515024fd0c78a27c33`
   - `tests/guest_sysv_variadic_abi_tests.exe`
     `8eb2e0e4ade7209252c1d757df786471a0906d7036aceb0aa56843b3297686d8`
 

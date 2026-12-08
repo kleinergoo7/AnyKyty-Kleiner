@@ -9,8 +9,8 @@ Windows GCC build is a portability build, not the shipped Windows artifact.
 The builds are not all at one revision. The Linux Clang tree was rebuilt at
 `407ff7a97b` (documentation commit; product source `ef21edba`). Linux GCC and
 win-llvm are the earlier `1b0b6e9` full builds and therefore do not contain the
-EXECZ change. The win-gcc tree is a `407ff7a97b`-dirty working tree carrying the
-uncommitted test changes (product source `ef21edba`). Treat the four-build gate
+EXECZ change. The win-gcc tree is at `20c03238f3` (product source `ef21edba` plus the test
+and documentation commits). Treat the four-build gate
 as complete for compile/link/static validation at those recorded revisions;
 rebuild Linux GCC/win-llvm before claiming the EXECZ fix in them. The recorded
 build caches have an empty LLVM PGO profile, so this evidence claims ThinLTO,
@@ -21,7 +21,7 @@ not PGO application.
 | Linux Clang | build `407ff7a97b`; product source `ef21edba` | ThinLTO on; PGO profile empty in the recorded cache |
 | Linux GCC | `1b0b6e9` | GCC LTO on |
 | win-llvm | `1b0b6e9` | ThinLTO on; PGO profile empty/off in the recorded cache |
-| win-gcc | build `407ff7a97b` + uncommitted test (`-dirty`); product source `ef21edba` | non-LTO; Kyty GPU Clang subproject, stale PGO profile |
+| win-gcc | `20c03238f3`; product source `ef21edba` | non-LTO; Kyty GPU Clang subproject, stale PGO profile |
 
 The `-dirty` strings in some revision headers come from the documented
 `3rdparty/jxrlib`/`tracy` build patches, not the runtime sources.

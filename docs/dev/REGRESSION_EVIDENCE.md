@@ -4,7 +4,8 @@ Status: **partial final validation.** Linux native tests are real; Windows check
 are compilation/static only and no Windows binary was executed. Build evidence
 spans `1b0b6e98501b5de04912040c210c81c9b235c896` (Linux GCC, win-llvm) and
 `ef21edba12ea5ac530218c24f5360e07e30cb180` (product source for Linux Clang
-and win-gcc; their build trees are at `407ff7a97b`/dirty test edits). The current
+and win-gcc; the Linux Clang build tree is at `407ff7a97b`, win-gcc at
+`20c03238f3`). The current
 documentation tip is `b52002f31a` on `modernization/m3-m4`. The M1
 runtime gate failed at 480 s with an amdgpu ring timeout (see below).
 
