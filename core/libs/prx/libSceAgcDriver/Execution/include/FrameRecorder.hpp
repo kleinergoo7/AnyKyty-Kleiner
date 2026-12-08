@@ -70,10 +70,13 @@ private:
     void start();
     void finish();
     void emitMemory(bool snapshot);
-    void snapshotRanges();
+    void snapshotRanges(std::uint64_t group);
     void handleGuestRemap();
     void writeSparseBind(const FrameCaptureHook::SparseBindState& state, std::uint64_t supersededGroup = 0);
-    void collectRanges();
+    void flushSparseLocked();
+    static std::uint64_t Fingerprint(const std::vector<Range>& ranges);
+    bool MappingsChanged();
+    void collectRanges(std::vector<Range>& target);
     bool covers(std::uint64_t address, std::uint64_t bytes) const;
     void checkDisk() const;
     void stop(const char* reason) noexcept;
@@ -111,6 +114,13 @@ private:
     std::uint64_t remaps = 0;
     std::vector<Reference> references;
     FrameCaptureHook::DeviceIdentity deviceIdentity;
+    struct PendingSparse {
+        FrameCaptureHook::SparseBindState state;
+    };
+    std::mutex sparseMutex;
+    std::vector<PendingSparse> pendingSparse;
+    bool flushingSparse = false;
+    std::uint64_t mappingFingerprint = 0;
 };
 
 }

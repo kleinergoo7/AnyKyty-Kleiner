@@ -2031,6 +2031,12 @@ add_test(NAME kyty_shim_frame_capture_records COMMAND kyty_shim_generic_compute_
         $<TARGET_FILE:agc_frame_replay> --capture-records)
 set_tests_properties(kyty_shim_frame_capture_records PROPERTIES TIMEOUT 60
         PASS_REGULAR_EXPRESSION "kyty_shim_frame_capture_records: ok")
+add_test(NAME kyty_shim_remap_replay COMMAND kyty_shim_generic_compute_replay_tests
+        $<TARGET_FILE:agc_frame_replay> --remap-replay)
+set_tests_properties(kyty_shim_remap_replay PROPERTIES TIMEOUT 60
+        ENVIRONMENT "KYTY_GUEST_MIRROR=0"
+        SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_remap_replay: ok")
 if(NOT ANYPS5_ENABLE_ASAN AND NOT ANYPS5_ENABLE_TSAN)
     add_test(NAME kyty_shim_prepared_variant_first_use COMMAND kyty_shim_generic_compute_replay_tests
             $<TARGET_FILE:agc_frame_replay> --prepared)

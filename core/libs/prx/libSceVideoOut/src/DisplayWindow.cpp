@@ -277,6 +277,11 @@ void DisplayWindow::removeSubclass() noexcept {
 
 void DisplayWindow::applyAspectRatio(void* hwnd, std::uintptr_t edge, void* rect) const {
 #ifdef _WIN32
+    // This runs inside the Win32 WM_SIZING subclass procedure. A C++ exception
+    // must never unwind through the window procedure, so all failures (for
+    // example an extreme aspect ratio rejected by the AspectFit helpers) leave
+    // the proposed RECT untouched.
+    try {
     if (aspectWidth == 0 || aspectHeight == 0 || rect == nullptr) return;
     RECT windowBounds{};
     RECT clientBounds{};
@@ -299,6 +304,8 @@ void DisplayWindow::applyAspectRatio(void* hwnd, std::uintptr_t edge, void* rect
     const auto height = AgcDriver::ComputeHeightForWidth_nid_postfix(aspectWidth, aspectHeight, static_cast<std::uint32_t>(clientWidth));
     if (edge == WMSZ_TOPLEFT || edge == WMSZ_TOPRIGHT) bounds->top = bounds->bottom - static_cast<LONG>(height) - frameHeight;
     else bounds->bottom = bounds->top + static_cast<LONG>(height) + frameHeight;
+    } catch (...) {
+    }
 #else
     static_cast<void>(hwnd);
     static_cast<void>(edge);

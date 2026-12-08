@@ -31,6 +31,7 @@ bool HasAppIcon_nid_postfix();
 AppIconData GetAppIconData_nid_postfix();
 std::uint64_t GetAppDownloadDataSizeMiB_nid_postfix();
 std::uint32_t GetAppAttribute3_nid_no_patch();
+bool GetAppAttribute3IfPresent_nid_no_patch(std::uint32_t* attribute3);
 bool GetAppParamSfoAttribute_nid_no_patch(std::uint32_t* attribute);
 std::int32_t GetAppUserDefinedParam_nid_postfix(std::uint32_t index);
 

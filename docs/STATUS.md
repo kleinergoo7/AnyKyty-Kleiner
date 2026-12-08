@@ -22,12 +22,14 @@ which is the authoritative M1–M6 index.
   failed at 413 s with a ring timeout. The remaining runaway pixel/compute loops
   are a pre-existing old-shader-model limitation; **M4a** is the proposed
   dependency for the M1 runtime gate. This is not a 15-minute stability pass.
-- **M2 — implemented and pushed; acceptance incomplete.** Capture format v3,
+- **M2 — implemented and pushed; acceptance incomplete.** Capture format v4
+  (group-tagged remap snapshots, indirect fields, enforced reference hashes),
   replay/report tools, the capture diff and the shader differential are
-  committed on `m2-capture-replay`. The host strict round-trip and the
+  committed on `modernization/m3-m4`. The host strict round-trip and the
   twin/mutant differential pass. A complete live GTA VI frame is still not
-  replayable: the recorder stops after a guest remap, the memory image is stale
-  and the warm-up never reaches a flip.
+  replayable: the warm-up never reaches a flip, so live-frame and live-remap
+  replay remain outstanding. Strict replay deliberately refuses a remap;
+  non-strict replay supports at most one remap from the newest snapshot.
 - **M3–M6 — not milestone-started.** This includes M4a/M4b; M5 and M6 are out
   of scope for the current phase.
 

@@ -13,6 +13,8 @@
 #   scripts/ci/matrix.sh configure [config...]
 #   scripts/ci/matrix.sh build [config...] [--target TARGET] [--jobs N]
 #   scripts/ci/matrix.sh static [config...]
+#   scripts/ci/matrix.sh test [linux config...]
+#   scripts/ci/matrix.sh abi-static
 #   scripts/ci/matrix.sh all [config...]
 #   scripts/ci/matrix.sh list
 #
@@ -28,7 +30,7 @@ export LLVM_MINGW_ROOT=${LLVM_MINGW_ROOT:-/opt/llvm-mingw}
 CONFIGS=(linux-clang linux-gcc win-llvm win-gcc)
 
 usage() {
-  sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -57,9 +59,10 @@ configure_one() {
   fi
   case "$config" in
     linux-clang)
-      if [ ! -d /usr/include/c++/v1 ]; then
-        echo "[matrix] linux-clang requires the Ubuntu noble rootfs (Clang 20 + libc++ headers)." >&2
-        echo "[matrix] Run this command through $HOME/arch-work/noble-run.sh with /work/src and /work/linux-pristine bound." >&2
+      if ! command -v clang++ >/dev/null 2>&1 ||
+         ! printf '#include <vector>\nint main(){}\n' | clang++ -std=c++20 -stdlib=libc++ -x c++ -fsyntax-only - >/dev/null 2>&1; then
+        echo "[matrix] linux-clang needs a Clang with libc++ headers (for example the Ubuntu noble rootfs)." >&2
+        echo "[matrix] Run this command inside that rootfs with the source and build trees bound." >&2
         exit 2
       fi
       extra+=(
@@ -130,15 +133,15 @@ static_one() {
   while IFS= read -r -d '' file; do files+=("$file"); done \
     < <(find "$dir" -maxdepth 4 -type f \( -name '*.exe' -o -name '*.dll' \) -print0)
   if ((${#files[@]} == 0)); then
-    echo "[matrix] $config: no PE artifacts yet; configure/build first"
-    return 0
+    echo "[matrix] $config: no PE artifacts; build the configuration before static validation" >&2
+    return 1
   fi
   for file in "${files[@]}"; do
     echo "[matrix] PE $file"
-    llvm-readobj --file-headers --coff-exports --coff-imports "$file" >/dev/null
-    llvm-objdump -p "$file" >/dev/null
+    llvm-readobj --file-headers --coff-exports --coff-imports --unwind "$file" >/dev/null
+    llvm-objdump -p "$file" | sed -n 's/^[[:space:]]*DLL Name: /[matrix] dependency /p' | sort -u
   done
-  echo "[matrix] $config: PE static checks passed for ${#files[@]} artifact(s)"
+  echo "[matrix] $config: PE headers/imports/exports/unwind checked for ${#files[@]} artifact(s)"
 }
 
 if (($# == 0)); then usage; fi
@@ -166,6 +169,18 @@ case "$ACTION" in
   configure) for config in "${SELECTED[@]}"; do configure_one "$config"; done ;;
   build) for config in "${SELECTED[@]}"; do build_one "$config" "$TARGET" "$JOBS"; done ;;
   static) for config in "${SELECTED[@]}"; do static_one "$config"; done ;;
+  test)
+    for config in "${SELECTED[@]}"; do
+      case "$config" in
+        linux-clang|linux-gcc) ;;
+        *) echo "[matrix] test only applies to Linux configurations: $config" >&2; exit 2 ;;
+      esac
+      dir=$(config_build_dir "$config")
+      [ -f "$dir/build.ninja" ] || { echo "[matrix] $config is not configured" >&2; exit 2; }
+      ctest --test-dir "$dir" --output-on-failure
+    done
+    ;;
+  abi-static) "$ROOT_DIR/scripts/ci/windows-abi-static.sh" ;;
   all)
     for config in "${SELECTED[@]}"; do configure_one "$config"; done
     for config in "${SELECTED[@]}"; do build_one "$config" "$TARGET" "$JOBS"; done

@@ -1345,9 +1345,12 @@ void GuestMirror::BinderThread(std::stop_token stop) {
 			for (const auto& run: command.runs) {
 				AgcDriver::FrameCaptureHook::SparseBindState state;
 				state.resource         = AgcDriver::FrameCaptureHook::SparseResourceKind::GuestRange;
+				state.resourceId       = command.value;
 				state.address          = m_base + (run.first << m_block_bits);
 				state.bytes            = run.count << m_block_bits;
 				state.pageSize         = BlockSize();
+				state.bindingId        = command.value;
+				state.offset           = run.first << m_block_bits;
 				state.queueFamily      = m_graphics.sparse_family;
 				state.bind             = command.kind == Kind::Bind;
 				state.rendererObserved = true;

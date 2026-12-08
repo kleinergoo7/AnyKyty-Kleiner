@@ -2646,6 +2646,12 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		}
 		OperationState capture;
 		capture.operation        = Operation::Draw;
+		capture.argsAddress      = emit.indirect.address;
+		if (emit.indirect.address != 0) {
+			// The recorder copies at most one command. Indexed commands are five
+			// dwords; non-indexed commands are four.
+			capture.argsBytes = (draw.indexed ? 5u : 4u) * sizeof(uint32_t);
+		}
 		capture.stage            = 1;
 		capture.shaderHash       = program.shader_hash;
 		capture.moduleId         = state.ps_input_info.stage.module->id;

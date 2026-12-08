@@ -343,8 +343,10 @@ ParsedParamJson parseParamJson(const std::filesystem::path& paramJsonPath) {
     if (const JsonValue* attribute = findObjectMember(root, "attribute3")) {
         const auto& number = attribute->numberText;
         if (attribute->type != JsonType::Number || number.find_first_of("-.eE") != std::string::npos) throw std::runtime_error("param.json attribute3 is not an unsigned integer");
-        const auto parsed = std::from_chars(number.data(), number.data() + number.size(), result.attribute3);
+        std::uint32_t attribute3 = 0;
+        const auto parsed = std::from_chars(number.data(), number.data() + number.size(), attribute3);
         if (parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size()) throw std::runtime_error("param.json attribute3 exceeds uint32 range");
+        result.attribute3 = attribute3;
     }
     if (const JsonValue* kernel = findObjectMember(root, "kernel")) {
         if (const JsonValue* flexible = findObjectMember(*kernel, "flexibleMemorySize")) {

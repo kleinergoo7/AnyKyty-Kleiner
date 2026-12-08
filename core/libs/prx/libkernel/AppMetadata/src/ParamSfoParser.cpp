@@ -87,5 +87,7 @@ ParsedParamJson parseParamSfo(const std::filesystem::path& paramSfoPath) {
     }
     const auto attribute = integers.find("ATTRIBUTE");
     result.paramSfoAttribute = attribute != integers.end() ? static_cast<std::uint32_t>(attribute->second) : 0u;
+    const auto attribute3 = integers.find("ATTRIBUTE3");
+    if (attribute3 != integers.end()) result.paramSfoAttribute3 = static_cast<std::uint32_t>(attribute3->second);
     return result;
 }

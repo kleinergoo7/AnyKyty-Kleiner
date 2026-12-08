@@ -179,12 +179,33 @@ void FilterFrameCapture(const std::filesystem::path& source, const std::filesyst
                 continue;
             }
             const auto bytes = reader.Read(chunk);
-            if (chunk.kind == AgcDriver::FrameMemoryKind::Snapshot) writer.WriteSnapshot(chunk.address, bytes);
+            if (chunk.kind == AgcDriver::FrameMemoryKind::Snapshot) writer.WriteSnapshot(chunk.group, chunk.address, bytes);
             else if (chunk.kind == AgcDriver::FrameMemoryKind::Delta) writer.WriteDelta(chunk.group, chunk.completed, chunk.address, bytes);
             else if (chunk.kind == AgcDriver::FrameMemoryKind::Reference) writer.WriteReference(chunk.group, chunk.address, bytes);
             else throw std::runtime_error("frame capture filter: unknown memory kind");
         }
-        writer.Finish(reader.Header());
+        std::uint64_t remaps = 0;
+        for (std::size_t index = 0; index < reader.Calls().size(); ++index) {
+            if (plan.calls.contains(index)) continue;
+            const auto& call = reader.Calls()[index];
+            if (call.kind != AgcDriver::FrameCallKind::SparseBind) continue;
+            if ((AgcDriver::DecodeSparseBind(call).flags & AgcDriver::FrameSparseBindFlags::RemapBoundary) != 0) ++remaps;
+        }
+        std::string header = reader.Header();
+        const auto replaceField = [&header](std::string_view key, std::string_view value) {
+            const auto at = header.find(key);
+            if (at == std::string::npos) return;
+            const auto begin = at + key.size();
+            const auto end = header.find_first_of(",}", begin);
+            if (end == std::string::npos) return;
+            header.replace(begin, end - begin, value);
+        };
+        replaceField("\"remaps\":", std::to_string(remaps));
+        // Any removed record makes the capture a minimization artifact, not a
+        // complete recording. Never let it claim memory completeness.
+        const bool complete = plan.calls.empty() && plan.chunks.empty() && removedGroups.empty();
+        replaceField("\"memory_complete\":", complete ? "true" : "false");
+        writer.Finish(header);
     } catch (...) {
         if (createdDestination) {
             std::error_code error;

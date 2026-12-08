@@ -1490,7 +1490,7 @@ int captureRecords(const std::filesystem::path& tool, const std::filesystem::pat
               .address = Output,
               .values = {0, 0x8000000022000000ull, 2, 2, 0, 0, 0, 0, 0}});
         emit({.kind = FrameCallKind::End, .values = {}});
-        writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"calls_format\":3,\"source\":\"synthetic\","
+        writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"calls_format\":4,\"source\":\"synthetic\","
                       "\"device\":\"synthetic RADV\",\"device_identity\":{\"vendor_id\":4098,\"device_id\":26591,"
                       "\"driver_version\":33562624,\"driver_id\":3,\"api_version\":4206592,\"queue_family\":1,"
                       "\"device_type\":2,\"subgroup_size\":64,\"capabilities\":27,"
@@ -1521,6 +1521,87 @@ int captureRecords(const std::filesystem::path& tool, const std::filesystem::pat
     std::cout << "kyty_shim_frame_capture_records: ok (sparse bind/unbind, remap boundary, device identity, indirect arguments, reference manifest)\n";
     return 0;
 }
+
+int remapReplay(const std::filesystem::path& tool, const std::filesystem::path& root) {
+    using AgcDriver::FrameCallKind;
+    const auto directory = root / "remap-replay";
+    const auto capture = directory / "capture";
+    std::filesystem::create_directories(directory);
+    constexpr std::uint64_t RangeA = GuestBase;
+    constexpr std::uint64_t RangeB = GuestBase + 0x30000;
+    std::vector<std::byte> first(0x4000, std::byte{0x5a});
+    std::vector<std::byte> second(0x4000);
+    for (std::size_t index = 0; index < second.size(); ++index) {
+        second[index] = static_cast<std::byte>((index * 37u + 11u) & 0xffu);
+    }
+    char referenceHash[32];
+    std::snprintf(referenceHash, sizeof(referenceHash), "%016llx",
+                  static_cast<unsigned long long>(AgcDriver::FrameContentHash(std::span<const std::byte>(second).first(16))));
+    {
+        AgcDriver::FrameCaptureWriter writer(capture);
+        writer.WriteRange(RangeA, first.size(), AgcDriver::FrameRangeKind::Watched, 3,
+                          AgcDriver::FrameRangeAccess::Readable | AgcDriver::FrameRangeAccess::Writable);
+        writer.WriteRange(RangeB, second.size(), AgcDriver::FrameRangeKind::Watched, 3,
+                          AgcDriver::FrameRangeAccess::Readable | AgcDriver::FrameRangeAccess::Writable);
+        writer.WriteSnapshot(0, RangeA, first);
+        writer.WriteSnapshot(1, RangeB, second);
+        std::uint64_t ordinal = 0;
+        const auto emit = [&](AgcDriver::FrameCall call) {
+            call.ordinal = ++ordinal;
+            call.thread = 1;
+            writer.WriteCall(call);
+        };
+        emit({.kind = FrameCallKind::FrameStart, .values = {0}});
+        AgcDriver::FrameCall memory;
+        memory.kind = FrameCallKind::Memory;
+        memory.values = {0, 0};
+        emit(memory);
+        AgcDriver::FrameCall remap;
+        remap.kind = FrameCallKind::SparseBind;
+        remap.address = RangeB;
+        remap.size = second.size();
+        remap.values = {static_cast<std::uint64_t>(AgcDriver::FrameSparseResourceKind::GuestRange), 1, RangeB,
+                        second.size(), 4096, 1, 0, 1, 0,
+                        AgcDriver::FrameSparseBindFlags::RemapBoundary | AgcDriver::FrameSparseBindFlags::GuestRange,
+                        0};
+        emit(remap);
+        AgcDriver::FrameCall boundary;
+        boundary.kind = FrameCallKind::Memory;
+        boundary.flags = AgcDriver::FrameMemoryFlags::RemapSnapshot;
+        boundary.values = {1, 0};
+        emit(boundary);
+        emit({.kind = FrameCallKind::End, .values = {}});
+        writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"calls_format\":4,\"source\":\"synthetic\","
+                      "\"arena_base\":65536,\"arena_bytes\":1082331693056,\"remaps\":1,"
+                      "\"memory_complete\":true,\"expected\":{\"references\":[]}}\n");
+    }
+    const auto log = capture / "replay.log";
+    const auto command = quote(tool) + " " + quote(capture) +
+                         " --strict --no-synthesize --repeat 1 --cold-pipelines --output-hash " +
+                         std::to_string(RangeB) + ":16 > " + quote(log) + " 2>&1";
+    std::fflush(nullptr);
+#ifdef _WIN32
+    const int status = std::system(('"' + command + '"').c_str());
+#else
+    const int status = std::system(command.c_str());
+#endif
+    const auto result = readFile(log);
+    if (result.find("no mirror") != std::string::npos || result.find("sparse address space") != std::string::npos ||
+        result.find("cannot run on this GPU") != std::string::npos) {
+        std::cout << "kyty_shim_remap_replay: skipped (no usable sparse mirror)\n";
+        return 77;
+    }
+    const auto expected = std::string("\"hash\":\"") + referenceHash + "\"";
+    if (status != 0 || result.find(expected) == std::string::npos ||
+        result.find("\"remap_boundaries\":1") == std::string::npos) {
+        std::cerr << "remap replay files: " << directory << '\n' << result << '\n';
+        throw std::runtime_error("the group-tagged remap replay did not restore the boundary snapshot");
+    }
+    if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) std::filesystem::remove_all(root);
+    std::cout << "kyty_shim_remap_replay: ok (initial snapshot, one boundary, restored post-remap memory)\n";
+    return 0;
+}
+
 
 int shaderDifferential(const std::filesystem::path& tool, const std::filesystem::path& root) {
     setVariable("KYTY_GUEST_MIRROR", "0");
@@ -1593,9 +1674,10 @@ int main(int argc, char** argv) {
                                           std::strcmp(argv[2], "--heap-images") != 0 &&
                                           std::strcmp(argv[2], "--heap-forms") != 0 &&
                                           std::strcmp(argv[2], "--capture-records") != 0 &&
+                                          std::strcmp(argv[2], "--remap-replay") != 0 &&
                                           std::strcmp(argv[2], "--shader-differential") != 0))) {
             throw std::runtime_error("usage: kyty_shim_generic_compute_replay_tests <agc_frame_replay> "
-                                     "[--prepared|--rt-stats-cache|--warmup-release|--heap-images|--heap-forms|--capture-records|--shader-differential]");
+                                     "[--prepared|--rt-stats-cache|--warmup-release|--heap-images|--heap-forms|--capture-records|--remap-replay|--shader-differential]");
         }
         const std::filesystem::path tool = argv[1];
         const auto root = std::filesystem::temp_directory_path() /
@@ -1608,6 +1690,7 @@ int main(int argc, char** argv) {
             if (std::strcmp(argv[2], "--prepared") == 0) return prepared(tool, root);
             if (std::strcmp(argv[2], "--warmup-release") == 0) return warmupRelease(tool, root);
             if (std::strcmp(argv[2], "--capture-records") == 0) return captureRecords(tool, root);
+            if (std::strcmp(argv[2], "--remap-replay") == 0) return remapReplay(tool, root);
             if (std::strcmp(argv[2], "--shader-differential") == 0) return shaderDifferential(tool, root);
             return rtStatsCache(tool, root);
         }
