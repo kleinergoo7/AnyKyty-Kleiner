@@ -92,9 +92,11 @@ FFmpeg build; this is a reproducibility gap, not a GCC compile failure.
 - Parallel `llvm-readobj --file-headers --coff-imports --coff-exports --unwind`
   and `llvm-objdump -p` over the relinker, ABI executable and 413 unpatched
   PRX files: **415 checked, 0 failures**. `scripts/ci/matrix.sh static win-gcc` now
-  scans all `.exe`/`.dll`/`.prx` artifacts (a superset of these 415); the exact
-  413 unpatched PRX + relinker + ABI check was rerun manually with 0 failures.
-  The recorded manual run is in the build-tree evidence logs.
+  scans all `.exe`/`.dll`/`.prx` artifacts; its final run checked **3,991
+  artifacts with rc 0** (`/tmp/opencode/matrix-static-final.log`). That is a
+  superset of the targeted 415 check (413 unpatched PRX + relinker + ABI), which
+  was also rerun manually with 0 failures. The recorded manual run is in the
+  build-tree evidence logs.
 - ABI executable: COFF x86-64, console subsystem, 85 `.pdata`/`.xdata` entries,
   no export table, KERNEL32/UCRT/`libstdc++-6.dll` imports.
 - No Windows binary was executed.
