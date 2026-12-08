@@ -47,9 +47,10 @@ Result: the final full default target completed (exit 0, `[636/637]` then the
 post-build step). The earlier `...-build-complete.log` ends at `[15/16]` and is
 not the exit proof; the full-build log is
 `/tmp/opencode/win-gcc-nolto-build4.log` (last line `[636/637]`), and
-`cmake --build ... -- -n` reports no work. A final incremental build after the
-EXECZ regression test (`/tmp/opencode/win-gcc-final-incremental.log`, `[56/57]`,
-exit 0) rebuilt the changed test and PRX; the hashes below are from that tree. Root `build.ninja` has zero `-flto`
+`cmake --build ... -- -n` reports no work. A final incremental build after both EXECZ
+regression variants (`/tmp/opencode/win-gcc-final2.log`, `[17/18]`, exit 0)
+rebuilt the changed test; the PRX hashes below are unchanged from the preceding
+incremental build. Root `build.ninja` has zero `-flto`
 flags for the GCC guest build.
 
 The final link failure was `video_out_window_visual_tests.exe` selecting the GUI
