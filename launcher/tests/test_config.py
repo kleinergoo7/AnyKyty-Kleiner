@@ -78,6 +78,9 @@ class ConfigTests(unittest.TestCase):
         archive = Profile(key="old", package_path=str(self.root / "app0.zar")).to_dict()
         archive.pop("input_kind")
         self.assertEqual(Profile.from_dict(archive).input_kind, "zar")
+        empty = Profile(key="old", package_path="").to_dict()
+        empty.pop("input_kind")
+        self.assertEqual(Profile.from_dict(empty).input_kind, "pkg")
 
     def test_profile_directories_are_separate(self):
         store = ConfigStore(self.root)

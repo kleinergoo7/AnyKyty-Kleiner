@@ -20,12 +20,12 @@ from typing import Any
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-from .archive import (create_save_directories, find_app0_zar, folder_has_executable,
-                      input_kind, merge_tree, open_input_stream, stage_app0_from_folder,
-                      stage_sce_sys)
+from .archive import (create_save_directories, find_app0_zar, input_kind, merge_tree,
+                      open_input_stream, stage_app0_from_folder, stage_sce_sys)
 from .config import (APP_NAME, VERSION, AppConfig, ConfigError, ConfigStore, Profile,
                      default_profile_settings, make_profile_key)
-from .cpu import detect_features, to_intel_requested
+from .cpu import (allow_no_avx2, avx2_required, build_march, detect_features,
+                  to_intel_requested)
 from .errors import write_summary
 from .fps import fps_text
 from .hardware import HardwareInfo, detect_hardware, hardware_lines
@@ -38,6 +38,13 @@ from .runner import (CacheResetError, LaunchError, build_launch_context, cache_s
                      collect_fps, ensure_libraries, reset_cache)
 from .util import ensure_dir, human_size, identity_for_input, timestamp_slug
 from .validation import ValidationError, parse_env_lines, validate_advanced, validate_settings
+
+
+def _remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
 
 
 class LauncherApp:
@@ -582,12 +589,6 @@ class LauncherApp:
             return
         kind = input_kind(input_path)
         effective_path = input_path
-        if kind == "folder" and not folder_has_executable(input_path):
-            archive = find_app0_zar(input_path)
-            if archive is not None:
-                effective_path = archive
-                kind = "zar"
-                self._append_log(f"Using {archive.name} found in the selected folder")
         self.var_status.set("Inspecting input…")
         self._append_log(f"Inspecting {kind} {effective_path}")
         source_root = self.var_source_root.get().strip()
@@ -611,28 +612,38 @@ class LauncherApp:
                 lib = library_check.path if library_check is not None else ""
                 ensure_dir(self.store.data_dir / "helpers")
                 input_path = effective_path
+                selected_kind = kind
                 stream = open_input_stream(input_path, lib, source_root=source_root)
                 stream.open()
                 scan = discover_package(stream, str(input_path))
-                identity = identity_for_input(input_path, kind)
+                if selected_kind == "folder" and not scan.selected:
+                    archive = find_app0_zar(input_path)
+                    if archive is not None:
+                        self.events.put(("log", f"Using {archive.name} found in the selected folder"))
+                        input_path = archive
+                        selected_kind = "zar"
+                        stream = open_input_stream(input_path, "", source_root=source_root)
+                        stream.open()
+                        scan = discover_package(stream, str(input_path))
+                identity = identity_for_input(input_path, selected_kind)
                 metadata = scan.to_metadata()
                 key = make_profile_key(metadata.get("title_id", ""),
                                        metadata.get("content_version", ""),
                                        identity.get("fingerprint", ""))
-                game_dir = str(input_path.resolve() if kind == "folder" else input_path.resolve().parent)
+                game_dir = str(input_path.resolve() if selected_kind == "folder" else input_path.resolve().parent)
                 try:
                     profile = self.store.load_profile(key)
                 except ConfigError:
                     profile = None
                 if profile is None:
                     profile = self.store.create_profile(input_path, identity, metadata,
-                                                        scan.selected, input_kind=kind,
+                                                        scan.selected, input_kind=selected_kind,
                                                         game_dir=game_dir)
                 else:
                     previous_path = profile.package_path
                     previous_fingerprint = profile.fingerprint
                     profile.package_path = str(input_path.resolve())
-                    profile.input_kind = kind
+                    profile.input_kind = selected_kind
                     profile.game_dir = game_dir
                     profile.package_size = identity["size"]
                     profile.package_mtime_ns = identity["mtime_ns"]
@@ -702,11 +713,6 @@ class LauncherApp:
             "", self.var_source_root.get().strip(), str(Path(__file__).resolve().parents[1]))
         self.var_relinker.set(relinker)
         self.var_unwrap.set(helper)
-        self.prepare_button.configure(state="disabled")
-        self.var_progress.set(0)
-        self.var_progress_text.set("Starting preparation…")
-        self.var_status.set("Preparing executable…")
-
         profile = self.profile
         package = profile.package_path
         kind = profile.input_kind or input_kind(Path(package))
@@ -728,13 +734,7 @@ class LauncherApp:
         mode = self.var_to_intel.get()
         features = detect_features(source_root=source_root)
         self.cpu_features = features
-        if not features.avx2:
-            self.prepare_button.configure(state="normal")
-            messagebox.showerror(
-                "CPU",
-                "This AnyKyty build needs an x86-64-v3 CPU with AVX2.\n\n"
-                f"Detected: {features.describe()}",
-                parent=self.root)
+        if not self._require_avx2():
             return
         if mode == "auto":
             to_intel = to_intel_requested(features)
@@ -748,7 +748,6 @@ class LauncherApp:
         try:
             extra_args = parse_extra_relinker_args(self.var_relinker_args.get())
         except PrepareError as error:
-            self.prepare_button.configure(state="normal")
             messagebox.showerror("Relinker arguments", str(error), parent=self.root)
             return
         output = self.store.run_dir(profile.key) / "app.elf"
@@ -789,17 +788,31 @@ class LauncherApp:
                     log=log, progress=progress)
                 run_dir = self.store.run_dir(profile.key)
                 app0 = run_dir / "app0"
-                if app0.is_symlink() or app0.is_file():
-                    app0.unlink()
-                elif app0.is_dir():
-                    shutil.rmtree(app0)
-                app0.mkdir(parents=True, exist_ok=True)
+                app0_new = run_dir / "app0.new"
+                app0_old = run_dir / "app0.old"
+                for path in (app0_new, app0_old):
+                    if path.exists() or path.is_symlink():
+                        _remove_path(path)
+                app0_new.mkdir(parents=True, exist_ok=True)
                 staged = 0
                 if kind == "folder":
-                    staged = stage_app0_from_folder(profile.game_dir or package, app0)
-                merged = merge_tree(workdir / "app0", app0)
+                    staged = stage_app0_from_folder(profile.game_dir or package, app0_new)
+                merged = merge_tree(workdir / "app0", app0_new)
                 if kind != "folder":
-                    staged = stage_sce_sys(stream, app0)
+                    staged = stage_sce_sys(stream, app0_new)
+                if app0.exists() or app0.is_symlink():
+                    app0.rename(app0_old)
+                try:
+                    app0_new.rename(app0)
+                except OSError:
+                    if app0_old.exists() or app0_old.is_symlink():
+                        app0_old.rename(app0)
+                    raise
+                try:
+                    if app0_old.exists() or app0_old.is_symlink():
+                        _remove_path(app0_old)
+                except OSError:
+                    pass
                 create_save_directories(run_dir)
                 log(f"staged app0 files={staged}, relinker app0 files={merged}; "
                     "save directories ready")
@@ -817,22 +830,39 @@ class LauncherApp:
                 self.store.save_profile(profile)
                 self.events.put(("prepare_done", result))
             except Exception as error:
+                try:
+                    pending = self.store.run_dir(profile.key) / "app0.new"
+                    if pending.exists() or pending.is_symlink():
+                        _remove_path(pending)
+                except OSError:
+                    pass
+                profile.prepared = {}
+                try:
+                    self.store.save_profile(profile)
+                except Exception:
+                    pass
                 self.events.put(("error", "Preparation failed", str(error)))
                 self.events.put(("prepare_reset",))
             finally:
                 pass
 
+        self.prepare_button.configure(state="disabled")
+        self.var_progress.set(0)
+        self.var_progress_text.set("Starting preparation…")
+        self.var_status.set("Preparing executable…")
         threading.Thread(target=worker, daemon=True).start()
 
     def _require_avx2(self) -> bool:
         features = self.cpu_features or detect_features(source_root=self.var_source_root.get().strip())
         self.cpu_features = features
-        if features.avx2:
+        march = build_march()
+        if features.avx2 or not avx2_required(march) or allow_no_avx2():
             return True
         messagebox.showerror(
             "CPU",
-            "This AnyKyty build needs an x86-64-v3 CPU with AVX2.\n\n"
-            f"Detected: {features.describe()}",
+            f"This AnyKyty build targets {march or 'x86-64-v3'} and needs a CPU with AVX2.\n\n"
+            f"Detected: {features.describe()}\n\n"
+            "Set ANYKYTY_ALLOW_NO_AVX2=1 only if you know this build does not need AVX2.",
             parent=self.root)
         return False
 
@@ -913,7 +943,7 @@ class LauncherApp:
         self.root.after(1500, self._live_fps_tick)
 
     def _stop(self) -> None:
-        if self.proc is None:
+        if self.proc is None or self.proc.poll() is not None:
             return
         self.stop_requested = True
         self.var_status.set("Stopping game…")
@@ -1184,11 +1214,12 @@ class LauncherApp:
             if not messagebox.askyesno("Quit", "The game is still running. Stop it and quit?",
                                        parent=self.root):
                 return
-            self.stop_requested = True
-            try:
-                self.proc.terminate()
-            except OSError:
-                pass
+            if self.proc.poll() is None:
+                self.stop_requested = True
+                try:
+                    self.proc.terminate()
+                except OSError:
+                    pass
         self._closing = True
         try:
             self._save_all()

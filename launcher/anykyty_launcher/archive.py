@@ -48,26 +48,24 @@ def input_kind(path: str | Path) -> str:
 
 
 def find_app0_zar(folder: str | Path) -> Path | None:
-    """Return a case-insensitive ``app0.zar`` inside a game folder."""
+    """Return a case-insensitive ``app0.zar`` for a game folder.
+
+    The launcher also accepts a selected ``app0`` directory; in that layout the
+    archive sits beside it, not inside it.
+    """
     folder = Path(folder)
-    try:
-        children = sorted(folder.iterdir(), key=lambda item: item.name.casefold())
-    except OSError:
-        return None
-    for child in children:
-        if child.is_file() and child.name.casefold() == "app0.zar":
-            return child
+    bases = [folder]
+    if folder.name.casefold() == "app0":
+        bases.append(folder.parent)
+    for base in bases:
+        try:
+            children = sorted(base.iterdir(), key=lambda item: item.name.casefold())
+        except OSError:
+            continue
+        for child in children:
+            if child.is_file() and child.name.casefold() == "app0.zar":
+                return child
     return None
-
-
-def folder_has_executable(folder: str | Path) -> bool:
-    folder = Path(folder)
-    for relative in ("app0/eboot.bin", "app0/eboot.elf", "app0/eboot.self",
-                     "app0/eboot.fself", "eboot.bin", "eboot.elf", "eboot.self",
-                     "eboot.fself"):
-        if (folder / relative).is_file():
-            return True
-    return False
 
 
 class ZarStream:

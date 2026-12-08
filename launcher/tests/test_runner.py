@@ -1,5 +1,6 @@
 import json
 import os
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -77,6 +78,22 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn("ANYPS5_PKG", context.env)
         self.assertNotIn("ANYPS5_APP0_ZAR", context.env)
         self.assertEqual(context.env["ANYPS5_APP0_ZAR_NONE"], "1")
+
+    def test_folder_with_app0_zar_uses_the_archive(self):
+        folder = self.root / "game-with-archive"
+        (folder / "app0").mkdir(parents=True)
+        (folder / "app0" / "eboot.bin").write_bytes(b"\x7fELF")
+        archive = folder / "app0.zar"
+        footer = bytearray(144)
+        struct.pack_into(">I", footer, 136, 0x61BF3A01)
+        struct.pack_into(">I", footer, 140, 0x169F52D6)
+        archive.write_bytes(b"\0" * 32 + bytes(footer))
+        self.profile.input_kind = "folder"
+        self.profile.package_path = str(folder)
+        self.config.libpkgstream_path = ""
+        context = build_launch_context(self.profile, self.config, None, self.settings)
+        self.assertEqual(context.env["ANYPS5_APP0_ZAR"], str(archive))
+        self.assertNotIn("ANYPS5_APP0_ZAR_NONE", context.env)
 
     def test_custom_launch_command_placeholders(self):
         self.profile.advanced = {

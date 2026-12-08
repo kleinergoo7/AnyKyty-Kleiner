@@ -122,6 +122,14 @@ def find_libraries(explicit: str = "", source_root: str = "",
     return ""
 
 
+def _safe_relative(path: str) -> bool:
+    """Reject empty, parent, separator and drive-prefix components."""
+    return bool(path) and all(
+        part and part not in (".", "..") and ":" not in part
+        for part in path.replace("\\", "/").split("/")
+    )
+
+
 def is_elf_file(path: str | Path) -> bool:
     try:
         with Path(path).open("rb") as handle:
@@ -411,6 +419,12 @@ def prepare_executable(stream: Any, scan: PackageScan, options: PrepareOptions,
             "The relinker was not found. Set its path in Advanced settings, or build it "
             "with ANYPS5_RELINKER_ONLY=ON. No files were changed.")
     work = ensure_dir(Path(options.workdir))
+    for stale in ("inputs", "app0"):
+        target = work / stale
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        elif target.is_dir():
+            shutil.rmtree(target)
     inputs = ensure_dir(work / "inputs")
     executable, modules = stage_inputs_stream(stream, scan, options, inputs, log, progress)
     output = work / "app.elf.new"
@@ -489,6 +503,8 @@ def stage_inputs_stream(stream: Any, scan: PackageScan, options: PrepareOptions,
     parent_prefix = executable_parent + "/" if executable_parent else ""
     for index, module in enumerate(scan.modules, 1):
         relative = module.path[len(parent_prefix):] if parent_prefix and module.path.startswith(parent_prefix) else module.path
+        if not _safe_relative(relative):
+            raise PrepareError(f"The module path is not safe to stage: {module.path}")
         destination = inputs / relative
         if log:
             log(f"Streaming module {index}/{total_modules}: {module.path}")

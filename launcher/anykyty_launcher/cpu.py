@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -89,6 +90,27 @@ def detect_features(
         except ToolError:
             pass
     return parse_cpuinfo(_cpuinfo_text())
+
+
+def build_march(path: str | Path | None = None) -> str:
+    """Return the release build target from ``build-info.json``, if present."""
+    manifest = Path(path) if path else Path(__file__).resolve().parents[2] / "build-info.json"
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("march", "") or "")
+
+
+def avx2_required(march: str) -> bool:
+    return march.strip().casefold() in {"x86-64-v3", "x86-64-v4", "znver3", "znver4"}
+
+
+def allow_no_avx2(env: dict[str, str] | None = None) -> bool:
+    environment = os.environ if env is None else env
+    return (environment.get("ANYKYTY_ALLOW_NO_AVX2") or "").strip().casefold() in _TRUE
 
 
 def to_intel_requested(features: CpuFeatures, env: dict[str, str] | None = None) -> bool:

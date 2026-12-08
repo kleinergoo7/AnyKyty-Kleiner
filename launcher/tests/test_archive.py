@@ -5,9 +5,9 @@ from pathlib import Path
 from unittest import mock
 
 from anykyty_launcher.archive import (FolderStream, ZarStream, create_save_directories,
-                                      find_app0_zar, folder_has_executable, input_kind,
-                                      is_zar_file, merge_tree, open_input_stream,
-                                      stage_app0_from_folder, stage_sce_sys)
+                                      find_app0_zar, input_kind, is_zar_file, merge_tree,
+                                      open_input_stream, stage_app0_from_folder, stage_sce_sys)
+from anykyty_launcher.pkgstream import discover_package
 from anykyty_launcher.util import identity_for_input
 
 
@@ -47,15 +47,27 @@ class FolderStreamTests(unittest.TestCase):
         self.assertTrue((target / "sce_module" / "libc.prx").is_file())
 
     def test_folder_app0_zar_is_detected_and_not_staged(self):
-        archive = self.root / "app0.zar"
+        source = self.root / "archive-only"
+        source.mkdir()
+        archive = source / "app0.zar"
         archive.write_bytes(b"archive")
-        self.assertEqual(find_app0_zar(self.root), archive)
-        self.assertFalse(folder_has_executable(self.root))
+        self.assertEqual(find_app0_zar(source), archive)
+        sibling = self.root / "sibling"
+        (sibling / "app0").mkdir(parents=True)
+        sibling_archive = sibling / "app0.zar"
+        sibling_archive.write_bytes(b"archive")
+        self.assertEqual(find_app0_zar(sibling / "app0"), sibling_archive)
         target = self.root / "run" / "app0"
-        stage_app0_from_folder(self.root, target)
+        stage_app0_from_folder(source, target)
         self.assertFalse((target / "app0.zar").exists())
-        (self.root / "app0" / "eboot.bin").write_bytes(b"\x7fELF")
-        self.assertTrue(folder_has_executable(self.root))
+
+    def test_folder_discovery_finds_app_elf_and_bare_eboot(self):
+        for name in ("app.elf", "eboot"):
+            folder = self.root / name.replace(".", "-")
+            folder.mkdir()
+            (folder / name).write_bytes(b"\x7fELF" + b"\0" * 8)
+            scan = discover_package(FolderStream(folder), str(folder))
+            self.assertEqual(scan.selected, name)
 
     def test_merge_tree_lets_relinker_output_replace_generated_files(self):
         target = self.root / "run" / "app0"
@@ -95,6 +107,19 @@ class ZarStreamTests(unittest.TestCase):
                 param = stream.lookup_ci("SCE_SYS/PARAM.JSON")
                 self.assertEqual(param.size, 2)
                 self.assertEqual(stream.read(stream.lookup("eboot.bin").handle, 0, 4), b"\x7fELF")
+
+
+class FolderArchiveRoutingTests(unittest.TestCase):
+    def test_archive_only_folder_falls_back_to_app0_zar(self):
+        fixture = Path(__file__).resolve().parents[2] / "rust/anykyty-core/tests/fixtures/small.zar"
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            archive = folder / "app0.zar"
+            archive.write_bytes(fixture.read_bytes())
+            self.assertFalse(discover_package(FolderStream(folder), str(folder)).selected)
+            found = find_app0_zar(folder)
+            self.assertEqual(found, archive)
+            self.assertEqual(discover_package(ZarStream(found), str(found)).selected, "eboot.bin")
 
 
 class InputKindTests(unittest.TestCase):

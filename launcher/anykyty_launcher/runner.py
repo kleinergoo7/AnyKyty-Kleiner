@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .archive import input_kind
+from .archive import find_app0_zar, input_kind, is_zar_file
 from .config import AppConfig, Profile
 from .fps import (LogFps, RenderedFps, ReportFps, parse_frame_profile, parse_log_text,
                   parse_report, summary_line)
@@ -198,8 +198,13 @@ def build_launch_context(profile: Profile, config: AppConfig, hardware: Hardware
     else:
         environment.pop("ANYPS5_PKG", None)
         environment.pop("ANYPS5_PKGSTREAM", None)
-        environment.pop("ANYPS5_APP0_ZAR", None)
-        environment["ANYPS5_APP0_ZAR_NONE"] = "1"
+        archive = find_app0_zar(package)
+        if archive is not None and is_zar_file(archive):
+            environment["ANYPS5_APP0_ZAR"] = str(archive)
+            environment.pop("ANYPS5_APP0_ZAR_NONE", None)
+        else:
+            environment.pop("ANYPS5_APP0_ZAR", None)
+            environment["ANYPS5_APP0_ZAR_NONE"] = "1"
     environment["ANYPS5_INPUT_CONFIG"] = input_path
     environment["ANYPS5_LOG_FILE"] = str(final_log)
     if log_level == "Quiet":

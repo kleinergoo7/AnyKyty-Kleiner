@@ -188,10 +188,10 @@ class Profile:
             version=int(data.get("version", 1) or 1),
         )
         if profile.input_kind not in ("pkg", "zar", "folder"):
-            path = Path(profile.package_path)
-            if path.is_dir():
+            path = Path(profile.package_path) if profile.package_path else None
+            if path is not None and path.is_dir():
                 profile.input_kind = "folder"
-            elif path.suffix.casefold() == ".zar":
+            elif path is not None and path.suffix.casefold() == ".zar":
                 profile.input_kind = "zar"
             else:
                 profile.input_kind = "pkg"
