@@ -88,6 +88,17 @@ to BMPs under `<data-disk>/anykyty-test/window-visual` (outside Git). The test
 asserts the initial extent, SDL window extent, image rect, bar pixels and exact
 fills.
 
+## M4a controlled donor port
+
+`m4a-donor-port` / merge `9e03a0e`: 26/26 shader/recompiler/descriptor/wave/EXEC
+tests passed in the noble chroot; `kyty_shim_shader_differential`,
+`kyty_shim_remap_replay` and `kyty_shim_frame_capture_round_trip` passed on host
+Mesa 26.2.8. The port is behavior-preserving (opcode metadata, `SmallUseList`,
+ResourceTracking early-out, cleanup, WaveSplit bounds); `Serialize.h`/`Profile`
+and local wave32/mesh/mirror/descriptor features are preserved. The donor has
+no runaway-loop model, so the M1 runtime gate remains blocked
+(`docs/dev/M4A_DONOR_PORT.md`).
+
 ## M4b precook/pipeline-binaries infrastructure
 
 `python3 -m unittest discover -s tools/tests -p <file>`:

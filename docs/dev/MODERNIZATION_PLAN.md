@@ -383,7 +383,7 @@ verified per-subsystem branch merged into it). Checkpoints:
 | `m2-acceptance` | Phase 1 capture/replay acceptance | Host gate complete (`b3377fe`, `5b08aede`; evidence `20abef1`, `M2_VALIDATION.md`); live title frame and live remap replay pending M4a |
 | `window-sizing` | Early Phase 7 independent sizing fixes | Code/unit verified (`76facb6`, `5b08aede`); runtime pending |
 | `abi-sysv` | Phase 4 ABI consolidation | Complete native/static (`ab746e0`, `5b08aede`; `scripts/ci/windows-abi-static.sh`) |
-| `m4a-shader` | Phase 2 modern shader model and loop correctness | Blocked on upstream port |
+| `m4a-shader` | Phase 2 modern shader model and loop correctness | Partial: controlled donor IR port merged (`ab6e13b`, merge `9e03a0e`); donor has no loop model; semantic loop gate blocked |
 | `m3-validation` | Phase 3 independent validation | Pending M4a |
 | `toolchains` | Phase 5 four-toolchain matrix | Partial: four relinker components rebuilt at `5b08aede`; Windows PE headers/imports/exports/unwind checks pass; full win-gcc guest runtime and separate-debug packaging pending |
 | `m4b-precook` | Phase 6 precook/pipeline binaries | Pending M4a/toolchains |
@@ -401,7 +401,7 @@ Checkpoint rules:
 
 - [x] Phase 0 — baseline verified, M1 record corrected, docs/milestone index updated
 - [~] Phase 1 — M2 sparse-bind, device identity, group-tagged remap snapshots, single-remap strict replay, indirect inputs and enforced reference comparisons implemented; host 2-frame strict replay, differential and synthetic remap replay pass; live title frame and multi-remap replay pending M4a
-- [ ] Phase 2 — M4a modern shader model integrated; runaway loops corrected; M1 gate reattempted
+- [~] Phase 2 — M4a controlled behavior-preserving donor IR port integrated; donor has no runaway-loop model; local semantic loop gate remains blocked
 - [ ] Phase 3 — M3 Wave/EXEC/LDS/atomics/barriers/descriptors/DCC/sparse/pipeline validation
 - [x] Phase 4 — System V ABI consolidated; native Linux tests pass; `windows-abi-static.sh` compiles both Windows ABIs and checks static/assembly/unwind/PE metadata (no execution)
 - [~] Phase 5 — four relinker components built (Linux Clang/GCC native; LLVM-MinGW/GCC MinGW compile/static); full guest-runtime builds and packaged separate debug symbols pending
@@ -452,7 +452,7 @@ Checkpoint rules:
 
 - Phase 0: complete; `docs/dev/MILESTONES.md` and the corrected status docs are the current record.
 - Phase 1: M2 sparse-bind, device identity, group-tagged remap snapshots, indirect inputs and enforced reference outputs are implemented (format 4). Host `kyty_shim_frame_capture_round_trip` passes with 2/2 frames pixel-identical on Mesa 26.2.8; the differential, capture-record and synthetic single-remap strict replay gates pass. Live GTA capture and multi-remap replay remain blocked/outstanding (`docs/dev/M2_VALIDATION.md`).
-- Phase 2: M4a conflict map complete; wholesale upstream apply rejected because it removes local features. Targeted model port remains blocked; no semantic M4a change is merged (`docs/dev/M4A_INVESTIGATION.md`).
+- Phase 2: M4a controlled donor port merged on `m4a-donor-port` (`ab6e13b`, merge `9e03a0e`): constexpr opcode metadata, `SmallUseList`, ResourceTracking early-out/Phi filter, `needs_cleanup`, WaveSplit bound guards. All local features and the serialize/profile contract are preserved. The donor has no runaway-loop model (`LoopGuard`/`RayQueryOracle` are byte-identical), so the M1 runtime gate remains a local semantic blocker (`docs/dev/M4A_DONOR_PORT.md`).
 - Phase 4: System V ABI consolidation implemented and native-unit-verified; `scripts/ci/windows-abi-static.sh` compiles both Windows ABIs and checks static/assembly/unwind/PE metadata, without execution.
 - Phase 5: four relinker components rebuilt at `5b08aede` (Linux Clang/GCC, LLVM-MinGW, GCC MinGW-w64); Windows PE headers/imports/exports/unwind checks pass; Linux Clang production build uses the noble rootfs. Full win-gcc guest-runtime configure and packaged separate debug symbols remain outstanding (`docs/dev/TOOLCHAIN_EVIDENCE.md`).
 - Phase 7: early window sizing, output-resolution class and aspect-fit fixes implemented/unit-verified; the `video_out_window_visual` test renders six Linux scenarios (exact, letterbox, pillarbox, minimum clamp) and saves BMP evidence. Runtime-title and loading-corruption evidence remains pending.
