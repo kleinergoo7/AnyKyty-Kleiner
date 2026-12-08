@@ -431,8 +431,17 @@ private:
 		uint64_t shared_bytes = 0;
 		for (const auto& [variable, storage]: m_var_class) {
 			if (storage != spv::StorageClassWorkgroup) continue;
-			const auto& def  = m_insts[m_def[variable]];
-			const auto  type = m_ptr_pointee[def.type];
+			if (variable >= m_bound || m_def[variable] == None) {
+				refusal = "workgroup memory of an unknown size";
+				return false;
+			}
+			const auto& def      = m_insts[m_def[variable]];
+			const auto  pointee  = m_ptr_pointee.find(def.type);
+			if (pointee == m_ptr_pointee.end() || pointee->second >= m_bound || m_def[pointee->second] == None) {
+				refusal = "workgroup memory of an unknown size";
+				return false;
+			}
+			const auto  type = pointee->second;
 			const auto& arr  = m_insts[m_def[type]];
 			if (arr.op != spv::OpTypeArray || !m_bit32_types.contains(Word(arr, 0)) || !m_const.contains(Word(arr, 1))) {
 				refusal = "workgroup memory of an unknown size";
