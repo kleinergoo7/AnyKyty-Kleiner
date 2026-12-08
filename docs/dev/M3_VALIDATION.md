@@ -11,7 +11,7 @@ close M3.
 - Build tree: `/work/linux-pristine` (host bind
   `$HOME/arch-work/noble-linux-pristine`), `BUILD_TESTING=ON`, rebuilt at
   source revision `5b08aedef126b7520a59694424acffcb76e567c8` (M3 tests
-  unaffected by the later window/capture-only tip `c6bcf736f4`).
+  unaffected by the later window/capture-only tips through `8328b9c6d3`).
 - Command (exact test list):
 
 ```sh
