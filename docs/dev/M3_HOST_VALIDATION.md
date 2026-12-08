@@ -28,16 +28,17 @@ unchanged.**
 | PASS | `kyty_shim_image_heap_dcc_epoch` |
 | PASS | `kyty_shim_wave64_cross_lane` (was chroot-skipped) |
 | PASS | `kyty_shim_wave_split_codegen` |
-| FAIL | `kyty_shim_mirror_windows` |
-| FAIL | `kyty_shim_mirror_windows_checked` |
+| PASS | `kyty_shim_mirror_windows` |
+| PASS | `kyty_shim_mirror_windows_checked` |
 | SKIP | `kyty_shim_gpl_generated_module_lifetime_draw` (Polaris lacks required features) |
 | SKIP | `kyty_shim_wave_split_written_reads` (host subgroup 64, no split path) |
 
-Default single-mirror run: 6 passed / 4 failed / 3 skipped. The 64 GiB single
-sparse buffer is refused by RADV on this host; `KYTY_GUEST_MIRROR=0` is the
-correct host setting.
+Historical default single-mirror run: 6 passed / 4 failed / 3 skipped. The
+64 GiB single sparse buffer is refused by RADV on this host;
+`KYTY_GUEST_MIRROR=0` is the correct host setting. The final corrected set is
+11 passed / 0 failed / 2 hardware skips.
 
-## Mirror failure root cause and fix
+## Mirror failure root cause and fix (historical, before the final fixture)
 
 A standalone Vulkan sparse-buffer probe showed RADV accepts single sparse
 buffers through **40 GiB**, and refuses 40 GiB + 16 MiB or larger with
@@ -55,7 +56,7 @@ oversized 96 GiB headroom buffer and failed before exercising capacity.
 
 `mirror_windows`/`mirror_windows_checked` now reach `CheckCapacity` but still
 fail with `capacity refusal changed live mappings`. The post-fix logs are
-`/tmp/opencode/m3-host-final.log` (full 13-test rerun: 9/2/2, 16.81 s) and
+`<data-disk>/anykyty-test/phase8-20261208/final/m3-13-final.log` (full 13-test rerun: 11/2/0, 67.45 s) and
 `/tmp/opencode/mirror-windows-new2.log` (mirror-only rerun); the earlier
 `/tmp/opencode/m3-host/REPORT.md` is the pre-fix report and concludes the probe
 is a defect, so it is not the post-fix evidence. The failure message
@@ -105,7 +106,7 @@ for the run; `vkcube` still renders on RADV afterwards and X11 stayed up.
   `/tmp/opencode/m3-host/logs/*.log`, `logs-sha256.txt`,
   `binary-sha256.txt`, `env.txt`.
 - Post-fix full 13-test rerun: `/tmp/opencode/m3-host-final.log`
-  (9 passed, 2 failed, 2 skipped; the same 13 names).
+  (11 passed, 0 failed, 2 skipped; the same 13 names).
 - Post-fix mirror-only rerun: `/tmp/opencode/mirror-windows-new2.log` (probe
   binds with 4.00 GiB of room; `CheckCapacity` still reports the fixture
   failure).

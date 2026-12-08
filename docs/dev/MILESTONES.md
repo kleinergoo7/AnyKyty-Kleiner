@@ -85,7 +85,7 @@ harness catches a mutated expectation while passing a hand-written twin.
 
 ## M3–M6 — status
 
-- **M3** stays behind the M1 runtime gate and the M2 replay safety net. The 2026-12-08 host Mesa 26.2.8 run executed the explicit 13-test set (9 passed, 2 mirror capacity-fixture failures, 2 hardware skips); the full set was rerun after the probe headroom fix (`/tmp/opencode/m3-host-final.log`, 9/2/2), and the two mirror tests are still red. The noble-chroot baseline was 8 passed / 2 mirror failures / 3 skips. This is not acceptance. Every
+- **M3** stays behind the M1 runtime gate and the M2 replay safety net. The 2026-12-08 final host Mesa 26.2.8 run executed the explicit 13-test set: **11 passed, 0 failed, 2 hardware skips** (`final/m3-13-final.log`); the corrected capacity/relocation fixture passes both mirror tests. The noble-chroot baseline was 8 passed / 2 mirror failures / 3 skips. This is not acceptance. Every
   Polaris claim (DCC, PRT, wave32/wave64, pipeline/GPL, fp16) needs local A/B
   evidence; reported lichii or upstream RDNA results do not transfer by
   assumption.

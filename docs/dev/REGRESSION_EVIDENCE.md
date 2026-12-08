@@ -1,13 +1,11 @@
 # Regression evidence — 2026-12-08
 
 Status: **partial final validation.** Linux native tests are real; Windows checks
-are compilation/static only and no Windows binary was executed. Build evidence
-spans `1b0b6e98501b5de04912040c210c81c9b235c896` (Linux GCC, win-llvm) and
-`ef21edba12ea5ac530218c24f5360e07e30cb180` (product source for Linux Clang
-and win-gcc; the Linux Clang build tree is at `407ff7a97b`, win-gcc at
-`20c03238f3`). The current
-documentation tip is `b52002f31a` on `modernization/m3-m4`. The M1
-runtime gate failed at 480 s with an amdgpu ring timeout (see below).
+are compilation/static only and no Windows binary was executed. The final
+one-revision build pass is `fe0dfcc96e1b`; docs tip `1e43979d6b` plus the
+continuation fixes. Earlier revision sections are historical. M1 remains failed:
+the latest unguarded new-PRX run device-lost at 203 s; the guarded run lasted
+603 s but stalled. See the final sections.
 
 ## M1 unit gate — 29/29
 
@@ -129,9 +127,9 @@ integration remains blocked on M4a.
 ## M3 baseline
 
 `docs/dev/M3_VALIDATION.md`: chroot baseline at `1b0b6e9`, 8 passed, 2
-environment-sensitive mirror failures, 3 skipped/device-gated. The host Mesa
-26.2.8 post-fix rerun is 9 passed / 2 capacity-fixture mirror failures / 2
-hardware skips (`docs/dev/M3_HOST_VALIDATION.md`, `/tmp/opencode/m3-host-final.log`).
+environment-sensitive mirror failures, 3 skipped/device-gated (historical).
+The final host Mesa 26.2.8 rerun is **11 passed / 0 failed / 2 hardware skips**
+(`docs/dev/M3_HOST_VALIDATION.md`, `final/m3-13-final.log`).
 Not M3 acceptance.
 
 ## Four-toolchain builds
@@ -236,6 +234,8 @@ and record the post-fix M3 log. A re-review is still required.
 - Host M3 explicit 13-test set: **11 passed / 2 hardware skips / 0 failed**
   (67.45 s).
 - Windows GCC targeted static check: **415 artifacts, 0 failures**; win-llvm:
-  5 PE artifacts, 0 failures (DLL/host subset, not the 413 guest set).
+  **6 PE artifacts, 0 failures**, including the rebuilt `kyty_gpu.prx`
+  (`682efaf6…`) and its `libkyty_gpu.a` (`aa1fbcde…`); this is the DLL/host
+  subset, not the 413 guest set.
 - M1 runtime remains failed: unguarded new PRX device-lost at 203 s; guarded
   run 603 s no loss but stalls; producer capture gap remains.

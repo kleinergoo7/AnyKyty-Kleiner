@@ -64,15 +64,20 @@ both poison values pass.
 ## What this does not close
 
 - The async-off live attempt at 17:55:42 compiled `0d33b277` and then lost the
-  device at 480 s (`amdgpu ring gfx timeout, soft recovered`). The helper-lane
-  fix is therefore not sufficient for that path, or the hang is not the loop
-  the fix targets.
+  device at 480 s (`amdgpu ring gfx timeout, soft recovered`). This is temporal
+  adjacency only: no guard mark or dispatch record ties the loss to `0d33`.
+  The helper-lane fix is therefore not sufficient for that path, or the hang is
+  not the loop the fix targets.
 - A diagnostic 700 s async-off run at 1280x720 with
   `KYTY_GUARD_PIXEL_LOOPS=16384` logged `0d33` as `3 loops guarded after 16384
   iterations, 0 left unguarded`; `0d33` produced **no** mark and there was
   **no** device loss. However, the same run hit the 16,384 guard for `4b11`,
   `3506` and `02de` (three `[HACK]` marks; the notice text says 1,048,576
-  because of the known diagnostics bug). Presentation then fell to ~0.01 FPS
+  because of the known diagnostics bug).
+- A later 603 s guarded run (async-on, 1116x628) logged **seven** marks:
+  `4b11`, `1ad0f8de`, `3506`, `02de`, `8958c5c6`, `cbf01d0c`, `8ba4a6db`,
+  each `pixel ... after 16384 complete iterations`. It did not device-lose but
+  stalled at 3327 flips. The guard is diagnostic only. Presentation then fell to ~0.01 FPS
   while huge compute shaders were compiled one at a time
   (`generic-not-prepared:no-recipe`, `Pipeline stall: 1 pipelines left`,
   ~5 s each). The guard therefore caps three other pixel loops but does not

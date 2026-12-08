@@ -8,11 +8,12 @@ Compilation/static only; no Windows binary was executed.**
 
 GCC MinGW is the portability validation toolchain. The maintainable result is a
 complete **non-LTO** GCC guest build. Both production LLVM toolchains keep
-ThinLTO; the recorded build caches have an empty PGO profile, so this evidence
-does not claim PGO was applied:
+ThinLTO; the root PGO is empty but the Kyty GPU subproject still applies its
+`ANYPS5_KYTY_PGO` profile (Linux GCC/win-llvm) or a stale Kyty profile (win-gcc):
 
-- `linux-clang`: `ANYPS5_LTO=ON`, `ANYPS5_KYTY_THIN_LTO=ON`, PGO profile empty.
-- `win-llvm`: `ANYPS5_LTO=ON`, `ANYPS5_KYTY_DLL_THIN_LTO=ON`, PGO profile empty/off.
+- `linux-clang`: `ANYPS5_LTO=ON`, `ANYPS5_KYTY_THIN_LTO=ON`, root/Kyty PGO empty.
+- `win-llvm`: `ANYPS5_LTO=ON`, `ANYPS5_KYTY_DLL_THIN_LTO=ON`, Kyty static PGO
+  applied, DLL PGO OFF.
 
 ## Toolchain
 
@@ -45,11 +46,11 @@ cmake -S . -B <data-disk>/anykyty-builds/win-gcc-full-nolto -G Ninja \
 cmake --build <data-disk>/anykyty-builds/win-gcc-full-nolto --parallel 16
 ```
 
-Result: the final full default target completed (exit 0, `[636/637]` then the
-post-build step). The earlier `...-build-complete.log` ends at `[15/16]` and is
-not the exit proof; the full-build log is
-`/tmp/opencode/win-gcc-nolto-build4.log` (last line `[636/637]`), and
-`cmake --build ... -- -n` reports no work. The final one-revision build is `fe0dfcc96e1b`; `<data-disk>/anykyty-test/phase8-20261208/final/win-gcc.log` completed with the test link fixed. The hashes below are from that tree. Root `build.ninja` has zero `-flto`
+Result: the final one-revision full default target completed (`fe0dfcc96e1b`).
+The archived log `<data-disk>/anykyty-test/phase8-20261208/final/win-gcc.log` ends
+after the last link step, and an appended `ninja -n` check exits 0; the earlier
+`...-build-complete.log`/`build4.log` citations are historical. The hashes below
+are from the final tree. Root `build.ninja` has zero `-flto`
 flags for the GCC guest build.
 
 The final link failure was `video_out_window_visual_tests.exe` selecting the GUI
