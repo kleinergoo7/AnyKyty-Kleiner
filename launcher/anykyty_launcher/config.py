@@ -170,7 +170,7 @@ class Profile:
         profile = cls(
             key=str(data.get("key", "")),
             package_path=str(data.get("package_path", "")),
-            input_kind=str(data.get("input_kind", "pkg") or "pkg"),
+            input_kind=str(data.get("input_kind", "") or ""),
             game_dir=str(data.get("game_dir", "") or ""),
             package_size=int(data.get("package_size", 0) or 0),
             package_mtime_ns=int(data.get("package_mtime_ns", 0) or 0),
@@ -188,7 +188,13 @@ class Profile:
             version=int(data.get("version", 1) or 1),
         )
         if profile.input_kind not in ("pkg", "zar", "folder"):
-            profile.input_kind = "pkg"
+            path = Path(profile.package_path)
+            if path.is_dir():
+                profile.input_kind = "folder"
+            elif path.suffix.casefold() == ".zar":
+                profile.input_kind = "zar"
+            else:
+                profile.input_kind = "pkg"
         return profile
 
 

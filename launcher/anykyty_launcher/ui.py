@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
@@ -19,8 +20,9 @@ from typing import Any
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-from .archive import (create_save_directories, input_kind, merge_tree,
-                      open_input_stream, stage_app0_from_folder, stage_sce_sys)
+from .archive import (create_save_directories, find_app0_zar, folder_has_executable,
+                      input_kind, merge_tree, open_input_stream, stage_app0_from_folder,
+                      stage_sce_sys)
 from .config import (APP_NAME, VERSION, AppConfig, ConfigError, ConfigStore, Profile,
                      default_profile_settings, make_profile_key)
 from .cpu import detect_features, to_intel_requested
@@ -49,6 +51,7 @@ class LauncherApp:
         self.presets: dict[str, dict[str, Any]] = {}
         self.events: queue.Queue[tuple[Any, ...]] = queue.Queue()
         self.proc: subprocess.Popen[str] | None = None
+        self.stop_requested = False
         self.log_buffer: list[str] = []
         self.cpu_features: Any = None
         self.last_log_path: str = ""
@@ -144,7 +147,8 @@ class LauncherApp:
         ttk.Button(package_box, text="Folder…", command=self._choose_folder).grid(row=0, column=3, padx=(6, 0))
         ttk.Button(package_box, text="Inspect", command=self._inspect_package).grid(row=0, column=4, padx=(6, 0))
         ttk.Label(package_box, text="FPKG, app0.zar or an extracted game folder. Only the executable, "
-                                    "modules and sce_sys metadata are staged; game data stays in the input.",
+                                    "modules and sce_sys are staged; FPKG/.zar data stays in the input "
+                                    "and an extracted folder's app0 is staged.",
                   foreground="#555555").grid(row=1, column=0, columnspan=5, sticky="w", pady=(6, 0))
 
         self.notebook = ttk.Notebook(self.root)
@@ -577,8 +581,15 @@ class LauncherApp:
                                  parent=self.root)
             return
         kind = input_kind(input_path)
+        effective_path = input_path
+        if kind == "folder" and not folder_has_executable(input_path):
+            archive = find_app0_zar(input_path)
+            if archive is not None:
+                effective_path = archive
+                kind = "zar"
+                self._append_log(f"Using {archive.name} found in the selected folder")
         self.var_status.set("Inspecting input…")
-        self._append_log(f"Inspecting {kind} {package}")
+        self._append_log(f"Inspecting {kind} {effective_path}")
         source_root = self.var_source_root.get().strip()
         lib_setting = self.var_libpkg.get().strip()
         expected_sha = self.var_libpkg_sha.get().strip()
@@ -599,30 +610,36 @@ class LauncherApp:
             try:
                 lib = library_check.path if library_check is not None else ""
                 ensure_dir(self.store.data_dir / "helpers")
-                stream = open_input_stream(package, lib, source_root=source_root)
+                input_path = effective_path
+                stream = open_input_stream(input_path, lib, source_root=source_root)
                 stream.open()
-                scan = discover_package(stream, package)
-                identity = identity_for_input(Path(package), kind)
+                scan = discover_package(stream, str(input_path))
+                identity = identity_for_input(input_path, kind)
                 metadata = scan.to_metadata()
                 key = make_profile_key(metadata.get("title_id", ""),
                                        metadata.get("content_version", ""),
                                        identity.get("fingerprint", ""))
-                game_dir = str(Path(package).resolve() if kind == "folder" else Path(package).resolve().parent)
+                game_dir = str(input_path.resolve() if kind == "folder" else input_path.resolve().parent)
                 try:
                     profile = self.store.load_profile(key)
                 except ConfigError:
                     profile = None
                 if profile is None:
-                    profile = self.store.create_profile(package, identity, metadata,
+                    profile = self.store.create_profile(input_path, identity, metadata,
                                                         scan.selected, input_kind=kind,
                                                         game_dir=game_dir)
                 else:
-                    profile.package_path = str(Path(package).resolve())
+                    previous_path = profile.package_path
+                    previous_fingerprint = profile.fingerprint
+                    profile.package_path = str(input_path.resolve())
                     profile.input_kind = kind
                     profile.game_dir = game_dir
                     profile.package_size = identity["size"]
                     profile.package_mtime_ns = identity["mtime_ns"]
                     profile.fingerprint = identity["fingerprint"]
+                    if (previous_path != profile.package_path
+                            or (previous_fingerprint and previous_fingerprint != profile.fingerprint)):
+                        profile.prepared = {}
                     profile.title_id = metadata.get("title_id", profile.title_id)
                     profile.content_version = metadata.get("content_version", profile.content_version)
                     profile.title_name = metadata.get("title_name", profile.title_name)
@@ -711,6 +728,14 @@ class LauncherApp:
         mode = self.var_to_intel.get()
         features = detect_features(source_root=source_root)
         self.cpu_features = features
+        if not features.avx2:
+            self.prepare_button.configure(state="normal")
+            messagebox.showerror(
+                "CPU",
+                "This AnyKyty build needs an x86-64-v3 CPU with AVX2.\n\n"
+                f"Detected: {features.describe()}",
+                parent=self.root)
+            return
         if mode == "auto":
             to_intel = to_intel_requested(features)
             self._append_log(
@@ -728,8 +753,19 @@ class LauncherApp:
             return
         output = self.store.run_dir(profile.key) / "app.elf"
         workdir = self.store.work_dir(profile.key)
+        prepare_log_path = self.store.logs_dir(profile.key) / "prepare.log"
+        ensure_dir(prepare_log_path.parent)
+        try:
+            prepare_log_path.write_text("", encoding="utf-8")
+        except OSError:
+            pass
 
         def log(line: str) -> None:
+            try:
+                with prepare_log_path.open("a", encoding="utf-8") as handle:
+                    handle.write(line + "\n")
+            except OSError:
+                pass
             self.events.put(("log", line))
 
         def progress(value: float, text: str) -> None:
@@ -753,6 +789,10 @@ class LauncherApp:
                     log=log, progress=progress)
                 run_dir = self.store.run_dir(profile.key)
                 app0 = run_dir / "app0"
+                if app0.is_symlink() or app0.is_file():
+                    app0.unlink()
+                elif app0.is_dir():
+                    shutil.rmtree(app0)
                 app0.mkdir(parents=True, exist_ok=True)
                 staged = 0
                 if kind == "folder":
@@ -784,6 +824,18 @@ class LauncherApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _require_avx2(self) -> bool:
+        features = self.cpu_features or detect_features(source_root=self.var_source_root.get().strip())
+        self.cpu_features = features
+        if features.avx2:
+            return True
+        messagebox.showerror(
+            "CPU",
+            "This AnyKyty build needs an x86-64-v3 CPU with AVX2.\n\n"
+            f"Detected: {features.describe()}",
+            parent=self.root)
+        return False
+
     # ------------------------------------------------------------------ launch
     def _launch(self) -> None:
         if self.profile is None:
@@ -791,6 +843,8 @@ class LauncherApp:
             return
         if self.proc is not None:
             messagebox.showinfo("Launch", "A game process is already running.", parent=self.root)
+            return
+        if not self._require_avx2():
             return
         if self.hw and self.hw.classification == "Untested" and not self.var_allow_untested.get():
             messagebox.showerror(
@@ -815,6 +869,7 @@ class LauncherApp:
             return
         try:
             ensure_dir(Path(context.log_path).parent)
+            self.stop_requested = False
             self.proc = subprocess.Popen(
                 context.command, cwd=context.cwd, env=context.env, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, errors="replace", bufsize=1)
@@ -860,6 +915,7 @@ class LauncherApp:
     def _stop(self) -> None:
         if self.proc is None:
             return
+        self.stop_requested = True
         self.var_status.set("Stopping game…")
         try:
             self.proc.terminate()
@@ -1087,9 +1143,13 @@ class LauncherApp:
             pass
         self.stop_button.configure(state="disabled")
         self.launch_button.configure(state="normal")
-        self.var_status.set(f"Game exited with code {code}")
-        self.var_loading.set(f"Loading: process exited ({code})")
-        if code != 0 and self.profile:
+        if self.stop_requested:
+            self.var_status.set("Game stopped")
+            self.var_loading.set("Loading: stopped by the user")
+        else:
+            self.var_status.set(f"Game exited with code {code}")
+            self.var_loading.set(f"Loading: process exited ({code})")
+        if code != 0 and self.profile and not self.stop_requested:
             try:
                 features = self.cpu_features or detect_features(
                     source_root=self.var_source_root.get().strip())
@@ -1124,6 +1184,7 @@ class LauncherApp:
             if not messagebox.askyesno("Quit", "The game is still running. Stop it and quit?",
                                        parent=self.root):
                 return
+            self.stop_requested = True
             try:
                 self.proc.terminate()
             except OSError:

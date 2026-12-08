@@ -67,7 +67,8 @@ python3 launcher.py
 ```
 
 1. Choose an FPKG or `app0.zar` with **Browse…**, or a folder with **Folder…**,
-   then click **Inspect**.
+   then click **Inspect**. A folder that contains `app0.zar` but no extracted
+   executable is inspected through that archive automatically.
 2. Review the detected title, content version, and executable path.
 3. Confirm the relinker and libraries paths in **Advanced / Debug**. The
    shipped `libpkgstream.so` is auto-detected from the install/runtime layout

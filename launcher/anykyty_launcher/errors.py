@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import signal
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,7 +32,29 @@ _STATUS = {
 }
 
 
+_SIGNALS = {
+    number: text
+    for number, text in (
+        (getattr(signal, "SIGILL", None), "an illegal instruction (SIGILL)"),
+        (getattr(signal, "SIGSEGV", None), "a segmentation fault (SIGSEGV)"),
+        (getattr(signal, "SIGBUS", None), "a bus error (SIGBUS)"),
+        (getattr(signal, "SIGABRT", None), "an abort (SIGABRT)"),
+        (getattr(signal, "SIGFPE", None), "a floating-point exception (SIGFPE)"),
+        (getattr(signal, "SIGKILL", None), "a forced termination (SIGKILL)"),
+        (getattr(signal, "SIGTERM", None), "a termination request (SIGTERM)"),
+    )
+    if number is not None
+}
+
+
+def is_posix_signal(code: int) -> bool:
+    return code < 0 and os.name != "nt" and -code <= signal.NSIG
+
+
 def decode_status(code: int) -> tuple[int, str]:
+    if is_posix_signal(code):
+        signum = -code
+        return 128 + signum, _SIGNALS.get(signum, f"signal {signum}")
     status = code & 0xFFFFFFFF
     return status, _STATUS.get(status, "an error (unknown NTSTATUS)")
 
@@ -121,6 +145,11 @@ def write_summary(
     console_log = Path(console_log) if console_log else root / "console.log"
     prepare_log = Path(prepare_log) if prepare_log else root / "prepare.log"
     build_info = Path(build_info) if build_info else root / "build-info.json"
+    if is_posix_signal(code):
+        return _fallback(
+            root, code, to_intel, cpu,
+            run_log, console_log, prepare_log, build_info,
+        )
     helper = find_tool(tool, source_root, env)
     if helper:
         try:

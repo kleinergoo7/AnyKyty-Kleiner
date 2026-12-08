@@ -5,8 +5,10 @@ from pathlib import Path
 from unittest import mock
 
 from anykyty_launcher.archive import (FolderStream, ZarStream, create_save_directories,
-                                      input_kind, is_zar_file, merge_tree, open_input_stream,
+                                      find_app0_zar, folder_has_executable, input_kind,
+                                      is_zar_file, merge_tree, open_input_stream,
                                       stage_app0_from_folder, stage_sce_sys)
+from anykyty_launcher.util import identity_for_input
 
 
 class FolderStreamTests(unittest.TestCase):
@@ -43,6 +45,17 @@ class FolderStreamTests(unittest.TestCase):
         self.assertGreaterEqual(count, 3)
         self.assertTrue((target / "sce_sys" / "trophy2" / "trophy00.ucp").is_file())
         self.assertTrue((target / "sce_module" / "libc.prx").is_file())
+
+    def test_folder_app0_zar_is_detected_and_not_staged(self):
+        archive = self.root / "app0.zar"
+        archive.write_bytes(b"archive")
+        self.assertEqual(find_app0_zar(self.root), archive)
+        self.assertFalse(folder_has_executable(self.root))
+        target = self.root / "run" / "app0"
+        stage_app0_from_folder(self.root, target)
+        self.assertFalse((target / "app0.zar").exists())
+        (self.root / "app0" / "eboot.bin").write_bytes(b"\x7fELF")
+        self.assertTrue(folder_has_executable(self.root))
 
     def test_merge_tree_lets_relinker_output_replace_generated_files(self):
         target = self.root / "run" / "app0"
@@ -95,10 +108,28 @@ class InputKindTests(unittest.TestCase):
             self.assertTrue(is_zar_file(path))
             self.assertEqual(input_kind(path), "zar")
 
+    def test_zar_extension_is_detected_without_a_valid_footer(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "renamed.zar"
+            path.write_bytes(b"not a zarchive")
+            self.assertFalse(is_zar_file(path))
+            self.assertEqual(input_kind(path), "zar")
+
     def test_folder_detection(self):
         with tempfile.TemporaryDirectory() as temporary:
             self.assertEqual(input_kind(Path(temporary)), "folder")
             self.assertIsInstance(open_input_stream(temporary), FolderStream)
+
+    def test_folder_identity_changes_with_the_executable_contents(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "app0" / "sce_module").mkdir(parents=True)
+            executable = root / "app0" / "eboot.bin"
+            executable.write_bytes(b"\x7fELF one")
+            before = identity_for_input(root, "folder")["fingerprint"]
+            executable.write_bytes(b"\x7fELF two")
+            after = identity_for_input(root, "folder")["fingerprint"]
+            self.assertNotEqual(before, after)
 
     def test_save_directories_are_created(self):
         with tempfile.TemporaryDirectory() as temporary:

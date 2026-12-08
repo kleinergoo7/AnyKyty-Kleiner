@@ -23,7 +23,7 @@ ProgressCallback = Callable[[int, int], None]
 
 def is_zar_file(path: str | Path) -> bool:
     path = Path(path)
-    if not path.is_file() or path.stat().st_size < 144:
+    if not path.is_file() or path.stat().st_size <= 144:
         return False
     try:
         with path.open("rb") as handle:
@@ -42,9 +42,32 @@ def input_kind(path: str | Path) -> str:
     path = Path(path)
     if path.is_dir():
         return "folder"
-    if is_zar_file(path):
+    if path.suffix.casefold() == ".zar" or is_zar_file(path):
         return "zar"
     return "pkg"
+
+
+def find_app0_zar(folder: str | Path) -> Path | None:
+    """Return a case-insensitive ``app0.zar`` inside a game folder."""
+    folder = Path(folder)
+    try:
+        children = sorted(folder.iterdir(), key=lambda item: item.name.casefold())
+    except OSError:
+        return None
+    for child in children:
+        if child.is_file() and child.name.casefold() == "app0.zar":
+            return child
+    return None
+
+
+def folder_has_executable(folder: str | Path) -> bool:
+    folder = Path(folder)
+    for relative in ("app0/eboot.bin", "app0/eboot.elf", "app0/eboot.self",
+                     "app0/eboot.fself", "eboot.bin", "eboot.elf", "eboot.self",
+                     "eboot.fself"):
+        if (folder / relative).is_file():
+            return True
+    return False
 
 
 class ZarStream:
@@ -379,8 +402,10 @@ def stage_app0_from_folder(game_dir: str | Path, target_app0: str | Path) -> int
     count = 0
     ignore = shutil.ignore_patterns("work", "libs", "_FrameProfile", "_PipelineCache",
                                     "app0.zar", "*.log")
+    skipped = {"work", "libs", "_frameprofile", "_pipelinecache", "app0.zar"}
     for child in source.iterdir():
-        if child.is_symlink():
+        name = child.name.casefold()
+        if child.is_symlink() or name in skipped or name.endswith(".log"):
             continue
         destination = target_app0 / child.name
         if child.is_dir():
