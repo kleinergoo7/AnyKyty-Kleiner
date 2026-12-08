@@ -232,6 +232,10 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_pm4_sx_downconvert PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0;KYTY_FALLBACKS=0"
             PASS_REGULAR_EXPRESSION "kyty_shim_pm4_sx_downconvert: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_pm4_fsr_trace COMMAND kyty_shim_pm4_context_registers_tests fsr)
+    set_tests_properties(kyty_shim_pm4_fsr_trace PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0;KYTY_FALLBACKS=0"
+            PASS_REGULAR_EXPRESSION "kyty_shim_pm4_fsr_trace: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
 
 add_test_executable(kyty_shim_completion_invalidation_tests ${CMAKE_CURRENT_SOURCE_DIR}/CompletionInvalidation.cpp
