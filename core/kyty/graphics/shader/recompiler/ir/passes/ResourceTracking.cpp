@@ -1290,7 +1290,11 @@ private:
 			}
 		};
 		ScalarReadIndexGuard scalar_read_index_guard {m_scalar_reads};
-		const size_t         read_count = m_scalar_reads.size();
+		const size_t read_count = m_scalar_reads.size();
+		if (read_count == 0u) {
+			m_program.srt_plan_complete = true;
+			return;
+		}
 		for (size_t i = 0; i < read_count; ++i) {
 			m_scalar_reads[i]->SetDefinition(0, static_cast<uint32_t>(i + 1u));
 		}
@@ -2934,6 +2938,7 @@ private:
 		};
 		for (auto* header: m_program.blocks) {
 			for (auto& induction: *header) {
+				if (induction.GetOpcode() != ValueOpcode::Phi && induction.GetOpcode() != ValueOpcode::Identity) continue;
 				const Inst* carried = nullptr;
 				uint32_t maximum = 0;
 				if (const auto* compare = DescendingLoop(Value(&induction), nullptr, maximum)) {

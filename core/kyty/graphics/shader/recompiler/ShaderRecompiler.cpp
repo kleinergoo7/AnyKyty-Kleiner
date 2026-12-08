@@ -657,17 +657,22 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	ir.value_storage.clear();
 	IR::RemoveIdentities(ir);
 	IR::EliminateDeadCode(ir.blocks);
+	bool needs_cleanup = false;
 	if (options.profile->ray_query) {
 		if (const auto traced = IR::TraceTraversalsWithRayQueries(ir); traced != 0) {
 			LOGF("ShaderRecompiler %s ray query traversals: hash=0x%016" PRIx64 " loops=%u\n",
 			     stage, ir.shader_hash, traced);
+			needs_cleanup = true;
 		}
 	}
 	if (const auto selects = IR::EliminateMaskedSelects(ir.blocks); selects != 0) {
 		LOGF("ShaderRecompiler %s masked select elimination: selects=%" PRIu32 "\n", stage, selects);
+		needs_cleanup = true;
 	}
-	IR::RemoveIdentities(ir);
-	IR::EliminateDeadCode(ir.blocks);
+	if (needs_cleanup) {
+		IR::RemoveIdentities(ir);
+		IR::EliminateDeadCode(ir.blocks);
+	}
 	if (IR::LowerRelativeVgprs(ir) != 0) {
 		IR::RemoveIdentities(ir);
 		IR::EliminateDeadCode(ir.blocks);
