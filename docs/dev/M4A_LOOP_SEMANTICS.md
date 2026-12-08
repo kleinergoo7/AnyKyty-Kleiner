@@ -111,3 +111,29 @@ unguarded run must not reuse those variants as an implicit cap: set a distinct
 3. Only then decide whether the bound comes from a guest value, a helper/WQM
    emulation gap, or shader cost. No arbitrary loop cap, skipped operation or
    fabricated result is acceptable.
+
+
+## ISA and count-producer resolution (2026-12-08 continuation)
+
+All four known hashes are the same shader family: a scalar loop bounded by
+`s39 >> 24` (<=255), a mask loop that clears one bit per iteration (<=32), and a
+16-bit guest count loop (<=65,535). Only the count loop can reach the 16,384
+diagnostic guard. The count is read from a 3D `R32_UINT` image at
+`0xfbd7e10000` (160x90x13, tile 5), high 16 bits at the `IMAGE_LOAD`/shift PCs;
+the producer is compute shader `1c55d7dcf0bd821d` (and `01a41c887b7d7b42` writes
+the same image). The 400 s capture covers only `0x400000..0xfa01400000` and
+does not contain these ranges (`0xfbd7e10000`, `0xfbd7f00000..f20000`,
+`0x106c1ff000`, `0x106c180000`). Zero-filled probe reads were discarded, not
+reported.
+
+The malformed-producer check once the bytes are captured is:
+
+```text
+max_byte_index = ((count - 1) << 5) + (active_s44 << 9) + 160
+malformed if max_byte_index >= bound_buffer_bytes
+```
+
+`0xffff` alone is not proof; it must be compared with the actual bound
+descriptor. The next step is a targeted out-of-band/range capture of the count
+image and producer inputs; the current recorder has no such range-list trigger.
+No cap or semantic shortcut was added.

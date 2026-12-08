@@ -521,6 +521,12 @@ if(BUILD_TESTING)
     target_include_directories(guest_video_out_buffer_groups_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
     target_link_libraries(guest_video_out_buffer_groups_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc)
     configure_windows_unwind(guest_video_out_buffer_groups_tests)
+    # The video-out static library selects SDL's GUI entry point on Windows;
+    # this test has a normal main(), so force the console subsystem.
+    target_compile_definitions(guest_video_out_buffer_groups_tests PRIVATE SDL_MAIN_HANDLED)
+    if(WIN32)
+        target_link_options(guest_video_out_buffer_groups_tests PRIVATE -mconsole)
+    endif()
     add_test(NAME guest_video_out_buffer_groups COMMAND guest_video_out_buffer_groups_tests)
     set_tests_properties(guest_video_out_buffer_groups PROPERTIES TIMEOUT 20)
     if(WIN32)

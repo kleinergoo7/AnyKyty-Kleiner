@@ -211,3 +211,20 @@ and record the post-fix M3 log. A re-review is still required.
   [M3_HOST_VALIDATION.md](M3_HOST_VALIDATION.md).
 - Semantic loop investigation and EXECZ helper-lane fix:
   [M4A_LOOP_SEMANTICS.md](M4A_LOOP_SEMANTICS.md).
+
+
+## Phase 8 continuation (2026-12-08)
+
+- Commits: `ccec39c8f1` M4b demand/recipe/store; `303d808da4` M4a guard
+  diagnostics; `a6f591e662` driver-cache growth; `2ac0821982` M3 mirror;
+  `4b2f38806b` FSR trace; `ca5e147086` guarded FSR window upscale;
+  `905ecf13e5` VideoOut group-extent test.
+- M1 29-test unit gate: 29/29 passed on the committed tree.
+- M3 host 13-test set: 11 passed / 2 hardware skips / 0 failed.
+- M4b: `compute_pipeline_binaries` passes; warm store restores 905 pipelines
+  with 0 compiles; cold/abrupt-kill `.unclean` harness issue documented.
+- Graphics: `kyty_shim_pm4_fsr_trace`, `presentation_upscale`,
+  `guest_video_out_buffer_groups` pass; FSR is inert without guest writes.
+- M1 runtime: unguarded new PRX device-lost at 203 s; guard run 603 s no loss
+  but stalls. The producer count-image bytes are outside the existing capture;
+  targeted range/out-of-band capture is the remaining evidence step.

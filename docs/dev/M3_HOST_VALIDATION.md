@@ -1,9 +1,9 @@
 # M3 host validation — 2026-12-08
 
-Status: **host Mesa 26.2.8 post-fix run completed. 9 passed / 2 mirror-test
-failures / 2 hardware skips on the explicit 13-test set. The probe headroom fix
-is in, and the full set was rerun after it. The two failures are in the
-capacity fixture, not a missing mirror.**
+Status: **host Mesa 26.2.8 M3 closed. 11 passed / 0 failed / 2 hardware skips
+on the explicit 13-test set. The corrected capacity/relocation fixture and the
+segmented-mirror handle checks pass; `PageManager`'s fatal assertion is restored
+unchanged.**
 
 ## Environment
 
@@ -115,3 +115,14 @@ for the run; `vkcube` still renders on RADV afterwards and X11 stayed up.
   M1 runtime attempt's `ring gfx timeout` is a separate runtime finding
   ([RUNTIME_DEPLOYMENT.md](RUNTIME_DEPLOYMENT.md)); it is not part of this
   test run.
+
+
+## Final M3 rerun
+
+The corrected `CheckCapacity` fixture (pinned `extended`, fill all 32 windows,
+exactly one unpinned eviction) and the segmented-mirror `MirrorBuffer`/reach
+fixes give `kyty_shim_mirror_windows`, `_checked` and the sparse DMA-BUF test
+passing. The explicit 13-test host set is 11 passed / 2 hardware skips / 0
+failed. `Relocate` now refuses to move a requested resident window without an
+unbind. Evidence: `REPORT.md`, `host-13test.log`,
+`host-mirror-windows*.log`.
