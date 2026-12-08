@@ -130,9 +130,11 @@ Source revision `0fdf3a0`.
 - **Windows LLVM-MinGW/LLD/libc++:** full default build plus explicit
   `libSceAgcDriver`/`libSceVideoOut` targets completed; `matrix.sh static`
   checked 22 PE artifacts (headers, imports, exports, unwind). No execution.
-- **Linux GCC/GNU ld/libstdc++:** full build is recorded in
-  [TOOLCHAIN_EVIDENCE.md](TOOLCHAIN_EVIDENCE.md). Two GCC-LTO retention fixes
-  were required for inline-asm/global-asm symbols; see that file.
+- **Linux GCC/GNU ld/libstdc++:** full `6116/6116` build completed; final
+  incremental `3452/3452` at the revision above. Product libraries are LTO;
+  GCC-LTO retention fixes cover inline/global-asm symbols, and test translation
+  units are compiled `-fno-lto` so their asm fixtures link. See
+  [TOOLCHAIN_EVIDENCE.md](TOOLCHAIN_EVIDENCE.md).
 - **Windows GCC MinGW-w64/GNU ld/libstdc++:** a DWARF GCC 15.2.0 toolchain
   full-configures and builds the ABI target, but the full guest build is
   blocked by GNU ld's LTO PE export-symbol type check
