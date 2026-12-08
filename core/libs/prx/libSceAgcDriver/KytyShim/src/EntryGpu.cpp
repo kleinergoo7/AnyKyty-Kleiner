@@ -38,6 +38,7 @@ extern "C" void KernelEnableHostTermination_nid_no_patch();
 #include "prx/libSceAgcDriver/Execution/include/HostReportVulkan.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -175,6 +176,40 @@ void Initialize() {
     KytyShim::Settings::ReportUnread(stderr);
     auto& video_out = VideoOut::VideoOutInit(width, height, presenter);
     g_renderer = &presenter.Renderer();
+#if !defined(ANYPS5_KYTY_DLL)
+    {
+        const auto& graphics = g_renderer->GetGraphics();
+        const auto  vulkan   = GetVulkanDeviceIdentity(graphics);
+        const auto& props    = graphics.GetPhysicalDeviceProperties();
+        const auto& props12  = graphics.GetVulkan12Properties();
+        AgcDriver::FrameCaptureHook::DeviceIdentity identity;
+        identity.available      = true;
+        identity.vendorId       = vulkan.vendor_id;
+        identity.deviceId       = vulkan.device_id;
+        identity.driverVersion  = vulkan.driver_version;
+        identity.driverId       = static_cast<std::uint32_t>(graphics.driver_id);
+        identity.apiVersion     = props.apiVersion;
+        identity.queueFamily    = vulkan.queue_family;
+        identity.deviceType     = static_cast<std::uint32_t>(props.deviceType);
+        identity.subgroupSize   = graphics.subgroup_size;
+        identity.pipelineCacheUuid = vulkan.cache_uuid;
+        std::strncpy(identity.name.data(), props.deviceName, identity.name.size() - 1);
+        std::strncpy(identity.driverName.data(), props12.driverName, identity.driverName.size() - 1);
+        std::strncpy(identity.driverInfo.data(), props12.driverInfo, identity.driverInfo.size() - 1);
+        identity.capabilities = 0;
+        if (graphics.sparse_buffers_enabled)
+            identity.capabilities |= static_cast<std::uint64_t>(AgcDriver::FrameCaptureHook::DeviceCapability::SparseBinding);
+        if (graphics.compute_subgroup_size_control_enabled)
+            identity.capabilities |= static_cast<std::uint64_t>(AgcDriver::FrameCaptureHook::DeviceCapability::SubgroupSizeControl);
+        if (graphics.ray_query_enabled)
+            identity.capabilities |= static_cast<std::uint64_t>(AgcDriver::FrameCaptureHook::DeviceCapability::RayQuery);
+        if (graphics.mesh_shader_enabled)
+            identity.capabilities |= static_cast<std::uint64_t>(AgcDriver::FrameCaptureHook::DeviceCapability::MeshShader);
+        if (graphics.external_memory_host_enabled)
+            identity.capabilities |= static_cast<std::uint64_t>(AgcDriver::FrameCaptureHook::DeviceCapability::ExternalMemoryHost);
+        AgcDriver::FrameCaptureHook::PublishDeviceIdentity(identity);
+    }
+#endif
     g_renderer->InitializeGpu(&video_out);
     KytyShim::RouteInterrupts(*g_renderer);
 }

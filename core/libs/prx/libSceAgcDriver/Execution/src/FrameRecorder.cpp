@@ -124,6 +124,32 @@ std::uint64_t Hash(std::span<const std::byte> bytes) {
     return value;
 }
 
+template <std::size_t Size>
+std::string Bounded(const std::array<char, Size>& text) {
+    std::size_t length = 0;
+    while (length < text.size() && text[length] != '\0') ++length;
+    return std::string(text.data(), length);
+}
+
+FrameDeviceIdentity ConvertIdentity(const FrameCaptureHook::DeviceIdentity& source) {
+    FrameDeviceIdentity identity;
+    identity.available = source.available;
+    identity.vendorId = source.vendorId;
+    identity.deviceId = source.deviceId;
+    identity.driverVersion = source.driverVersion;
+    identity.driverId = source.driverId;
+    identity.apiVersion = source.apiVersion;
+    identity.queueFamily = source.queueFamily;
+    identity.deviceType = source.deviceType;
+    identity.subgroupSize = source.subgroupSize;
+    identity.capabilities = source.capabilities;
+    identity.pipelineCacheUuid = source.pipelineCacheUuid;
+    identity.name = Bounded(source.name);
+    identity.driverName = Bounded(source.driverName);
+    identity.driverInfo = Bounded(source.driverInfo);
+    return identity;
+}
+
 std::runtime_error UnsupportedRange(std::uint64_t address) {
     char text[96];
     std::snprintf(text, sizeof(text), "cannot read coherent guest memory at 0x%llx", static_cast<unsigned long long>(address));
@@ -321,6 +347,40 @@ void FrameRecorder::HostCaptureThunk(const FrameCaptureHook::OperationState& sta
     if (auto* recorder = Active()) recorder->HostCapture(state);
 }
 
+void FrameRecorder::SparseBindThunk(const FrameCaptureHook::SparseBindState& state) {
+    if (auto* recorder = Active()) recorder->SparseBind(state);
+}
+
+void FrameRecorder::SparseBind(const FrameCaptureHook::SparseBindState& event) {
+    std::lock_guard lock(mutex);
+    if (state == State::Done) return;
+    try {
+        emitMemory(false);
+        writeSparseBind(event);
+    } catch (const std::exception& failure) {
+        stop(failure.what());
+    }
+}
+
+void FrameRecorder::writeSparseBind(const FrameCaptureHook::SparseBindState& state, std::uint64_t supersededGroup) {
+    const auto pages = state.pageSize != 0 ? (state.bytes + state.pageSize - 1) / state.pageSize : 0;
+    auto call = make(FrameCallKind::SparseBind);
+    call.address = state.address;
+    call.size = state.bytes;
+    call.queue = state.queueFamily;
+    std::uint64_t flags = state.flags;
+    if (state.bind) flags |= FrameSparseBindFlags::Bind;
+    if (state.rendererObserved) flags |= FrameSparseBindFlags::RendererObserved;
+    if (state.resource == FrameCaptureHook::SparseResourceKind::GuestRange) flags |= FrameSparseBindFlags::GuestRange;
+    if (pages != 0) flags |= FrameSparseBindFlags::VirtualPages;
+    call.flags = static_cast<std::uint32_t>(flags);
+    call.values = {
+        static_cast<std::uint64_t>(state.resource), state.resourceId, state.address, state.bytes,
+        state.pageSize, state.bindingId, state.offset, pages, state.queueFamily, flags, supersededGroup,
+    };
+    write(std::move(call));
+}
+
 void FrameRecorder::HostCapture(const FrameCaptureHook::OperationState& state) {
     if (!hostCapture.load(std::memory_order_acquire)) return;
     std::lock_guard lock(hostMutex);
@@ -361,6 +421,39 @@ void FrameRecorder::HostCapture(const FrameCaptureHook::OperationState& state) {
         sync.values = {state.stage, static_cast<std::uint64_t>(state.operation), state.shaderHash};
         record(std::move(sync));
 
+        // Indirect dispatch/draw inputs. The renderer supplies the source
+        // address; a non-zero length may be supplied too. When it is not, the
+        // recorder derives only the architectural minimum (three dwords for a
+        // compute dispatch, four for a draw) and marks that it did so. Reading
+        // the guest buffer from inside the renderer hook is not safe (it can
+        // re-enter the command recorder), so the raw argument words are copied
+        // only when the renderer already observed them. Otherwise the explicit
+        // source range is recorded and the bytes stay in memory.bin.
+        std::uint32_t argsBytes = state.argsBytes;
+        std::uint32_t capturedWords = 0;
+        std::uint32_t indirectFlags = state.indirectFlags;
+        std::array<std::uint32_t, 4> argsWords{state.args[0], state.args[1], state.args[2], state.args[3]};
+        if (state.argsAddress != 0) {
+            indirectFlags |= FrameIndirectFlags::SourceAddress;
+            if (argsBytes == 0) {
+                if (state.operation == FrameCaptureHook::Operation::ComputeIndirect ||
+                    state.operation == FrameCaptureHook::Operation::ComputeIndirectThreads) {
+                    argsBytes = 3u * sizeof(std::uint32_t);
+                } else if (state.operation == FrameCaptureHook::Operation::Draw) {
+                    argsBytes = 4u * sizeof(std::uint32_t);
+                }
+                if (argsBytes != 0) indirectFlags |= FrameIndirectFlags::SourceBytesDerived;
+            }
+            if (argsWords[0] != 0 || argsWords[1] != 0 || argsWords[2] != 0 || argsWords[3] != 0) {
+                capturedWords = (argsBytes + sizeof(std::uint32_t) - 1) / sizeof(std::uint32_t);
+                capturedWords = std::min<std::uint32_t>(capturedWords, argsWords.size());
+                indirectFlags |= FrameIndirectFlags::CapturedBytes;
+            } else if (argsBytes != 0) {
+                indirectFlags |= FrameIndirectFlags::BytesInMemory;
+            }
+        }
+        if (argsWords[0] != 0 || argsWords[1] != 0 || argsWords[2] != 0) indirectFlags |= FrameIndirectFlags::ResolvedShape;
+
         auto capture = make(FrameCallKind::ShaderCapture);
         capture.values = {
             static_cast<std::uint64_t>(state.operation), state.stage, state.shaderHash, state.moduleId,
@@ -368,10 +461,12 @@ void FrameRecorder::HostCapture(const FrameCaptureHook::OperationState& state) {
             state.groups[0], state.groups[1], state.groups[2],
             state.threads[0], state.threads[1], state.threads[2],
             state.dispatchThreads[0], state.dispatchThreads[1], state.dispatchThreads[2],
-            state.argsAddress, state.args[0], state.args[1], state.args[2], state.flags,
+            state.argsAddress, argsWords[0], argsWords[1], argsWords[2], state.flags,
             state.descriptors.size(), state.ranges.size(), state.userData.size(),
             state.flattenedSrt.size(), state.shaderDataDwords,
+            argsBytes, static_cast<std::uint64_t>(capturedWords), static_cast<std::uint64_t>(indirectFlags),
         };
+        for (std::uint32_t word = 0; word < capturedWords; ++word) capture.values.push_back(argsWords[word]);
         for (const auto word : state.userData) capture.values.push_back(word);
         for (const auto word : state.flattenedSrt) capture.values.push_back(word);
         for (const auto& descriptor : state.descriptors) {
@@ -489,6 +584,9 @@ void FrameRecorder::start() {
     }
     checkDisk();
     memoryStale = false;
+    remaps = 0;
+    references.clear();
+    deviceIdentity = FrameCaptureHook::GetDeviceIdentity();
     allocationGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     collectRanges();
     writer = std::make_unique<FrameCaptureWriter>(directory);
@@ -509,6 +607,22 @@ void FrameRecorder::start() {
     startBoundary = boundaries;
     begin.values = {startBoundary};
     write(std::move(begin));
+    // The renderer has no safe sparse-bind seam in this tree. Record the guest
+    // ranges that are actually bound at the start of the capture as explicit
+    // guest-range bind records (RendererObserved clear) instead of pretending
+    // we saw driver sparse binding state.
+    for (const auto& range : ranges) {
+        if (range.kind == FrameRangeKind::Host) continue;
+        FrameCaptureHook::SparseBindState state;
+        state.resource = FrameCaptureHook::SparseResourceKind::GuestRange;
+        state.address = range.address;
+        state.bytes = range.bytes;
+        state.pageSize = PageBytes;
+        state.bindingId = allocationGeneration;
+        state.bind = true;
+        state.rendererObserved = false;
+        writeSparseBind(state);
+    }
     {
         std::lock_guard lock(displayMutex);
         displayBuffers.clear();
@@ -517,13 +631,19 @@ void FrameRecorder::start() {
     state = State::Recording;
     hostCapture.store(true, std::memory_order_release);
     FrameCaptureHook::SetSink(&FrameRecorder::HostCaptureThunk);
+    FrameCaptureHook::SetSparseSink(&FrameRecorder::SparseBindThunk);
     std::fprintf(stderr, "[frame-capture] started at frame boundary %llu\n", static_cast<unsigned long long>(startBoundary));
 }
 
 void FrameRecorder::finish() {
     if (!WaitForIdle()) throw std::runtime_error("the GPU did not go idle after the last frame");
+    deviceIdentity = FrameCaptureHook::GetDeviceIdentity();
+    if (!memoryStale && allocationGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {
+        handleGuestRemap();
+    }
     hostCapture.store(false, std::memory_order_release);
     FrameCaptureHook::SetSink(nullptr);
+    FrameCaptureHook::SetSparseSink(nullptr);
     auto end = make(FrameCallKind::End);
     write(std::move(end));
     std::map<std::uint64_t, DisplayBuffer> presented;
@@ -533,6 +653,7 @@ void FrameRecorder::finish() {
         presented.swap(displayBuffers);
     }
     if (presented.empty()) throw std::runtime_error("no display buffer was presented");
+    references.clear();
     std::uint64_t index = 0;
     for (const auto& [address, buffer] : presented) {
         checkDisk();
@@ -544,6 +665,7 @@ void FrameRecorder::finish() {
             pixels.size() / 4 != static_cast<std::uint64_t>(buffer.width) * buffer.height) {
             throw std::runtime_error("a display buffer produced an incomplete reference image");
         }
+        references.push_back({index, address, buffer.width, buffer.height, pixels.size(), FrameContentHash(pixels)});
         writer->WriteReference(index, address, pixels);
         auto call = make(FrameCallKind::DisplayBuffer);
         call.address = address;
@@ -551,21 +673,34 @@ void FrameRecorder::finish() {
                        buffer.pitchInPixel, buffer.dccAddress, buffer.dccClearColor, buffer.alignment};
         write(std::move(call));
     }
-    if (!memoryStale && allocationGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {
-        throw std::runtime_error("guest memory mappings changed during capture");
-    }
     std::uintptr_t arenaBase = 0;
     std::size_t arenaBytes = 0;
     GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
     const auto dirty = APS5_TRACE_DIRTY != 0;
+    const auto identity = ConvertIdentity(deviceIdentity);
+    std::string referenceJson;
+    for (const auto& reference : references) {
+        char entry[256];
+        std::snprintf(entry, sizeof(entry),
+                      "%s{\"index\":%llu,\"address\":%llu,\"width\":%u,\"height\":%u,\"bytes\":%llu,\"hash\":\"%016llx\"}",
+                      referenceJson.empty() ? "" : ",", static_cast<unsigned long long>(reference.index),
+                      static_cast<unsigned long long>(reference.address), reference.width, reference.height,
+                      static_cast<unsigned long long>(reference.bytes), static_cast<unsigned long long>(reference.hash));
+        referenceJson += entry;
+    }
+    const auto identityJson = identity.available ? "{" + FrameDeviceIdentityJson(identity) + "}" : "null";
     const auto header = std::string("{\"magic\":\"aps5-frame-capture 1\"") +
         ",\"calls_format\":3" +
         ",\"commit\":" + JsonString(APS5_TRACE_COMMIT) +
         ",\"dirty\":" + (dirty ? "true" : "false") +
         ",\"stamps\":{\"commit\":" + JsonString(APS5_TRACE_COMMIT) + ",\"dirty\":" + (dirty ? "true" : "false") + "}" +
-        ",\"device\":\"unknown\"" +
+        ",\"source\":\"live\"" +
+        ",\"device\":" + JsonString(FrameDeviceIdentityDisplayName(identity)) +
+        ",\"device_identity\":" + identityJson +
         ",\"settings\":{" + CaptureSettings() + "}" +
-        ",\"expected\":{}" +
+        ",\"expected\":{\"references\":[" + referenceJson + "]}" +
+        ",\"remaps\":" + std::to_string(remaps) +
+        ",\"memory_complete\":" + (memoryStale ? "false" : "true") +
         ",\"arena_base\":" + std::to_string(arenaBase) +
         ",\"arena_bytes\":" + std::to_string(arenaBytes) +
         ",\"start_boundary\":" + std::to_string(startBoundary) +
@@ -588,7 +723,80 @@ void FrameRecorder::finish() {
     state = State::Done;
     StopFrameCaptureSerials();
     done.store(true, std::memory_order_release);
-    std::fprintf(stderr, "[frame-capture] recorded %llu frames\n", static_cast<unsigned long long>(recordedFrames));
+    std::fprintf(stderr, "[frame-capture] recorded %llu frames (%llu guest remaps)\n",
+                 static_cast<unsigned long long>(recordedFrames), static_cast<unsigned long long>(remaps));
+}
+
+void FrameRecorder::snapshotRanges() {
+    std::vector<std::byte> bytes;
+    for (auto& range : ranges) {
+        writer->WriteRange(range.address, range.bytes, range.kind, range.protection, range.access);
+        range.hashes.clear();
+        for (std::uint64_t offset = 0; offset < range.bytes;) {
+            checkDisk();
+            bytes.resize(static_cast<std::size_t>(std::min<std::uint64_t>(FrameCaptureWriter::ChunkBytes, range.bytes - offset)));
+            if (!ReadFrameCaptureMemory(range.address + offset, bytes)) {
+                if (!hostCapture.load(std::memory_order_acquire)) throw UnsupportedRange(range.address + offset);
+                const auto pages = (bytes.size() + PageBytes - 1) / PageBytes;
+                for (std::size_t skipped = 0; skipped < pages; ++skipped) range.hashes.push_back(~std::uint64_t{0});
+                unreadableBytes += bytes.size();
+                offset += bytes.size();
+                continue;
+            }
+            writer->WriteSnapshot(range.address + offset, bytes);
+            for (std::size_t inChunk = 0; inChunk < bytes.size(); inChunk += PageBytes) {
+                const auto data = std::span<const std::byte>(bytes).subspan(inChunk, std::min(PageBytes, bytes.size() - inChunk));
+                range.hashes.push_back(Hash(data));
+            }
+            offset += bytes.size();
+        }
+    }
+}
+
+void FrameRecorder::handleGuestRemap() {
+    const auto previousGeneration = allocationGeneration;
+    const auto previousGroups = memoryGroups;
+    const auto previousRanges = ranges;
+    ++remaps;
+    // Mark the old virtual pages unbound before replacing the snapshot. The
+    // renderer did not call the sparse hook, so these records set
+    // RendererObserved clear and identify the ranges as guest allocations.
+    for (const auto& range : previousRanges) {
+        FrameCaptureHook::SparseBindState state;
+        state.resource = FrameCaptureHook::SparseResourceKind::GuestRange;
+        state.address = range.address;
+        state.bytes = range.bytes;
+        state.pageSize = PageBytes;
+        state.bindingId = previousGeneration;
+        state.bind = false;
+        state.rendererObserved = false;
+        writeSparseBind(state);
+    }
+    FrameCaptureHook::SparseBindState marker;
+    marker.resource = FrameCaptureHook::SparseResourceKind::GuestRange;
+    marker.pageSize = PageBytes;
+    marker.bindingId = previousGeneration;
+    marker.bind = false;
+    marker.rendererObserved = false;
+    marker.flags = static_cast<std::uint32_t>(FrameSparseBindFlags::RemapBoundary);
+    writeSparseBind(marker, previousGroups);
+    ranges.clear();
+    try {
+        collectRanges();
+        allocationGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+        memoryStale = false;
+        snapshotRanges();
+        ++memoryGroups;
+        auto call = make(FrameCallKind::Memory);
+        call.flags = static_cast<std::uint32_t>(FrameMemoryFlags::RemapSnapshot);
+        call.values = {memoryGroups, 0};
+        write(std::move(call));
+        std::fprintf(stderr, "[frame-capture] guest mappings changed; wrote remap snapshot group %llu\n",
+                     static_cast<unsigned long long>(memoryGroups));
+    } catch (const std::exception& failure) {
+        memoryStale = true;
+        std::fprintf(stderr, "[frame-capture] guest mappings changed but could not be snapshotted: %s\n", failure.what());
+    }
 }
 
 void FrameRecorder::emitMemory(bool snapshot) {
@@ -597,22 +805,22 @@ void FrameRecorder::emitMemory(bool snapshot) {
         if (!hostCapture.load(std::memory_order_acquire)) {
             throw std::runtime_error("guest memory mappings changed during capture");
         }
-        memoryStale = true;
-        std::fprintf(stderr, "[frame-capture] guest mappings changed; continuing with shader records only\n");
+        handleGuestRemap();
+        return;
+    }
+    if (snapshot) {
+        snapshotRanges();
         return;
     }
     std::optional<SettledHold> hold;
-    if (!snapshot) {
-        hold.emplace(false);
-        if (!hold->held) throw std::runtime_error("the GPU did not settle before a memory delta");
-    }
+    hold.emplace(false);
+    if (!hold->held) throw std::runtime_error("the GPU did not settle before a memory delta");
     const auto [accepted, completed] = Progress();
     if (accepted != completed) throw std::runtime_error("a submission was parked on guest memory during capture");
     bool changed = false;
     const auto group = memoryGroups + 1;
     std::vector<std::byte> bytes;
     for (auto& range : ranges) {
-        if (snapshot) writer->WriteRange(range.address, range.bytes, range.kind, range.protection, range.access);
         std::size_t page = 0;
         for (std::uint64_t offset = 0; offset < range.bytes;) {
             checkDisk();
@@ -620,21 +828,15 @@ void FrameRecorder::emitMemory(bool snapshot) {
             if (!ReadFrameCaptureMemory(range.address + offset, bytes)) {
                 if (!hostCapture.load(std::memory_order_acquire)) throw UnsupportedRange(range.address + offset);
                 const auto pages = (bytes.size() + PageBytes - 1) / PageBytes;
-                if (snapshot) {
-                    for (std::size_t skipped = 0; skipped < pages; ++skipped) range.hashes.push_back(~std::uint64_t{0});
-                }
                 page += pages;
                 unreadableBytes += bytes.size();
                 offset += bytes.size();
                 continue;
             }
-            if (snapshot) writer->WriteSnapshot(range.address + offset, bytes);
             for (std::size_t inChunk = 0; inChunk < bytes.size(); inChunk += PageBytes, ++page) {
                 const auto data = std::span<const std::byte>(bytes).subspan(inChunk, std::min(PageBytes, bytes.size() - inChunk));
                 const auto hash = Hash(data);
-                if (snapshot) {
-                    range.hashes.push_back(hash);
-                } else if (range.hashes[page] != hash) {
+                if (range.hashes[page] != hash) {
                     writer->WriteDelta(group, completed, range.address + offset + inChunk, data);
                     range.hashes[page] = hash;
                     changed = true;
@@ -643,18 +845,17 @@ void FrameRecorder::emitMemory(bool snapshot) {
             offset += bytes.size();
         }
     }
-    if (!memoryStale && allocationGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {
-        if (!hostCapture.load(std::memory_order_acquire)) {
-            throw std::runtime_error("guest memory mappings changed while reading the capture");
-        }
-        memoryStale = true;
-        std::fprintf(stderr, "[frame-capture] guest mappings changed while reading; continuing with shader records only\n");
-    }
     if (changed) {
         ++memoryGroups;
         auto call = make(FrameCallKind::Memory);
         call.values = {group, 0};
         write(std::move(call));
+    }
+    if (!memoryStale && allocationGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {
+        if (!hostCapture.load(std::memory_order_acquire)) {
+            throw std::runtime_error("guest memory mappings changed while reading the capture");
+        }
+        handleGuestRemap();
     }
 }
 
@@ -749,6 +950,7 @@ void FrameRecorder::stop(const char* reason) noexcept {
     }
     hostCapture.store(false, std::memory_order_release);
     FrameCaptureHook::SetSink(nullptr);
+    FrameCaptureHook::SetSparseSink(nullptr);
     ranges.clear();
     prologue.clear();
     reservations.clear();

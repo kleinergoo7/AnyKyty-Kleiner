@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
 #include "prx/libSceAgcDriver/tools/FrameCaptureFilter.hpp"
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -384,6 +385,208 @@ void testAliasRange(const std::filesystem::path& root) {
           "filtering changed an alias range or its target");
 }
 
+void testSparseBindRoundTrip(const std::filesystem::path& root) {
+    const auto source = root / "sparse-source";
+    const auto output = root / "sparse-copy";
+    {
+        AgcDriver::FrameCaptureWriter writer(source);
+        AgcDriver::FrameCall call;
+        call.kind = AgcDriver::FrameCallKind::SparseBind;
+        call.ordinal = 1;
+        call.address = 0x20000;
+        call.size = 0x8000;
+        call.queue = 3;
+        call.values = {static_cast<std::uint64_t>(AgcDriver::FrameSparseResourceKind::Image), 0xabc, 0x20000, 0x8000,
+                       4096, 0x55, 0x100, 8, 3,
+                       AgcDriver::FrameSparseBindFlags::Bind | AgcDriver::FrameSparseBindFlags::RendererObserved |
+                           AgcDriver::FrameSparseBindFlags::VirtualPages,
+                       0};
+        writer.WriteCall(call);
+        writer.Finish("{\"magic\":\"aps5-frame-capture 1\"}\n");
+    }
+    const AgcDriver::FrameCaptureReader reader(source);
+    check(reader.Calls().size() == 1, "sparse-bind round trip wrote an unexpected call count");
+    const auto record = AgcDriver::DecodeSparseBind(reader.Calls()[0]);
+    check(record.resourceKind == AgcDriver::FrameSparseResourceKind::Image && record.resourceId == 0xabc &&
+              record.address == 0x20000 && record.bytes == 0x8000 && record.pageSize == 4096 &&
+              record.bindingId == 0x55 && record.offset == 0x100 && record.virtualPages == 8 &&
+              record.queueFamily == 3 && record.Bind() && record.RendererObserved(),
+          "sparse-bind round trip changed a field");
+    AgcDriverTools::FrameCaptureFilterPlan plan;
+    AgcDriverTools::FilterFrameCapture(source, output, plan);
+    const AgcDriver::FrameCaptureReader filtered(output);
+    check(filtered.Calls().size() == 1 && filtered.Calls()[0].kind == AgcDriver::FrameCallKind::SparseBind,
+          "filtering dropped or changed a sparse-bind record");
+    const auto copied = AgcDriver::DecodeSparseBind(filtered.Calls()[0]);
+    check(copied.resourceId == record.resourceId && copied.address == record.address && copied.flags == record.flags,
+          "filtering changed a sparse-bind payload");
+}
+
+void testDeviceIdentityParsing(const std::filesystem::path& root) {
+    AgcDriver::FrameDeviceIdentity identity;
+    identity.available = true;
+    identity.vendorId = 0x1002;
+    identity.deviceId = 0x67df;
+    identity.driverVersion = 0x02006000;
+    identity.driverId = 3;
+    identity.apiVersion = 0x00403000;
+    identity.queueFamily = 1;
+    identity.deviceType = 2;
+    identity.subgroupSize = 64;
+    identity.capabilities = 0x1b;
+    identity.pipelineCacheUuid = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    identity.name = "RADV POLARIS10";
+    identity.driverName = "radv";
+    identity.driverInfo = "Mesa";
+    const auto header = "{\"device\":\"RADV POLARIS10\",\"device_identity\":{" +
+                        AgcDriver::FrameDeviceIdentityJson(identity) + "}}\n";
+    const auto parsed = AgcDriver::ParseFrameCaptureDeviceIdentity(header);
+    check(parsed.available && parsed.vendorId == 0x1002 && parsed.deviceId == 0x67df &&
+              parsed.driverVersion == 0x02006000 && parsed.driverId == 3 && parsed.apiVersion == 0x00403000 &&
+              parsed.queueFamily == 1 && parsed.subgroupSize == 64 && parsed.capabilities == 0x1b &&
+              parsed.name == "RADV POLARIS10" && parsed.driverName == "radv" && parsed.driverInfo == "Mesa" &&
+              parsed.PipelineCacheUuid() == "000102030405060708090a0b0c0d0e0f",
+          "device identity parsing changed a field");
+
+    const auto old = AgcDriver::ParseFrameCaptureDeviceIdentity("{\"device\":\"unknown\"}\n");
+    check(!old.available && AgcDriver::FrameDeviceIdentityDisplayName(old) == "unknown",
+          "an old unknown-device manifest did not stay unavailable");
+    const auto legacy = AgcDriver::ParseFrameCaptureDeviceIdentity("{\"device\":\"Some GPU\"}\n");
+    check(legacy.available && legacy.name == "Some GPU",
+          "a legacy human-readable device string did not stay readable");
+}
+
+void testRemapBoundary(const std::filesystem::path& root) {
+    const auto source = root / "remap-source";
+    {
+        AgcDriver::FrameCaptureWriter writer(source);
+        writer.WriteRange(0x10000, 0x2000, AgcDriver::FrameRangeKind::Watched, 3,
+                          AgcDriver::FrameRangeAccess::Readable | AgcDriver::FrameRangeAccess::Writable);
+        const std::vector<std::byte> first(0x2000, std::byte{0x11});
+        writer.WriteSnapshot(0x10000, first);
+        AgcDriver::FrameCall memory;
+        memory.kind = AgcDriver::FrameCallKind::Memory;
+        memory.ordinal = 1;
+        memory.values = {1, 0};
+        writer.WriteCall(memory);
+        AgcDriver::FrameCall marker;
+        marker.kind = AgcDriver::FrameCallKind::SparseBind;
+        marker.ordinal = 2;
+        marker.values = {0, 0, 0, 0, 4096, 7, 0, 0, 0,
+                         AgcDriver::FrameSparseBindFlags::RemapBoundary | AgcDriver::FrameSparseBindFlags::GuestRange, 1};
+        writer.WriteCall(marker);
+        writer.WriteRange(0x30000, 0x2000, AgcDriver::FrameRangeKind::Watched, 3,
+                          AgcDriver::FrameRangeAccess::Readable | AgcDriver::FrameRangeAccess::Writable);
+        const std::vector<std::byte> second(0x2000, std::byte{0x22});
+        writer.WriteSnapshot(0x30000, second);
+        AgcDriver::FrameCall remapped;
+        remapped.kind = AgcDriver::FrameCallKind::Memory;
+        remapped.ordinal = 3;
+        remapped.flags = AgcDriver::FrameMemoryFlags::RemapSnapshot;
+        remapped.values = {2, 0};
+        writer.WriteCall(remapped);
+        writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"remaps\":1,\"source\":\"live\"}\n");
+    }
+    const AgcDriver::FrameCaptureReader reader(source);
+    check(reader.Calls().size() == 3, "remap capture wrote an unexpected call count");
+    const auto boundary = AgcDriver::DecodeSparseBind(reader.Calls()[1]);
+    check(boundary.Remap() && boundary.supersededGroup == 1 && !boundary.Bind() && boundary.Guest(),
+          "remap boundary record lost its marker or superseded group");
+    const auto first = AgcDriver::DecodeMemoryCall(reader.Calls()[0]);
+    const auto second = AgcDriver::DecodeMemoryCall(reader.Calls()[2]);
+    check(first.group == 1 && first.flags == 0, "pre-remap memory record changed");
+    check(second.group == 2 && (second.flags & AgcDriver::FrameMemoryFlags::RemapSnapshot) != 0,
+          "post-remap memory record did not mark its snapshot");
+}
+
+void testIndirectArguments(const std::filesystem::path& root) {
+    const auto source = root / "indirect-source";
+    {
+        AgcDriver::FrameCaptureWriter writer(source);
+        AgcDriver::FrameCall call;
+        call.kind = AgcDriver::FrameCallKind::ShaderCapture;
+        call.ordinal = 1;
+        call.values = {2, 0, 0x1234, 0, 64, 64, 0,
+                       4, 2, 1,
+                       8, 1, 1,
+                       16, 1, 1,
+                       0x30000, 5, 2, 1, 0,
+                       2, 1, 0, 0, 0,
+                       12, 3,
+                       AgcDriver::FrameIndirectFlags::SourceAddress | AgcDriver::FrameIndirectFlags::CapturedBytes};
+        call.values.push_back(5);
+        call.values.push_back(2);
+        call.values.push_back(1);
+        writer.WriteCall(call);
+        AgcDriver::FrameCall memoryOnly;
+        memoryOnly.kind = AgcDriver::FrameCallKind::ShaderCapture;
+        memoryOnly.ordinal = 2;
+        memoryOnly.values = {2, 0, 0x5678, 0, 64, 64, 0,
+                             1, 1, 1,
+                             64, 1, 1,
+                             0, 0, 0,
+                             0x40000, 0, 0, 0, 0,
+                             1, 1, 0, 0, 0,
+                             12, 0,
+                             AgcDriver::FrameIndirectFlags::SourceAddress | AgcDriver::FrameIndirectFlags::SourceBytesDerived};
+        writer.WriteCall(memoryOnly);
+        writer.Finish("{\"magic\":\"aps5-frame-capture 1\"}\n");
+    }
+    const AgcDriver::FrameCaptureReader reader(source);
+    const auto args = AgcDriver::DecodeShaderCaptureIndirect(reader.Calls()[0]);
+    check(args.sourceAddress == 0x30000 && args.sourceBytes == 12 && args.wordCount == 3,
+          "indirect argument capture lost its source range");
+    check(args.words[0] == 5 && args.words[1] == 2 && args.words[2] == 1,
+          "indirect argument capture lost the argument words");
+    check((args.flags & AgcDriver::FrameIndirectFlags::SourceAddress) != 0 &&
+              (args.flags & AgcDriver::FrameIndirectFlags::CapturedBytes) != 0 &&
+              (args.flags & AgcDriver::FrameIndirectFlags::ResolvedShape) != 0,
+          "indirect argument capture lost its flags");
+    check(args.groups == std::array<std::uint32_t, 3>{4, 2, 1} &&
+              args.dispatchThreads == std::array<std::uint32_t, 3>{16, 1, 1},
+          "indirect argument capture lost the resolved launch shape");
+    const auto memoryArgs = AgcDriver::DecodeShaderCaptureIndirect(reader.Calls()[1]);
+    check(memoryArgs.sourceAddress == 0x40000 && memoryArgs.sourceBytes == 12 && memoryArgs.wordCount == 0 &&
+              (memoryArgs.flags & AgcDriver::FrameIndirectFlags::SourceBytesDerived) != 0 &&
+              (memoryArgs.flags & AgcDriver::FrameIndirectFlags::BytesInMemory) != 0,
+          "an indirect source range without copied words did not point at memory.bin");
+}
+
+void testReferenceComparison(const std::filesystem::path& root) {
+    const auto source = root / "reference-source";
+    const auto output = root / "reference-output";
+    const std::vector<std::byte> reference{std::byte{0x10}, std::byte{0x20}, std::byte{0x30}, std::byte{0x40},
+                                           std::byte{0x50}, std::byte{0x60}, std::byte{0x70}, std::byte{0x80}};
+    {
+        AgcDriver::FrameCaptureWriter writer(source);
+        writer.WriteReference(4, 0x20000, reference);
+        writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"source\":\"live\","
+                      "\"expected\":{\"references\":[{\"index\":4,\"hash\":\"deadbeef\"}]}}\n");
+    }
+    const AgcDriver::FrameCaptureReader reader(source);
+    check(reader.Chunks().size() == 1 && reader.Chunks()[0].kind == AgcDriver::FrameMemoryKind::Reference,
+          "reference output capture did not write one reference chunk");
+    const auto stored = reader.Read(reader.Chunks()[0]);
+    check(AgcDriver::FrameContentHash(reference) == AgcDriver::FrameContentHash(stored),
+          "reference content hash is not stable for identical bytes");
+    const auto same = AgcDriver::CompareFramePixels(reference, stored);
+    check(same.Identical() && same.comparedPixels == 2 && same.identicalPixels == 2,
+          "reference comparison rejected identical pixels");
+    auto changed = stored;
+    changed[5] = std::byte{0x61};
+    const auto different = AgcDriver::CompareFramePixels(reference, changed);
+    check(!different.Identical() && different.maxChannelDifference == 1 && different.identicalPixels == 1,
+          "reference comparison missed a changed channel");
+    check(reader.Header().find("\"source\":\"live\"") != std::string::npos &&
+              reader.Header().find("\"references\"") != std::string::npos,
+          "reference manifest did not stay separate from the synthetic path");
+    AgcDriverTools::FrameCaptureFilterPlan plan;
+    AgcDriverTools::FilterFrameCapture(source, output, plan);
+    const AgcDriver::FrameCaptureReader filtered(output);
+    check(filtered.Chunks().size() == 1 && filtered.Read(filtered.Chunks()[0]) == reference,
+          "filtering changed a reference-output chunk");
+}
+
 }
 
 int main() {
@@ -410,6 +613,11 @@ int main() {
     testAliasRange(root);
     std::filesystem::remove_all(root);
     std::filesystem::create_directories(root);
+    testSparseBindRoundTrip(root);
+    testDeviceIdentityParsing(root);
+    testRemapBoundary(root);
+    testIndirectArguments(root);
+    testReferenceComparison(root);
     testCaptureDiff(root);
     testCallFilter(root);
     testChunkFilter(root);

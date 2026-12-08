@@ -122,6 +122,13 @@ void checkCapture(const std::filesystem::path& path) {
     using AgcDriver::FrameMemoryKind;
     const AgcDriver::FrameCaptureReader capture(path);
     require(!capture.Truncated() && capture.Version() >= 2, "the live recorder did not finish a version 2 or newer capture");
+    const auto identity = AgcDriver::ParseFrameCaptureDeviceIdentity(capture.Header());
+    require(capture.Header().find("\"source\":\"live\"") != std::string::npos,
+            "the live recorder did not mark the capture source");
+    require(!identity.available || identity.vendorId != 0 || !identity.name.empty(),
+            "the live recorder published an empty device identity");
+    require(capture.Header().find("\"expected\":{\"references\":[") != std::string::npos,
+            "the live recorder did not describe its reference outputs");
     const auto callsOf = [&](FrameCallKind kind) {
         return std::ranges::count(capture.Calls(), kind, &AgcDriver::FrameCall::kind);
     };

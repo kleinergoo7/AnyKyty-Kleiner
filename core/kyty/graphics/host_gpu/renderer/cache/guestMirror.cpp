@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 
 #include "graphics/host_gpu/renderer/cache/guestMirror.h"
+#include "prx/libSceAgcDriver/Execution/include/FrameCaptureHook.hpp"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -1338,6 +1339,19 @@ void GuestMirror::BinderThread(std::stop_token stop) {
 			switch (command.kind) {
 				case Kind::Bind: Bind(command); break;
 				case Kind::Unbind: Unbind(command); break;
+			}
+		}
+		if (AgcDriver::FrameCaptureHook::SparseActive()) {
+			for (const auto& run: command.runs) {
+				AgcDriver::FrameCaptureHook::SparseBindState state;
+				state.resource         = AgcDriver::FrameCaptureHook::SparseResourceKind::GuestRange;
+				state.address          = m_base + (run.first << m_block_bits);
+				state.bytes            = run.count << m_block_bits;
+				state.pageSize         = BlockSize();
+				state.queueFamily      = m_graphics.sparse_family;
+				state.bind             = command.kind == Kind::Bind;
+				state.rendererObserved = true;
+				AgcDriver::FrameCaptureHook::EmitSparseBind(state);
 			}
 		}
 		m_run_kind.store(0, std::memory_order_release);
