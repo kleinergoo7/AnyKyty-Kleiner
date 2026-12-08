@@ -72,9 +72,10 @@ snapshots, the capture-diff mutation cases, the host strict round-trip
 and the shader differential twin/mutant test on the host GPU. What is
 incomplete: the live GTA VI warm-up never reaches a flip, so a complete live
 title frame and a live remap round-trip are still outstanding. Strict replay
-refuses a remap; non-strict replay supports one remap from the newest snapshot
-and refuses more. A 400 s capture records the known failing shader states, but
-it is a shader-state record, not a complete deterministic frame replay.
+accepts every increasing group-tagged remap and restores each boundary group;
+untagged, duplicate, non-increasing and multi-boundary-untagged captures are
+refused. A 400 s capture records the known failing shader states, but it is a
+shader-state record, not a complete deterministic frame replay.
 
 The acceptance gate therefore remains: a complete captured frame replays
 deterministically on the same device; a backend change that alters sparse

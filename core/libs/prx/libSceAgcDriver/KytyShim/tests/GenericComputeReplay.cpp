@@ -1547,6 +1547,7 @@ int remapReplay(const std::filesystem::path& tool, const std::filesystem::path& 
     for (std::size_t index = 0; index < delta.size(); ++index) delta[index] = static_cast<std::byte>(0xa0u + index);
     const auto firstHash = hashOf(std::span<const std::byte>(first).first(16));
     const auto secondHash = hashOf(delta);
+    const auto secondTailHash = hashOf(std::span<const std::byte>(second).subspan(16, 16));
     const auto thirdHash = hashOf(std::span<const std::byte>(third).first(16));
     {
         AgcDriver::FrameCaptureWriter writer(capture);
@@ -1601,6 +1602,7 @@ int remapReplay(const std::filesystem::path& tool, const std::filesystem::path& 
                          " --strict --no-synthesize --repeat 1 --cold-pipelines"
                          " --output-hash " + std::to_string(RangeA) + ":16"
                          " --output-hash " + std::to_string(RangeB) + ":16"
+                         " --output-hash " + std::to_string(RangeB + 16) + ":16"
                          " --output-hash " + std::to_string(RangeC) + ":16 > " + quote(log) + " 2>&1";
     std::fflush(nullptr);
 #ifdef _WIN32
@@ -1622,6 +1624,7 @@ int remapReplay(const std::filesystem::path& tool, const std::filesystem::path& 
     };
     if (status != 0 || result.find(addressHash(RangeA, firstHash)) == std::string::npos ||
         result.find(addressHash(RangeB, secondHash)) == std::string::npos ||
+        result.find(addressHash(RangeB + 16, secondTailHash)) == std::string::npos ||
         result.find(addressHash(RangeC, thirdHash)) == std::string::npos ||
         result.find("\"remap_boundaries\":2") == std::string::npos) {
         std::cerr << "remap replay files: " << directory << '\n' << result << '\n';

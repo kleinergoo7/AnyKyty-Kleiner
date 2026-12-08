@@ -71,9 +71,9 @@ function(add_test_executable target)
     add_executable(${target} ${ATE_UNPARSED_ARGUMENTS})
     if(ANYPS5_LTO AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         # GCC full LTO drops symbols that test fixtures define only for
-        # inline/global assembly. The product libraries stay LTO; test
-        # executables are built natively so those fixtures link reliably.
-        set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION OFF)
+        # inline/global assembly. Compile test translation units natively but
+        # keep them linkable with the LTO product libraries.
+        target_compile_options(${target} PRIVATE -fno-lto)
     endif()
     if(ATE_NO_RUNTIME_DLL_STAGING)
         set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${ANYPS5_TEST_OUTPUT_DIRECTORY}/nostage>")
