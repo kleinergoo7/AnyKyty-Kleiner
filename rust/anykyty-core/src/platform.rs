@@ -8,15 +8,12 @@
 pub enum Platform {
     Windows,
     Linux,
-    MacOs,
 }
 
 impl Platform {
     pub fn current() -> Self {
         if cfg!(target_os = "windows") {
             Self::Windows
-        } else if cfg!(target_os = "macos") {
-            Self::MacOs
         } else {
             Self::Linux
         }
@@ -26,28 +23,27 @@ impl Platform {
         match self {
             Self::Windows => "windows",
             Self::Linux => "linux",
-            Self::MacOs => "macos",
         }
     }
 
     pub fn relinker_name(self) -> &'static str {
         match self {
             Self::Windows => "relinker.exe",
-            Self::Linux | Self::MacOs => "relinker",
+            Self::Linux => "relinker",
         }
     }
 
     pub fn relinker_target_args(self) -> &'static [&'static str] {
         match self {
             Self::Windows => &["--windows"],
-            Self::Linux | Self::MacOs => &[],
+            Self::Linux => &[],
         }
     }
 
     pub fn executable_suffix(self) -> &'static str {
         match self {
             Self::Windows => "exe",
-            Self::Linux | Self::MacOs => "elf",
+            Self::Linux => "elf",
         }
     }
 
@@ -58,7 +54,7 @@ impl Platform {
     pub fn pkgstream_name(self) -> &'static str {
         match self {
             Self::Windows => "libpkgstream.dll",
-            Self::Linux | Self::MacOs => "libpkgstream.so",
+            Self::Linux => "libpkgstream.so",
         }
     }
 
@@ -69,7 +65,7 @@ impl Platform {
     pub fn launcher_suffix(self) -> &'static str {
         match self {
             Self::Windows => "exe",
-            Self::Linux | Self::MacOs => "",
+            Self::Linux => "",
         }
     }
 }

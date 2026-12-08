@@ -77,7 +77,7 @@ fn stage_pkg_directory(stream: &PkgStream, directory: &str, target: &Path) -> Re
         if relative.is_empty()
             || relative
                 .split('/')
-                .any(|part| part.is_empty() || part == "." || part == "..")
+                .any(|part| part.is_empty() || part == "." || part == ".." || part.contains('\\'))
         {
             continue;
         }

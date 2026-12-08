@@ -178,7 +178,7 @@ impl ZArchive {
             if start >= self.names.len() {
                 return None;
             }
-            length |= usize::from(first) << 7;
+            length |= usize::from(self.names[start]) << 7;
             start += 1;
         }
         if start + length > self.names.len() {
@@ -403,8 +403,10 @@ impl ZArchive {
             if entry.is_dir {
                 continue;
             }
-            if entry.path.len() < prefix_len
-                || !entry.path[..prefix_len].eq_ignore_ascii_case(prefix)
+            let Some(head) = entry.path.get(..prefix_len) else {
+                continue;
+            };
+            if !head.eq_ignore_ascii_case(prefix)
                 || (entry.path.len() > prefix_len && entry.path.as_bytes()[prefix_len] != b'/')
             {
                 continue;
@@ -459,6 +461,16 @@ mod tests {
     }
 
     #[test]
+    fn decodes_extended_name_lengths() {
+        let path = fixture();
+        let mut archive = ZArchive::open(&path).unwrap();
+        let name = format!("long/{}.txt", "a".repeat(130));
+        assert!(archive.entries().iter().any(|entry| entry.path == name));
+        assert_eq!(archive.read_file(&name, 0, 4).unwrap(), b"long");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn lists_and_reads_ranges_without_extracting() {
         let path = fixture();
         let mut archive = ZArchive::open(&path).unwrap();
@@ -466,6 +478,32 @@ mod tests {
         assert!(entries.iter().any(|entry| entry.path == "sce_sys/trophy2/trophy00.ucp"));
         assert_eq!(archive.read_file("sce_sys/param.json", 0, 2).unwrap(), b"{}");
         assert_eq!(archive.read_file("sce_sys/param.json", 1, 1).unwrap(), b"}");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ignores_non_ascii_siblings_when_extracting_a_tree() {
+        let path = fixture();
+        let output = std::env::temp_dir().join(format!("anykyty-zar-utf8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&output);
+        let mut archive = ZArchive::open(&path).unwrap();
+        let count = archive.extract_tree("sce_sys", &output, None).unwrap();
+        assert_eq!(count, 2);
+        assert!(!output.join("データ").exists());
+        fs::remove_dir_all(output).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn extracts_a_non_ascii_tree() {
+        let path = fixture();
+        let output = std::env::temp_dir().join(format!("anykyty-zar-unicode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&output);
+        let mut archive = ZArchive::open(&path).unwrap();
+        let count = archive.extract_tree("データ", &output, None).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(fs::read(output.join("メモ.txt")).unwrap(), b"unicode");
+        fs::remove_dir_all(output).unwrap();
         fs::remove_file(path).unwrap();
     }
 
