@@ -380,8 +380,11 @@ def package(platform, build, output, version, *, formats=("zip", "tar.gz"), comp
             )
         if platform == "linux":
             helper = ROOT / "build-rust" / "anykyty-tool"
-            if helper.is_file():
-                entries.append((helper, "launcher/anykyty-tool"))
+            if not helper.is_file():
+                raise RuntimeError(
+                    "Missing launcher helper build-rust/anykyty-tool; "
+                    "run scripts/ci/build-rust-linux.sh first")
+            entries.append((helper, "launcher/anykyty-tool"))
         if platform == "linux":
             entries.extend(linux_cxx_runtimes())
         if stem is not None:

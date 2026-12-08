@@ -47,7 +47,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  VERSION: v0.1.0
+  VERSION: v0.3.0
   CCACHE_COMPRESS: "true"
   CCACHE_SLOPPINESS: ""
   CCACHE_BASEDIR: ${{ github.workspace }}
@@ -172,6 +172,14 @@ jobs:
           set -euo pipefail
           cmake --build build/pkgstream --target libpkgstream pkgstream_cpu_test --parallel "$BUILD_JOBS"
           ./build/pkgstream/pkgstream_cpu_test
+
+      - name: Install Rust toolchain
+        if: inputs.mode == 'full' && inputs.upload_artifact && !inputs.dry_run
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build shared launcher helper
+        if: inputs.mode == 'full' && inputs.upload_artifact && !inputs.dry_run
+        run: ./scripts/ci/build-rust-linux.sh
 
       - name: Package compiled builds
         if: ${{ inputs.upload_artifact && !inputs.dry_run }}

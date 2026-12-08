@@ -44,7 +44,7 @@ fn main() {
 fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = args.first().map(String::as_str) else {
-        bail!("usage: anykyty-tool <probe-cpu|platform|zar-list|zar-extract|stage-sce-sys|save-dirs|error-summary>");
+        bail!("usage: anykyty-tool <probe-cpu|platform|zar-list|zar-read|zar-extract|stage-sce-sys|save-dirs|error-summary>");
     };
     match command {
         "probe-cpu" => probe_cpu(),

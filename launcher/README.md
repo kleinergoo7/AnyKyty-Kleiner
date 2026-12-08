@@ -1,4 +1,4 @@
-# AnyKyty v0.1.0 launcher
+# AnyKyty v0.3.0 launcher
 
 > The library is `libpkgstream.so` on Linux and `libpkgstream.dll` on Windows.
 > The launcher selects the platform filename automatically.
@@ -308,7 +308,7 @@ limitation.
 
 ## Integration notes
 
-This launcher is distributed as part of the AnyKyty v0.1.0 release and follows
+This launcher is distributed as part of the AnyKyty v0.3.0 release and follows
 the project's GPL-2.0 licensing; see the core release for the full licence and
 third-party notices. It invokes the project's tools but does not vendor them.
 
