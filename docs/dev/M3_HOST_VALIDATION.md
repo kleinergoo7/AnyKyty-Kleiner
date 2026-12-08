@@ -1,16 +1,17 @@
 # M3 host validation — 2026-12-08
 
-Status: **host Mesa 26.2.8 run completed. 9 passed / 2 mirror-test failures /
-2 hardware skips on the explicit 13-test set. The full set ran at `97d667fc`
-before the probe fix; after the `ef21edba` probe fix only the two mirror tests
-were rerun, and they still fail in the capacity fixture. The probe fix is kept.**
+Status: **host Mesa 26.2.8 post-fix run completed. 9 passed / 2 mirror-test
+failures / 2 hardware skips on the explicit 13-test set. The probe headroom fix
+is in, and the full set was rerun after it. The two failures are in the
+capacity fixture, not a missing mirror.**
 
 ## Environment
 
 - Fedora 45, kernel 7.3.7, RX 580 (RADV POLARIS10), Mesa 26.2.8, X11.
-- Full 13-test run: source `97d667fc`; post-fix mirror rerun: `ef21edba`.
-  Build `$HOME/arch-work/noble-linux-pristine`
-  (chroot-built Clang release binaries run on host RADV).
+- Pre-fix full 13-test run: `97d667fc`. Post-fix full 13-test rerun: current
+  `noble-linux-pristine` binaries (probe fix in). Build
+  `$HOME/arch-work/noble-linux-pristine` (chroot-built Clang release
+  binaries run on host RADV).
 - `ANYPS5_GPU=Radeon` to avoid llvmpipe; `KYTY_GUEST_MIRROR=0` (segmented mirror)
   for the primary run.
 
@@ -53,10 +54,11 @@ oversized 96 GiB headroom buffer and failed before exercising capacity.
 (`... bound, 4.00 GiB of room beside it`).
 
 `mirror_windows`/`mirror_windows_checked` now reach `CheckCapacity` but still
-fail with `capacity refusal changed live mappings`. The post-fix log is
-`/tmp/opencode/mirror-windows-new2.log` (the cited
-`/tmp/opencode/m3-host/REPORT.md` is the pre-fix 9/13 report and concludes the
-probe is a defect; it is not the post-fix evidence). The failure message
+fail with `capacity refusal changed live mappings`. The post-fix logs are
+`/tmp/opencode/m3-host-final.log` (full 13-test rerun: 9/2/2, 16.81 s) and
+`/tmp/opencode/mirror-windows-new2.log` (mirror-only rerun); the earlier
+`/tmp/opencode/m3-host/REPORT.md` is the pre-fix report and concludes the probe
+is a defect, so it is not the post-fix evidence. The failure message
 aggregates five conditions, so it does not say which one failed.
 
 The fixture's 33 `sceKernelMapFlexibleMemory` pages are host flexible mappings;
@@ -102,8 +104,11 @@ for the run; `vkcube` still renders on RADV afterwards and X11 stayed up.
 - Pre-fix full run: `/tmp/opencode/m3-host/REPORT.md` (HEAD `97d667fc`),
   `/tmp/opencode/m3-host/logs/*.log`, `logs-sha256.txt`,
   `binary-sha256.txt`, `env.txt`.
-- Post-fix mirror rerun: `/tmp/opencode/mirror-windows-new2.log` (probe binds
-  with 4.00 GiB of room; `CheckCapacity` still reports the fixture failure).
+- Post-fix full 13-test rerun: `/tmp/opencode/m3-host-final.log`
+  (9 passed, 2 failed, 2 skipped; the same 13 names).
+- Post-fix mirror-only rerun: `/tmp/opencode/mirror-windows-new2.log` (probe
+  binds with 4.00 GiB of room; `CheckCapacity` still reports the fixture
+  failure).
 - Standalone sparse probe: `/tmp/opencode/m3-host/sparse_buffer_probe.c` and
   `sparse_buffer_probe*.log`.
 - The M3 tests did not reset the GPU or create a device-lost entry. The later
