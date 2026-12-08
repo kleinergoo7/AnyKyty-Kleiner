@@ -155,3 +155,15 @@ full passes. Separate debug-symbol packaging remains pending.
 - A complete live title frame capture/replay.
 - M3 A/B matrix and M5/M6 (out of scope).
 - Windows runtime (deferred by design).
+
+## Independent reviews
+
+- Reviewer A (correctness/runtime/shader/model): **approve** after re-checking
+  the multi-remap policy, group-scoped clearing, zero-page test, duplicate
+  refusal and M4a local-feature preservation.
+- Reviewer B (ABI/toolchains/packaging/licensing): **approve** after the
+  evidence-table re-check; all documented Linux Clang/GCC/win-llvm/ABI hashes
+  match the artifacts and the embedded revision `1b0b6e9`.
+
+Non-blocking follow-up recorded by Reviewer A: the live title runtime gate and
+real-compositor window evidence remain outstanding with the M4a loop blocker.

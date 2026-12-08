@@ -172,10 +172,12 @@ Merge-hotspot rule: one owner per hotspot per batch. No concurrent edits to
   run offset, queue family, bind/unbind, with `RendererObserved` set.
 - Write accurate device identity in `capture.json`: vendor/device IDs, driver
   version/ID, pipeline-cache UUID, capability descriptor.
-- Make memory capture remap-safe: group-tag snapshots, snapshot after a real
-  range change, write the boundary only after a successful snapshot, and never
-  replay stale memory silently. Strict replay refuses a remap; non-strict
-  replay supports one remap from the newest snapshot and refuses more.
+- Make memory capture remap-safe: group-tag Range/snapshot chunks, snapshot
+  after a real range change, write the boundary only after a successful
+  snapshot, and never replay stale memory silently. Strict replay restores
+  every increasing group-tagged boundary and clears each group's extents;
+  untagged, duplicate, non-increasing and multi-boundary-untagged captures are
+  refused.
 - Capture indirect dispatch/draw inputs and their replay state (indexed draw
   arguments are five dwords).
 - Complete deterministic same-device replay and reference-output comparison,
