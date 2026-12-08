@@ -107,6 +107,8 @@ provenance.
 
 ## Related documents
 
+- [Regression evidence](REGRESSION_EVIDENCE.md)
+
 - [Modernization plan](MODERNIZATION_PLAN.md)
 - [Architecture proposal](research/00-synthesis-architecture-proposal.md)
 - [M1 status report](research/M1-2026-12-07.md)

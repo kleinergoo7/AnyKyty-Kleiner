@@ -439,6 +439,10 @@ Checkpoint rules:
 - Phase 6: precook store/audit/startup-gate unit tests pass (54 + 6 + 14) and `kyty_shim_compute_pipeline_binaries` passes in the noble chroot; full M4b integration/zero-compile audit remains blocked on M4a.
 - Phases 8 final build/runtime matrix and two independent reviews are in progress/partial.
 
+## 16c. Regression evidence
+
+`docs/dev/REGRESSION_EVIDENCE.md` records the current 2026-12-08 gates: M1 29/29, M2 filter/round-trip/differential, ABI native, window/videoout, M4b unit/infrastructure and toolchain component builds. It is partial final validation, not Phase 8 completion.
+
 ## 17. Evidence and status language
 
 Every milestone/batch report must distinguish:
