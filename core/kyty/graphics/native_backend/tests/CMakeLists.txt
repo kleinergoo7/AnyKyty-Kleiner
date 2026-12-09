@@ -71,3 +71,15 @@ target_compile_definitions(native_backend_compute_backend_tests PRIVATE NATIVE_B
 target_compile_features(native_backend_compute_backend_tests PRIVATE cxx_std_20)
 add_test(NAME native_backend_compute_backend COMMAND native_backend_compute_backend_tests)
 
+
+add_executable(native_backend_draw_backend_tests
+    drawBackendTest.cpp
+    ../backend/nativeBackend.cpp
+    ../backend/vulkanBackend.cpp
+    ../resourceBroker/resourceBroker.cpp
+    ../resourceBroker/commandTemplate.cpp)
+target_include_directories(native_backend_draw_backend_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../.." "${CMAKE_CURRENT_SOURCE_DIR}/../../../3rdparty/Vulkan-Headers/include")
+# Macro name follows the test TU's guard (NATIVE_BACKEND_DRAW_BACKEND_TEST_MAIN).
+target_compile_definitions(native_backend_draw_backend_tests PRIVATE NATIVE_BACKEND_DRAW_BACKEND_TEST_MAIN=1)
+target_compile_features(native_backend_draw_backend_tests PRIVATE cxx_std_20)
+add_test(NAME native_backend_draw_backend COMMAND native_backend_draw_backend_tests)

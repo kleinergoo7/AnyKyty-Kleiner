@@ -391,3 +391,11 @@ by excising SPIRV-Tools from shipped binaries (test builds only, gated by
 (`THIRD_PARTY_NOTICES.md`). History scrubbed of commercial-title evidence and
 personal paths; detailed RE research retained in private storage (not in
 this repository). Backend development resumes at Phase 3b (native opaque draw).
+
+Native opaque draw validated (2026-12-09): direct non-indexed triangle-list
+draws execute through the backend (`DrawBoundReplay`, broker-staged render
+targets, frozen preparation retained) with pixel-identical output vs the
+frozen path on the compile-progress scene (title-band SSIM 1.0000), zero
+skipped operations and zero compile defects in a 120 s seeded run. This is
+loading-scene content — not gameplay and not a performance claim. Next:
+indexed/indirect draws, mesh-as-compute native path, Class R/G diagnosis.

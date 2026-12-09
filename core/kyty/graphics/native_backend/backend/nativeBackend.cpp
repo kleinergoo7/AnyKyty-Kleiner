@@ -72,6 +72,11 @@ bool CompositeEnvValueEnabled(const char* value) noexcept {
 	return !(value[0] == '0' && value[1] == '\0');
 }
 
+bool DrawEnabledFromEnv() noexcept {
+	return CompositeEnvValueEnabled(std::getenv("KYTY_NATIVE_BACKEND_DRAW")) ||
+	       CompositeEnvValueEnabled(std::getenv("KYTY_RAGE_NATIVE_DRAW"));
+}
+
 bool CompositeEnabledFromEnv() noexcept {
 	// Legacy alias retained for existing harnesses/scripts.
 	return CompositeEnvValueEnabled(std::getenv("KYTY_NATIVE_BACKEND_COMPOSITE")) ||
@@ -109,6 +114,25 @@ bool ComputeEnvValueEnabled(const char* value) noexcept { return CompositeEnvVal
 bool ComputeEnabledFromEnv() noexcept {
 	return ComputeEnvValueEnabled(std::getenv("KYTY_NATIVE_BACKEND_COMPUTE")) ||
 	       ComputeEnvValueEnabled(std::getenv("KYTY_RAGE_NATIVE_COMPUTE"));
+}
+
+TemplateKey MakeGraphicsTemplateKey(const GraphicsPipelineDesc& desc) {
+	TemplateKey key;
+	// Caller-supplied pass signature wins; zero resolves to the fixed
+	// adopted-graphics stamp so identical descs hash identically.
+	key.pass_signature_hash =
+	    desc.pass_signature_hash != 0 ? desc.pass_signature_hash
+	                                  : HashText(kFnvOffset, "native_backend/graphics-adopted/v1");
+	key.pipeline_state_hash   = desc.pipeline_state_hash;
+	key.binding_schema_hash   = desc.binding_schema_hash;
+	key.descriptor_layout_tag = desc.descriptor_layout_tag;
+	key.barrier_pattern_hash  = desc.barrier_pattern_hash;
+	key.queue_family          = desc.queue_family;
+	key.feature_set_tag       = desc.feature_set_tag;
+	key.feature_set_version   = desc.feature_set_version;
+	key.device_tag            = desc.device_tag;
+	key.driver_tag            = desc.driver_tag;
+	return key;
 }
 
 } // namespace Libs::Graphics::NativeBackend

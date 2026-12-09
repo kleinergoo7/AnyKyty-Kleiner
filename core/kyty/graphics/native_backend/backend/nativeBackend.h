@@ -193,6 +193,73 @@ struct DrawDesc {
 	uint32_t first_instance = 0;
 };
 
+// Caller-created graphics pipeline bundle (adopted, NOT backend-owned).
+// Guest pipelines live in PipelineCache::Pipeline
+// (core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h:575:
+// vk::PipelineLayout + vk::Pipeline + vk::DescriptorSetLayout, owned and
+// destroyed by the cache). The backend therefore never creates or destroys
+// these handles: AdoptGraphicsPipeline wraps caller handles verbatim plus
+// the caller-computed template hashes (the backend cannot recompute guest
+// pipeline state; the cache/PipelineKey hash is the source of truth) and
+// the per-draw dynamic viewport/scissor the recording ops will set.
+// `color_format` is carried for integrator/template checks only: the draw
+// ops record into an already-begun render pass/dynamic-rendering scope, so
+// no format is needed to record. A bundle with a zero-extent viewport or
+// scissor is adoptable but its draw ops reject it (InvalidArgument) until
+// the integrator re-adopts with a real extent (adoption is a cheap,
+// non-registering struct copy; per-draw viewport changes re-adopt).
+struct GraphicsPipelineDesc {
+	VkPipeline           pipeline    = VK_NULL_HANDLE;
+	VkPipelineLayout     layout      = VK_NULL_HANDLE;
+	VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+	VkFormat             color_format = VK_FORMAT_UNDEFINED;
+	VkViewport           viewport{};
+	VkRect2D             scissor{};
+	// Caller-supplied template hashes, carried verbatim into the
+	// TemplateKey (see MakeGraphicsTemplateKey). pipeline_state_hash must
+	// be nonzero, else adopted templates would silently collide.
+	uint64_t             pass_signature_hash   = 0;
+	uint64_t             pipeline_state_hash   = 0;
+	uint64_t             binding_schema_hash   = 0;
+	uint64_t             barrier_pattern_hash  = 0;
+	std::string          descriptor_layout_tag;
+	uint32_t             queue_family          = 0;
+	std::string          device_tag;
+	std::string          driver_tag;
+	std::string          feature_set_tag       = "guest-adopted";
+	uint64_t             feature_set_version   = 1;
+};
+
+// Adopted handle bundle. `owned` is always false: every handle stays owned
+// by the caller (PipelineCache), ReleaseGraphicsPipeline destroys nothing,
+// and the VulkanBackend destructor never touches adopted bundles (they are
+// not registered anywhere). `set_layout` is informational (the recorded
+// bind uses `layout`); validity requires only pipeline+layout.
+struct GraphicsPipeline {
+	VkPipeline           pipeline    = VK_NULL_HANDLE;
+	VkPipelineLayout     layout      = VK_NULL_HANDLE;
+	VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+	VkFormat             color_format = VK_FORMAT_UNDEFINED;
+	VkViewport           viewport{};
+	VkRect2D             scissor{};
+	TemplateKey          template_key{};
+	bool                 owned = false;
+
+	[[nodiscard]] bool valid() const noexcept {
+		return pipeline != VK_NULL_HANDLE && layout != VK_NULL_HANDLE;
+	}
+};
+
+struct GraphicsPipelineResult {
+	bool               ok = false;
+	GraphicsPipeline   value{};
+	BackendError       error = BackendError::Ok;
+	VkResult           vk_result = VK_SUCCESS;
+	std::string        message;
+
+	[[nodiscard]] explicit operator bool() const noexcept { return ok; }
+};
+
 class INativeBackend {
 public:
 	virtual ~INativeBackend() = default;
@@ -216,6 +283,53 @@ public:
 	virtual BackendStatus Draw(VkCommandBuffer cmd, const DrawDesc& draw) = 0;
 	virtual BackendStatus DrawIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, uint32_t count,
 	                                   uint32_t stride) = 0;
+	// Graphics draw recording for adopted caller-created pipelines (real,
+	// this workstream). BindGraphicsPipeline/BindGraphicsResources are the
+	// GraphicsPipeline-bundle analogues of BindPipeline/BindResources
+	// (which stay CompositePipeline-specific for the composite PoC). The
+	// bundle Draw/DrawIndexed one-shots take the pipeline bundle plus the
+	// caller-prepared descriptor set 0 (the PreparedBindings equivalent:
+	// the integrator builds/commits the VkDescriptorSet with the frozen
+	// path's machinery and hands it over), validate pass/cmd/pipeline/set/
+	// counts/viewport-scissor/dispatch BEFORE recording anything, then
+	// record bind(GRAPHICS)+bind-set0+viewport+scissor+draw in that order.
+	// The legacy pipeline-less Draw(cmd, DrawDesc) above is unchanged (it
+	// records vkCmdDraw only, for an already-bound pipeline). The *Replay
+	// variants are the stream-replay twins (RecordComputeFillReplay
+	// precedent): identical validation/recording except the pass check is
+	// skipped, because in stream mode the pass was begun/ended at record
+	// time and replay must not re-require it.
+	virtual BackendStatus BindGraphicsPipeline(VkCommandBuffer cmd, const GraphicsPipeline& pipeline) = 0;
+	virtual BackendStatus BindGraphicsResources(VkCommandBuffer cmd, const GraphicsPipeline& pipeline,
+	                                            VkDescriptorSet set) = 0;
+	virtual BackendStatus Draw(VkCommandBuffer cmd, const GraphicsPipeline& pipeline, VkDescriptorSet set,
+	                           uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
+	                           uint32_t first_instance) = 0;
+	virtual BackendStatus DrawIndexed(VkCommandBuffer cmd, const GraphicsPipeline& pipeline, VkDescriptorSet set,
+	                                  uint32_t index_count, uint32_t instance_count, uint32_t first_index,
+	                                  int32_t vertex_offset, uint32_t first_instance) = 0;
+	virtual BackendStatus DrawReplay(VkCommandBuffer cmd, const GraphicsPipeline& pipeline, VkDescriptorSet set,
+	                                 uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
+	                                 uint32_t first_instance) = 0;
+	virtual BackendStatus DrawIndexedReplay(VkCommandBuffer cmd, const GraphicsPipeline& pipeline,
+	                                        VkDescriptorSet set, uint32_t index_count, uint32_t instance_count,
+	                                        uint32_t first_index, int32_t vertex_offset,
+	                                        uint32_t first_instance) = 0;
+	// Bound-pipeline replay (CP hookup v1): binds the adopted pipeline and
+	// draws, nothing else. Descriptors/viewport/scissor are owned by the
+	// frozen preparation that already recorded them; pass state is not
+	// re-required (stream replay). Inputs are POD so the whole call is
+	// trivially copyable into a CommandStream record.
+	virtual BackendStatus DrawBoundReplay(VkCommandBuffer cmd, VkPipeline pipeline, VkPipelineLayout layout,
+	                                      uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
+	                                      uint32_t first_instance) = 0;
+	// Wrap caller-owned handles without ownership (no registration, no
+	// destroy, no dispatch/device requirement): validates pipeline+layout
+	// and a nonzero caller pipeline_state_hash, carries the template key
+	// from MakeGraphicsTemplateKey. ReleaseGraphicsPipeline zeroes the
+	// bundle and destroys nothing; PipelineCache lifetime rules apply.
+	virtual GraphicsPipelineResult AdoptGraphicsPipeline(const GraphicsPipelineDesc& desc) = 0;
+	virtual void                   ReleaseGraphicsPipeline(GraphicsPipeline& pipeline) noexcept = 0;
 	// Compute recording (real, Phase 3 PoC): Dispatch/DispatchIndirect dispatch
 	// the compute pipeline most recently bound with BindComputePipeline in this
 	// pass, re-recording vkCmdBindPipeline(COMPUTE) immediately before
@@ -278,6 +392,7 @@ protected:
 [[nodiscard]] TemplateKey MakeCompositeTemplateKey(const CompositePipelineDesc& desc);
 [[nodiscard]] bool        CompositeEnvValueEnabled(const char* value) noexcept;
 [[nodiscard]] bool        CompositeEnabledFromEnv() noexcept;
+[[nodiscard]] bool        DrawEnabledFromEnv() noexcept;
 // Compute analogue: resolved SPIR-V (empty span -> embedded default kernel,
 // hashed identically to passing the embedded words explicitly), entry point,
 // storage-buffer binding schema plus the explicit push-constant schema
@@ -286,5 +401,9 @@ protected:
 [[nodiscard]] TemplateKey MakeComputeTemplateKey(const ComputePipelineDesc& desc);
 [[nodiscard]] bool        ComputeEnvValueEnabled(const char* value) noexcept;
 [[nodiscard]] bool        ComputeEnabledFromEnv() noexcept;
+// Adopted-graphics analogue: caller hashes/tags carried verbatim (a zero
+// pass_signature_hash resolves to a fixed adopted-graphics stamp, hashed
+// identically every time; all other fields are copied as supplied).
+[[nodiscard]] TemplateKey MakeGraphicsTemplateKey(const GraphicsPipelineDesc& desc);
 
 } // namespace Libs::Graphics::NativeBackend

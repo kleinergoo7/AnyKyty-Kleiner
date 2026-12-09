@@ -45,6 +45,14 @@ ComputePipelineResult FailComputePipe(BackendError error, std::string message, V
 	return result;
 }
 
+GraphicsPipelineResult FailGraphicsPipe(BackendError error, std::string message) {
+	GraphicsPipelineResult result;
+	result.ok    = false;
+	result.error = error;
+	result.message = std::move(message);
+	return result;
+}
+
 } // namespace
 
 VulkanDispatch LoadVulkanDispatch(PFN_vkGetDeviceProcAddr get_proc, VkDevice device) noexcept {
@@ -63,6 +71,7 @@ VulkanDispatch LoadVulkanDispatch(PFN_vkGetDeviceProcAddr get_proc, VkDevice dev
 	dispatch.cmd_set_viewport              = Proc<PFN_vkCmdSetViewport>(get_proc, device, "vkCmdSetViewport");
 	dispatch.cmd_set_scissor               = Proc<PFN_vkCmdSetScissor>(get_proc, device, "vkCmdSetScissor");
 	dispatch.cmd_draw                      = Proc<PFN_vkCmdDraw>(get_proc, device, "vkCmdDraw");
+	dispatch.cmd_draw_indexed              = Proc<PFN_vkCmdDrawIndexed>(get_proc, device, "vkCmdDrawIndexed");
 	dispatch.cmd_push_constants            = Proc<PFN_vkCmdPushConstants>(get_proc, device, "vkCmdPushConstants");
 	dispatch.cmd_pipeline_barrier          = Proc<PFN_vkCmdPipelineBarrier>(get_proc, device, "vkCmdPipelineBarrier");
 	dispatch.cmd_begin_rendering           = Proc<PFN_vkCmdBeginRendering>(get_proc, device, "vkCmdBeginRendering");
@@ -91,6 +100,17 @@ BackendStatus VulkanBackend::RequireDispatch() const noexcept {
 	}
 	if (!dispatch_.complete()) {
 		return BackendStatus::Failure(BackendError::MissingDispatch, "VulkanBackend: incomplete Vulkan dispatch");
+	}
+	return BackendStatus::Success();
+}
+
+BackendStatus VulkanBackend::RequireDrawDispatch() const noexcept {
+	if (device_ == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "VulkanBackend: null VkDevice");
+	}
+	if (!dispatch_.draw_complete()) {
+		return BackendStatus::Failure(BackendError::MissingDispatch,
+		                              "VulkanBackend: incomplete Vulkan draw-recording dispatch");
 	}
 	return BackendStatus::Success();
 }
@@ -216,6 +236,171 @@ BackendStatus VulkanBackend::Draw(VkCommandBuffer cmd, const DrawDesc& draw) {
 
 BackendStatus VulkanBackend::DrawIndirect(VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t) {
 	return NotImpl("DrawIndirect");
+}
+
+BackendStatus VulkanBackend::BindGraphicsPipeline(VkCommandBuffer cmd, const GraphicsPipeline& pipeline) {
+	if (!in_pass_) return BackendStatus::Failure(BackendError::NotInPass, "BindGraphicsPipeline: no active pass");
+	if (cmd == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "BindGraphicsPipeline: null command buffer");
+	}
+	if (!pipeline.valid()) {
+		return BackendStatus::Failure(BackendError::PipelineInvalid, "BindGraphicsPipeline: invalid pipeline");
+	}
+	const BackendStatus dispatch_status = RequireDrawDispatch();
+	if (!dispatch_status) return dispatch_status;
+	dispatch_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.pipeline);
+	return BackendStatus::Success();
+}
+
+BackendStatus VulkanBackend::BindGraphicsResources(VkCommandBuffer cmd, const GraphicsPipeline& pipeline,
+                                                   VkDescriptorSet set) {
+	if (!in_pass_) {
+		return BackendStatus::Failure(BackendError::NotInPass, "BindGraphicsResources: no active pass");
+	}
+	if (cmd == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "BindGraphicsResources: null command buffer");
+	}
+	if (!pipeline.valid()) {
+		return BackendStatus::Failure(BackendError::PipelineInvalid, "BindGraphicsResources: invalid pipeline");
+	}
+	if (set == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "BindGraphicsResources: null descriptor set");
+	}
+	const BackendStatus dispatch_status = RequireDrawDispatch();
+	if (!dispatch_status) return dispatch_status;
+	dispatch_.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout, 0, 1, &set, 0,
+	                                   nullptr);
+	return BackendStatus::Success();
+}
+
+BackendStatus VulkanBackend::Draw(VkCommandBuffer cmd, const GraphicsPipeline& pipeline, VkDescriptorSet set,
+                                  uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
+                                  uint32_t first_instance) {
+	return RecordGraphicsDrawImpl("Draw", cmd, pipeline, set, vertex_count, instance_count, first_vertex, 0,
+	                              first_instance, false, true);
+}
+
+BackendStatus VulkanBackend::DrawIndexed(VkCommandBuffer cmd, const GraphicsPipeline& pipeline,
+                                         VkDescriptorSet set, uint32_t index_count, uint32_t instance_count,
+                                         uint32_t first_index, int32_t vertex_offset, uint32_t first_instance) {
+	return RecordGraphicsDrawImpl("DrawIndexed", cmd, pipeline, set, index_count, instance_count, first_index,
+	                              vertex_offset, first_instance, true, true);
+}
+
+BackendStatus VulkanBackend::DrawBoundReplay(VkCommandBuffer cmd, VkPipeline pipeline, VkPipelineLayout layout,
+                                             uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
+                                             uint32_t first_instance) {
+	if (cmd == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "DrawBoundReplay: null command buffer");
+	}
+	if (pipeline == VK_NULL_HANDLE || layout == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::PipelineInvalid, "DrawBoundReplay: invalid pipeline/layout");
+	}
+	if (vertex_count == 0 || instance_count == 0) {
+		return BackendStatus::Failure(BackendError::InvalidArgument,
+		                              "DrawBoundReplay: vertex/instance count must be nonzero");
+	}
+	if (dispatch_.cmd_bind_pipeline == nullptr || dispatch_.cmd_draw == nullptr) {
+		return BackendStatus::Failure(BackendError::MissingDispatch,
+		                              "DrawBoundReplay: incomplete Vulkan draw dispatch (bind-pipeline/draw)");
+	}
+	dispatch_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+	dispatch_.cmd_draw(cmd, vertex_count, instance_count, first_vertex, first_instance);
+	return BackendStatus::Success();
+}
+
+BackendStatus VulkanBackend::DrawReplay(VkCommandBuffer cmd, const GraphicsPipeline& pipeline, VkDescriptorSet set,
+                                        uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
+                                        uint32_t first_instance) {
+	return RecordGraphicsDrawImpl("DrawReplay", cmd, pipeline, set, vertex_count, instance_count, first_vertex, 0,
+	                              first_instance, false, false);
+}
+
+BackendStatus VulkanBackend::DrawIndexedReplay(VkCommandBuffer cmd, const GraphicsPipeline& pipeline,
+                                               VkDescriptorSet set, uint32_t index_count, uint32_t instance_count,
+                                               uint32_t first_index, int32_t vertex_offset,
+                                               uint32_t first_instance) {
+	return RecordGraphicsDrawImpl("DrawIndexedReplay", cmd, pipeline, set, index_count, instance_count, first_index,
+	                              vertex_offset, first_instance, true, false);
+}
+
+BackendStatus VulkanBackend::RecordGraphicsDrawImpl(const char* op, VkCommandBuffer cmd,
+                                                    const GraphicsPipeline& pipeline, VkDescriptorSet set,
+                                                    uint32_t count, uint32_t instance_count, uint32_t first,
+                                                    int32_t vertex_offset, uint32_t first_instance, bool indexed,
+                                                    bool require_pass) {
+	const std::string prefix = std::string(op) + ": ";
+	if (require_pass && !in_pass_) {
+		return BackendStatus::Failure(BackendError::NotInPass, prefix + "no active pass");
+	}
+	if (cmd == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, prefix + "null command buffer");
+	}
+	if (!pipeline.valid()) {
+		return BackendStatus::Failure(BackendError::PipelineInvalid, prefix + "invalid pipeline");
+	}
+	if (set == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, prefix + "null descriptor set");
+	}
+	if (count == 0 || instance_count == 0) {
+		return BackendStatus::Failure(BackendError::InvalidArgument,
+		                              prefix + (indexed ? "index/instance count must be nonzero"
+		                                                : "vertex/instance count must be nonzero"));
+	}
+	// Negative viewport width/height are legal Vulkan (axis flip); only a
+	// zero extent is unrecordable dynamic state.
+	if (pipeline.viewport.width == 0.0f || pipeline.viewport.height == 0.0f ||
+	    pipeline.scissor.extent.width == 0 || pipeline.scissor.extent.height == 0) {
+		return BackendStatus::Failure(BackendError::InvalidArgument,
+		                              prefix + "zero viewport/scissor extent in pipeline bundle");
+	}
+	const BackendStatus dispatch_status = RequireDrawDispatch();
+	if (!dispatch_status) return dispatch_status;
+	if (indexed && dispatch_.cmd_draw_indexed == nullptr) {
+		return BackendStatus::Failure(BackendError::MissingDispatch,
+		                              prefix + "incomplete Vulkan draw dispatch (vkCmdDrawIndexed)");
+	}
+	dispatch_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.pipeline);
+	dispatch_.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout, 0, 1, &set, 0,
+	                                   nullptr);
+	dispatch_.cmd_set_viewport(cmd, 0, 1, &pipeline.viewport);
+	dispatch_.cmd_set_scissor(cmd, 0, 1, &pipeline.scissor);
+	if (indexed) {
+		dispatch_.cmd_draw_indexed(cmd, count, instance_count, first, vertex_offset, first_instance);
+	} else {
+		dispatch_.cmd_draw(cmd, count, instance_count, first, first_instance);
+	}
+	return BackendStatus::Success();
+}
+
+GraphicsPipelineResult VulkanBackend::AdoptGraphicsPipeline(const GraphicsPipelineDesc& desc) {
+	// Pure wrap: no device/dispatch requirement, no registration, no
+	// ownership. Handles stay PipelineCache-owned; see ReleaseGraphicsPipeline.
+	if (desc.pipeline == VK_NULL_HANDLE || desc.layout == VK_NULL_HANDLE) {
+		return FailGraphicsPipe(BackendError::PipelineInvalid,
+		                        "AdoptGraphicsPipeline: null pipeline or pipeline layout");
+	}
+	if (desc.pipeline_state_hash == 0) {
+		return FailGraphicsPipe(BackendError::InvalidArgument,
+		                        "AdoptGraphicsPipeline: caller pipeline_state_hash must be nonzero");
+	}
+	GraphicsPipelineResult result;
+	result.ok                    = true;
+	result.value.pipeline        = desc.pipeline;
+	result.value.layout          = desc.layout;
+	result.value.set_layout      = desc.set_layout;
+	result.value.color_format    = desc.color_format;
+	result.value.viewport        = desc.viewport;
+	result.value.scissor         = desc.scissor;
+	result.value.template_key    = MakeGraphicsTemplateKey(desc);
+	result.value.owned           = false;
+	return result;
+}
+
+void VulkanBackend::ReleaseGraphicsPipeline(GraphicsPipeline& pipeline) noexcept {
+	// Deliberately NOT a Vulkan destroy: adopted handles are owned by the
+	// caller (PipelineCache) and may outlive this bundle. Just zero it.
+	pipeline = {};
 }
 
 BackendStatus VulkanBackend::BindComputePipeline(VkCommandBuffer cmd, const ComputePipeline& pipeline) {

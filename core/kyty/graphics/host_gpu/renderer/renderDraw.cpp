@@ -39,6 +39,11 @@
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/native_backend/adapter/memoryTrackerBacking.h"
+#include "graphics/native_backend/backend/vulkanBackend.h"
+#include "graphics/native_backend/resourceBroker/resourceBroker.h"
+#include <unordered_map>
+#include <map>
 #include "loader/systemContent.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "common/skipLog.h"
@@ -2786,6 +2791,150 @@ static uint64_t DrawStateTemplateKey(uint64_t state_key, const DrawTargets& targ
 	return key != 0 ? key : 1;
 }
 
+
+namespace {
+
+// RAGE-native opaque draw PoC state (Phase 3b, DRAW_HOOKUP.md): process-
+// lifetime backend/broker for the direct non-indexed triangle-list arm.
+// Env-gated by KYTY_NATIVE_BACKEND_DRAW (default off); any failure falls
+// back to the frozen bind+EmitDrawPrimitives path with nothing recorded.
+struct NativeDrawState {
+	std::unique_ptr<NativeBackend::MemoryTrackerBackingStore> backing;
+	std::unique_ptr<NativeBackend::ResourceBroker>            broker;
+	std::unique_ptr<NativeBackend::VulkanBackend>             backend;
+	bool                                                      tried = false;
+	bool                                                      failed = false;
+	std::mutex                                                mutex;
+	struct TargetKey {
+		std::uint64_t address = 0;
+		std::uint64_t size = 0;
+		auto operator<=>(const TargetKey&) const = default;
+	};
+	std::map<TargetKey, NativeBackend::ResourceHandle> handles;
+};
+
+NativeDrawState& NativeDrawStateInstance() {
+	static NativeDrawState state;
+	return state;
+}
+
+bool NativeDrawEnsure(GraphicContext& graphics) {
+	auto& state = NativeDrawStateInstance();
+	std::lock_guard lock(state.mutex);
+	if (state.tried) return !state.failed;
+	state.tried = true;
+	const auto fail = [&](const char* what) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("rage-native draw: disabled ({}); frozen draw path unchanged\n", what));
+		state.failed = true;
+		return false;
+	};
+	state.backing = std::make_unique<NativeBackend::MemoryTrackerBackingStore>(nullptr, nullptr);
+	state.broker = std::make_unique<NativeBackend::ResourceBroker>(*state.backing);
+	const auto device = static_cast<VkDevice>(graphics.device);
+	state.backend = std::make_unique<NativeBackend::VulkanBackend>(
+	    device, NativeBackend::LoadVulkanDispatch(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, device),
+	    *state.broker);
+	if (!state.backend) return fail("backend construction");
+	Log::WriteToConsoleAndLog("rage-native draw: native opaque draw arm enabled (KYTY_NATIVE_BACKEND_DRAW)\n");
+	return true;
+}
+
+bool NativeDrawRecord(CommandBuffer& buffer, const PipelineCache::Pipeline& pipeline, const DrawTargets& targets,
+                      const DrawCallInfo& draw, const DrawEmitInfo& emit) {
+	auto& state = NativeDrawStateInstance();
+	std::lock_guard lock(state.mutex);
+	if (state.broker == nullptr || state.backend == nullptr) return false;
+	// Adopt the live pipeline (no ownership transfer).
+	NativeBackend::GraphicsPipelineDesc desc {};
+	desc.pipeline = static_cast<VkPipeline>(pipeline.pipeline);
+	desc.layout = static_cast<VkPipelineLayout>(pipeline.pipeline_layout);
+	desc.set_layout = static_cast<VkDescriptorSetLayout>(pipeline.descriptor_set_layout);
+	desc.color_format = VK_FORMAT_UNDEFINED; // informational only for adopted bundles
+	desc.viewport = {0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+	desc.scissor = {{0, 0}, {1, 1}};
+	struct PipelineIdentity {
+		std::uint64_t pipeline = 0, layout = 0, set_layout = 0, fragment_layout = 0;
+		std::uint32_t push_stages = 0, flags = 0;
+	};
+	const PipelineIdentity identity{
+	    reinterpret_cast<std::uintptr_t>(desc.pipeline),
+	    reinterpret_cast<std::uintptr_t>(desc.layout),
+	    reinterpret_cast<std::uintptr_t>(desc.set_layout),
+	    reinterpret_cast<std::uintptr_t>(static_cast<VkDescriptorSetLayout>(pipeline.fragment_set_layout)),
+	    static_cast<std::uint32_t>(pipeline.push_stages),
+	    (pipeline.uses_push_descriptors ? 1u : 0u) | (pipeline.uses_runtime_tables ? 2u : 0u) |
+	        (pipeline.split_sets ? 4u : 0u) | (pipeline.uses_image_heap ? 8u : 0u)};
+	desc.pipeline_state_hash = XXH3_64bits(&identity, sizeof(identity));
+	if (desc.pipeline_state_hash == 0) desc.pipeline_state_hash = 1;
+	desc.pass_signature_hash = DrawTemplateKey(0, pipeline.pipeline, targets);
+	desc.binding_schema_hash = desc.pipeline_state_hash ^ reinterpret_cast<std::uintptr_t>(desc.set_layout);
+	desc.barrier_pattern_hash = 0x9e3779b97f4a7c15ull;
+	desc.queue_family = 0;
+	desc.device_tag = "adopted";
+	desc.driver_tag = "adopted";
+	const auto adopted = state.backend->AdoptGraphicsPipeline(desc);
+	if (!adopted) return false;
+	// Broker-stage render targets (v1: accounting only, see DRAW_HOOKUP.md §4.1).
+	NativeBackend::PassDesc pass_desc {};
+	pass_desc.id = {1};
+	const auto attach = [&](std::uint64_t address, std::uint64_t size, bool depth) {
+		const NativeDrawState::TargetKey key{address, size};
+		auto it = state.handles.find(key);
+		if (it == state.handles.end()) {
+			NativeBackend::MemoryTrackerBackingStore::GuestRangeDescriptor descriptor {};
+			descriptor.vaddr = address;
+			descriptor.size = size;
+			descriptor.kind = NativeBackend::ResourceKind::Image;
+			descriptor.residency = NativeBackend::ResidencyTier::DeviceLocal;
+			descriptor.name = depth ? "native.draw.depth" : "native.draw.color";
+			const auto backing = state.backing->RegisterGuestRange(std::move(descriptor));
+			if (backing == 0) return NativeBackend::ResourceHandle{};
+			const auto attached = state.broker->AttachResource(backing);
+			if (!attached) return NativeBackend::ResourceHandle{};
+			it = state.handles.emplace(key, attached.value).first;
+		}
+		return it->second;
+	};
+	for (std::uint32_t i = 0; i < targets.color_count; ++i) {
+		const auto address = targets.colors[i].desc.info.data.address;
+		const auto size = static_cast<std::uint64_t>(targets.colors[i].desc.info.data.size);
+		if (address == 0 || size == 0) return false;
+		const auto handle = attach(address, size, false);
+		if (!handle.valid()) return false;
+		pass_desc.usages.push_back(
+		    {handle, NativeBackend::AccessMode::Write, NativeBackend::PipelineStageAbstract::ColorAttachmentOutput});
+	}
+	if (targets.depth.image_id) {
+		const auto address = targets.depth.desc.info.data.address;
+		const auto size = static_cast<std::uint64_t>(targets.depth.desc.info.data.size);
+		if (address == 0 || size == 0) return false;
+		const auto handle = attach(address, size, true);
+		if (!handle.valid()) return false;
+		pass_desc.usages.push_back(
+		    {handle, NativeBackend::AccessMode::Write, NativeBackend::PipelineStageAbstract::DepthStencilAttachment});
+	}
+	if (!state.backend->BeginPass(pass_desc)) return false;
+	struct BoundDraw {
+		NativeBackend::VulkanBackend* backend = nullptr;
+		VkPipeline                    pipeline = VK_NULL_HANDLE;
+		VkPipelineLayout              layout = VK_NULL_HANDLE;
+		std::uint32_t                 vertex_count = 0, instance_count = 0, first_vertex = 0, first_instance = 0;
+	};
+	const BoundDraw bound{state.backend.get(), desc.pipeline, desc.layout, draw.index_count,
+	                      draw.instance_count, static_cast<std::uint32_t>(emit.vertex_offset),
+	                      emit.first_instance};
+	buffer.Handle().RecordRaw([bound](vk::CommandBuffer c) {
+		bound.backend->DrawBoundReplay(static_cast<VkCommandBuffer>(c), bound.pipeline, bound.layout,
+		                               bound.vertex_count, bound.instance_count, bound.first_vertex,
+		                               bound.first_instance);
+	});
+	state.backend->EndPass();
+	return true;
+}
+
+} // namespace
+
 void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
                                          const DrawRenderState& state, const DrawEmitInfo& emit,
                                          const DrawIndexBufferSource& index_source) {
@@ -3565,7 +3714,28 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	} else {
 		buffer.BeginRendering(rendering);
 		pipeline.last_use = PipelineCache::UseClock();
-		vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
+		bool native_done = false;
+		if (NativeBackend::DrawEnabledFromEnv() && !draw.indexed && emit.indirect.address == 0 &&
+		    args_buffer.first == nullptr && !mesh_active && !mesh_task && !tess_patch &&
+		    draw.index_count > 0 && draw.instance_count > 0 &&
+		    state.topology == vk::PrimitiveTopology::eTriangleList &&
+		    ucfg.GetPrimType() == Prospero::PrimitiveType::kTriList && !pipeline.uses_image_heap &&
+		    !pipeline.split_sets && m_draw_targets->color_count >= 1 &&
+		    rendering.num_color_attachments >= 1 && pipeline.pipeline != nullptr &&
+		    pipeline.pipeline_layout != nullptr &&
+		    NativeDrawEnsure(m_context.GetGraphics())) {
+			native_done = NativeDrawRecord(buffer, pipeline, *m_draw_targets, draw, emit);
+			if (native_done) {
+				static std::atomic<uint32_t> native_draw_logged {0};
+				if (native_draw_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+					LOGF("rage-native draw: native opaque draw vertices=%u instances=%u\n",
+					     draw.index_count, draw.instance_count);
+				}
+			}
+		}
+		if (!native_done) {
+			vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
+		}
 		m_context.NoteFirstGuestCommand(false);
 		if (mesh_task) {
 			uint32_t task_groups = emit.indirect.count;
@@ -3589,8 +3759,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				vk_buffer.drawMeshTasksEXT(mesh_groups, count, 1);
 			});
 		} else if (args_buffer.first == nullptr) {
-			RenderExecutor::EmitDrawPrimitives(ucfg, vk_buffer, draw, emit.vertex_offset, emit.first_instance,
-			                                   tess_max_indices);
+			if (!native_done) {
+				RenderExecutor::EmitDrawPrimitives(ucfg, vk_buffer, draw, emit.vertex_offset, emit.first_instance,
+				                                   tess_max_indices);
+			}
 		} else if (validate_tess) {
 			const auto command_size = draw.indexed ? sizeof(vk::DrawIndexedIndirectCommand)
 			                                      : sizeof(vk::DrawIndirectCommand);
