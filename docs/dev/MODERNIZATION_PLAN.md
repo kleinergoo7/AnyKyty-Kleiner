@@ -725,8 +725,9 @@ count-0 NOP/filler**. `ProcessPm4` indexed the type-3 opcode table for header 0
 and used type-3 length, so it aborted. Fix: type-aware `PacketSizeDw` (type-0
 count+1), NOP handling before the type-3 table, explicit rejection of type-0
 register writes, richer unknown-packet logging, and `kyty_shim_pm4_nop`
-regression covering the exact 2,700-dword tail. No unsupported operation is
-ignored.
+regression covering the exact 2,700-dword tail. PM4 tests 7/7 pass. The 193 s
+seeded loss is a separate memory-pressure mesh-as-compute device loss, not the
+PM4 abort; a command-buffer dump is the next focused repro.
 
 
 Static analysis rules out producer and reduction errors: a live non-sentinel
