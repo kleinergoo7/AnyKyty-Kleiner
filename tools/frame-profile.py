@@ -510,6 +510,43 @@ def summarize(meta, lines):
     game["flip_wait_ms"] = round(game["flip_wait_ms"], 3)
     events["stall_ms"] = round(events["stall_ms"], 3)
     seconds = (max(line["t"] for line in lines) - min(line["t"] - line["wall_ms"] / 1000 for line in lines)) if lines else 0
+    # The first presented frame carries the title's startup: shader/pipeline
+    # preparation, guest entry and the first draws.  Report it separately so a
+    # 40 s first frame does not hide the frame rate of the frames after it.
+    first = min(full.values(), key=lambda item: item["t"]) if full else None
+    after = [line for line in full.values() if line is not first]
+    after_walls = [line["wall_ms"] for line in after]
+    after_seconds = (max(line["t"] for line in after) - first["t"]) if len(after) > 0 and first else 0
+    startup = None
+    after_startup = None
+    if first is not None:
+        startup = {
+            "frame": first["frame"],
+            "first_present_s": rounded(first["t"]),
+            "frame_ms": rounded(first["wall_ms"]),
+            "share": rounded(first["wall_ms"] / wall_total, 4) if wall_total > 0 else None,
+        }
+        if after_walls:
+            def over(limit):
+                return [line for line in after if line["wall_ms"] > limit]
+
+            after_startup = {
+                "frames": len(after),
+                "seconds": rounded(after_seconds),
+                "fps": rounded(len(after) / after_seconds, 2) if after_seconds > 0 else None,
+                "wall_ms": {
+                    "mean": rounded(sum(after_walls) / len(after_walls)),
+                    "p50": rounded(percentile(after_walls, 0.50)),
+                    "p90": rounded(percentile(after_walls, 0.90)),
+                    "p95": rounded(percentile(after_walls, 0.95)),
+                    "p99": rounded(percentile(after_walls, 0.99)),
+                    "max": rounded(max(after_walls)),
+                },
+                "over_100_ms": {"frames": len(over(100.0)),
+                                "ms": rounded(sum(line["wall_ms"] for line in over(100.0)))},
+                "over_1_s": {"frames": len(over(1000.0)),
+                             "ms": rounded(sum(line["wall_ms"] for line in over(1000.0)))},
+            }
     named = sum(value for key, value in stage_totals.items() if key not in QUIET)
     shares = {key: round(value / wall_total, 4) if wall_total > 0 else 0.0
               for key, value in sorted(stage_totals.items(), key=lambda item: -item[1])}
@@ -561,6 +598,8 @@ def summarize(meta, lines):
             "p99": rounded(percentile(walls, 0.99)),
             "max": rounded(max(walls)) if walls else None,
         },
+        "startup": startup,
+        "after_startup": after_startup,
         "gpu_ms": {
             "samples": len(gpu),
             "mean": rounded(sum(gpu) / len(gpu)) if gpu else None,
@@ -657,6 +696,19 @@ def report(summary, drawer, run):
         frames = summary["unpresented_frames"]
         out.append(f"frames that never presented: {frames[:10]}{' ...' if len(frames) > 10 else ''}")
     out.append(f"wall_ms mean {wall['mean']} p50 {wall['p50']} p90 {wall['p90']} p99 {wall['p99']} max {wall['max']}")
+    startup = summary.get("startup")
+    after = summary.get("after_startup")
+    if startup is not None:
+        share = f" ({100 * startup['share']:.1f} % of the profiled frame time)" if startup["share"] is not None else ""
+        line = (f"startup: frame {startup['frame']} first presented at {startup['first_present_s']} s after "
+                f"{startup['frame_ms']} ms{share}")
+        if after is not None:
+            steady = after["wall_ms"]
+            line += (f"; after it {after['frames']} frames in {after['seconds']} s"
+                     f" ({after['fps']} fps), wall p50 {steady['p50']} p90 {steady['p90']}"
+                     f" p99 {steady['p99']} max {steady['max']} ms, {after['over_100_ms']['frames']} frames"
+                     f" over 100 ms ({after['over_100_ms']['ms']} ms), {after['over_1_s']['frames']} over 1 s")
+        out.append(line)
     gpu = summary["gpu_ms"]
     out.append(f"gpu busy ms: {gpu['samples']} frames, mean {gpu['mean']}, p50 {gpu['p50']}, max {gpu['max']}, "
                f"GPU idle inside the frame span {gpu['idle_mean']} ms on average")

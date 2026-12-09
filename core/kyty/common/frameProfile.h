@@ -81,6 +81,8 @@ enum class Counter : uint8_t {
 	GuestFlipWaitUs,
 	MirrorBoundKib,
 	MirrorUnboundKib,
+	HostCopyJobs,
+	HostCopyBytes,
 	LabelGpuGraphics,
 	LabelGpuCompute,
 	LabelGpuWrite,

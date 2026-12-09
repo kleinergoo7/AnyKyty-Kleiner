@@ -118,6 +118,52 @@ def parse_meminfo(text: str) -> dict[str, int]:
     return values
 
 
+def parse_task_stat(text: str) -> dict[str, Any] | None:
+    """Parse one /proc/<pid>/task/<tid>/stat and keep the name and CPU time.
+
+    The comm field is in parentheses and may itself contain spaces or
+    parentheses, so split after the last ')' instead of tokenising the line.
+    """
+    start = text.find("(")
+    end = text.rfind(")")
+    if start < 0 or end <= start:
+        return None
+    comm = text[start + 1:end]
+    fields = text[end + 1:].split()
+    # After comm, fields[0] is state and fields[11]/fields[12] are utime/stime.
+    if len(fields) < 13:
+        return None
+    try:
+        utime = int(fields[11])
+        stime = int(fields[12])
+    except ValueError:
+        return None
+    return {"comm": comm, "cpu_ticks": utime + stime}
+
+
+def sample_threads(pid: int, proc_root: str = "/proc") -> dict[str, dict[str, float]]:
+    """Sum CPU time per thread name for every task of the target process."""
+    tasks = Path(proc_root) / str(pid) / "task"
+    try:
+        entries = sorted(tasks.iterdir())
+    except OSError:
+        return {}
+    clock = 100.0
+    try:
+        clock = float(os.sysconf("SC_CLK_TCK"))
+    except (AttributeError, OSError, ValueError):
+        pass
+    totals: dict[str, dict[str, float]] = {}
+    for entry in entries:
+        parsed = parse_task_stat(read_text(entry / "stat") or "")
+        if parsed is None:
+            continue
+        into = totals.setdefault(parsed["comm"], {"n": 0.0, "cpu_ticks": 0.0})
+        into["n"] += 1
+        into["cpu_ticks"] += parsed["cpu_ticks"]
+    return {comm: {"n": value["n"], "cpu_s": value["cpu_ticks"] / clock} for comm, value in totals.items()}
+
+
 def parse_smaps_rollup(text: str) -> dict[str, int]:
     values: dict[str, int] = {}
     for line in text.splitlines():
@@ -460,7 +506,8 @@ def auto_log_paths(pid: int, proc_root: str = "/proc") -> list[Path]:
 # ---------------------------------------------------------------------------
 
 
-def sample_once(pid: int, tail: LogTail, elapsed: float, proc_root: str, sys_root: str) -> dict[str, Any]:
+def sample_once(pid: int, tail: LogTail, elapsed: float, proc_root: str, sys_root: str,
+                threads: bool = True) -> dict[str, Any]:
     process = sample_process(pid, proc_root)
     system = sample_system(proc_root)
     gpu = sample_gpu(os.path.join(sys_root, "class", "drm"))
@@ -478,6 +525,7 @@ def sample_once(pid: int, tail: LogTail, elapsed: float, proc_root: str, sys_roo
         "system": system,
         "gpu": gpu,
         "cpu_temps": cpu,
+        "threads": sample_threads(pid, proc_root) if threads else {},
         "kyty_mem": tail.latest_mem,
         "kyty_host_view": tail.latest_host_view,
         "kyty_events": new_events,
@@ -504,6 +552,13 @@ def _flatten(sample: dict[str, Any]) -> dict[str, float]:
     take("cpu", {"temp_max": sample.get("cpu_temps", {}).get("max")}, ("temp_max",))
     host_view = sample.get("kyty_host_view") or {}
     take("host_view", host_view, ("imports", "imported_mib", "refused"))
+    for comm, entry in (sample.get("threads") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        for key in ("n", "cpu_s"):
+            value = entry.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                out[f"thread.{comm}.{key}"] = float(value)
     mem = sample.get("kyty_mem") or {}
     take("kyty", mem,
          ("seconds", "rss", "private", "malloc", "malloc_free", "pipeline_ram", "pipelines",
@@ -622,7 +677,7 @@ def print_summary(summary: dict[str, Any]) -> None:
         "kyty.pipelines", "kyty.shader_modules",
     ]
     keys = [key for key in preferred if key in metrics]
-    keys += [key for key in sorted(metrics) if key not in keys]
+    keys += [key for key in sorted(metrics) if key not in keys and not key.startswith("thread.")]
     phases = [name for name in ("before_guest_entry", "after_guest_entry")
               if summary.get("phases", {}).get(name, {}).get("samples")]
 
@@ -641,6 +696,16 @@ def print_summary(summary: dict[str, Any]) -> None:
             phase_entry = summary["phases"][phase]["metrics"].get(key) or {}
             line += f" | {human(phase_entry.get('peak'), key):>21}"
         print(line)
+    threads = []
+    for key, entry in metrics.items():
+        if key.startswith("thread.") and key.endswith(".cpu_s") and entry:
+            name = key[len("thread."):-len(".cpu_s")]
+            threads.append((entry.get("delta") or 0.0, entry.get("last") or 0.0, name))
+    if threads:
+        threads.sort(reverse=True)
+        print("\nthread CPU (delta over the samples, top 15):")
+        for delta, last, name in threads[:15]:
+            print(f"  {name:32} {max(delta, 0.0):8.1f} s cpu  ({last:.1f} s at the last sample)")
     if summary.get("kyty_events"):
         print("\nkyty events:")
         for event in summary["kyty_events"]:
@@ -664,6 +729,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--no-auto-log", action="store_true",
                         help="do not auto-detect stdout/stderr log files from /proc/<pid>/fd")
     parser.add_argument("--summary", type=Path, help="summary JSON path (default <out>.summary.json)")
+    parser.add_argument("--no-threads", action="store_true",
+                        help="do not sample per-thread CPU time from /proc/<pid>/task")
     parser.add_argument("--proc-root", default="/proc", help=argparse.SUPPRESS)
     parser.add_argument("--sys-root", default="/sys", help=argparse.SUPPRESS)
     return parser.parse_args(argv)
@@ -711,7 +778,8 @@ def main(argv: list[str] | None = None) -> int:
                 elapsed = now - started
                 if args.seconds and elapsed >= args.seconds:
                     break
-                sample = sample_once(args.pid, tail, elapsed, args.proc_root, args.sys_root)
+                sample = sample_once(args.pid, tail, elapsed, args.proc_root, args.sys_root,
+                                     threads=not args.no_threads)
                 samples.append(sample)
                 handle.write(json.dumps(sample, separators=(",", ":")) + "\n")
                 handle.flush()
