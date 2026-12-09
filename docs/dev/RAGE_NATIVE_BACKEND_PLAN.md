@@ -272,4 +272,57 @@ suites, or performance). Record each decision in
 
 | Rev | Date | Change |
 |---|---|---|
+| 1.1 | 2026-12-09 | Streams B–J integrated: facade broker (116 checks), AGC tap design at SubmitDescriptor, RAGE promotion procedure, hang classified R≠D5581 (E1b required), measured Rust verdicts, validation protocol. Phase 0 complete; 0.5/1 in progress. |
 | 1.0 | 2026-12-09 | Initial RAGE-native master plan. Original renderer frozen at `559b861423`; FPS claims corrected (loading throughput ≠ ~0.2 actual 3D FPS); targets G1 3–5, G2 10, G3 30+ actual FPS; resource ownership before native execution; composite = architecture test without mandatory 2× performance threshold. |
+
+## 11. Integration of workstreams B–J (2026-12-09)
+
+Phase 0 is complete. Phase 0.5 (broker core) and Phase 1 (design/discovery)
+are implemented as designs/prototypes; no native pass has executed yet.
+All changes are new files; the frozen renderer is untouched.
+
+| Stream | Deliverable | Status |
+|---|---|---|
+| B AGC tap | `AGC_TAP_DESIGN.md`, `tools/rage-native/agc_pass_inventory.py` (tests pass) | Single tap at `Entry::SubmitDescriptor` (`EntryGpu.cpp:620`); no register shadow exists — reuse `submitScan` pattern |
+| C RAGE ID | `INTERCEPTION_MAP.md` | No genuine RAGE VA exists in evidence; Layer-1 is a promotion procedure (stable T0 signature ∧ stable caller PC ∧ strict replay). Phase-3 targets: direct compute, non-indirect indexed opaque draw, register/resolve tap |
+| D Hang cause | `HANG_ROOT_CAUSE.md` | Input38 hung op NOT identified (breadcrumbs were off); r8 rerun negative (no ring, CPU stall) ⇒ trigger is progression/timing-dependent. E1b (exact harness + breadcrumbs) required. Class R ≠ Class D5581 |
+| E Shader AOT | `SHADER_CATALOG_DESIGN.md`, `shader_catalog.py` (18 tests) | Key mirrors manifest identities; device/compiler stamp = invalidation only |
+| F Broker | `core/kyty/graphics/rage_native/resourceBroker/*` (116 checks, ASan/UBSan clean) | **Facade** over backing store (C1 resolved); real MemoryTracker/VMA adapter + timeline mapping are the next integration step |
+| G Mesh/reductions | `MESH_AND_REDUCTIONS.md` | 5581 precondition: creation-time validation + single-producer stamping; tiers T0–T5 reversible, reference mode strict |
+| H Rust | `RUST_EVALUATION.md`, `tools/rage-native/rust-probe/` (7/7 tests) | Adopt offline: catalog parser, annotator. Conditional: lifetime policy behind broker (4 gates). Reject: template-cache runtime (25–31 ns vs 9–11 ns C++), scheduler defer |
+| I Validation | `VALIDATION_PROTOCOL.md`, `rage_compare.py` (tests pass) | SSIM ≥0.99/max-diff ≤2 gate + strict-replay gate reported separately; loading FPS rejected as gameplay evidence |
+| J Upstream | `UPSTREAM_SYNTHESIS.md` | GPL-2.0-only reuse; GPL-3 facts-only; KI-21 Apache SPIRV-Tools must not widen |
+
+### Conflict resolutions (J C1–C10)
+
+- **C1:** Broker is a facade over `MemoryTracker`/mirror/VMA via an
+  injected backing-store interface; it stores no resource state. (Done, stream F.)
+- **C2:** Rust scope reduced to H’s measured verdicts; no scheduler/lifetime
+  in Rust until gates pass. Preserve-C++ decision stands for hot paths.
+- **C3:** Catalog keying reuses manifest identities with device/compiler
+  stamps as invalidation fields only (stream E); no frozen descriptor
+  specialization invented.
+- **C4:** Template keys carry device-UUID/driver/feature stamps (stream F
+  implemented); persistence keyed additionally by recompiler stamp.
+- **C5:** RAGE hooks require signature + build-pin + no-game-tables
+  provenance and the §4 promotion procedure (stream C); none exist yet.
+- **C6:** PM4 bypass does not fix shared defects (stream D criteria §7);
+  pixel gate reported alongside strict-replay gate (stream I).
+- **C7–C10:** Follow-up items tracked in stream docs (adapter seam,
+  digest parity before Rust catalog adoption, KI-21 non-widening,
+  tap-bypass counters on stub paths).
+
+### Immediate next steps (ordered)
+
+1. **E1b:** rerun input38 harness with `KYTY_GPU_BREADCRUMBS` + hang
+   snapshots to name the hung operation (D §8). No Class-R assignment without it.
+2. **5581:** creation-time validation + single-producer stamping; close the
+   `LinkReady` asymmetry hypothesis test (D-H1 falsifiers).
+3. **T0 tap:** implement `KYTY_AGC_TAP` (default off) in `SubmitDescriptor`,
+   record-then-accept, with `tap_bypass_stub_hits` counter; Phase-1 gate =
+   inventory matches `submitScan` counts with every residual bucket-explained.
+4. **Broker adapter:** real `MemoryTracker`/VMA backing-store adapter +
+   `SyncPoint`→timeline-semaphore mapping; wire standalone test into the
+   parent build behind the existing test structure.
+5. **Phase 2 composite PoC** (validation protocol §6), then **Phase 3**
+   gameplay passes (protocol §7) in C’s target order.
