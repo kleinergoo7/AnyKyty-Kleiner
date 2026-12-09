@@ -179,3 +179,31 @@ invalid/stale source needs a GPU-thread staging-copy readback for watched
 images. The durable sampler's `calls.bin` also contained no `RangeAccess`
 records on the title (that path is unit-tested only). That is the documented residual; no loop cap or fabricated data was
 introduced.
+
+## Runtime count-word proof and validated-range fix (2026-12-09)
+
+The non-capping consumer diagnostic (`KYTY_DIAG_COUNT_WORD`) finally observed the
+word the loop consumes, using a 65,535 diagnostic guard limit to activate the
+mark buffer:
+
+```text
+shader=0x35062359573ec117 word=0xffff0000 low16=0 high16=65535 start=0 bound=65535 iterations=65536
+shader=0x02defa99cc8f3d1e word=0xffff0000 low16=0 high16=65535 start=0 bound=65535 iterations=65536
+shader=0x4b11192686436011 word=0x00000000 ...
+shader=0x0d33b277a4446adf word=0x00000000 ...
+```
+
+The guest sentinel check is exactly `word != 0xffffffff`; the observed
+`0xffff0000` passes it and feeds `SubgroupUMax(high16)`. The producer clamps both
+halves to <=11 and never emits `0xffff`, so `0xffff0000` is stale/misread image
+data (storage-vs-sampled alias or mask-plane content is the remaining candidate),
+not a legitimate range. Active-lane masking and the reduction are correct.
+
+Fix: the count-loop condition is ANDed with producer-range validation
+(`bound <= 11 && start <= 11`) in the preheader. A valid range is unchanged and
+runs its full <=12 iterations; an out-of-range word exits immediately. This is
+data validation, not an iteration cap; the raw word is still logged as INVALID.
+After the fix, a 600 s diagnostic run logged the raw `0xffff0000` but produced
+**zero 65,535 guard hits** and completed the full session, versus 65,536
+iterations before. Evidence: `shader-capture/run7/`,
+`game-20261209-130707.log`.
