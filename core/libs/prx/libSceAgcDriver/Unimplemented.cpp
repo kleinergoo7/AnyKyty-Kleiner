@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/include/AgcDriver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
@@ -247,14 +248,17 @@ int APS5_VABI sceAgcDriverSetHsOffchipParamDirect() {
 }
 
 int APS5_VABI sceAgcDriverSubmitMultiCommandBuffersDirect() {
+    AgcDriver::AgcTapNoteStubBypass("sceAgcDriverSubmitMultiCommandBuffersDirect");
     return DRIVER_FEATURE_UNAVAILABLE;
 }
 
 int APS5_VABI sceAgcDriverSubmitToRazorACQ() {
+    AgcDriver::AgcTapNoteStubBypass("sceAgcDriverSubmitToRazorACQ");
     return DRIVER_FEATURE_UNAVAILABLE;
 }
 
 int APS5_VABI sceAgcDriverSuspendPointSubmitDirect() {
+    AgcDriver::AgcTapNoteStubBypass("sceAgcDriverSuspendPointSubmitDirect");
     return DRIVER_FEATURE_UNAVAILABLE;
 }
 
@@ -273,11 +277,13 @@ int APS5_VABI sceAgcDriverSetWorkloadStreamInactive() {
 }
 
 int APS5_VABI sceAgcDriverSubmitReprojectionAcb() {
+    AgcDriver::AgcTapNoteStubBypass("sceAgcDriverSubmitReprojectionAcb");
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAgcDriverSuspendPointSubmitCdbg() {
+    AgcDriver::AgcTapNoteStubBypass("sceAgcDriverSuspendPointSubmitCdbg");
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }

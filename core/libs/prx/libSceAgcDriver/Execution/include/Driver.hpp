@@ -15,6 +15,12 @@ namespace AgcDriver {
 
 void Submit(const Packet* packet, std::uint32_t queue);
 
+// AGC tap (EntryGpu.cpp): multi-submit group ids + stub-bypass counter.
+// Begin returns group id (0 = tap disabled). See INVENTORY_GATE.md §2/§4.
+std::uint64_t AgcTapBeginGroup(std::uint32_t count);
+void AgcTapEndGroup();
+void AgcTapNoteStubBypass(const char* site);
+
 struct AwaitedWait {
     std::uint64_t address = 0;
     std::uint64_t reference = 0;
