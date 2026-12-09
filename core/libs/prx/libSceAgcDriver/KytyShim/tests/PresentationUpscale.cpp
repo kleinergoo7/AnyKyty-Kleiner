@@ -1,4 +1,5 @@
 #include "graphics/guest_gpu/fsrState.h"
+#include "graphics/guest_gpu/loadingDiag.h"
 #include "graphics/presentation/window/presentFilter.h"
 #include "graphics/presentation/window/surfaceCopy.h"
 #include "prx/libSceAgcDriver/Execution/include/UpscaleMode.hpp"
@@ -368,6 +369,190 @@ void TestFsrWindowLifecycle() {
             "an FSR window covering the target requested an upscale");
 }
 
+bool Contains(const std::string& text, const char* needle) {
+    return text.find(needle) != std::string::npos;
+}
+
+void TestLoadingDiagnostics() {
+    using namespace Libs::Graphics::LoadingDiag;
+
+    const Extent display {1920, 1080};
+    const Extent full {1920, 1080};
+    const Extent half {960, 540};
+
+    Extent parsed {};
+    Require(ParseExtent("1920x1080", parsed) && parsed == full,
+            "the output-resolution parser rejected 1920x1080");
+    Require(!ParseExtent("1920", parsed) && !ParseExtent("0x1080", parsed) &&
+                !ParseExtent("1280x720x1", parsed),
+            "the output-resolution parser accepted a malformed extent");
+    Require(OutputExtent("1920x1080", {1280, 720}) == full,
+            "APS5_OUTPUT_RESOLUTION did not override the host window extent");
+    Require(OutputExtent(nullptr, {1280, 720}) == Extent {1280, 720},
+            "the output extent fell back incorrectly");
+    Require(ViewportRect(960.0f, 960.0f, -540.0f, 540.0f) == Rect {0, 0, 1920, 1080},
+            "a negative-Y viewport was not normalized to a positive rectangle");
+
+    Require(IsHalfExtent(half, full), "960x540 vs 1920x1080 is not classified as half-size");
+    Require(!IsHalfExtent({959, 540}, full), "959x540 was accepted as half-size");
+    Require(!IsHalfExtent(half, {}), "a missing display extent was accepted as half-size");
+    Require(!IsHalfExtent({1280, 720}, full), "1280x720 was accepted as half-size");
+    Require(IsHalfExtent({1920, 1080}, {3840, 2160}), "1080p vs 4K is not classified as half-size");
+
+    Sample full_sample;
+    full_sample.draw_name      = "DrawIndex";
+    full_sample.frame          = 7;
+    full_sample.target         = full;
+    full_sample.target_attrib2 = full;
+    full_sample.target_address = 0x1055c20000ull;
+    full_sample.target_size    = 0x7e9000ull;
+    full_sample.display        = display;
+    full_sample.window         = {1280, 720};
+    full_sample.viewport       = {0, 0, 1920, 1080};
+    full_sample.scissor        = {0, 0, 1920, 1080};
+    full_sample.viewport_scissor = {0, 0, 1920, 1080};
+    full_sample.index_count    = 3;
+    full_sample.indexed        = true;
+    full_sample.texture_count  = 1;
+    full_sample.textures[0]    = {0x1058ac0000ull, full, 56, 27, true};
+    full_sample.user_data_count = 2;
+    full_sample.user_data[0]    = 0x3f800000u;
+    full_sample.user_data[1]    = 0x00000000u;
+
+    auto full_analysis = Analyze(full_sample);
+    Require(!full_analysis.target_half && !full_analysis.viewport_half && !full_analysis.scissor_half,
+            "a full-size loading draw was classified as half-size");
+    Require(full_analysis.texture_full && !full_analysis.texture_into_half,
+            "a full-size texture into a full-size target was classified as a mismatch");
+    Require(full_analysis.candidate, "a fullscreen draw with a full-size texture was not a diagnostic candidate");
+    Require(std::string(full_analysis.verdict) == "full-size texture on full-size output",
+            "the full-size draw received the wrong verdict");
+    Require(StateHash(full_sample) == StateHash(full_sample),
+            "the same draw state produced different dedup hashes");
+    auto changed_state = full_sample;
+    changed_state.viewport.right = 1919;
+    Require(StateHash(changed_state) != StateHash(full_sample),
+            "a changed viewport kept the same dedup hash");
+    auto changed_fsr = full_sample;
+    changed_fsr.fsr.revision = 1;
+    Require(StateHash(changed_fsr) != StateHash(full_sample),
+            "a changed FSR revision kept the same dedup hash");
+
+    const auto full_line = Format(full_sample, full_analysis);
+    Require(Contains(full_line, "[loading-diag] draw=DrawIndex"), "the diagnostic line has no stable prefix/name");
+    Require(Contains(full_line, "target=1920x1080"), "the diagnostic line lost the target extent");
+    Require(Contains(full_line, "attrib2=1920x1080"), "the diagnostic line lost CB_COLOR0_ATTRIB2");
+    Require(Contains(full_line, "display=1920x1080") && Contains(full_line, "window=1280x720"),
+            "the diagnostic line lost the output/window resolution constants");
+    Require(Contains(full_line, "target_half=no"), "the diagnostic line lost the target-half decision");
+    Require(Contains(full_line, "texture_into_half=no"), "the diagnostic line lost the texture-mismatch decision");
+    Require(Contains(full_line, "user_data=2[0x3f800000,0x0]"),
+            "the diagnostic line lost the available shader user data");
+    Require(Contains(Format(full_sample, full_analysis, true), "[loading-diag] raw draw=DrawIndex"),
+            "the raw pre-prepare line lost its stable prefix");
+
+    // The observed loading signature: a full-size texture sampled into a
+    // half-size target/viewport.
+    auto half_target = full_sample;
+    half_target.target         = half;
+    half_target.target_attrib2 = half;
+    half_target.viewport       = {0, 0, 960, 540};
+    half_target.scissor        = {0, 0, 960, 540};
+    half_target.viewport_scissor = {0, 0, 960, 540};
+    auto half_target_analysis = Analyze(half_target);
+    Require(half_target_analysis.target_half && half_target_analysis.viewport_half &&
+                half_target_analysis.scissor_half,
+            "the half-size target/viewport/scissor was not all classified as half-size");
+    Require(half_target_analysis.texture_full && half_target_analysis.texture_into_half,
+            "the full-size loading texture into a half-size target was not classified as a mismatch");
+    Require(std::string(half_target_analysis.verdict) == "half render target and half viewport/scissor",
+            "the half-size target draw received the wrong verdict");
+    Require(Contains(Format(half_target, half_target_analysis), "verdict=\"half render target and half viewport/scissor\""),
+            "the formatted verdict is missing for the half-size target draw");
+
+    // A full target with only the viewport/scissor at half size is a different
+    // source fix from a half-size render target.
+    auto half_viewport = full_sample;
+    half_viewport.viewport = {0, 0, 960, 540};
+    half_viewport.scissor  = {0, 0, 1920, 1080};
+    auto half_viewport_analysis = Analyze(half_viewport);
+    Require(!half_viewport_analysis.target_half && half_viewport_analysis.viewport_half &&
+                !half_viewport_analysis.scissor_half,
+            "a half viewport in a full target was not isolated");
+    Require(half_viewport_analysis.texture_into_half, "the half viewport did not flag the full-size texture mismatch");
+    Require(std::string(half_viewport_analysis.verdict) == "half viewport",
+            "the half-viewport draw received the wrong verdict");
+
+    // FSR state is reported raw and as a resolved half-size window.
+    auto fsr_sample = full_sample;
+    fsr_sample.fsr.enabled       = true;
+    fsr_sample.fsr.revision      = 42;
+    fsr_sample.fsr.window_left   = 0;
+    fsr_sample.fsr.window_right  = 960;
+    fsr_sample.fsr.recursion[0]  = 1;
+    fsr_sample.fsr.control_points_y = {0, 0, 540, 540};
+    fsr_sample.fsr.window        = {0, 0, 960, 540};
+    fsr_sample.fsr.window_valid  = true;
+    auto fsr_analysis = Analyze(fsr_sample);
+    Require(fsr_analysis.fsr_active && fsr_analysis.fsr_window_half && fsr_analysis.candidate,
+            "the half-size FSR window was not detected");
+    Require(std::string(fsr_analysis.verdict) == "half FSR window", "the FSR draw received the wrong verdict");
+    const auto fsr_line = Format(fsr_sample, fsr_analysis);
+    Require(Contains(fsr_line, "fsr_enable=1") && Contains(fsr_line, "fsr_rev=42") &&
+                Contains(fsr_line, "fsr_cp_y=[0,0,540,540]"),
+            "the FSR control state is missing from the diagnostic line");
+
+    // FSR enabled without a window is not itself a half-size claim.
+    auto fsr_only = full_sample;
+    fsr_only.fsr.enabled = true;
+    auto fsr_only_analysis = Analyze(fsr_only);
+    Require(fsr_only_analysis.fsr_active && !fsr_only_analysis.fsr_window_half,
+            "FSR without a window was reported as a half-size window");
+    Require(std::string(fsr_only_analysis.verdict) == "FSR enabled",
+            "FSR without a window received the wrong verdict");
+
+    // Readback hand-off: the diagnostic names the exact target that the
+    // renderer-owned asynchronous readback should sample.
+    const auto plan = PlanReadback(half_target, half_target_analysis);
+    Require(plan.requested && plan.target_address == 0x1055c20000ull &&
+                plan.target_size == 0x7e9000ull && plan.target == half && plan.texture == full &&
+                plan.texture_address == 0x1058ac0000ull,
+            "the readback plan does not describe the loading target/texture");
+    auto no_address = half_target;
+    no_address.target_address = 0;
+    Require(!PlanReadback(no_address, half_target_analysis).requested,
+            "a readback plan was requested without a target address");
+    auto no_size = half_target;
+    no_size.target_size = 0;
+    Require(!PlanReadback(no_size, half_target_analysis).requested,
+            "a readback plan was requested without a target footprint");
+
+    // Presentation-side diagnostic: a full-size source/prepared pair is silent;
+    // a half-size source is the candidate.
+    PresentSample full_present;
+    full_present.display  = display;
+    full_present.source   = full;
+    full_present.prepared = full;
+    auto full_present_analysis = AnalyzePresent(full_present);
+    Require(!full_present_analysis.candidate && !full_present_analysis.source_half &&
+                !full_present_analysis.source_differs,
+            "a full-size presentation was flagged as a loading candidate");
+    Require(Contains(FormatPresent(full_present, full_present_analysis), "verdict=\"full-size presentation\""),
+            "the full-size presentation verdict is missing");
+
+    PresentSample half_present;
+    half_present.display         = display;
+    half_present.source          = half;
+    half_present.prepared        = half;
+    half_present.source_flags    = 0;
+    auto half_present_analysis = AnalyzePresent(half_present);
+    Require(half_present_analysis.candidate && half_present_analysis.source_half &&
+                half_present_analysis.prepared_half && half_present_analysis.source_differs,
+            "a half-size presentation source was not detected");
+    Require(std::string(half_present_analysis.verdict) == "half-size presentation source and prepared frame",
+            "the half-size presentation received the wrong verdict");
+}
+
 void TestHostFilterPlan() {
     using Libs::Graphics::PlanPresentFilters;
     const vk::Extent2D full {1920, 1080};
@@ -437,6 +622,7 @@ int main() {
     TestNativeRcasFilterMath();
     TestDynamicResolutionScalingTransitions();
     TestFsrWindowLifecycle();
+    TestLoadingDiagnostics();
     TestHostFilterPlan();
     TestSlotRotationInvariants();
     std::puts("kyty_shim_presentation_upscale: ok");

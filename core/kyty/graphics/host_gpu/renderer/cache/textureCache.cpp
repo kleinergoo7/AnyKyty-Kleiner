@@ -5218,6 +5218,64 @@ void TextureCache::DownloadImage(Image& image, Buffer& destination, uint64_t des
 	}
 }
 
+TextureCache::CaptureResult TextureCache::CaptureImageToGuestBuffer(
+    ImageId id, Buffer& destination, uint64_t destination_offset, uint64_t destination_capacity,
+    uint64_t& image_address, uint64_t& image_size, std::string& reason) {
+	Common::ScopedLock lock {m_lock};
+	auto*             image = m_slot_images.try_get(id);
+	if (image == nullptr || !image->registered) {
+		reason = "image is no longer registered";
+		return CaptureResult::Missing;
+	}
+	const auto& info = image->info;
+	image_address    = info.data.address;
+	image_size       = info.data.size;
+	if (image_size == 0 || image_address == 0) {
+		reason = "image has no guest footprint";
+		return CaptureResult::Unsupported;
+	}
+	if (!image->SafeToDownload()) {
+		reason = "image contents are not GPU-settled";
+		return CaptureResult::Missing;
+	}
+	if (image->backing.image == nullptr) {
+		reason = "image has no native backing";
+		return CaptureResult::Unsupported;
+	}
+	if (info.samples != 1) {
+		reason = "multisampled images are not captured";
+		return CaptureResult::Unsupported;
+	}
+	if (info.pixel_format == vk::Format::eUndefined) {
+		reason = "image has no Vulkan format";
+		return CaptureResult::Unsupported;
+	}
+	if (!static_cast<bool>(m_graphics.GetFormatProperties(info.pixel_format).optimalTilingFeatures &
+	                       vk::FormatFeatureFlagBits::eTransferSrc)) {
+		reason = fmt::format("format {} does not support transfer-source",
+		                     vk::to_string(info.pixel_format));
+		return CaptureResult::Unsupported;
+	}
+	if (destination_offset > destination.Size() ||
+	    image_size > destination.Size() - destination_offset ||
+	    destination_capacity < image_size) {
+		reason = fmt::format("image footprint 0x{:x} exceeds the capture slot", image_size);
+		return CaptureResult::TooLarge;
+	}
+
+	// DownloadImage writes the guest layout: linear for linear images and the
+	// guest tiled layout (3D slices, layers and mips included) for tiled ones.
+	DownloadImage(*image, destination, destination_offset, image_size, 0);
+
+	// Capture must not leave the guest image in TRANSFER_SRC_OPTIMAL.  Restore
+	// the layout normal readers expect; this is a read-only transition and does
+	// not advance the image's write count.
+	image->Transit(image->ReadLayout(), Image::ReaderAccess, {},
+	               m_scheduler.Current().Handle(), false);
+	reason.clear();
+	return CaptureResult::Ok;
+}
+
 bool BufferCache::SynchronizeRangeFromImage(uint64_t vaddr, uint64_t size) {
 	const auto selected = m_texture_cache.FindImageFromRange(vaddr, size);
 	if (!selected) {

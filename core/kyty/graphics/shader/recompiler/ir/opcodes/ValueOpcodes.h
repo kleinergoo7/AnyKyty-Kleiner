@@ -241,7 +241,8 @@ consteval bool ComputeHasSideEffects(ValueOpcode opcode) {
 		case ValueOpcode::RayQueryMark:
 		case ValueOpcode::RayQueryAlpha:
 		case ValueOpcode::RayQueryAlphaDistance:
-		case ValueOpcode::LoopGuardMark: return true;
+		case ValueOpcode::LoopGuardMark:
+		case ValueOpcode::CountWordMark: return true;
 		default: return false;
 	}
 }

@@ -370,6 +370,19 @@ std::pair<Buffer*, uint64_t> BufferCache::StorageRange(uint64_t vaddr) const noe
 	return {m_storage[segment].get(), storage.offset};
 }
 
+std::pair<Buffer*, uint64_t> BufferCache::CaptureBufferRange(uint64_t vaddr,
+                                                             uint64_t size) const noexcept {
+	if (m_guest_mirror == nullptr || size == 0 || !m_guest_mirror->Requested(vaddr, size)) {
+		return {nullptr, 0};
+	}
+	const auto [buffer, offset] = StorageRange(vaddr);
+	if (buffer == nullptr || !buffer->IsInBounds(vaddr, size) ||
+	    !buffer->HoldsOffsets(offset, size)) {
+		return {nullptr, 0};
+	}
+	return {buffer, offset};
+}
+
 // Buffer::CopyFrom cannot span two VkBuffers. Split at every real segment boundary of the mirror
 // side(s). With one mirror side the upstream StorageCopyGroups() routing produces segment-local
 // offsets; with two mirror sides Storage() bounds each piece by both segment's remaining bytes.

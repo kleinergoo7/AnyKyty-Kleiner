@@ -842,6 +842,9 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit, std::source_location where)
 	if (m_submit_hook != nullptr) {
 		m_submit_hook(m_submit_hook_data, m_command, submit);
 	}
+	if (m_frame_point_hook != nullptr) {
+		m_frame_point_hook(m_frame_point_hook_data, m_command, submit);
+	}
 
 	if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::BeforeSubmit(*this);
 	if (m_frame_timer != nullptr) [[unlikely]] m_frame_timer->OnSubmit(m_command.Handle());

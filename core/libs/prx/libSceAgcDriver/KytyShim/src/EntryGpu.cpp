@@ -217,10 +217,12 @@ void Initialize() {
 #endif
     g_renderer->InitializeGpu(&video_out);
     KytyShim::RouteInterrupts(*g_renderer);
+    AgcDriver::StartFrameCaptureGpu();
 }
 
 void Shutdown() {
     if (g_renderer == nullptr) throw std::runtime_error("kyty GPU backend: Libs::Graphics::Shutdown without Initialize");
+    AgcDriver::StopFrameCaptureGpu();
     g_renderer->ShutdownGpu();
     VideoOut::VideoOutShutdown();
     WindowShutdown();

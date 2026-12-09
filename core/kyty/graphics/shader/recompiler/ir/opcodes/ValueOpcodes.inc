@@ -389,3 +389,7 @@ VALUE_OPCODE(TtraceData, Void)
 VALUE_OPCODE(InstPrefetch, Void)
 VALUE_OPCODE(SelectU32, U32, U1, U32, U32)
 VALUE_OPCODE(LoopGuardMark, Void, U1)
+// Env-gated count-word diagnostic (KYTY_DIAG_COUNT_WORD). Publishes the guest
+// loop's start/bound pair to the shader's hack-mark entry. Never changes the
+// loop condition or the guest values; it only observes them.
+VALUE_OPCODE(CountWordMark, Void, U32, U32)

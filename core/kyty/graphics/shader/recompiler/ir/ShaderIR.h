@@ -1134,6 +1134,10 @@ struct Program: ResourcePlan {
 	// Configured iteration limit of the guards in loop_guards, 0 when none were
 	// installed. The mark records it so the host notice can print the real cap.
 	uint32_t                      loop_guard_limit = 0;
+	// Number of KYTY_DIAG_COUNT_WORD observation sites. Kept separate from
+	// loop_guards so the diagnostic works in an unguarded run and never changes
+	// the guard state or its host notice.
+	uint32_t                      count_word_diagnostics = 0;
 	std::vector<uint32_t>         inlined_call_entries;
 	struct ScalarWrite { uint32_t pc; ScalarReg reg; Value value; };
 	std::vector<ScalarWrite>      scalar_writes;

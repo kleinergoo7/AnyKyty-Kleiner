@@ -201,6 +201,13 @@ void check(bool condition, const std::string& what) {
 
 int main(int argc, char** argv) {
     try {
+        // Also exercise the KYTY_DIAG_COUNT_WORD read path: the fault manager must
+        // arm and drain the hack-mark buffer even when no draw/dispatch did.
+#ifdef _WIN32
+        _putenv_s("KYTY_DIAG_COUNT_WORD", "1");
+#else
+        setenv("KYTY_DIAG_COUNT_WORD", "1", 1);
+#endif
         if (argc != 2 && !(argc == 4 && std::string(argv[2]) == "--reference")) {
             throw std::runtime_error("usage: kyty_shim_loop_guard_marks_tests <agc_frame_replay> [--reference <agc_frame_replay>]");
         }
@@ -228,6 +235,8 @@ int main(int argc, char** argv) {
         check(GuardLimit(current.log) == std::uint64_t {1u << 20u},
               "the guard notice names the configured limit, not the old hard-coded text (" +
                   std::to_string(GuardLimit(current.log)) + ")");
+        check(current.log.find("KYTY_DIAG_COUNT_WORD drain: periodic mark read started") != std::string::npos,
+              "the count-word diagnostic armed the periodic hack-mark drain");
         for (const auto& notice: current.notices) std::cout << notice << '\n';
         if (argc == 4) {
             const auto reference = replay(argv[3], root / "reference");

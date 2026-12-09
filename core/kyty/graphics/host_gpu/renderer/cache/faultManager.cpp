@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/shader/recompiler/ir/passes/CountWordDiagnostic.h"
 #include "graphics/shader/recompiler/ir/passes/LoopGuardMark.h"
 
 #include <algorithm>
@@ -123,8 +124,21 @@ void FaultManager::ProcessFaultBuffer() {
 }
 
 bool FaultManager::ProcessHackMarks() {
-	if ((!HasHackMarks && !Config::RayTracingStatsEnabled()) || m_marks_tick != 0 || ++m_marks_countdown < HackMarksPeriod) {
+	const bool     count_word_diagnostics = ShaderRecompiler::IR::CountWordDiagnosticsRequested();
+	// The diagnostic marks are written before the loop and must be drained even
+	// when no draw/dispatch armed the hack-mark path. When enabled, read every
+	// garbage-collection pass instead of every HackMarksPeriod.
+	const uint32_t period = count_word_diagnostics ? 1u : HackMarksPeriod;
+	if ((!HasHackMarks && !Config::RayTracingStatsEnabled() && !count_word_diagnostics) ||
+	    m_marks_tick != 0 || ++m_marks_countdown < period) {
 		return false;
+	}
+	if (count_word_diagnostics) {
+		static bool announced = false;
+		if (!announced) {
+			announced = true;
+			LOGF("KYTY_DIAG_COUNT_WORD drain: periodic mark read started\n");
+		}
 	}
 	m_marks_countdown     = 0;
 	constexpr auto offset = BufferCache::HACK_MARKS_OFFSET;
@@ -199,6 +213,31 @@ bool FaultManager::ProcessHackMarks() {
 					Common::HackNotice::Report(ShaderRecompiler::IR::LoopGuardHackName(stage),
 					                           "ShaderRecompiler::LoopGuard", hash, 0,
 					                           LoopGuardDetail(count, limit, alone));
+				}
+			}
+			// KYTY_DIAG_COUNT_WORD: the shader published the guest start/bound
+			// pair it actually observed for a count-shaped loop. ~start is nonzero
+			// whenever a site ran, so a zero entry is simply "not observed".
+			if (ShaderRecompiler::IR::CountWordDiagnosticsRequested() &&
+			    ShaderRecompiler::IR::CountWordMarkObserved(mark[ShaderRecompiler::IR::LoopGuardStartDword])) {
+				const auto word      = mark[ShaderRecompiler::IR::LoopGuardWordDword];
+				const auto not_start = mark[ShaderRecompiler::IR::LoopGuardStartDword];
+				const auto limit     = alone ? mark[ShaderRecompiler::IR::LoopGuardLimitDword] : 0u;
+				const auto stage     = alone ? static_cast<ShaderType>(mark[ShaderRecompiler::IR::LoopGuardStageDword])
+				                             : ShaderType::Unknown;
+				// The mark buffer is cleared every period; report a line only when
+				// this entry's observed pair changes, so the valid early word and
+				// any later invalid word both appear without flooding the log.
+				static std::array<uint32_t, BufferCache::HACK_MARK_ENTRIES> last_word {};
+				static std::array<uint32_t, BufferCache::HACK_MARK_ENTRIES> last_start {};
+				static std::array<bool, BufferCache::HACK_MARK_ENTRIES>     reported {};
+				if (!reported[entry] || last_word[entry] != word || last_start[entry] != not_start) {
+					reported[entry]   = true;
+					last_word[entry]  = word;
+					last_start[entry] = not_start;
+					LOGF("KYTY_DIAG_COUNT_WORD shader=0x%016" PRIx64 " stage=%s %s\n", hash,
+					     ShaderRecompiler::IR::LoopGuardStageText(stage),
+					     ShaderRecompiler::IR::FormatCountWordDetail(word, not_start, limit).c_str());
 				}
 			}
 		}

@@ -29,6 +29,7 @@
 
 bool TestFixedLoopTail();
 bool TestLoopGuardBarriers();
+bool TestCountWordDiagnostic();
 
 namespace {
 
@@ -1347,6 +1348,14 @@ int main(int argc, char** argv) {
 			return 1;
 		}
 		std::printf("loop-guard-barriers: ok\n");
+	}
+	if (argc < 2 || std::string_view(argv[1]) == "count-word-diagnostic") {
+		found = true;
+		if (!TestCountWordDiagnostic()) {
+			std::printf("count-word-diagnostic: FAILED\n");
+			return 1;
+		}
+		std::printf("count-word-diagnostic: ok\n");
 	}
 	if (argc < 2 || std::string_view(argv[1]) == "float-mode-bits") {
 		found = true;
