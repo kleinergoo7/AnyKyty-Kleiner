@@ -760,6 +760,29 @@ larger slot is being added. No geometry/stretch changed.
 
 ### M5 mirror residency result (experimental checkpoint `e33566822a`)
 
+### Late-module preparation result (checkpoint `b3e5de348e`)
+
+Root cause: late modules were not missing code. `.code` had their hashes; 752
+exact stages were superseded by generic forms and their guest code was dropped,
+so late exact-specialization pipelines translated on the render thread; 503
+mesh records were filtered when native mesh was off although runtime runs them
+as compute. `.use` rank was not the cause.
+
+Fix: `Hold::Late` lets mesh modules enter startup accounting without blocking;
+retain superseded exact guest code; bounded post-start pass queues superseded
+exact graphics stages plus mesh-as-compute through existing manifest workers;
+compute stages excluded (binaries come from cache); priorities pipeline-
+referenced/mesh/`.use` rank/input size; cap 2,048, env-gated
+`KYTY_PIPELINE_LATE_PREPARE=0`; seed read-only.
+
+Measured: original seeded 240 s 109 late translations/39 late graphics compiles
+-> first pass 124/7 -> learned seed pass 1 1/1 -> pass 2 0/2 -> final learned
+seed **0 late translations, 0 late graphics compiles**, 16.23 FPS overall /
+24.81 after first frame, clean rendering, 2,952 modules prepared, idle at 46.2 s.
+The ring persists at ~164-181 s with zero late compiles and local 7.35/8.15 GiB;
+it is separate from pipeline compilation.
+
+
 Mirror growth is demanded residency, not a leak: a 288 GiB reservation is
 admitted as 40 GiB and bound in 16 MiB windows on fault; no refusals/reclaim
 loops. The 4 GiB ceiling was ineffective because the three-frame/3 s age floor
