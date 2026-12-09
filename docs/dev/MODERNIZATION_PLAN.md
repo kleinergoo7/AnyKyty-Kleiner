@@ -766,6 +766,18 @@ larger slot is being added. No geometry/stretch changed.
 
 ### Large-compute foreground stall fixed (checkpoint `24f47fa475`)
 
+### Gameplay blocker: late-scene ring timeout (2026-12-09)
+
+Input-driven seeded runs (seed-base-7, Cross/Return via xdotool, window-targeted
+screenshots) reach a shader-compile progress screen and then the quarter loading
+art, but never gameplay. The 400 s run with `KYTY_GUEST_MIRROR_EARLY=1` still
+hits `amdgpu ring gfx timeout` at ~171 s and the window goes black; frame profile
+ends at 177 s. This ring also occurs in no-seed warm runs and with zero late
+pipeline compiles. It is the current primary gameplay blocker. A focused
+ring/resource investigation is active (GPU breadcrumbs, VMA/image-heap/mirror,
+mesh dispatch, last submissions); no 900 s gate until it is resolved.
+
+
 The black-screen overlay hash `0xa2c2ef49...` is a compute shader; with the
 learned binary seed it restores. The reproducible class was a new large compute
 shader `0x48c6e552...` (503,783 SPIR-V words, no recipe, authoritative binary
