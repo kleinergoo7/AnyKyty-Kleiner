@@ -60,6 +60,25 @@ void ManifestDiscovery() {
 	Check(FindManifestFiles(folders, "fixture", "fixture_1") ==
 	          std::vector {primary, shared, packaged_compute, graphics, versioned_compute},
 	      "primary and shared manifests preserve priority and compute and graphics sidecars are loaded");
+
+	const auto seed_dir = root / "seed";
+	Check(fs::create_directory(seed_dir), "manifest seed directory");
+	const auto seed_primary = seed_dir / "fixture_1.kpm";
+	const auto seed_other   = seed_dir / "fixture_2.kpm";
+	write(seed_primary);
+	write(seed_other);
+	auto seeded = FindManifestFiles(folders, "fixture", "fixture_1");
+	AppendManifestSeed(seeded, seed_dir, "fixture", "fixture_1");
+	Check(seeded.size() == 7 && seeded[5] == seed_primary && seeded[6] == seed_other,
+	      "a seed directory adds the stem and the other title manifests after the cache entries");
+	AppendManifestSeed(seeded, seed_dir, "fixture", "fixture_1");
+	Check(seeded.size() == 7, "a manifest seed is added only once");
+	auto one = std::vector<fs::path> {primary};
+	AppendManifestSeed(one, primary, "fixture", "fixture_1");
+	Check(one.size() == 1, "a seed file already present is not duplicated");
+	AppendManifestSeed(one, seed_primary, "fixture", "fixture_1");
+	Check(one.size() == 2 && one[1] == seed_primary, "a seed file is accepted directly");
+
 	fs::remove_all(root);
 }
 
@@ -503,6 +522,45 @@ void LargeDriverJobsAreReserved() {
 	Check(!admission.DriverReserved(), "a reservation nobody renews expires");
 	admission.Finish(*small);
 	admission.Finish(*second);
+}
+
+void PromotedAdmissionIsNotItsOwnDemand() {
+	using Class = ManifestAdmitClass;
+	Check(ManifestAdmitClassFor(false, true, true, false) == Class::Promoted,
+	      "a promoted job uses the promoted admission class even when it also carries a demand token");
+	Check(ManifestAdmitClassFor(false, false, true, false) == Class::Demand,
+	      "a token demand uses the demand admission class");
+	Check(ManifestAdmitClassFor(false, false, false, true) == Class::Foreground,
+	      "a foreground compile keeps its admission class");
+	Check(ManifestAdmitClassFor(false, false, false, false) == Class::Background,
+	      "ordinary manifest work keeps the background class");
+	Check(ManifestAdmitClassFor(true, true, true, true) == Class::Optimization,
+	      "optimization admission keeps its class");
+
+	constexpr uint64_t GiB = ManifestAdmission::GiB;
+	const auto         now = ManifestAdmission::Clock::time_point {};
+	const auto         id  = std::this_thread::get_id();
+	ManifestAdmission  admission(ManifestAdmission::PlayingDriverJobs, nullptr);
+	admission.Sample(now, {.total = 64 * GiB, .available = 48 * GiB, .process = GiB, .busy_cpus = 0.0, .cpus = 32});
+	admission.SetPlaying(true);
+	std::vector<uint64_t> held;
+	while (const auto ticket = admission.Admit(now, 1, true, id, now)) held.push_back(*ticket);
+	Check(held.size() == ManifestAdmission::PlayingDriverJobs - ManifestAdmission::PromotedDriverJobs,
+	      "the fixture fills every background driver slot");
+
+	// A promoted job announces itself before asking for admission. The demand
+	// path yields to that announcement, so routing a promoted job through it
+	// refuses the job it is waiting for and is never served.
+	admission.NotePromotedWaiting(true);
+	Check(!admission.AdmitDemand(now, 1, true, id, now) &&
+	          admission.LastRefusal() == ManifestAdmission::Refusal::Driver,
+	      "a demand admission yields to the promoted job it would race");
+	const auto promoted = admission.AdmitPromoted(now, 1, true, id, now);
+	Check(promoted.has_value(), "the promoted job itself takes the slot kept for the title");
+	if (promoted) admission.Finish(*promoted);
+	admission.NotePromotedWaiting(false);
+	for (const auto ticket: held) admission.Finish(ticket);
+	Check(admission.Running() == 0, "the promoted admission fixture finished every ticket");
 }
 
 void PromotionRules() {
@@ -1025,6 +1083,7 @@ int main() {
 	TitleJobsDoNotWaitForStartupJobs();
 	DriverCompilationsCappedWhileTitleRuns();
 	PromotedJobsKeepTheCap();
+	PromotedAdmissionIsNotItsOwnDemand();
 	LargeDriverJobsAreReserved();
 	PromotionRules();
 	CompileQueueKeepsLoadsAndTitleFirst();

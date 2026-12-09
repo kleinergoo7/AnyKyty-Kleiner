@@ -54,6 +54,34 @@ inline std::vector<std::filesystem::path> FindManifestFiles(std::span<const std:
 	return files;
 }
 
+// A fresh run (a reset cache or a new profile) can still start from a manifest
+// written by an earlier session. The seed is read like any other manifest; it
+// is not the recording destination. A directory seed accepts the stem file
+// plus any <title>_*.kpm in it.
+inline void AppendManifestSeed(std::vector<std::filesystem::path>& files, const std::filesystem::path& seed,
+                               const std::string& title, const std::string& stem) {
+	const auto append = [&](const std::filesystem::path& path) {
+		std::error_code error;
+		if (std::filesystem::is_regular_file(path, error) && std::ranges::find(files, path) == files.end()) {
+			files.push_back(path);
+		}
+	};
+	if (seed.empty()) return;
+	std::error_code error;
+	if (std::filesystem::is_regular_file(seed, error)) {
+		append(seed);
+		return;
+	}
+	if (!std::filesystem::is_directory(seed, error)) return;
+	append(seed / (stem + ".kpm"));
+	append(seed / (title + ".kpm"));
+	const auto prefix = std::filesystem::path(title + "_");
+	for (const auto& entry: std::filesystem::directory_iterator(seed, error)) {
+		const auto path = entry.path();
+		if (path.extension() == ".kpm" && path.filename().native().starts_with(prefix.native())) append(path);
+	}
+}
+
 inline auto NextManifestModule(std::deque<uint32_t>& jobs, std::span<const uint32_t> ranks,
                                std::span<const std::size_t> guest_words, bool allow_large, bool prefer_large) {
 	constexpr std::size_t SmallGuestWords = 2048;
@@ -217,12 +245,29 @@ inline ManifestPipelineChange SettleManifestStage(uint8_t& missing, ManifestStag
 
 enum class ManifestWant { Unknown, Held, Promoted };
 
+// The admission class a manifest job asks for. A promoted job is the one the
+// title waits for: it must take the driver slot kept free for it instead of
+// the demand path, because the demand path yields to a promoted waiter (and a
+// promoted job announcing itself would otherwise refuse itself forever).
+enum class ManifestAdmitClass : uint8_t { Background, Foreground, Demand, Promoted, Optimization };
+
+[[nodiscard]] constexpr ManifestAdmitClass ManifestAdmitClassFor(bool optimization, bool promoted, bool demand,
+                                                                 bool foreground) {
+	if (optimization) return ManifestAdmitClass::Optimization;
+	if (promoted) return ManifestAdmitClass::Promoted;
+	if (demand) return ManifestAdmitClass::Demand;
+	if (foreground) return ManifestAdmitClass::Foreground;
+	return ManifestAdmitClass::Background;
+}
+
 template <class Key, class Hash = std::hash<Key>>
 class ManifestPromotion {
 public:
-	void Begin(const Key& key) {
-		End(key);
+	// Returns true when an older entry was wanted and has now been replaced.
+	bool Begin(const Key& key) {
+		const bool ended = End(key);
 		m_held.emplace(key, Entry {});
+		return ended;
 	}
 
 	void Compile(const Key& key) {
@@ -249,11 +294,14 @@ public:
 		return found != m_held.end() && found->second.compiling;
 	}
 
-	void End(const Key& key) {
+	// Returns true when the entry being ended was wanted by a title dispatch.
+	bool End(const Key& key) {
 		const auto found = m_held.find(key);
-		if (found == m_held.end()) return;
-		if (found->second.wanted) --m_wanted;
+		if (found == m_held.end()) return false;
+		const bool wanted = found->second.wanted;
+		if (wanted) --m_wanted;
 		m_held.erase(found);
+		return wanted;
 	}
 
 	[[nodiscard]] std::size_t Held() const { return m_held.size(); }
