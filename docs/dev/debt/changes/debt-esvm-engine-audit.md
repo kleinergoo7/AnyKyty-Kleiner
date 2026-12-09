@@ -1,0 +1,11 @@
+# libSceEsvmEngine
+
+## remove [The uninitialized answers]
+
+## add Unknown function info
+
+- [libSceEsvmEngineUnknown_TLCfQqZ_minus_6AU_nid_no_patch, sceEsvmEngineAddDecoder, sceEsvmEngineAddDecoder2, sceEsvmEngineAppAudioSyncFlush, sceEsvmEngineCreateContext, sceEsvmEngineDbgOverrideMediaKeySession and sceEsvmEngineDeleteContext](../../../core/libs/prx/libSceEsvmEngine/Export.cpp) (libSceEsvmEngine) - return `0x8178000A` (only the 32-bit result is claimed) while `sceEsvmEngineInitialize` throws and leaves the init byte at `0x3896d8` zero. From disassembly of firmware 13.42 `libSceEsvmEngine.sprx` (SHA-256 `da39a4d6ec49cb45bf2b15e742d7a7182360c0d69458201b5af91afe5b47d2e4`), not run on a console; names, signatures and error name stay unverified. Closes when: `sceEsvmEngineInitialize` and their post-init paths are implemented and measured on hardware.
+
+- [sceEsvmEngineFlush, sceEsvmEngineGetAudioFrame, sceEsvmEngineGetPlaybackRate, sceEsvmEngineGetVideoFrame, sceEsvmEngineGetVideoPlaybackQuality, sceEsvmEnginePause and sceEsvmEnginePlay](../../../core/libs/prx/libSceEsvmEngine/Export.cpp) (libSceEsvmEngine) - return `0x8178000A` (only the 32-bit result is claimed) before `sceEsvmEngineInitialize` sets the init byte at `0x3896d8` to 1, matching firmware 13.42 disassembly (`da39a4d6ec49cb45bf2b15e742d7a7182360c0d69458201b5af91afe5b47d2e4`), not run on a console; names, signatures and error name stay unverified. Closes when: `sceEsvmEngineInitialize` and their post-init paths are implemented and measured on hardware.
+
+- [sceEsvmEnginePushAccessUnit, sceEsvmEngineReleaseVideoFrame, sceEsvmEngineRemoveDecoder, sceEsvmEngineSetAudiblePlaybackRate, sceEsvmEngineSetMediaKeys, sceEsvmEngineSetPlaybackRate and sceEsvmEngineSyncVideo](../../../core/libs/prx/libSceEsvmEngine/Export.cpp) (libSceEsvmEngine) - return `0x8178000A` (only the 32-bit result is claimed) before `sceEsvmEngineInitialize` sets the init byte at `0x3896d8` to 1, matching firmware 13.42 disassembly (`da39a4d6ec49cb45bf2b15e742d7a7182360c0d69458201b5af91afe5b47d2e4`), not run on a console; names, signatures and error name stay unverified. Closes when: `sceEsvmEngineInitialize` and their post-init paths are implemented and measured on hardware.

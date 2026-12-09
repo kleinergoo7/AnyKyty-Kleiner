@@ -1,0 +1,7 @@
+# libSceAbstractLocal
+
+## add Known export names; ABI prototypes unverified
+
+- [`_ZNK15AbstractStorage11LocalFolder10GetServiceEv`, `_ZNK15AbstractStorage12LocalContent10GetServiceEv`, `_ZNK15AbstractStorage12LocalStorage10GetServiceEv`, `_ZNK15AbstractStorage12LocalService14GetServiceTypeEv` and `_ZNK15AbstractStorage12LocalContent13GetCapabilityEv`](../../../core/libs/prx/libSceAbstractLocal/Export.cpp) (libSceAbstractLocal) - each returns a constant measured in firmware 13.42 and 13.60 (`0` for `GetService` and `GetServiceType`; `0x37C5A` for `LocalContent::GetCapability`) without inspecting arguments. C++ parameter ABIs and runtime object state are unverified. Closes when: full AbstractStorage local-storage object state and verified C++ ABI prototypes replace these constant-return stubs.
+
+- [`_ZN15AbstractStorage12LocalContent8SeekTimeElPl`, `_ZN15AbstractStorage12LocalStorage14GetStorageSizeEPlS1_S1_` and `_ZNK15AbstractStorage12LocalStorage7GetStatEPNS_4StatE`](../../../core/libs/prx/libSceAbstractLocal/Export.cpp) (libSceAbstractLocal) - each returns a constant error code verified in firmware 13.42 and 13.60 (`0x809E0005` / `SCE_ABSTRACT_STORAGE_ERROR_NOT_SUPPORTED` for `SeekTime`; `0x809E0002` for `GetStorageSize` and `GetStat`) without touching caller pointers. C++ parameter ABIs and live-instance semantics remain unverified. Closes when: AbstractStorage local content and storage instances are implemented and verified ABI signatures replace these constant-return stubs.
