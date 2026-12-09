@@ -719,6 +719,33 @@ No emulator, build, test or background job remains running. No M5/M6.
 
 ### Gameplay/PM4 status
 
+### Pipeline seed matrix and ring classification
+
+Verified contracts: manifest seed current-title/version only, normal cache wins,
+read-only; binary seed consulted only when normal is absent, magic/device/
+pipeline/count/checksum validated, corrupt normal stays authoritative, no
+KnownMiss seed fallback; tests pass (`kyty_shim_manifest_startup`,
+`compute_pipeline_binaries`, `... seed`, `async_pipeline_waits`).
+
+Focused matrix:
+
+| Run | Overall | After first frame | Notes |
+|---|---|---|---|
+| warm 200 s 1280 | 15.89 FPS | 21.3 FPS | 0 driver/foreground compiles, no ring |
+| seeded 120 s 1920 | 0.73 FPS | 30.76 FPS | startup-dominated, 0 defects |
+| seeded 240 s 1920 | 10.53 FPS | 25.39 FPS | 0 driver compiles, no ring |
+| seeded 240 s 1280 | 15.65 FPS | 25.11 FPS | 109 late translations, 39 driver, ring ~181 s |
+| warm 240 s 1280 no seed | 13.32 FPS | 26.0 FPS | 90 late translations, 33 driver, no ring |
+
+The 179/181/193 s ring timeout is **not seed-induced**: it occurs in a no-seed
+warm run and correlates with late-scene resource load/image-heap/mirror churn.
+Steady state is 21-30 FPS; overall is startup-dominated (first frame 48-65 s
+because the benchmark deletes `.shaders`). The next pipeline lever is preparing
+late generic modules whose guest shader code is only mapped on first use
+(`.use` ordering is lazy). Pipeline checkpoint `7476cba862`; CMake test
+registration remains in the working tree pending the other workstreams.
+
+
 The 123 s 1920x1080 seeded abort was decoded: `0x0059b=0xc0032400`
 (IT_DRAW_INDIRECT, 5 dwords), followed by `0x005a0=0x00000000`, a **PM4 type-0
 count-0 NOP/filler**. `ProcessPm4` indexed the type-3 opcode table for header 0
