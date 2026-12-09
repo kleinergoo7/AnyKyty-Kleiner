@@ -7,7 +7,7 @@ definition of the new symbol exists yet, so a full in-tree link has an
 undefined reference until §4 lands (targeted TU compiles and stub-linked
 tests pass; §5).
 **Branch:** `experimental/native-backend-backend` @ `1a9db8819c` (+ this change).
-**Design:** `DUMP_CAPTURE_DESIGN.md` §3.1 (thread the *guest* PC, captured at
+**Design:** `capture design (private research archive)` §3.1 (thread the *guest* PC, captured at
 the builder boundary — a host PC captured inside the submit path joins to no
 dump segment) and §3.2/H-C3 (draws need the C2-analogous `TraceDraw` as a
 separate reviewed change; this is that change, guest side only).

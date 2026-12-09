@@ -3,11 +3,11 @@
 - Date: 2026-12-09
 - Branch: `experimental/native-backend-backend`
 - Stream: J (plan §5J). **Synthesis only — no code changes, no new research.**
-- Method: skimmed `docs/dev/research/00`–`11` plus `M1-2026-12-07.md`,
+- Method: skimmed `private research archive00`–`11` plus `M1-2026-12-07.md`,
   `M2-2026-12-07.md`, cross-checked against
   `docs/dev/NATIVE_BACKEND_BACKEND_PLAN.md` (rev 1.0), `NOTICE`,
   `THIRD_PARTY_NOTICES.md`. Report numbers below (`[05]`, `[M1]` …) refer
-  to files in `docs/dev/research/`.
+  to files in private research archive.
 
 ## TL;DR
 
@@ -267,7 +267,7 @@ reimplementation from facts/behaviour; **tool** = process-level use;
 | C2 | §6 Rust candidates include *pass graph/scheduler* and *resource-lifetime policy* | `[00 §9]` explicitly: scheduling → preserve/refactor C++; resource ownership → preserve C++; Rust only for offline tools, behind one batched C ABI, with measured benefit. | Downgrade these two candidates to "evaluate with burden of proof vs. [00] prior decision", or restrict Rust to offline catalog/annotator components (the `[00]`-approved category). |
 | C3 | §3.5 catalog keyed by "guest hash + variant + pipeline state" | `[05]` #499: keyed by program + real static state only; **no frozen descriptor specialization**. Freezing descriptor state into the key reintroduces the #314-class staleness. Also any `core/kyty/graphics/shader/**` change invalidates the precook stamp (SHA-256 of `core/kyty/CMakeLists.txt`) `[05][11]`. | Catalog key = #499 key (program + wave/float/export state); descriptor/resource state stays runtime. Template/catalog invalidation must include recompiler + driver stamps (see C4). |
 | C4 | §3.4 templates "persisted across sessions", invalidated on driver/device/feature change | Incomplete vs. `[07]`: blobs are vendor/device/`pipelineCacheUUID`/driverVersion-specific; `[05]`: stamp churn invalidates precook; `[11]`: no GPL fast-link on RADV. A persisted template missing the recompiler stamp or served via fast-link on RADV reproduces stale-replay/hang classes. | Key must include: device UUID + driver version, recompiler/precook stamp, feature set, **and** the RADV GPL gate. Plan already requires per-bind revalidation — keep it non-negotiable. |
-| C5 | §3.1 layer-1 RAGE hooks from guest-binary signatures/call sites | `[02][03]` reject fixed-offset patches and per-hash/title tables as fragile and legally tainted; `[01]` warns title-specific offsets churn per build. The plan's "only where semantics are reliably known" mitigates this but does not specify provenance rules. | Require: build-hash pinning, signature (not offset) matching, capture/replay-verified semantics, explicit fallback on mismatch, and **no game-derived tables/hashes in git** (§3). Record confidence per `INTERCEPTION_MAP.md`. |
+| C5 | §3.1 layer-1 RAGE hooks from guest-binary signatures/call sites | `[02][03]` reject fixed-offset patches and per-hash/title tables as fragile and legally tainted; `[01]` warns title-specific offsets churn per build. The plan's "only where semantics are reliably known" mitigates this but does not specify provenance rules. | Require: build-hash pinning, signature (not offset) matching, capture/replay-verified semantics, explicit fallback on mismatch, and **no game-derived tables/hashes in git** (§3). Record confidence per interception map (private research archive). |
 | C6 | §1 hypothesis: bypassing PM4 avoids churn and "exposes shared defects where they can be fixed once"; §4 Phase-2 gate (SSIM ≥ 0.99, max channel diff ≤ 2) | `[M1]`: hang moves between independent shaders; APR/descriptor-mirror sync/loop semantics are shared and PM4-independent. `[00 §6][09]`: golden hashes valid only within same build/driver/clock class, with thresholds for TAA/particles. A single max-diff ≤ 2 gate may false-fail on legitimate nondeterminism or false-pass on wrong-but-close output. | Keep the hypothesis labelled unproven (plan does); Phase-2 pass criteria should add same-class reference conditions and per-pass-class thresholds, and not attribute hang fixes to the bypass itself. |
 | C7 | §3.6 "native mesh shaders when supported" | `[06][05]`: unavailable on GFX8 target; supported only on other vendors' newer GPUs. Risk: covered-pass claims silently assume host support the RX 580 lacks. | State mesh-as-compute as the *primary* target path; native mesh is a cross-vendor bonus behind feature detection (plan §2 already requires this — make §3.6 say so). |
 | C8 | §3.3 timeline-semaphore handoffs + residency tiers, §2 desktop stability | `[07]`: GFX8 PRT is device-global (faults disabled GPU-wide, NULL-PRT garbage); budget includes other apps and is volatile; `DISALLOWED_AMD`-style caps convert pressure to hard OOM. Cross-vendor sparse/budget semantics differ `[07 §Desktop/cross-vendor]`. | Phase 0.5 tests must include: second-Vulkan-app coexistence, budget-shrink fault injection, and unbound-read zero-fill checks — as `[00 M3]`/`[08]` validation lists prescribe. |
@@ -288,7 +288,7 @@ matches `[00 §9]` except for C2's candidate list.
 - **B (AGC tap):** record at the existing Submit seam; emit records
   compatible with `aps5-frame` (§4.5) instead of a new format `[09][M2]`.
 - **C (RAGE ID):** signature + semantics + build-hash pin + fallback
-  (C5); confidence levels in `INTERCEPTION_MAP.md` `[02][03]`.
+  (C5); confidence levels in interception map (private research archive) `[02][03]`.
 - **D (hang root cause):** start from `[06]` emulator-vs-driver split
   and `[M1]` evidence (moving failure point); APR class already fixed.
 - **E (AOT):** adopt #499 keying + precook audit (C3, C10) `[05][11]`.

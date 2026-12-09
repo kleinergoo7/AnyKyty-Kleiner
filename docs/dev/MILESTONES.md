@@ -25,7 +25,7 @@ still outstanding. Do not collapse those states into "done".
 
 | Milestone | Status | Branch / refs | Evidence | Dependency / blocker | Next gate |
 |---|---|---|---|---|---|
-| **M1** — APR, shader correctness, synchronization | **Implemented; unit-verified; runtime acceptance failed** | `m1-correctness` from `pristine` @ `c3527df7f6`; commits `bd2fbb8e58`, `c0828d3a7f`, `75bba53518`; tag `m1-checkpoint-7724b45f6a`; `origin/m1-correctness` | `gta6/evidence/2026-12-07/m1/`; [M1 report](research/M1-2026-12-07.md); [runtime deployment](RUNTIME_DEPLOYMENT.md) | The fresh unguarded 900 s attempt producer-range validation removed the count-loop path; a fresh 900 s run completed 907 s with no device loss but spent 666 s in compute-sync pipeline stalls and reached ~0 FPS at the end. M4a/pipeline are the dependencies | A 15-minute async-off run with no ring reset/device loss, or a recorded scope decision that accepts the loop as M4a work |
+| **M1** — APR, shader correctness, synchronization | **Implemented; unit-verified; runtime acceptance failed** | `m1-correctness` from `pristine` @ `c3527df7f6`; commits `bd2fbb8e58`, `c0828d3a7f`, `75bba53518`; tag `m1-checkpoint-7724b45f6a`; `origin/m1-correctness` | `title-tools/evidence/2026-12-07/m1/`; [M1 report](research/M1-2026-12-07.md); [runtime deployment](RUNTIME_DEPLOYMENT.md) | The fresh unguarded 900 s attempt producer-range validation removed the count-loop path; a fresh 900 s run completed 907 s with no device loss but spent 666 s in compute-sync pipeline stalls and reached ~0 FPS at the end. M4a/pipeline are the dependencies | A 15-minute async-off run with no ring reset/device loss, or a recorded scope decision that accepts the loop as M4a work |
 | **M2** — capture/replay and differential testing | **Implemented; host/unit-verified; live frame capture incomplete** | `modernization/m3-m4`; original `m2-capture-replay` from M1 checkpoint `7724b45f6a`; v4 capture/remap fixes `b3377fea9c`, `5b08aedef1`; pushed as `origin/modernization/m3-m4` | M2 report `research/M2-2026-12-07.md`; [2026-12-08 acceptance evidence](M2_VALIDATION.md); [regression evidence](REGRESSION_EVIDENCE.md); [runtime deployment](RUNTIME_DEPLOYMENT.md) | A complete live frame is blocked by the same warm-up loops; live remap replay is outstanding | Golden-frame/back-end replay on a complete live capture: deterministic same-device replay, mutation fails, twin passes |
 | **M3** — Polaris validation and hardware workarounds | **Host 11/13 passed, 2 hardware skips, 0 failed** | None | Proposal §7; [baseline run](M3_VALIDATION.md); [host run](M3_HOST_VALIDATION.md); [toolchain evidence](TOOLCHAIN_EVIDENCE.md) | M1 runtime gate and the M2 replay safety net | Per-item A/B plans for DCC, sparse/PRT, wave/EXEC, pipeline/GPL and fp16; remaining skips are hardware-gated |
 | **M4** — modern shader model (M4a) and precook/pipeline binaries (M4b) | **M4b pipeline infrastructure landed; M4a diagnostics/ISA analysis landed; M1 residual is a GPU-local count-image readback gap (invalid/stale read, not legitimate cost)** | `m4a-donor-port` (`ab6e13b`, merge `9e03a0e`) | Proposal §3/§5; [donor port](M4A_DONOR_PORT.md); [loop investigation](M4A_LOOP_SEMANTICS.md) | Targeted capture/sampler now exists, but the count image is GPU-local: host backing reads zero and renderer readback is unsafe. A GPU-thread staging readback is required. Arbitrary caps remain forbidden. | GPU-thread staging readback of the count image, then M1 rerun |
@@ -45,7 +45,7 @@ unit-verified**:
 | `75bba53518` | Live-lane values in quad votes and subgroup reductions | `2989b0b5e7` + `f56cba4517` |
 
 Unit evidence is 11/11 APR tests and 17/17 shader/recompiler tests in
-`gta6/evidence/2026-12-07/m1/`. The known baseline failure
+`title-tools/evidence/2026-12-07/m1/`. The known baseline failure
 `kyty_shim_mirror_admission` is unchanged from `pristine`. Two Vulkan tests are
 environment-blocked inside the Ubuntu 24.04 chroot because its Mesa exposes only
 about 4 GiB of sparse virtual address space.
@@ -60,9 +60,9 @@ report and this index assign the real fix to M4a, not to an arbitrary loop cap.
 ## M2 — capture/replay and differential testing
 
 M2 implementation is **pushed but acceptance is incomplete**. The committed gate
-log `gta6/evidence/2026-12-07/m2/ctest.txt` is **23/23 = 6 capture/replay tests +
+log `title-tools/evidence/2026-12-07/m2/ctest.txt` is **23/23 = 6 capture/replay tests +
 17 shader/recompiler tests**. The 11 APR tests are a separate run in
-`gta6/evidence/2026-12-07/m1/apr-ctest.txt`. The combined distinct coverage is
+`title-tools/evidence/2026-12-07/m1/apr-ctest.txt`. The combined distinct coverage is
 **11 APR + 6 capture + 17 shader/recompiler = 34 tests**; the 23/23 log does not
 include the APR run.
 
@@ -124,8 +124,8 @@ provenance.
 - [M2 status report](research/M2-2026-12-07.md)
 - [Project status](../STATUS.md)
 - [Known issues](../KNOWN_ISSUES.md)
-- [the PS5 title known issues](../../gta6/KNOWN_ISSUES.md)
-- [the PS5 title verification](../../gta6/VERIFICATION.md)
+- [the PS5 title known issues](../../title-tools/KNOWN_ISSUES.md)
+- [the PS5 title verification](../../title-tools/VERIFICATION.md)
 
 ### Fresh-cache M1 rerun (2026-12-09, `aab62aaa24`)
 

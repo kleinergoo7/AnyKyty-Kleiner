@@ -13,7 +13,6 @@
 #include <cstring>
 #include <fmt/format.h>
 #include <mutex>
-#include <spirv-tools/libspirv.hpp>
 #include <unordered_set>
 #include <xxhash.h>
 
@@ -108,6 +107,15 @@ void DumpShader(std::span<const uint32_t> words, const std::string& name) {
 
 void ValidateShaderSpirv(const char* stage, uint64_t shader_hash,
                          const std::vector<uint32_t>& spirv, bool maintenance8_enabled) {
+	// SPIRV-Tools (Apache-2.0) is not linked into shipped binaries (KI-21);
+	// validation is unavailable in this build. Debug validation remains
+	// available in test/tool builds that link SPIRV-Tools explicitly.
+	static std::atomic_flag validation_unavailable_reported;
+	if (!validation_unavailable_reported.test_and_set(std::memory_order_relaxed)) {
+		LOGF("ShaderRecompiler SPIR-V validation unavailable in this build (SPIRV-Tools not linked)\n");
+	}
+	return;
+#if 0 // pre-excision implementation retained for reference
 	if (!Config::ShaderValidationEnabled()) {
 		return;
 	}
@@ -136,6 +144,7 @@ void ValidateShaderSpirv(const char* stage, uint64_t shader_hash,
 	LOGF("%s\n", text.c_str());
 	EXIT("ShaderRecompiler %s SPIR-V validation failed hash=0x%016" PRIx64 ":\n%s", stage,
 	     shader_hash, messages.c_str());
+#endif
 }
 
 void NoteStoreRefused(ShaderType stage, uint64_t hash,

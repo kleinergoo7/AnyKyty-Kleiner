@@ -341,9 +341,16 @@ target_include_directories(kyty_gpu SYSTEM
         "${KYTY_THIRD_PARTY_DIR}/ffx-api"
         "${ANYPS5_SOURCE_DIR}/core/libs/prx/libSceAgcDriver/KytyShim/compat"
 )
+option(KYTY_TESTS_IN_PRX "Link SPIRV-Tools for in-PRX test builds (never for shipped builds; KI-21)" OFF)
+set(KYTY_SPIRV_LINK_LIBS "")
+set(KYTY_SPIRV_PRELINK_FILES "")
+if(KYTY_TESTS_IN_PRX)
+    set(KYTY_SPIRV_LINK_LIBS SPIRV-Tools-opt SPIRV-Tools-static)
+    set(KYTY_SPIRV_PRELINK_FILES "$<TARGET_FILE:SPIRV-Tools-opt>" "$<TARGET_FILE:SPIRV-Tools-static>")
+endif()
 target_link_libraries(kyty_gpu
     PUBLIC fmt::fmt xxhash xbyak::xbyak kyty_magic_enum TracyClient
-    PRIVATE zarchive libzstd_static SPIRV-Tools-opt SPIRV-Tools-static)
+    PRIVATE zarchive libzstd_static ${KYTY_SPIRV_LINK_LIBS})
 target_compile_features(kyty_gpu PUBLIC cxx_std_20)
 target_compile_definitions(kyty_gpu PUBLIC ANYPS5_KYTY=1)
 target_compile_definitions(kyty_gpu PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES)
@@ -416,7 +423,7 @@ endforeach()
 
 option(KYTY_THIN_LTO "Optimize kyty_gpu across translation units with ThinLTO and pre-link it with lld into one native object" ON)
 set(KYTY_THIN_LTO_JOBS "0" CACHE STRING "Parallel ThinLTO back-end jobs of the lld pre-link, 0 for lld's default")
-set(KYTY_BUNDLE_TARGETS kyty_gpu fmt xxhash TracyClient zarchive libzstd_static SPIRV-Tools-opt SPIRV-Tools-static)
+set(KYTY_BUNDLE_TARGETS kyty_gpu fmt xxhash TracyClient zarchive libzstd_static ${KYTY_SPIRV_LINK_LIBS})
 if(KYTY_THIN_LTO AND WIN32 AND NOT KYTY_DLL)
     message(FATAL_ERROR "KYTY_THIN_LTO pre-links kyty_gpu with lld -r, which lld cannot do for Windows (COFF) objects: configure AnyPS5 with -DANYPS5_KYTY_THIN_LTO=OFF")
 endif()
@@ -452,7 +459,7 @@ if(KYTY_THIN_LTO)
         OUTPUT "${kytyPrelinkArchive}"
         COMMAND "${CMAKE_CXX_COMPILER}" ${kytyPrelinkFlags} ${kytyPrelinkOptions} -o "${kytyPrelinkObject}"
                 -Wl,--whole-archive "$<TARGET_FILE:kyty_gpu>" "$<TARGET_FILE:fmt>" "$<TARGET_FILE:xxhash>" "$<TARGET_FILE:TracyClient>" -Wl,--no-whole-archive
-                "$<TARGET_FILE:zarchive>" "$<TARGET_FILE:libzstd_static>" "$<TARGET_FILE:SPIRV-Tools-opt>" "$<TARGET_FILE:SPIRV-Tools-static>"
+                "$<TARGET_FILE:zarchive>" "$<TARGET_FILE:libzstd_static>" ${KYTY_SPIRV_PRELINK_FILES}
         COMMAND "${CMAKE_COMMAND}" -E rm -f "${kytyPrelinkArchive}"
         COMMAND "${CMAKE_AR}" qcD "${kytyPrelinkArchive}" "${kytyPrelinkObject}"
         COMMAND "${CMAKE_RANLIB}" -D "${kytyPrelinkArchive}"
@@ -463,8 +470,12 @@ if(KYTY_THIN_LTO)
     )
     add_custom_target(kyty_gpu_prelinked DEPENDS "${kytyPrelinkArchive}")
     add_custom_target(kyty_gpu_bundle ALL DEPENDS kyty_gpu_prelinked)
+    # Test/tool builds link SPIRV-Tools explicitly (not shipped in kyty_gpu);
+    # keep its archives produced by the bundle build for them.
+    add_dependencies(kyty_gpu_bundle SPIRV-Tools-static SPIRV-Tools-opt)
 else()
     add_custom_target(kyty_gpu_bundle ALL DEPENDS ${KYTY_BUNDLE_TARGETS})
+    add_dependencies(kyty_gpu_bundle SPIRV-Tools-static SPIRV-Tools-opt)
 endif()
 
 if(KYTY_DLL)
@@ -487,7 +498,7 @@ if(KYTY_DLL)
     if(KYTY_DLL_PGO STREQUAL "GEN")
         target_compile_definitions(kyty_gpu_dll PRIVATE KYTY_PGO_GENERATE=1 "KYTY_PGO_DEFAULT_DIR=\"${kytyPgoDir}\"")
     endif()
-    target_link_libraries(kyty_gpu_dll PRIVATE kyty_gpu zarchive libzstd_static SPIRV-Tools-opt SPIRV-Tools-static psapi dbghelp ws2_32 synchronization secur32)
+    target_link_libraries(kyty_gpu_dll PRIVATE kyty_gpu zarchive libzstd_static ${KYTY_SPIRV_LINK_LIBS} psapi dbghelp ws2_32 synchronization secur32)
     target_link_options(kyty_gpu_dll PRIVATE -static "-Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/kyty_gpu.map")
     if(NOT kytyPgoCompileOptions STREQUAL "")
         target_compile_options(kyty_gpu_dll PRIVATE ${kytyPgoCompileOptions})

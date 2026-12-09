@@ -88,7 +88,7 @@ both poison values pass.
   exact `debug loop guard` block, then capture that draw with M2 and replay it.
   That is a diagnostic, not a fix; a pixel-loop cap is not acceptance.
 - The BLAS `offset:108` claim is **withdrawn**. The checked-in M1 analysis
-  (`gta6/evidence/2026-12-07/m1/M1-EVIDENCE.md`) records the bound load at
+  (`title-tools/evidence/2026-12-07/m1/M1-EVIDENCE.md`) records the bound load at
   header offset 0, whose word is the `PSR_BVHL` magic. No captured bytes or ISA
   excerpt support offset 108, and the header is not wholly invalid. Treat a
   large geometry count as a hypothesis until the capture covers that range.
