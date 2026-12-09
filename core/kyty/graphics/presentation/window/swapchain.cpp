@@ -29,6 +29,9 @@
 #include "graphics/presentation/window/presentFilter.h"
 #include "graphics/presentation/window/surfaceCopy.h"
 #include "graphics/presentation/window/windowInternal.h"
+#include "graphics/rage_native/adapter/memoryTrackerBacking.h"
+#include "graphics/rage_native/backend/vulkanBackend.h"
+#include "graphics/rage_native/resourceBroker/resourceBroker.h"
 
 #include <algorithm>
 #include <array>
@@ -502,6 +505,7 @@ private:
 	               const vk::Rect2D& game_rect);
 	void DrawLayer(vk::CommandBuffer command, const Presenter::Layer& layer,
 	               const vk::Rect2D& rect);
+	bool NativeCompositeEnsure();
 
 	WindowContext&   m_window;
 	PresentCapture   m_capture;
@@ -541,6 +545,25 @@ private:
 	vk::Sampler                    m_overlay_sampler     = nullptr;
 	AgcDriver::UpscaleMode                    m_upscale_mode {};
 	std::vector<std::unique_ptr<UpscaleSlot>> m_upscale_slots;
+
+	// Experimental RAGE-native composite PoC (Phase 2, COMPOSITE_POC.md §3):
+	// env-gated (KYTY_RAGE_NATIVE_COMPOSITE), plain-blit arm only, frozen
+	// path untouched on any failure. Lazily created on first eligible frame.
+	struct NativeCompositeState {
+		std::unique_ptr<RageNative::MemoryTrackerBackingStore> backing;
+		std::unique_ptr<RageNative::ResourceBroker>            broker;
+		std::unique_ptr<RageNative::VulkanBackend>             backend;
+		RageNative::CompositePipeline                          pipeline{};
+		bool                                                   failed = false;
+		uint64_t                                               src_backing = 0;
+		std::vector<uint64_t>                                  dst_backings;
+		RageNative::ResourceHandle                             src_handle{};
+		std::vector<RageNative::ResourceHandle>                dst_handles;
+		vk::DescriptorPool                                     pool = nullptr;
+		std::vector<vk::DescriptorSet>                         sets;
+		vk::Sampler                                            sampler = nullptr;
+	};
+	std::unique_ptr<NativeCompositeState> m_native_composite;
 	vk::DescriptorSetLayout        m_fsr_descriptors     = nullptr;
 	vk::PipelineLayout             m_easu_layout         = nullptr;
 	vk::Pipeline                   m_easu_pipeline       = nullptr;
@@ -838,6 +861,13 @@ void Swapchain::Destroy(bool wait_queue) {
 	m_present_fences.clear();
 	if (m_system_overlay != nullptr) {
 		m_system_overlay->ReleaseVulkan();
+	}
+	if (m_native_composite != nullptr) {
+		auto& native = *m_native_composite;
+		if (native.backend != nullptr) native.backend->DestroyCompositePipeline(native.pipeline);
+		if (native.pool != nullptr) graphics.device.destroyDescriptorPool(native.pool, nullptr);
+		if (native.sampler != nullptr) graphics.device.destroySampler(native.sampler, nullptr);
+		m_native_composite.reset();
 	}
 	MemoryTelemetry::Destroy(graphics.device, m_overlay_pipeline);
 	graphics.device.destroyPipelineLayout(m_overlay_layout, nullptr);
@@ -1640,6 +1670,90 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 	command.endRendering();
 }
 
+
+bool Swapchain::NativeCompositeEnsure() {
+	if (!RageNative::CompositeEnabledFromEnv()) return false;
+	if (m_native_composite != nullptr) return !m_native_composite->failed;
+	auto state = std::make_unique<NativeCompositeState>();
+	auto fail = [&](const char* what) {
+		Log::WriteToConsoleAndLog(fmt::format("rage-native composite: disabled ({}); frozen present path unchanged\n", what));
+		state->failed = true;
+		m_native_composite = std::move(state);
+		return false;
+	};
+	auto& graphics = m_window.graphic_ctx;
+	const auto device = static_cast<VkDevice>(graphics.device);
+	state->backing = std::make_unique<RageNative::MemoryTrackerBackingStore>(nullptr, nullptr);
+	state->broker = std::make_unique<RageNative::ResourceBroker>(*state->backing);
+	state->backend = std::make_unique<RageNative::VulkanBackend>(
+	    device, RageNative::LoadVulkanDispatch(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, device),
+	    *state->broker);
+	const auto register_range = [&](std::uint64_t vaddr, const char* name) {
+		RageNative::MemoryTrackerBackingStore::GuestRangeDescriptor descriptor{};
+		descriptor.vaddr = vaddr;
+		descriptor.size = 64ull << 20;
+		descriptor.kind = RageNative::ResourceKind::Image;
+		descriptor.residency = RageNative::ResidencyTier::DeviceLocal;
+		descriptor.name = name;
+		return state->backing->RegisterGuestRange(std::move(descriptor));
+	};
+	state->src_backing = register_range(0xB100000000ull, "native.composite.src");
+	if (state->src_backing == 0) return fail("source registration");
+	for (std::size_t i = 0; i < m_images.size(); ++i) {
+		const auto backing = register_range(0xB200000000ull + i * (16ull << 20), "native.composite.dst");
+		if (backing == 0) return fail("swapchain registration");
+		state->dst_backings.push_back(backing);
+	}
+	const auto src_attached = state->broker->AttachResource(state->src_backing);
+	if (!src_attached) return fail("source attach");
+	state->src_handle = src_attached.value;
+	for (const auto backing : state->dst_backings) {
+		const auto attached = state->broker->AttachResource(backing);
+		if (!attached) return fail("swapchain attach");
+		state->dst_handles.push_back(attached.value);
+	}
+	RageNative::CompositePipelineDesc desc{};
+	desc.color_format = static_cast<VkFormat>(m_format);
+	desc.queue_family = graphics.queue_family;
+	const auto props = graphics.GetPhysicalDeviceProperties();
+	desc.device_tag = fmt::format("vendor:{:x} device:{:x}", props.vendorID, props.deviceID);
+	desc.driver_tag = fmt::format("vendor:{:x} driver:{:x}", props.vendorID, props.driverVersion);
+	const auto created = state->backend->CreateCompositePipeline(desc);
+	if (!created) return fail("pipeline creation");
+	state->pipeline = created.value;
+	vk::SamplerCreateInfo sampler_info {};
+	sampler_info.magFilter = vk::Filter::eLinear;
+	sampler_info.minFilter = vk::Filter::eLinear;
+	sampler_info.addressModeU = vk::SamplerAddressMode::eClampToEdge;
+	sampler_info.addressModeV = vk::SamplerAddressMode::eClampToEdge;
+	sampler_info.addressModeW = vk::SamplerAddressMode::eClampToEdge;
+	if (graphics.device.createSampler(&sampler_info, nullptr, &state->sampler) != vk::Result::eSuccess) {
+		return fail("sampler creation");
+	}
+	vk::DescriptorPoolSize pool_size {};
+	pool_size.type = vk::DescriptorType::eCombinedImageSampler;
+	pool_size.descriptorCount = static_cast<std::uint32_t>(m_images.size());
+	vk::DescriptorPoolCreateInfo pool_info {};
+	pool_info.maxSets = static_cast<std::uint32_t>(m_images.size());
+	pool_info.poolSizeCount = 1;
+	pool_info.pPoolSizes = &pool_size;
+	if (graphics.device.createDescriptorPool(&pool_info, nullptr, &state->pool) != vk::Result::eSuccess) {
+		return fail("descriptor pool creation");
+	}
+	std::vector<vk::DescriptorSetLayout> layouts(m_images.size(), vk::DescriptorSetLayout{state->pipeline.set_layout});
+	vk::DescriptorSetAllocateInfo alloc_info {};
+	alloc_info.descriptorPool = state->pool;
+	alloc_info.descriptorSetCount = static_cast<std::uint32_t>(m_images.size());
+	alloc_info.pSetLayouts = layouts.data();
+	state->sets.resize(m_images.size());
+	if (graphics.device.allocateDescriptorSets(&alloc_info, state->sets.data()) != vk::Result::eSuccess) {
+		return fail("descriptor set allocation");
+	}
+	Log::WriteToConsoleAndLog("rage-native composite: native present arm enabled (KYTY_RAGE_NATIVE_COMPOSITE)\n");
+	m_native_composite = std::move(state);
+	return true;
+}
+
 void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
                                       const Presenter::Layer& overlay, bool draw_system_overlay) {
 	command.InvalidateDynamicState();
@@ -1667,6 +1781,38 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	const bool draw_overlay    = overlay.frame != nullptr;
 	const bool draw_attachment =
 	    convert_source || draw_overlay || draw_system_overlay || filter_source;
+	if (blit_source && !draw_overlay && !draw_system_overlay && !fsr_window.has_value() &&
+	    game_rect.extent == m_extent && NativeCompositeEnsure()) {
+		auto& native = *m_native_composite;
+		auto& graphics = m_window.graphic_ctx;
+		vk::DescriptorImageInfo image_info {native.sampler, source->view,
+		                                    vk::ImageLayout::eShaderReadOnlyOptimal};
+		vk::WriteDescriptorSet write {};
+		write.dstSet = native.sets[m_image_index];
+		write.descriptorType = vk::DescriptorType::eCombinedImageSampler;
+		write.descriptorCount = 1;
+		write.pImageInfo = &image_info;
+		graphics.device.updateDescriptorSets(1, &write, 0, nullptr);
+		source->Transit(vk_command, vk::ImageLayout::eShaderReadOnlyOptimal,
+		                vk::AccessFlagBits2::eShaderRead);
+		RageNative::PassDesc pass_desc {};
+		pass_desc.id = {1};
+		pass_desc.usages = {
+		    {native.src_handle, RageNative::AccessMode::Read, RageNative::PipelineStageAbstract::FragmentShader},
+		    {native.dst_handles[m_image_index], RageNative::AccessMode::Write,
+		     RageNative::PipelineStageAbstract::ColorAttachmentOutput}};
+		if (native.backend->BeginPass(pass_desc)) {
+			const auto recorded = native.backend->RecordCompositeDraw(
+			    static_cast<VkCommandBuffer>(vk_command.Direct()), native.pipeline,
+			    {m_images[m_image_index], m_image_views[m_image_index], VK_IMAGE_LAYOUT_UNDEFINED,
+			     VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, m_extent.width, m_extent.height,
+			     static_cast<VkDescriptorSet>(native.sets[m_image_index])});
+			native.backend->EndPass();
+			if (recorded) return;
+		}
+		// Fall through: nothing was recorded on the failure paths above and
+		// the source transit is layout-safe for the frozen path below.
+	}
 	if (blit_source) {
 		source->Transit(vk_command, vk::ImageLayout::eTransferSrcOptimal,
 		                vk::AccessFlagBits2::eTransferRead);
