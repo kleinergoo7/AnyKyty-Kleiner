@@ -736,6 +736,21 @@ larger slot is being added. No geometry/stretch changed.
 
 ### E1 host-copy drain result (verified checkpoint `d87c663f8d`)
 
+### Active optimization wave (checkpoint `b1d707cd2f`)
+
+- E1 callback drain verified/checkpointed; next host-copy residual is upload-side
+  `BufferCache::FinishHostCopies` (~11.1 s).
+- M5 mirror pressure: profile shows 1.8 -> 5.3 GiB growth, wait_copies 1.8 -> 33
+  ms/frame, spinlock 5.6-7.0 s/10 s, pressure and ring timeout; earlier
+  cap/eviction/residency A/B is active.
+- Pipeline late-module preparation for the 90-109 late translations/33-39 driver
+  pipelines is active.
+- Readback subresource/downscale for the 0x870000 loading target is active; then
+  loading pixel proof decides guest-texture vs later composition.
+- Count-source runtime trace is pending a build without the readback/pipeline
+  late WIP; the invalid-count safeguard remains.
+
+
 Same-binary A/B, 120 s warm, after first present:
 
 | | baseline | E1 new | legacy control |
