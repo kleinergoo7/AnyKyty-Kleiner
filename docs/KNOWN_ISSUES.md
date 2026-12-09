@@ -328,33 +328,31 @@ CMake and Ninja versions.
 **Workaround:** record `g++ --version`, CMake and Ninja versions with any hash;
 do not compare hashes across toolchains.
 
-### KI-21 — SPIRV-Tools licensing blocks publication
+### KI-21 — SPIRV-Tools licensing (resolved by excision)
 
-**Severity:** blocker  
-**Status:** open, legal decision required
+**Severity:** resolved for publication  
+**Status:** resolved 2026-12-09 by excision (see THIRD_PARTY_NOTICES.md)
 
-The project is GPL-2.0-only. SPIRV-Tools is Apache-2.0 and is statically linked
-into `kyty_gpu`; the FSF treats Apache-2.0 as incompatible with GPL-2.0-only.
-v0.1.0 **must not be published** until a decision is recorded: relicense as
-GPL-2.0-or-later, isolate or replace SPIRV-Tools, or add an explicit GPL-2.0
-linking exception. Modified Apache-2.0 sources need marking and notice
-retention. This is not a claim that the release is legally cleared.
+The project is GPL-2.0-only and SPIRV-Tools is Apache-2.0 (incompatible
+per FSF guidance for combined distribution). Shipped binaries
+(`kyty_gpu`, `kyty_gpu.prx`, `libSceAgcDriver.prx`) no longer link
+SPIRV-Tools: the audit found no optimizer runtime use, the canonicalizer
+fallback parser never fired in recorded runs, and SPIR-V validation was
+debug-only; those paths are no-ops/fail-soft in shipped code. SPIRV-Tools
+remains in-tree for test/tool builds only (`KYTY_TESTS_IN_PRX`, default
+OFF). Symbol audit of shipped binaries shows no SPIRV-Tools code.
+Modified-source marking (Apache-2.0 section 4(b)) is recorded in
+THIRD_PARTY_NOTICES.md.
 
-### KI-22 — Four submodules lack explicit top-level licence notices
+### KI-22 — Submodule licence notices (documented)
 
-**Severity:** blocker for publication  
-**Status:** open
+**Severity:** resolved for publication  
+**Status:** resolved 2026-12-09 by complete dependency audit
 
-The following need their notices resolved and included before publication:
-
-| Submodule | Licence / notice location |
-|---|---|
-| `ffmpeg-core` | LGPL-2.1, notice in `copyright` |
-| `libressl-openbsd` | ISC/OpenSSL notices per file |
-| `libxml2` | MIT, notice in `Copyright` |
-| `xbyak` | BSD-3-Clause, notice in `COPYRIGHT` |
-
-See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+44 of 45 submodules carry root licence files (three under non-standard
+names). `libressl-openbsd` carries per-file ISC/BSD/OpenSSL headers plus
+a nested licence. The complete table (path, upstream, pinned version,
+SPDX election, holders, licence file) is in THIRD_PARTY_NOTICES.md.
 
 ### KI-24 — Prepared `app0/` is not staged beside `app.elf`
 

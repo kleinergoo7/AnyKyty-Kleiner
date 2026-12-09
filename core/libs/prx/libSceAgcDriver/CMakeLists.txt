@@ -80,11 +80,14 @@ if(NOT ANYPS5_KYTY_THIN_LTO)
     # libkyty_gpu.a. Linking them again by path is unnecessary and a clean
     # build has no outer rule for them. Keep them for the non-LTO build.
     target_link_libraries(libSceAgcDriver PRIVATE
-        "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/SPIRV-Tools/source/opt/libSPIRV-Tools-opt.a"
-        "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/SPIRV-Tools/source/libSPIRV-Tools.a"
         "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/fmt/libfmt.a"
         "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/xxHash/libxxhash.a"
         "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/tracy/libTracyClient.a")
+    if(KYTY_TESTS_IN_PRX)
+        target_link_libraries(libSceAgcDriver PRIVATE
+            "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/SPIRV-Tools/source/opt/libSPIRV-Tools-opt.a"
+            "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/SPIRV-Tools/source/libSPIRV-Tools.a")
+    endif()
 endif()
 # The external Kyty archives are linked directly, so their Windows system
 # dependencies are not propagated by the Kyty::gpu interface. Keep them after
@@ -150,6 +153,7 @@ if(NOT ANYPS5_KYTY_DLL)
         set_target_properties(kyty_shader_recompiler_fuzzer PROPERTIES CXX_EXTENSIONS OFF)
     endif()
 endif()
+option(KYTY_TESTS_IN_PRX "Compile KytyShim test TUs into libSceAgcDriver.prx (in-PRX test builds only; links SPIRV-Tools into the test PRX, never for shipped builds)" OFF)
 if(BUILD_TESTING)
     add_test_executable(kyty_shim_entry_tests
             KytyShim/src/EntryTests.cpp
@@ -226,7 +230,7 @@ if(BUILD_TESTING)
     set_tests_properties(kyty_shim_settings_environment PROPERTIES TIMEOUT 20
             ENVIRONMENT "KYTY_SETTINGS_TEST_UNREAD=1;KYTY_HDR=0;KYTY_Native_RT=1;kyty_settingS_warning=1"
             PASS_REGULAR_EXPRESSION "kyty_shim_settings_environment: ok")
-    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/KytyShim/tests/CMakeLists.txt)
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/KytyShim/tests/CMakeLists.txt AND KYTY_TESTS_IN_PRX)
         add_subdirectory(KytyShim/tests)
     endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/KytyShim/src/MemoryTests.cpp)
@@ -311,8 +315,10 @@ if(NOT ANYPS5_KYTY_DLL)
                 -P "${CMAKE_SOURCE_DIR}/cmake/CopyRuntimeFiles.cmake" ${precacheRuntime}
                 VERBATIM)
     endif()
-    target_sources(libSceAgcDriver PRIVATE KytyShim/tools/ComputePipelineReplayDriver.cpp)
-    target_include_directories(libSceAgcDriver SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
+    if(KYTY_TESTS_IN_PRX)
+        target_sources(libSceAgcDriver PRIVATE KytyShim/tools/ComputePipelineReplayDriver.cpp)
+        target_include_directories(libSceAgcDriver SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
+    endif()
     add_executable(kyty_compute_pipeline_replay EXCLUDE_FROM_ALL KytyShim/tools/ComputePipelineReplay.cpp)
     set_target_properties(kyty_compute_pipeline_replay PROPERTIES CXX_EXTENSIONS OFF
             RUNTIME_OUTPUT_DIRECTORY "$<1:${ANYPS5_TEST_OUTPUT_DIRECTORY}>")

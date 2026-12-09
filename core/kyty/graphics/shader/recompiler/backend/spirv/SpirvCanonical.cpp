@@ -9,7 +9,9 @@
 #include <cstring>
 #include <span>
 #include <string>
-#include <spirv-tools/libspirv.hpp>
+// NOTE: SPIRV-Tools (Apache-2.0) is intentionally not linked into shipped
+// binaries (KI-21). The fast parser below is the only parser; modules it
+// cannot parse keep the pre-existing failure behavior.
 #include <spirv/unified1/spirv.hpp>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv {
@@ -60,53 +62,7 @@ struct Module {
 
 	uint32_t Word(const Instruction& inst, uint16_t index) const { return words[inst.offset + index]; }
 
-	static spv_result_t ParseInstruction(void* data, const spv_parsed_instruction_t* parsed) {
-		auto& module = *static_cast<Module*>(data);
-		const auto opcode = static_cast<spv::Op>(parsed->opcode);
-		const auto result = parsed->result_id;
-		const auto index = static_cast<uint32_t>(module.instructions.size());
-		if (opcode == spv::OpFunction) module.function = result;
-		auto section = Section::Header;
-		if (module.function != 0) {
-			section = Section::Function;
-		} else if (opcode == spv::OpEntryPoint) {
-			section = Section::Entry;
-		} else if (opcode == spv::OpName || opcode == spv::OpMemberName) {
-			section = Section::Name;
-		} else if (opcode == spv::OpDecorate || opcode == spv::OpMemberDecorate ||
-		           opcode == spv::OpDecorateString || opcode == spv::OpMemberDecorateString) {
-			section = Section::Annotation;
-		} else if (result != 0 && opcode != spv::OpExtInstImport && opcode != spv::OpString) {
-			section = Section::Declaration;
-		}
-		if (opcode == spv::OpTypeForwardPointer || opcode == spv::OpDecorationGroup ||
-		    opcode == spv::OpDecorateId) {
-			module.failure = "unsupported opcode " + std::to_string(parsed->opcode) + " at word " +
-			                 std::to_string(module.offset);
-			return SPV_UNSUPPORTED;
-		}
-		const auto ids = static_cast<uint32_t>(module.id_offsets.size());
-		for (uint16_t i = 0; i < parsed->num_operands; i++) {
-			const auto& operand = parsed->operands[i];
-			if (operand.type >= SPV_OPERAND_TYPE_ID && operand.type <= SPV_OPERAND_TYPE_SCOPE_ID) {
-				if (parsed->words[operand.offset] >= module.definitions.size()) {
-					module.failure = "id " + std::to_string(parsed->words[operand.offset]) + " out of bound " +
-					                 std::to_string(module.definitions.size()) + " at word " + std::to_string(module.offset);
-					return SPV_ERROR_INVALID_ID;
-				}
-				module.id_offsets.push_back(operand.offset);
-			}
-		}
-		module.instructions.push_back({module.offset, ids, result, module.function, parsed->num_words,
-		                               static_cast<uint16_t>(module.id_offsets.size() - ids), opcode, section});
-		module.offset += parsed->num_words;
-		if (result != 0) module.definitions[result] = index + 1;
-		if (opcode == spv::OpFunctionEnd) {
-			module.function_ends[module.function] = index + 1;
-			module.function = 0;
-		}
-		return SPV_SUCCESS;
-	}
+
 };
 
 bool SimpleDecoration(uint32_t deco) {
@@ -710,24 +666,13 @@ bool Canonicalize(std::vector<uint32_t>& words) {
 	if (words.size() < 5) return false;
 	Module module(words);
 	if (!TryFastParse(module)) {
-		module.Reset();
-		thread_local const spvtools::Context context(SPV_ENV_UNIVERSAL_1_6);
-		spv_diagnostic diagnostic = nullptr;
-		const auto parsed = spvBinaryParse(context.CContext(), &module, words.data(), words.size(), nullptr,
-		                                   Module::ParseInstruction, &diagnostic);
-		if (parsed != SPV_SUCCESS) {
-			static std::atomic_flag reported;
-			if (!reported.test_and_set(std::memory_order_relaxed)) {
-				std::string reason = module.failure;
-				if (diagnostic != nullptr && diagnostic->error != nullptr) reason = diagnostic->error;
-				if (reason.empty()) reason = "parser result " + std::to_string(parsed);
-				LOGF("ShaderRecompiler cannot canonicalize SPIR-V, later parse failures are not reported: %s\n",
-				     reason.c_str());
-			}
-			spvDiagnosticDestroy(diagnostic);
-			return false;
+		static std::atomic_flag reported;
+		if (!reported.test_and_set(std::memory_order_relaxed)) {
+			LOGF("ShaderRecompiler cannot canonicalize SPIR-V (fast parser only, SPIRV-Tools "
+			     "fallback not linked), later parse failures are not reported: %s\n",
+			     module.failure.c_str());
 		}
-		spvDiagnosticDestroy(diagnostic);
+		return false;
 	}
 
 	std::vector<uint8_t> live_functions(module.definitions.size(), 0);

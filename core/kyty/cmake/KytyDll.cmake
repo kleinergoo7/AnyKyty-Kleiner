@@ -38,8 +38,6 @@ set(ANYPS5_KYTY_ARCHIVES
     "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/xxHash/libxxhash.a"
     "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/tracy/libTracyClient.a"
     "${ANYPS5_KYTY_ZSTD_ARCHIVE}"
-    "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/SPIRV-Tools/source/opt/libSPIRV-Tools-opt.a"
-    "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/SPIRV-Tools/source/libSPIRV-Tools.a"
 )
 foreach(_kytyArchive IN LISTS ANYPS5_KYTY_ARCHIVES)
     add_custom_command(
@@ -70,6 +68,7 @@ ExternalProject_Add(kyty_gpu
         -DKYTY_THIN_LTO=OFF
         -DKYTY_DLL=ON
         -DKYTY_TRACKER_TRACE=${ANYPS5_KYTY_TRACKER_TRACE}
+        -DKYTY_TESTS_IN_PRX=${KYTY_TESTS_IN_PRX}
         -DKYTY_DLL_THIN_LTO=${ANYPS5_KYTY_DLL_THIN_LTO}
         -DKYTY_DLL_PGO=${ANYPS5_KYTY_DLL_PGO}
         -DKYTY_DLL_PGO_DIR=${ANYPS5_KYTY_DLL_PGO_DIR}

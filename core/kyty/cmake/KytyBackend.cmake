@@ -99,8 +99,6 @@ if(ANYPS5_KYTY_THIN_LTO)
         "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/xxHash/libxxhash.a"
         "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/tracy/libTracyClient.a"
         "${ANYPS5_KYTY_ZSTD_ARCHIVE}"
-        "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/SPIRV-Tools/source/opt/libSPIRV-Tools-opt.a"
-        "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/SPIRV-Tools/source/libSPIRV-Tools.a"
     )
 else()
     set(ANYPS5_KYTY_ARCHIVES
@@ -110,8 +108,6 @@ else()
         "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/xxHash/libxxhash.a"
         "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/tracy/libTracyClient.a"
         "${ANYPS5_KYTY_ZSTD_ARCHIVE}"
-        "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/SPIRV-Tools/source/opt/libSPIRV-Tools-opt.a"
-        "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/SPIRV-Tools/source/libSPIRV-Tools.a"
     )
 endif()
 ExternalProject_Add(kyty_gpu
@@ -135,6 +131,7 @@ ExternalProject_Add(kyty_gpu
         -DKYTY_THIN_LTO=${ANYPS5_KYTY_THIN_LTO}
         -DKYTY_DLL=OFF
         -DKYTY_TRACKER_TRACE=${ANYPS5_KYTY_TRACKER_TRACE}
+        -DKYTY_TESTS_IN_PRX=${KYTY_TESTS_IN_PRX}
         -DKYTY_THIN_LTO_JOBS=${ANYPS5_KYTY_JOBS}
         -DKYTY_PGO_PROFILE=${anyps5KytyPgo}
         -DKYTY_PGO_GENERATE=${ANYPS5_KYTY_PGO_GENERATE}

@@ -172,8 +172,9 @@ rust/anykyty-core/target/
 *.rpf
 *.dump
 *.dmp
-core
-core.*
+core.[0-9]*
+vgcore*
+*.core
 _FrameProfile/
 node_modules/
 *.tgz

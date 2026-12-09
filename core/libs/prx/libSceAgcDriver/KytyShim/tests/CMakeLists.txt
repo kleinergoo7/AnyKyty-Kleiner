@@ -1,3 +1,10 @@
+# Test-only SPIRV-Tools linkage (KI-21 excision): shipped kyty_gpu /
+# libSceAgcDriver binaries no longer contain SPIRV-Tools code; test
+# binaries that use its parser/validator link the archives produced by
+# the kyty external build explicitly here.
+link_libraries("${CMAKE_BINARY_DIR}/core/kyty/3rdparty/SPIRV-Tools/source/opt/libSPIRV-Tools-opt.a"
+               "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/SPIRV-Tools/source/libSPIRV-Tools.a")
+
 if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     if(WIN32)
     add_test_executable(kyty_shim_pm4_shader_registers_tests

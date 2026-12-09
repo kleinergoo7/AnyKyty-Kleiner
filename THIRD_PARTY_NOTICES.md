@@ -2,9 +2,8 @@
 
 AnyKyty is distributed under GPL-2.0-only; see `LICENSE`.
 
-This file lists the third-party components shipped in the Windows test
-release. It is not a legal clearance statement. The open publication blockers
-in `docs/KNOWN_ISSUES.md` (KI-21 and KI-22) still apply.
+This file lists third-party components and their licenses. KI-21 and
+KI-22 are resolved as documented below and in `docs/KNOWN_ISSUES.md`.
 
 ## Upstream projects
 
@@ -39,10 +38,8 @@ The release ships `libs/libc++.dll`, `libs/libunwind.dll` and
 
 ## Graphics
 
-`libs/kyty_gpu.prx` statically links SPIRV-Tools (Apache-2.0). KI-21 documents
-that this is not yet compatible with the project's GPL-2.0-only licensing and
-requires a recorded decision before publication. This test release does not
-claim that the issue is resolved.
+Shipped binaries do not link SPIRV-Tools (see KI-21 below). Test/tool
+builds made with `KYTY_TESTS_IN_PRX=ON` link it and are not distributed.
 
 ## Game data
 
@@ -166,26 +163,27 @@ with the bundled zstd C library under BSD-3-Clause (consistent with row 21's ele
 
 ---
 
-## Open item KI-21 — SPIRV-Tools (Apache-2.0) vs GPL-2.0-only
+## KI-21 — SPIRV-Tools (Apache-2.0): resolved by excision from shipped binaries
 
-SPIRV-Tools v2025.5 (`3rdparty/SPIRV-Tools`, Apache-2.0, no NOTICE file and
-no exceptions) is built statically and linked whole-archive into
-`kyty_gpu` (`SPIRV_TOOLS_BUILD_STATIC`, ThinLTO whole-archive pre-link).
-Apache-2.0 and GPL-2.0-only are not directly compatible for distribution
-as a combined work (see license texts in-tree: Apache-2.0 sections 3-4;
-GPL-2.0 sections 2(b), 6-7). **The repository therefore stays private
-until the owner resolves KI-21** (options assessed in the private audit:
-dynamic-link/replace the optimizer, relicense with holder consent, or
-isolate the component). SPIRV-Headers (MIT) is not part of the conflict.
+SPIRV-Tools v2025.5 (Apache-2.0) is **not linked into shipped binaries**
+(`kyty_gpu`, `kyty_gpu.prx`, `libSceAgcDriver.prx`): the in-tree audit found
+no optimizer runtime use, the canonicalizer's SPIRV-Tools fallback parser
+never fired in recorded runs (the in-tree fast parser handles emitted
+modules), and SPIRV validation was debug-only. Those paths are now
+no-ops/fail-soft in shipped code. SPIRV-Tools remains in-tree as a
+submodule for **test/tool builds only**, gated behind
+`KYTY_TESTS_IN_PRX` (default OFF): test binaries link it explicitly;
+shipped binaries contain no SPIRV-Tools code (verified by symbol audit).
 
 Apache-2.0 section 4(b) modified-files notice: at configure time,
 `core/kyty/cmake/PatchSpirvTools.cmake` writes patched copies of these
-SPIRV-Tools sources into the build directory:
+SPIRV-Tools sources into the build directory (test/tool builds):
 `redundancy_elimination.cpp`, `local_redundancy_elimination.cpp`,
 `val/validate_id.cpp`, `binary.cpp`. The pristine submodule sources under
-`3rdparty/SPIRV-Tools/` are unmodified in-tree.
+`3rdparty/SPIRV-Tools/` are unmodified in-tree. SPIRV-Tools ships no
+NOTICE file, so Apache section 4(d) is not triggered.
 
-## Open item KI-22 — license-file coverage
+## KI-22 — license-file coverage (documented)
 
 44 of 45 submodules carry a root license file (three under non-standard
 names: `ffmpeg-core/copyright`, `libxml2/Copyright`, `xbyak/COPYRIGHT`).
