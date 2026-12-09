@@ -6,11 +6,13 @@
 #include "common/frameProfile.h"
 #include "common/spscQueue.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <immintrin.h>
 #include <memory>
@@ -43,6 +45,8 @@ public:
 	void Copy(void* destination, const void* source, size_t size) {
 		Queue(destination, source, size);
 		m_source_copies = m_queued + m_pending.count;
+		TrackGuestRange(source, size, m_source_copies);
+		TrackDestinationRange(destination, size, m_source_copies);
 	}
 	void CopyInline(void* destination, const void* source, size_t size) {
 		if (size > RingChunkSize) {
@@ -57,6 +61,7 @@ public:
 		m_ring_offset += Common::AlignUp(size, size_t {16});
 		m_ring_users[m_ring_chunk] = m_queued + m_pending.count + 1;
 		Queue(destination, staged, size);
+		TrackDestinationRange(destination, size, m_queued + m_pending.count);
 	}
 	void Call(void (*call)(void*, uint64_t, uint64_t), void* context, uint64_t a, uint64_t b) {
 		m_pending.jobs[m_pending.count++] = {reinterpret_cast<void*>(a), context, static_cast<size_t>(b), call};
@@ -64,6 +69,7 @@ public:
 		if (m_pending.count == BatchSize) {
 			(void)Flush();
 		}
+		TrackGuestRange(reinterpret_cast<const void*>(a), static_cast<size_t>(b), m_queued + m_pending.count);
 	}
 	uint64_t Flush() {
 		if (m_pending.count != 0) {
@@ -89,8 +95,79 @@ public:
 		KYTY_FRAME_STAGE(WaitCopies);
 		m_completed.WaitFor(m_source_copies);
 	}
+	// Wait only for copies that read the guest range a callback is about to
+	// write. The copy worker reads the source on its own thread, so a write to
+	// a disjoint range cannot reorder against it. Jobs are numbered in queue
+	// order and complete in that order, so the highest overlapping number is
+	// enough to cover every earlier overlapping job.
+	void WaitForGuestWrites(uint64_t begin, uint64_t end) {
+		WaitForOverlap(m_guest_ranges, begin, end);
+	}
+
+	// Wait only for copies that write the host range a new upload is about to
+	// reuse. The staging/stream ring can hand out a range that a queued copy is
+	// still filling; waiting for just that range keeps the upload ordered
+	// without draining unrelated guest-to-staging work.
+	void WaitForDestinations(uint64_t begin, uint64_t end) {
+		WaitForOverlap(m_dest_ranges, begin, end);
+	}
 
 private:
+	struct GuestRange {
+		uint64_t begin = 0;
+		uint64_t end   = 0;
+		uint64_t count = 0;
+	};
+
+	void WaitForOverlap(std::deque<GuestRange>& ranges, uint64_t begin, uint64_t end) {
+		if (begin >= end) {
+			return;
+		}
+		PruneRanges(ranges);
+		if (ranges.empty()) {
+			return;
+		}
+		(void)Flush();
+		const auto completed = m_completed.Load();
+		uint64_t   needed    = 0;
+		for (const auto& range: ranges) {
+			if (range.count <= completed) {
+				continue;
+			}
+			if (range.end > begin && end > range.begin) {
+				needed = std::max(needed, range.count);
+			}
+		}
+		if (needed != 0) {
+			WaitFor(needed);
+		}
+	}
+
+	void TrackGuestRange(const void* source, size_t size, uint64_t count) {
+		TrackRange(m_guest_ranges, source, size, count);
+	}
+
+	void TrackDestinationRange(const void* destination, size_t size, uint64_t count) {
+		TrackRange(m_dest_ranges, destination, size, count);
+	}
+
+	void TrackRange(std::deque<GuestRange>& ranges, const void* pointer, size_t size, uint64_t count) {
+		const auto begin = reinterpret_cast<uint64_t>(pointer);
+		if (size == 0 || begin == 0) {
+			return;
+		}
+		PruneRanges(ranges);
+		const auto end = begin + size < begin ? UINT64_MAX : begin + size;
+		ranges.push_back({begin, end, count});
+	}
+
+	void PruneRanges(std::deque<GuestRange>& ranges) {
+		const auto completed = m_completed.Load();
+		while (!ranges.empty() && ranges.front().count <= completed) {
+			ranges.pop_front();
+		}
+	}
+
 	static constexpr size_t RingChunkSize = size_t {128} << 10u;
 	static constexpr size_t RingChunks    = 64;
 
@@ -156,6 +233,8 @@ private:
 	uint64_t    m_queued = 0;
 	std::atomic<uint64_t> m_published {0};
 	uint64_t    m_source_copies = 0;
+	std::deque<GuestRange>           m_guest_ranges;
+	std::deque<GuestRange>           m_dest_ranges;
 	std::unique_ptr<std::byte[]>     m_ring = std::make_unique<std::byte[]>(RingChunkSize * RingChunks);
 	std::array<uint64_t, RingChunks> m_ring_users {};
 	size_t                           m_ring_chunk  = 0;

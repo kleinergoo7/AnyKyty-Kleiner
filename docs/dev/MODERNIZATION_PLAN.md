@@ -719,6 +719,24 @@ No emulator, build, test or background job remains running. No M5/M6.
 
 ### Loading-art source status
 
+### Loading-art pixel proof (2026-12-09)
+
+Direct 0x870000 readback of display `0x1055c20000` and composition
+`0x10564a0000` at frames 301/300, decoded as Gen5 render-target
+`k8_8_8_8UNorm`/tile 27/2D:
+
+- full 1920x1080 nonblack fraction 0.24395 (518,400/2,073,600)
+- top-left 960x540 nonblack 1.0; top-right/bottom-left/bottom-right 0.0
+
+The guest texture itself contains the loading art only in the top-left
+960x540; the rest is black. Later composition/display draws are full 1920x1080
+1:1 with a full source descriptor and FSR disabled. There is no emulator
+geometry defect and no later full-surface upscale in the captured stream. The
+missing stage is a platform/frontend scaling or display pass the title expects
+or never issues in this state. No stretch was added; this remains a
+correctness/visual residual separate from gameplay FPS.
+
+
 The frame-2 loading path is decoded: two rect-list draws plus a 4-heap
 composition, target 1920x1080, viewport/scissor full, rect 0,0..1920,1080,
 source texture descriptor 1920x1080, FSR disabled, `rect_skip=no`. No 960x540
@@ -733,6 +751,70 @@ larger slot is being added. No geometry/stretch changed.
 ### Gameplay/PM4 status
 
 ### Pipeline seed matrix and ring classification
+
+### E1 host-copy drain result (verified checkpoint `d87c663f8d`)
+
+### Active optimization wave (checkpoint `b1d707cd2f`)
+
+### E1 upload-drain residual removed (checkpoint `5170372a6c`)
+
+`BufferCache::FinishHostCopies()` had one caller, image-heap fill, and drained
+all guest->staging copies. `HostCopyQueue` now tracks destination ranges and
+`UploadMemory()` waits only for copies whose destination overlaps the mapped
+staging range; the global drain is legacy-gated. Regression passes
+(destination-disjoint no wait, overlap waits, bytes intact).
+
+Same-binary A/B 120 s warm, after first present:
+
+| | E1 before | upload new | legacy control |
+|---|---:|---:|---:|
+| frames/span | 2,259/80.09 s | 1,480/51.59 s | 1,399/52.70 s |
+| FPS | 28.21 | 28.69 | 26.54 |
+| p50/p90 | 33.44/42.96 ms | 33.35/36.02 ms | 33.35/35.64 ms |
+| wait_copies total | 11,914 ms | **129.7 ms** | 3,279 ms |
+| upload wait | 11,102 ms | **94.4 ms** | 2,506 ms |
+| upload wait/GiB | 156.9 ms | **10.8 ms** | 124.9 ms |
+
+Phases differ, so FPS is not phase-matched; the per-byte attribution is
+unambiguous. Both runs no failures, 0 skipped/null/defects, no device loss.
+Remaining 94 ms is genuine staging overlap plus protection wait. `<data-disk>` hit
+99%; duplicated benchmark/seed cache copies were pruned, canonical
+`m1/fresh-0x6d316672657377/PipelineCache.pre` retained.
+
+
+- E1 callback drain verified/checkpointed; next host-copy residual is upload-side
+  `BufferCache::FinishHostCopies` (~11.1 s).
+- M5 mirror pressure: profile shows 1.8 -> 5.3 GiB growth, wait_copies 1.8 -> 33
+  ms/frame, spinlock 5.6-7.0 s/10 s, pressure and ring timeout; earlier
+  cap/eviction/residency A/B is active.
+- Pipeline late-module preparation for the 90-109 late translations/33-39 driver
+  pipelines is active.
+- Readback subresource/downscale is complete and checkpointed (`4bd560b140`):
+  7x4 MiB + 9 MiB slot, footprint-aware chunk slicing, tiled 1920x1080 test
+  passes. Loading pixel capture is now running to decide guest-texture vs
+  later composition.
+- Count-source runtime trace is pending a build without the readback/pipeline
+  late WIP; the invalid-count safeguard remains.
+
+
+Same-binary A/B, 120 s warm, after first present:
+
+| | baseline | E1 new | legacy control |
+|---|---:|---:|---:|
+| frames/span | 2,734/125.1 s | 2,259/80.1 s | 1,782/62.7 s |
+| FPS | 21.85 | 28.21 | 28.41 |
+| p50/p90 | 34.51/50.26 ms | 33.44/42.96 ms | 33.32/36.94 ms |
+| callback wait | 23,920 ms | 5 ms | 6,634 ms |
+| total wait_copies | 44,176 ms | 11,914 ms | 11,172 ms |
+
+Equal first-1,782 frames: E1 29.09 FPS vs legacy 28.41; callback 5 ms vs
+6,634 ms. Correctness: both no failures, 0 skipped/null/defects, no device loss.
+The callback drain is gone; remaining 11.9 s is the upload-side
+`BufferCache::FinishHostCopies` drain (next residual), and late p50 drifts to
+40.4 ms under mirror pressure. E1 regression `kyty_shim_host_copy_drain` passes.
+Checkpoint `d87c663f8d` includes E1, PM4, count/loading diagnostics; readback
+subresource and pipeline late-module work remain WIP.
+
 
 Verified contracts: manifest seed current-title/version only, normal cache wins,
 read-only; binary seed consulted only when normal is absent, magic/device/

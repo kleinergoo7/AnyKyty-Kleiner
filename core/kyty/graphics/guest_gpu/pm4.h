@@ -20,7 +20,18 @@ class File;
 namespace Libs::Graphics::Pm4 {
 
 constexpr uint32_t PacketSizeDw(uint32_t header) {
-	return (header & 0x3fffff00u) == 0x3fff1000u ? 1u : KYTY_PM4_LEN(header);
+	if ((header & 0x3fffff00u) == 0x3fff1000u) return 1u;
+	if ((header >> 30u) == 0u) return ((header >> 16u) & 0x3fffu) + 1u;
+	return KYTY_PM4_LEN(header);
+}
+
+constexpr bool IsType0(uint32_t header) {
+	return (header >> 30u) == 0u;
+}
+
+constexpr bool IsType0Nop(uint32_t header) {
+	return (header & 0x3fffff00u) == 0x3fff1000u ||
+	       (IsType0(header) && ((header >> 16u) & 0x3fffu) == 0u);
 }
 
 constexpr uint32_t IT_NOP                       = 0x10;

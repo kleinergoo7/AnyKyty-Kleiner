@@ -166,6 +166,11 @@ public:
 	                                                      uint64_t& image_address,
 	                                                      uint64_t& image_size,
 	                                                      std::string& reason);
+	// Size of the guest footprint for a capture slot decision.  A frame-recorder
+	// chunk may be 4 MiB while the image it resolves to is larger; the slot must
+	// be chosen from the image size, not the chunk size.
+	[[nodiscard]] bool CaptureImageFootprint(ImageId id, uint64_t& image_address,
+	                                         uint64_t& image_size);
 
 	[[nodiscard]] vk::ImageView FindTexture(
 	    ImageId id, const ImageDesc& desc,

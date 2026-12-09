@@ -374,6 +374,10 @@ public:
 	uint32_t         registrations      = 0;
 	uint64_t         tick_accessed_last = 0;
 	size_t           lru_id             = 0;
+	// KYTY_IMAGE_TRACE bookkeeping: the shader that last bound this image as a
+	// storage write.  Zero means no traced writer has been observed.
+	uint64_t         trace_last_writer_hash  = 0;
+	uint32_t         trace_last_writer_stage = 0;
 	[[nodiscard]] bool HasPendingHtileClear() const noexcept {
 		return pending_htile_clear.load(std::memory_order_acquire);
 	}

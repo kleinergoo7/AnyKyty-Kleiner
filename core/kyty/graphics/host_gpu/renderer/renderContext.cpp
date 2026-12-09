@@ -8,6 +8,7 @@
 #include "graphics/guest_gpu/scout.h"
 #include "graphics/host_gpu/renderer/cache/guestHostView.h"
 #include "graphics/host_gpu/renderer/cache/guestMirror.h"
+#include "graphics/host_gpu/renderer/image/imageTrace.h"
 #include "graphics/host_gpu/renderer/urgentWait.h"
 #include "graphics/host_gpu/trackerTrace.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -1774,6 +1775,7 @@ void RenderContext::RunGarbageCollector() {
 	}
 	m_texture_cache.ProcessDownloadImages();
 	m_texture_cache.RunGarbageCollector();
+	ImageTrace::DrainReadbacks(m_capture_readback);
 	RunUrgentCommandsWhileWaiting();
 	m_buffer_cache.RunGarbageCollector();
 	RunUrgentCommandsWhileWaiting();

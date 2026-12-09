@@ -450,6 +450,10 @@ void TestLoadingDiagnostics() {
             "the diagnostic line lost the available shader user data");
     Require(Contains(Format(full_sample, full_analysis, true), "[loading-diag] raw draw=DrawIndex"),
             "the raw pre-prepare line lost its stable prefix");
+    Require(ClassifySource(full_sample, full_analysis) == LoadingSource::FullSizeTexture1To1,
+            "a full target with a full texture was not classified as a 1:1 draw");
+    Require(Contains(full_line, "source=\"full-size texture 1:1\""),
+            "the formatted line lost the full-size 1:1 source decision");
 
     // The observed loading signature: a full-size texture sampled into a
     // half-size target/viewport.
@@ -501,6 +505,18 @@ void TestLoadingDiagnostics() {
     Require(Contains(fsr_line, "fsr_enable=1") && Contains(fsr_line, "fsr_rev=42") &&
                 Contains(fsr_line, "fsr_cp_y=[0,0,540,540]"),
             "the FSR control state is missing from the diagnostic line");
+    Require(ClassifySource(half_target, half_target_analysis) == LoadingSource::HalfGeometry,
+            "a half target/viewport was not classified as half geometry");
+    Require(ClassifySource(fsr_sample, fsr_analysis) == LoadingSource::FsrWindow,
+            "an FSR-window draw was not classified as FSR");
+    auto upscale_sample = full_sample;
+    upscale_sample.textures[0].extent = half;
+    Require(ClassifySource(upscale_sample, Analyze(upscale_sample)) == LoadingSource::TextureUpscale,
+            "a half-size texture in a full target was not classified as a texture upscale");
+    auto unknown_sample = full_sample;
+    unknown_sample.texture_count = 0;
+    Require(ClassifySource(unknown_sample, Analyze(unknown_sample)) == LoadingSource::Unknown,
+            "a full geometry draw with no texture did not classify as unknown");
 
     // FSR enabled without a window is not itself a half-size claim.
     auto fsr_only = full_sample;

@@ -75,10 +75,15 @@ public:
 
 	using Ticket = std::shared_ptr<Result>;
 
-	// The pool is bounded both per slot and in total.  Watched count-image and
-	// producer ranges are well below the per-slot limit.
-	static constexpr uint64_t MaxRequestBytes  = uint64_t {4} << 20u;
-	static constexpr uint32_t SlotCount        = 8;
+	// Bounded hybrid pool.  Six count-image/producer ranges use the 4 MiB slots;
+	// a 1920x1080 tiled loading target (0x870000) fits the single 9 MiB slot.
+	// Total staging is 7 * 4 MiB + 9 MiB = 37 MiB, not an unbounded raise.
+	static constexpr uint64_t SmallSlotBytes   = uint64_t {4} << 20u;
+	static constexpr uint64_t LargeSlotBytes   = uint64_t {9} << 20u;
+	static constexpr uint32_t SmallSlotCount   = 7;
+	static constexpr uint32_t SlotCount         = SmallSlotCount + 1;
+	static constexpr uint64_t MaxRequestBytes  = LargeSlotBytes;
+	static constexpr uint64_t StagingPoolBytes = SmallSlotCount * SmallSlotBytes + LargeSlotBytes;
 	static constexpr uint32_t MaxQueuedRequests = 64;
 
 	CaptureReadback(GraphicContext& graphics, CommandScheduler& scheduler,

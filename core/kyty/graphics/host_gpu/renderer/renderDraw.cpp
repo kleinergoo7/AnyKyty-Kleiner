@@ -56,6 +56,7 @@
 #include <algorithm>
 #include <chrono>
 #include <functional>
+#include <fstream>
 #include <immintrin.h>
 #include <array>
 #include <atomic>
@@ -76,6 +77,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <string>
 #include <string_view>
 #include <vector>
 #include <xxhash.h>
@@ -2173,6 +2175,85 @@ static void LogLoadingDiagRawIfNeeded(const CommandBuffer& buffer, const DrawCal
 	                     static_cast<int32_t>(window.right), static_cast<int32_t>(window.bottom)};
 	sample.fsr.window_valid = window.Valid();
 
+	// The rect-list loading draw's first two user-data words look like a
+	// 64-bit guest pointer (e.g. 0x10_4ae3ecb8).  Try the backing-safe read
+	// first; if the range is GPU-local this fails and the CaptureReadback
+	// probe (when enabled) is the correct path.
+	if (sample.rect_list && sample.user_data_count >= 2) {
+		static std::atomic<uint32_t> probe_count {0};
+		const bool log_words = probe_count.fetch_add(1) < 128;
+		const auto low       = static_cast<uint64_t>(sample.user_data[0]);
+		const auto high      = static_cast<uint64_t>(sample.user_data[1]);
+		const char* dump_dir = std::getenv("KYTY_DIAG_LOADING_DUMP_DIR");
+		static std::atomic<uint32_t> dump_count {0};
+		for (const auto address: {low, (high << 32u) | low, ((high & 0xffffu) << 32u) | low}) {
+			if (address < 0x1000000000ull || address >= 0x100000000000ull) continue;
+			uint32_t words[16] {};
+			if (!Libs::LibKernel::Memory::TryReadBacking(address, words, sizeof(words))) {
+				if (log_words) {
+					std::fprintf(stderr, "[loading-diag] rawmem addr=0x%llx ok=no\n",
+					             static_cast<unsigned long long>(address));
+				}
+				continue;
+			}
+			if (log_words) {
+				std::fprintf(stderr, "[loading-diag] rawmem addr=0x%llx ok=yes words=",
+				             static_cast<unsigned long long>(address));
+				for (uint32_t i = 0; i < 16; i++) {
+					std::fprintf(stderr, "%s0x%08x", i == 0 ? "" : ",", words[i]);
+				}
+				std::fprintf(stderr, "\n");
+			}
+			if (dump_dir != nullptr && *dump_dir != '\0' && dump_count.fetch_add(1) < 2048) {
+				std::vector<uint8_t> bytes(0x2000);
+				if (Libs::LibKernel::Memory::TryReadBacking(address, bytes.data(), bytes.size())) {
+					char path[1024] {};
+					std::snprintf(path, sizeof(path), "%s/loading-%012llx-frame%u.bin", dump_dir,
+					              static_cast<unsigned long long>(address), sample.frame);
+					std::ofstream out(path, std::ios::binary | std::ios::trunc);
+					out.write(reinterpret_cast<const char*>(bytes.data()),
+					          static_cast<std::streamsize>(bytes.size()));
+					// Follow the 64-bit pointer/size pairs in the first few
+					// loading records so the nested descriptor blocks and rect
+					// constants are captured too.
+					if (sample.frame <= 8) {
+						static std::atomic<uint32_t> nested_dump_count {0};
+						for (size_t off = 0; off + 8 <= bytes.size() &&
+						                     nested_dump_count.load() < 64;
+						     off += 8) {
+							uint64_t low = 0;
+							uint64_t high = 0;
+							std::memcpy(&low, bytes.data() + off, 4);
+							std::memcpy(&high, bytes.data() + off + 4, 4);
+							if (high > 0xffff || low < 0x10000000ull) continue;
+							const auto nested_address = (high << 32u) | low;
+							if (nested_address < 0x1000000000ull ||
+							    nested_address >= 0x100000000000ull) {
+								continue;
+							}
+							std::vector<uint8_t> nested(0x2000);
+							if (!Libs::LibKernel::Memory::TryReadBacking(
+							        nested_address, nested.data(), nested.size())) {
+								continue;
+							}
+							if (nested_dump_count.fetch_add(1) >= 64) break;
+							char nested_path[1024] {};
+							std::snprintf(nested_path, sizeof(nested_path),
+							              "%s/nested-%012llx-frame%u.bin", dump_dir,
+							              static_cast<unsigned long long>(nested_address),
+							              sample.frame);
+							std::ofstream nested_out(nested_path,
+							                         std::ios::binary | std::ios::trunc);
+							nested_out.write(reinterpret_cast<const char*>(nested.data()),
+							                 static_cast<std::streamsize>(nested.size()));
+						}
+					}
+				}
+			}
+		}
+		if (log_words) std::fflush(stderr);
+	}
+
 	const auto analysis = Libs::Graphics::LoadingDiag::Analyze(sample);
 	// Log every distinct raw draw state.  The loading draw can be refused
 	// before the post-prepare hook and can have a full target/viewport/scissor
@@ -2245,13 +2326,49 @@ static void LogLoadingDiagIfNeeded(const CommandBuffer& buffer, const DrawCallIn
 	sample.indexed        = draw.indexed;
 	sample.prim_type      = static_cast<uint32_t>(ucfg.GetPrimType());
 	sample.rect_list      = Prospero::IsRectList(ucfg.GetPrimType());
+	sample.ps_inputs      = state.ps_input_info.input_num;
+	sample.param_export_mask =
+	    state.vertex_info[0].stage ? state.vertex_info[0].stage.module->info.param_export_mask : 0;
+	sample.rect_skip = sample.rect_list && state.vertex_info[0].buffers_num == 0 &&
+	                   sample.param_export_mask == 0 && sample.ps_inputs != 0;
 
 	if (state.ps_active && state.ps_input_info.stage) {
 		const auto& program  = state.ps_input_info.stage.module->info;
 		const auto& snapshot = *state.ps_input_info.stage.resources;
+		sample.image_total  = static_cast<uint32_t>(program.info.images.size());
 		sample.user_data_count =
 		    static_cast<uint32_t>(std::min(snapshot.user_data.size(), sample.user_data.size()));
 		std::copy_n(snapshot.user_data.begin(), sample.user_data_count, sample.user_data.begin());
+		for (uint32_t i = 0; i < program.info.images.size(); ++i) {
+			const auto& image = program.info.images[i];
+			if (image.table != ShaderRecompiler::IR::ImageResource::NoImageTable) {
+				sample.table_images++;
+			}
+			if (image.heap) {
+				sample.heap_images++;
+			}
+		}
+		static std::atomic<uint32_t> image_desc_log_count {0};
+		for (uint32_t i = 0; i < program.info.images.size() && i < snapshot.images.size() &&
+		                 image_desc_log_count.load() < 64;
+		     ++i) {
+			const auto& image = program.info.images[i];
+			const auto& value = snapshot.images[i];
+			if (value.dword_count < 8u ||
+			    (!image.heap && image.table == ShaderRecompiler::IR::ImageResource::NoImageTable)) {
+				continue;
+			}
+			if (image_desc_log_count.fetch_add(1) >= 64) break;
+			std::fprintf(stderr,
+			             "[loading-diag] imagedesc frame=%u slot=%u table=%u heap=%d table_cap=%u "
+			             "root=%u words=",
+			             sample.frame, i, image.table, image.heap ? 1 : 0, image.table_capacity,
+			             image.indirect_root);
+			for (uint32_t d = 0; d < 8; d++) {
+				std::fprintf(stderr, "%s%08x", d == 0 ? "" : ",", value.dwords[d]);
+			}
+			std::fprintf(stderr, "\n");
+		}
 		for (uint32_t i = 0; i < program.info.images.size() && i < sample.textures.size(); ++i) {
 			const auto& image = program.info.images[i];
 			if (image.heap || image.table != ShaderRecompiler::IR::ImageResource::NoImageTable ||
@@ -2295,8 +2412,77 @@ static void LogLoadingDiagIfNeeded(const CommandBuffer& buffer, const DrawCallIn
 	                     static_cast<int32_t>(window.right), static_cast<int32_t>(window.bottom)};
 	sample.fsr.window_valid = window.Valid();
 
+	// Asynchronous, renderer-owned readback of the loading target image.  The
+	// request and the poll both happen on the render thread; CaptureReadback
+	// records the transfer at the next safe frame point and never blocks the
+	// GPU thread.  The bytes are the guest tiled image layout.
+	if (const char* readback_dir = std::getenv("KYTY_DIAG_LOADING_READBACK_DIR");
+	    readback_dir != nullptr && *readback_dir != '\0') {
+		struct PendingReadback {
+			Libs::Graphics::CaptureReadback::Ticket ticket;
+			std::string                             path;
+			uint64_t                                address = 0;
+			uint64_t                                size    = 0;
+		};
+		static std::vector<PendingReadback> pending;
+		static std::atomic<uint32_t>        requested {0};
+		auto& capture = buffer.GetContext().GetCaptureReadback();
+		for (auto at = pending.begin(); at != pending.end();) {
+			if (!capture.Poll(at->ticket)) {
+				++at;
+				continue;
+			}
+			const auto& result = *at->ticket;
+			if (result.Succeeded()) {
+				std::ofstream out(at->path, std::ios::binary | std::ios::trunc);
+				out.write(reinterpret_cast<const char*>(result.bytes.data()),
+				          static_cast<std::streamsize>(result.bytes.size()));
+			}
+			std::fprintf(stderr,
+			             "[loading-diag] readback addr=0x%llx size=%llu status=%s bytes=%zu "
+			             "detail=%s path=%s\n",
+			             static_cast<unsigned long long>(at->address),
+			             static_cast<unsigned long long>(at->size),
+			             Libs::Graphics::CaptureReadback::StatusName(result.status),
+			             result.bytes.size(), result.detail.c_str(), at->path.c_str());
+			std::fflush(stderr);
+			at = pending.erase(at);
+		}
+		if (sample.rect_list && sample.target_address == 0x1058ac0000ull &&
+		    sample.target_size != 0 && requested.fetch_add(1) < 2) {
+			constexpr uint64_t chunk = 4ull << 20u;
+			uint32_t           index = 0;
+			for (uint64_t offset = 0; offset < sample.target_size; offset += chunk, ++index) {
+				const auto size = std::min(chunk, sample.target_size - offset);
+				auto       ticket =
+				    capture.Request(sample.target_address + offset, size);
+				if (!ticket) continue;
+				char path[1024] {};
+				std::snprintf(path, sizeof(path), "%s/target-%012llx-%u.bin", readback_dir,
+				              static_cast<unsigned long long>(sample.target_address), index);
+				pending.push_back(PendingReadback {ticket, path, sample.target_address + offset,
+				                                   size});
+				std::fprintf(stderr,
+				             "[loading-diag] readback request addr=0x%llx size=%llu path=%s\n",
+				             static_cast<unsigned long long>(sample.target_address + offset),
+				             static_cast<unsigned long long>(size), path);
+			}
+			std::fflush(stderr);
+		}
+	}
+
 	const auto analysis = Libs::Graphics::LoadingDiag::Analyze(sample);
-	if (!analysis.candidate) {
+	static std::atomic<bool> post_probe_logged {false};
+	if (!post_probe_logged.exchange(true, std::memory_order_relaxed)) {
+		std::fprintf(stderr,
+		             "[loading-diag] post entered frame=%u rect=%d textures=%u target=%ux%u "
+		             "candidate=%d\n",
+		             sample.frame, sample.rect_list ? 1 : 0, sample.texture_count,
+		             sample.target.width, sample.target.height, analysis.candidate ? 1 : 0);
+		std::fflush(stderr);
+	}
+	if (!analysis.candidate && !(sample.rect_list && analysis.fullscreen_like) &&
+	    sample.image_total == 0) {
 		return;
 	}
 	static thread_local std::array<uint64_t, 64> recent_hashes {};

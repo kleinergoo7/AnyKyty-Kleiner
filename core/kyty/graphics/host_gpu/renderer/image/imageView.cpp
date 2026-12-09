@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/image.h"
+#include "graphics/host_gpu/renderer/image/imageTrace.h"
 
 namespace Libs::Graphics {
 
@@ -306,6 +307,10 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info, std::source_locati
 	normalized.usage = is_storage ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlags {};
 	for (const auto& cached: views) {
 		if (cached.info == normalized) {
+			ImageTrace::NoteView(*this, static_cast<uint32_t>(normalized.type),
+			                     static_cast<int32_t>(normalized.format), normalized.base_level,
+			                     normalized.level_count, normalized.base_layer, normalized.layer_count,
+			                     is_storage, false);
 			return cached.view;
 		}
 	}
@@ -379,6 +384,10 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info, std::source_locati
 	    static_cast<vk::ImageAspectFlags::MaskType>(normalized.aspect), normalized.base_level,
 	    normalized.level_count, normalized.base_layer, normalized.layer_count);
 	views.push_back({normalized, view});
+	ImageTrace::NoteView(*this, static_cast<uint32_t>(normalized.type),
+	                     static_cast<int32_t>(normalized.format), normalized.base_level,
+	                     normalized.level_count, normalized.base_layer, normalized.layer_count,
+	                     is_storage, true);
 	return view;
 }
 
