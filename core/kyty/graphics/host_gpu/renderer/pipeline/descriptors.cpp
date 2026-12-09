@@ -5578,7 +5578,15 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		// Mesh-as-compute pipelines are compute pipelines: their recorded push flag is
 		// authoritative, since the prepared program stage is still Mesh.
 		const bool mesh_as_compute = program.stage == ShaderType::Mesh && pipeline.mesh_record_push;
-		EXIT_IF(!mesh_as_compute && !(pipeline.push_stages & NativeShaderStage(program.stage)));
+		if (!mesh_as_compute && !(pipeline.push_stages & NativeShaderStage(program.stage))) {
+			EXIT("descriptor stage mismatch: stage=%d shader=0x%016" PRIx64 " push_stages=0x%x "
+			     "mesh_record_push=%d bind_point=%d layout=%p mesh_compute=%p\n",
+			     static_cast<int>(program.stage), program.shader_hash,
+			     static_cast<unsigned>(static_cast<VkShaderStageFlags>(pipeline.push_stages)),
+			     pipeline.mesh_record_push ? 1 : 0, static_cast<int>(pipeline_bind_point),
+			     static_cast<void*>(pipeline.pipeline_layout),
+			     static_cast<void*>(pipeline.mesh_compute_pipeline));
+		}
 	}
 	if (pipeline.uses_image_heap) {
 		m_context.GetImageHeap().Commit(buffer, pipeline_bind_point, pipeline.pipeline_layout);

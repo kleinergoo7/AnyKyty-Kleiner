@@ -778,6 +778,26 @@ pipeline compilation.
 
 ### Ring root cause and safeguard activation (2026-12-09)
 
+### Ring fix confirmed; next blocker is a descriptor stage mismatch (2026-12-09)
+
+The unconditional count-loop validation removed the late-scene ring. A 240 s
+seeded input run (`gameplay/input-0x696e70757435`, seed-base-7, M5 early)
+reached a full-screen rendered night-city frame at ~240 s with an empty kernel
+log (no ring, no device loss): 3,413 frames/232 s, 14.71 FPS overall / 21.16
+after the first frame, p50 35.5 ms. The frame was static across 15 s and the run
+ended before the 17.4 s late-compile stall at frame 3411, so this is rendered
+scene content, not yet animated player-controlled gameplay.
+
+The next 420 s run (`gameplay/input-0x696e70757436`, seed-base-8) aborted at
+~196 s with `condition (!mesh_as_compute && !(pipeline.push_stages &
+NativeShaderStage(program.stage))) is true` in `descriptors.cpp:5581`, after an
+unserved large compute `0xb504de5b...` (109,119 SPIR-V words) and six late
+pixel-only graphics compiles. The window was still showing quarter loading art.
+This is a separate renderer/pipeline bug, not the ring. A diagnostic now prints
+the program stage, shader hash, push stages, mesh flag and layout at the
+mismatch; rebuild is running. The six new binaries are merged into seed-base-8.
+
+
 Breadcrumbs name the hang: a non-indexed indirect draw with VS
 `0x6f9e978243267b71` / PS `0x35062359573ec117` (one of the 16-bit count-loop
 shaders) reads a 3D image bound near `0xffff` and runs up to 65,535 iterations
