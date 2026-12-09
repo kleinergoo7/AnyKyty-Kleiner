@@ -47,3 +47,21 @@ post-start compiles dominate this window, while raw GPU draw time is small.
 Establish the gameplay benchmark once loading/start progression is reachable,
 using the same scene/save/resolution/cache state. Report actual rendered FPS,
 p50/p90/worst frame time, compile counts, memory and rendering correctness.
+
+## Focused warm run (60 s, no device loss)
+
+`bench/warm-0x62656e636832/` (1280x720, warm cache, new stamp, 60 s):
+
+- 564 frames / 59.0 s = **9.56 FPS average**, p50 33.4 ms, p90 34.5 ms,
+  p99 57.0 ms, max 39.5 s (one compile stall)
+- GPU busy mean 2.75 ms/frame; copy 26.9 ms, draw 17.8 ms over 18 detailed
+  frames
+- `frame-profile.py`: no skipped operations/null images observed; image
+  correctness not checked
+- exit 124 (full 60 s), no ring/device-loss entry
+
+Interpretation: when not blocked, the reachable scene runs near 30 FPS
+(p50 ~33 ms); the average is dominated by one 39.5 s compile stall. The target
+3-5 FPS is therefore not the limiting factor in this early scene; eliminating
+compilation stalls and reaching gameplay are. This is still not a gameplay
+acceptance result.
