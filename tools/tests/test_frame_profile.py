@@ -213,6 +213,39 @@ class SyntheticRuns(unittest.TestCase):
             self.assertEqual((wait["ms"], wait["pct"], wait["total"]), ("1330", "98.0", "3990.0"))
             self.assertEqual(wait["label"], "wait_gpu \u00b7 1330 ms/frame \u00b7 98.0 %")
 
+    def test_startup_is_reported_apart_from_the_frames_after_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lines = [META,
+                     frame(1, 40000.0, {"idle": 40000.0}),
+                     frame(2, 20.0, {"dispatch": 20.0}),
+                     frame(3, 30.0, {"dispatch": 30.0}),
+                     frame(4, 120.0, {"dispatch": 120.0}),
+                     frame(5, 40.0, {"dispatch": 40.0})]
+            write(directory, lines)
+            result = run_tool(directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            summary = json.loads((Path(directory) / "summary.json").read_text())
+            self.assertEqual(summary["startup"]["frame"], 1)
+            self.assertEqual(summary["startup"]["first_present_s"], 0.033)
+            self.assertEqual(summary["startup"]["frame_ms"], 40000.0)
+            self.assertAlmostEqual(summary["startup"]["share"], 40000.0 / 40210.0, places=4)
+            steady = summary["after_startup"]
+            self.assertEqual(steady["frames"], 4)
+            self.assertAlmostEqual(steady["seconds"], 0.132, places=3)
+            self.assertAlmostEqual(steady["fps"], 30.3, places=2)
+            self.assertEqual(steady["wall_ms"]["p50"], 35.0)
+            self.assertEqual(steady["wall_ms"]["max"], 120.0)
+            self.assertEqual(steady["over_100_ms"], {"frames": 1, "ms": 120.0})
+            self.assertEqual(steady["over_1_s"], {"frames": 0, "ms": 0.0})
+            self.assertIn("startup: frame 1 first presented at 0.033 s after 40000.0 ms", result.stdout)
+            self.assertIn("after it 4 frames in 0.132 s (30.3 fps)", result.stdout)
+            self.assertIn("1 frames over 100 ms (120.0 ms), 0 over 1 s", result.stdout)
+
+    def test_a_single_frame_has_no_after_startup_rate(self):
+        summary = frame_profile.summarize(META["meta"], [frame(1, 10.0, {"dispatch": 10.0})])
+        self.assertEqual(summary["startup"]["frame"], 1)
+        self.assertIsNone(summary["after_startup"])
+
     def test_game_translations_are_summed_next_to_the_compiles(self):
         with tempfile.TemporaryDirectory() as directory:
             lines = [META,

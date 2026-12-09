@@ -60,6 +60,7 @@ public:
 	}
 	void Call(void (*call)(void*, uint64_t, uint64_t), void* context, uint64_t a, uint64_t b) {
 		m_pending.jobs[m_pending.count++] = {reinterpret_cast<void*>(a), context, static_cast<size_t>(b), call};
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::HostCopyJobs);
 		if (m_pending.count == BatchSize) {
 			(void)Flush();
 		}
@@ -105,6 +106,8 @@ private:
 
 	void Queue(void* destination, const void* source, size_t size) {
 		m_pending.jobs[m_pending.count++] = {destination, source, size};
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::HostCopyJobs);
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::HostCopyBytes, size);
 		if (m_pending.count == BatchSize) {
 			(void)Flush();
 		}

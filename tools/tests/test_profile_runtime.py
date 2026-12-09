@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -47,7 +48,18 @@ SwapPss:          250000 kB
 """
 
 
+TASK_STAT = "1234 (kytyGpu) S 1 1234 1234 0 -1 4194304 100 0 0 0 25 10 0 0 20 0 1 0\n"
+TASK_STAT_PARENS = "1235 (kyty (copy) x) R 1 1234 1234 0 -1 4194304 1 0 0 0 3 2 0 0 20 0 1 0\n"
+
+
 class ParserTests(unittest.TestCase):
+    def test_task_stat_keeps_the_thread_name_and_cpu_ticks(self):
+        self.assertEqual(profile_runtime.parse_task_stat(TASK_STAT), {"comm": "kytyGpu", "cpu_ticks": 35})
+        self.assertEqual(profile_runtime.parse_task_stat(TASK_STAT_PARENS),
+                         {"comm": "kyty (copy) x", "cpu_ticks": 5})
+        self.assertIsNone(profile_runtime.parse_task_stat("not a stat line"))
+        self.assertIsNone(profile_runtime.parse_task_stat("1234 (short) S 1"))
+
     def test_status_is_converted_to_bytes(self):
         values = profile_runtime.parse_proc_status(STATUS)
         self.assertEqual(values["VmRSS"], 1700000 * 1024)
@@ -143,6 +155,11 @@ class CliTests(unittest.TestCase):
             pid_dir.mkdir(parents=True)
             (pid_dir / "status").write_text(STATUS)
             (pid_dir / "smaps_rollup").write_text(SMAPS)
+            tasks = pid_dir / "task"
+            (tasks / "1234").mkdir(parents=True)
+            (tasks / "1234" / "stat").write_text(TASK_STAT)
+            (tasks / "1235").mkdir()
+            (tasks / "1235" / "stat").write_text(TASK_STAT_PARENS)
             (proc / "meminfo").write_text(MEMINFO)
             sysroot = root_path / "sys"
             sysroot.mkdir()
@@ -167,9 +184,15 @@ class CliTests(unittest.TestCase):
             self.assertEqual(first["phase"], "after_guest_entry")
             self.assertEqual(first["kyty_mem"]["rss"], 1234)
             self.assertEqual(first["kyty_host_view"]["refused"], 10699)
+            clock = float(os.sysconf("SC_CLK_TCK"))
+            self.assertAlmostEqual(first["threads"]["kytyGpu"]["cpu_s"], 35 / clock)
+            self.assertEqual(first["threads"]["kytyGpu"]["n"], 1)
+            self.assertAlmostEqual(first["threads"]["kyty (copy) x"]["cpu_s"], 5 / clock)
             summary = json.loads(out.with_suffix(out.suffix + ".summary.json").read_text())
             self.assertEqual(summary["metrics"]["kyty.mirror_bound"]["peak"], 99)
             self.assertEqual(summary["metrics"]["host_view.refused"]["peak"], 10699)
+            self.assertAlmostEqual(summary["metrics"]["thread.kytyGpu.cpu_s"]["last"], 35 / clock)
+            self.assertIn("thread CPU (delta over the samples", result.stdout)
             self.assertGreaterEqual(summary["samples"], 1)
             self.assertIn("proc.vm_rss", summary["metrics"])
             self.assertIn("peak", result.stdout)

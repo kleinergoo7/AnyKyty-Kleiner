@@ -711,6 +711,65 @@ No emulator, build, test or background job remains running. No M5/M6.
 
 ## 23. Master plan v3.0 — stable gameplay at 3-5 actual FPS (2026-12-09)
 
+### Measurement baseline (2026-12-09)
+
+### Measured profiling outcome and active optimization
+
+### Count-image source status
+
+### Gameplay/PM4 status
+
+The 123 s 1920x1080 seeded abort was decoded: `0x0059b=0xc0032400`
+(IT_DRAW_INDIRECT, 5 dwords), followed by `0x005a0=0x00000000`, a **PM4 type-0
+count-0 NOP/filler**. `ProcessPm4` indexed the type-3 opcode table for header 0
+and used type-3 length, so it aborted. Fix: type-aware `PacketSizeDw` (type-0
+count+1), NOP handling before the type-3 table, explicit rejection of type-0
+register writes, richer unknown-packet logging, and `kyty_shim_pm4_nop`
+regression covering the exact 2,700-dword tail. PM4 tests 7/7 pass. The 193 s
+seeded loss is a separate memory-pressure mesh-as-compute device loss, not the
+PM4 abort; a command-buffer dump is the next focused repro.
+
+
+Static analysis rules out producer and reduction errors: a live non-sentinel
+lane reads a real word with `high16=0xffff`; storage/sampled descriptors resolve
+to one Image/serial/VkImage; the storage-write -> shader-read barrier is
+emitted. Remaining runtime candidates: descriptor specialization to another
+base, recycled `VkImage` read before initialization, CPU invalidation
+re-uploading stale guest bytes over the GPU image, or missing producer
+execution. A new env-gated `KYTY_IMAGE_TRACE` (+ readback at consumer bind)
+records these cases, and a completed guest upload now clears `GpuModified` and
+re-syncs pages. Focused regression added. Runtime trace pending a clean build;
+the invalid-count safeguard remains in place until the trace proves otherwise.
+
+
+`profiling/2026-12-09-warm-baseline/REPORT.md` separates startup from steady
+state: first frame 39.317 s; after first present 2,734 frames/125.151 s =
+21.85 FPS, p50 34.5 ms, p90 50.3 ms. Startup is 4,724 preparation jobs / 293.5
+s worker CPU but only 9.3 s driver compile. Steady-state bottleneck #1 is host
+copy draining: `wait_copies` 43.3 s + `callback` 21.3 s = 64.6 s of 106.9 s
+(60.4%), with the queue drained before every callback (55 callbacks/frame).
+The scene drifts 33 -> 51.4 ms as the mirror grows 1,848 -> 5,283 MiB. Late
+transition: 70 graphics + 1 compute post-start compiles, 15.2 s + 8.0 s stalls.
+GPU is not the limit: 6.5 ms busy vs 34-51 ms frames.
+
+Active experiments: E1 host-copy drain (smallest measured change; target
+wait_copies <5 s, late p50 33-36 ms), E3 transition precompile (pipeline stream),
+E4 startup preparation jobs, E5 mirror growth/eviction (after E1 profiling).
+
+
+- Cold: `m1/fresh-0x6d316672657377/`, 907 s, no device loss, 666 s of
+  foreground compilation, ~0 FPS end. Valid cold-cache evidence.
+- Warm reachable scene: `bench/warm-0x62656e636831/`, 2,735 frames/172.5 s =
+  15.86 FPS over loading/early rendering, p50 34.5 ms, max 39.3 s, ring timeout
+  at 179 s, 1 compute + 70 graphics post-start compiles. Not gameplay
+  acceptance; `frame-profile.py` marks rendering failed.
+- Dominant in the warm window: execute wait_copies 44.4 s, wait_gpu 95.6 s,
+  readback 19.7 s, pipeline_lookup 15.7 s, callback 21.3 s; GPU copy 452 ms vs
+  draw 87.6 ms.
+- Harness contract: cold (`run_m1_fresh.sh`), warm (`run_bench_warm.sh`),
+  steady-state gameplay once reachable.
+
+
 This section supersedes the out-of-scope statements for M5/M6 in earlier
 sections. All other prior requirements remain in force.
 
