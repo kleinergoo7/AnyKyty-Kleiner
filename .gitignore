@@ -157,12 +157,12 @@ compute-v1/
 libpkgstream.so
 
 # Commercial-title verification evidence stays private (hash-anchored only;
-# see gta6/evidence/README.md). Text reports remain tracked.
-gta6/evidence/**
-!gta6/evidence/**/README.md
-!gta6/evidence/**/SHA256SUMS
-!gta6/evidence/**/M1-EVIDENCE.md
-!gta6/evidence/**/M2-EVIDENCE.md
+# see title-tools/evidence/README.md). Text reports remain tracked.
+title-tools/evidence/**
+!title-tools/evidence/**/README.md
+!title-tools/evidence/**/SHA256SUMS
+!title-tools/evidence/**/M1-EVIDENCE.md
+!title-tools/evidence/**/M2-EVIDENCE.md
 
 # Rust build output
 rust/anykyty-core/target/

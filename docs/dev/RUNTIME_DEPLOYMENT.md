@@ -124,7 +124,7 @@ Both attempts are recorded; neither is M1 acceptance.
    logged `amdgpu 0000:26:00.0: ring gfx timeout, but soft recovered` at
    18:03:32 and created a device coredump. This is a real GPU ring timeout,
    not a clean stop. Evidence:
-   `$HOME/arch-work/anykyty-runs/2026-12-06-gta6/evidence/session-20261208-175542.json`,
+   `$HOME/arch-work/anykyty-runs/2026-12-06-title-tools/evidence/session-20261208-175542.json`,
    `/tmp/opencode/run-m1-cache.log`,
    `<data-disk>/anykyty-test/screens-m1-cache/`.
 - The 1280x720 attempt is the closest M1 evidence: async-off, 480 s, no

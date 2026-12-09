@@ -34,9 +34,9 @@ which is the authoritative M1–M6 index.
   of scope for the current phase.
 
 M2 test-count correction: the committed
-`gta6/evidence/2026-12-07/m2/ctest.txt` is 23/23 = 6 capture/replay + 17
+`title-tools/evidence/2026-12-07/m2/ctest.txt` is 23/23 = 6 capture/replay + 17
 shader/recompiler. The 11 APR tests are separate in
-`gta6/evidence/2026-12-07/m1/apr-ctest.txt`; the combined distinct coverage is
+`title-tools/evidence/2026-12-07/m1/apr-ctest.txt`; the combined distinct coverage is
 11 APR + 6 capture + 17 shader/recompiler = 34 tests.
 
 The v0.1.0 statements below remain accurate for that release; they are not
@@ -274,7 +274,7 @@ That range is 263.6 GiB. RADV Polaris caps `maxBufferSize` and
 current mirror design cannot admit the title on this GPU. A `SIGSEGV` in
 `libSceAgcDriver.prx+0x836b8f` follows the refusal. There was no new MCE, no
 GPU reset and no thermal event. See
-`anykyty-runs/2026-12-06-gta6/evidence/RUN-REPORT-2026-12-06.md` for the full
+`anykyty-runs/2026-12-06-title-tools/evidence/RUN-REPORT-2026-12-06.md` for the full
 evidence. This is a software/mirror limitation, not a compiler or build-type
 issue.
 

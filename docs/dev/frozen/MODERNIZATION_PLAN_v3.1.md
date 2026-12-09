@@ -179,8 +179,8 @@ Merge-hotspot rule: one owner per hotspot per batch. No concurrent edits to
   traceable; the other upstream hashes are not present in local history and
   require donor-ref verification.
 - Create `docs/dev/MILESTONES.md` as the single authoritative index.
-- Correct stale `docs/STATUS.md`, `docs/KNOWN_ISSUES.md`, `gta6/KNOWN_ISSUES.md`,
-  and `gta6/VERIFICATION.md` wording, especially KI-23 and the 413 s clean-run
+- Correct stale `docs/STATUS.md`, `docs/KNOWN_ISSUES.md`, `title-tools/KNOWN_ISSUES.md`,
+  and `title-tools/VERIFICATION.md` wording, especially KI-23 and the 413 s clean-run
   failure.
 - Add dated notes to M1/M2 research documents.
 
