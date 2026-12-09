@@ -26,6 +26,10 @@
 #include "graphics/host_gpu/renderer/rayTracingCheck.h"
 #include "graphics/host_gpu/renderer/waveSplitCheck.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/rage_native/adapter/memoryTrackerBacking.h"
+#include "graphics/rage_native/backend/vulkanBackend.h"
+#include "graphics/rage_native/resourceBroker/resourceBroker.h"
+#include <unordered_map>
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "common/skipLog.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -287,6 +291,129 @@ bool RenderExecutor::TryLinearCopy(const HW::ComputeShaderInfo& cs, uint32_t gro
 	return controls[0] != 0 && ConsumeReplicate(destination, source, controls[0], controls[1], group_x);
 }
 
+
+namespace {
+
+// RAGE-native compute PoC state (Phase 3, COMPUTE_POC.md §3): process-lifetime
+// backend/broker/pipeline for the buffer-fill arm. Env-gated by
+// KYTY_RAGE_NATIVE_COMPUTE (default off); any failure falls back to the
+// frozen FillBuffer path with nothing recorded.
+struct NativeComputeState {
+	std::unique_ptr<RageNative::MemoryTrackerBackingStore> backing;
+	std::unique_ptr<RageNative::ResourceBroker>            broker;
+	std::unique_ptr<RageNative::VulkanBackend>             backend;
+	RageNative::ComputePipeline                            pipeline{};
+	bool                                                     tried = false;
+	bool                                                     failed = false;
+	vk::DescriptorPool                                     pool = nullptr;
+	std::uint32_t                                          sets_used = 0;
+	std::mutex                                             mutex;
+	std::unordered_map<std::uint64_t, RageNative::ResourceHandle> handles;
+};
+
+NativeComputeState& NativeComputeStateInstance() {
+	static NativeComputeState state;
+	return state;
+}
+
+bool NativeComputeEnsure(GraphicContext& graphics) {
+	auto& state = NativeComputeStateInstance();
+	std::lock_guard lock(state.mutex);
+	if (state.tried) return !state.failed;
+	state.tried = true;
+	const auto fail = [&](const char* what) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("rage-native compute: disabled ({}); frozen fill path unchanged\n", what));
+		state.failed = true;
+		return false;
+	};
+	state.backing = std::make_unique<RageNative::MemoryTrackerBackingStore>(nullptr, nullptr);
+	state.broker = std::make_unique<RageNative::ResourceBroker>(*state.backing);
+	const auto device = static_cast<VkDevice>(graphics.device);
+	state.backend = std::make_unique<RageNative::VulkanBackend>(
+	    device, RageNative::LoadVulkanDispatch(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, device),
+	    *state.broker);
+	RageNative::ComputePipelineDesc desc {};
+	desc.queue_family = graphics.queue_family;
+	const auto props = graphics.GetPhysicalDeviceProperties();
+	desc.device_tag = fmt::format("vendor:{:x} device:{:x}", props.vendorID, props.deviceID);
+	desc.driver_tag = fmt::format("vendor:{:x} driver:{:x}", props.vendorID, props.driverVersion);
+	const auto created = state.backend->CreateComputePipeline(desc);
+	if (!created) return fail("pipeline creation");
+	state.pipeline = created.value;
+	vk::DescriptorPoolSize pool_size {};
+	pool_size.type = vk::DescriptorType::eStorageBuffer;
+	pool_size.descriptorCount = 4096;
+	vk::DescriptorPoolCreateInfo pool_info {};
+	pool_info.maxSets = 4096;
+	pool_info.poolSizeCount = 1;
+	pool_info.pPoolSizes = &pool_size;
+	if (graphics.device.createDescriptorPool(&pool_info, nullptr, &state.pool) != vk::Result::eSuccess) {
+		return fail("descriptor pool creation");
+	}
+	Log::WriteToConsoleAndLog("rage-native compute: native buffer-fill arm enabled (KYTY_RAGE_NATIVE_COMPUTE)\n");
+	return true;
+}
+
+bool NativeComputeRecordFill(CommandBuffer& command, Buffer& dst, std::uint64_t dst_offset, std::uint64_t addr) {
+	auto& state = NativeComputeStateInstance();
+	std::lock_guard lock(state.mutex);
+	if (state.broker == nullptr || state.backend == nullptr || !state.pipeline.valid()) return false;
+	if (state.sets_used >= 4096) return false;
+	auto& graphics = command.GetContext().GetGraphics();
+	auto handle_it = state.handles.find(addr);
+	if (handle_it == state.handles.end()) {
+		RageNative::MemoryTrackerBackingStore::GuestRangeDescriptor descriptor {};
+		descriptor.vaddr = addr;
+		descriptor.size = 256;
+		descriptor.kind = RageNative::ResourceKind::Buffer;
+		descriptor.residency = RageNative::ResidencyTier::DeviceLocal;
+		descriptor.name = "native.compute.fill.dst";
+		const auto backing = state.backing->RegisterGuestRange(std::move(descriptor));
+		if (backing == 0) return false;
+		const auto attached = state.broker->AttachResource(backing);
+		if (!attached) return false;
+		handle_it = state.handles.emplace(addr, attached.value).first;
+	}
+	vk::DescriptorSetLayout layout {state.pipeline.set_layout};
+	vk::DescriptorSetAllocateInfo alloc_info {};
+	alloc_info.descriptorPool = state.pool;
+	alloc_info.descriptorSetCount = 1;
+	alloc_info.pSetLayouts = &layout;
+	vk::DescriptorSet set = nullptr;
+	if (graphics.device.allocateDescriptorSets(&alloc_info, &set) != vk::Result::eSuccess) return false;
+	++state.sets_used;
+	vk::DescriptorBufferInfo buffer_info {};
+	buffer_info.buffer = dst.Handle();
+	buffer_info.offset = dst_offset;
+	buffer_info.range = 256;
+	vk::WriteDescriptorSet write {};
+	write.dstSet = set;
+	write.descriptorType = vk::DescriptorType::eStorageBuffer;
+	write.descriptorCount = 1;
+	write.pBufferInfo = &buffer_info;
+	graphics.device.updateDescriptorSets(1, &write, 0, nullptr);
+	RageNative::PassDesc pass_desc {};
+	pass_desc.id = {1};
+	pass_desc.usages = {{handle_it->second, RageNative::AccessMode::ReadWrite,
+	                     RageNative::PipelineStageAbstract::ComputeShader}};
+	if (!state.backend->BeginPass(pass_desc)) return false;
+	const auto cmd = static_cast<VkCommandBuffer>(command.Handle().Direct());
+	const auto bound = state.backend->BindComputeResources(cmd, state.pipeline, static_cast<VkDescriptorSet>(set));
+	const auto recorded = bound && state.backend->RecordComputeDispatch(cmd, state.pipeline, 1, 1, 1);
+	state.backend->EndPass();
+	if (!recorded) return false;
+	vk::MemoryBarrier barrier {};
+	barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
+	barrier.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eHostRead;
+	command.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+	                                 vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eAllCommands,
+	                                 vk::DependencyFlags {}, 1, &barrier, 0, nullptr, 0, nullptr);
+	return true;
+}
+
+} // namespace
+
 bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
                                           CommandBuffer& command, uint32_t group_x,
                                           uint32_t group_y, uint32_t group_z, uint32_t mode) {
@@ -364,7 +491,29 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 			m_refused_fill = {descriptor.Base48(), size, packed_clear};
 			return false;
 		}
-		m_context.GetBufferCache().FillBuffer(descriptor.Base48(), size, packed_clear, false);
+		bool native_done = false;
+		if (packed_clear == 0 && size == 256 && mode == 0x41u && !input.dispatch_thread_dimensions &&
+		    group_x == 1 && group_y == 1 && group_z == 1 && input.threads_num[0] == 64 &&
+		    input.threads_num[1] == 1 && input.threads_num[2] == 1 &&
+		    RageNative::ComputeEnabledFromEnv() && NativeComputeEnsure(m_context.GetGraphics())) {
+			auto& buffer_cache = m_context.GetBufferCache();
+			if (buffer_cache.IsRegionGpuModified(descriptor.Base48(), size)) {
+				buffer_cache.NoteNativeFillWrite(descriptor.Base48(), size);
+				cache.InvalidateMemoryFromGPU(descriptor.Base48(), size);
+				auto [dst, dst_offset] = buffer_cache.ObtainRange(descriptor.Base48(), size, true, true);
+				if (dst != nullptr && !buffer_cache.InMirror(dst)) {
+					cache.ProtectPendingImageWriteBacks(descriptor.Base48(), size);
+					if (NativeComputeRecordFill(command, *dst, dst_offset, descriptor.Base48())) {
+						cache.ApplyPartialBufferCopy(descriptor.Base48(), size, *dst, dst_offset);
+						cache.NoteMetaFill(descriptor.Base48(), size, 0, false);
+						native_done = true;
+					}
+				}
+			}
+		}
+		if (!native_done) {
+			m_context.GetBufferCache().FillBuffer(descriptor.Base48(), size, packed_clear, false);
+		}
 	}
 	static std::atomic<uint32_t> logged_clears {0};
 	if (logged_clears.fetch_add(1, std::memory_order_relaxed) < 32) {

@@ -3134,6 +3134,11 @@ void BufferCache::DrainHostCopies() {
 	}
 }
 
+void BufferCache::NoteNativeFillWrite(uint64_t vaddr, uint64_t size) {
+	m_gpu_write_epochs.NoteWrite(vaddr, size);
+	(void)m_texture_cache.ClearMeta({vaddr, size});
+}
+
 void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds) {
 	if ((vaddr & 3u) != 0 || size == 0 || (size & 3u) != 0 || size > UINT64_MAX - vaddr) {
 		EXIT("BufferCache: fill range must be dword aligned\n");
