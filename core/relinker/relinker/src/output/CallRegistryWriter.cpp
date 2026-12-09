@@ -5,9 +5,7 @@
 
 namespace Relinker {
 
-static std::string _jsonString(const std::string& s) {
-    std::string out;
-    out.reserve(s.size() + 2);
+static void _appendJsonString(std::string& out, const std::string& s) {
     out.push_back('"');
     for (std::size_t i = 0; i < s.size();) {
         const auto c = static_cast<unsigned char>(s[i]);
@@ -62,7 +60,6 @@ static std::string _jsonString(const std::string& s) {
         i += count + 1;
     }
     out.push_back('"');
-    return out;
 }
 
 static std::string _hexOffset(FileByteOffset v) {
@@ -73,23 +70,32 @@ static std::string _hexOffset(FileByteOffset v) {
 }
 
 std::string CallRegistryWriter::WriteCallRegistry(const std::vector<CallRegistryEntry>& entries) {
-    std::ostringstream out;
-    out << "[\n";
+    std::size_t totalCallSites = 0;
+    for (const auto& e : entries)
+        totalCallSites += e.CallSites.size();
+    std::string out;
+    out.reserve(4 + entries.size() * 256 + totalCallSites * 16);
+    out += "[\n";
 
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const auto& e = entries[i];
-        out << "  {\n";
-        out << "    \"nid\": " << _jsonString(e.Nid) << ",\n";
-        out << "    \"library\": " << _jsonString(e.Library) << ",\n";
-        out << "    \"relocationType\": " << _jsonString(e.RelocationTypeString) << ",\n";
-        out << "    \"relocationOffset\": " << _hexOffset(e.RelocationOffset) << ",\n";
-        out << "    \"targetSection\": " << _jsonString(e.TargetSection) << ",\n";
-        out << "    \"targetOffset\": " << _hexOffset(e.TargetOffset) << ",\n";
-        out << "    \"callSites\": [";
+        out += "  {\n    \"nid\": ";
+        _appendJsonString(out, e.Nid);
+        out += ",\n    \"library\": ";
+        _appendJsonString(out, e.Library);
+        out += ",\n    \"relocationType\": ";
+        _appendJsonString(out, e.RelocationTypeString);
+        out += ",\n    \"relocationOffset\": ";
+        _appendHexOffset(out, e.RelocationOffset);
+        out += ",\n    \"targetSection\": ";
+        _appendJsonString(out, e.TargetSection);
+        out += ",\n    \"targetOffset\": ";
+        _appendHexOffset(out, e.TargetOffset);
+        out += ",\n    \"callSites\": [";
 
         for (std::size_t j = 0; j < e.CallSites.size(); ++j) {
-            if (j > 0) out << ", ";
-            out << _hexOffset(e.CallSites[j]);
+            if (j > 0) out += ", ";
+            _appendHexOffset(out, e.CallSites[j]);
         }
 
         out << "],\n";
@@ -100,8 +106,45 @@ std::string CallRegistryWriter::WriteCallRegistry(const std::vector<CallRegistry
         out << "\n";
     }
 
-    out << "]\n";
-    return out.str();
+    out += "]\n";
+    return out;
+}
+
+std::string CallRegistryWriter::WriteModuleImports(const std::vector<CallRegistryEntry>& entries) {
+    std::string out;
+    out.reserve(4 + entries.size() * 128);
+    out += "[\n";
+
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const auto& e = entries[i];
+        out += "  {\n    \"nid\": ";
+        _appendJsonString(out, e.Nid);
+        out += ",\n    \"library\": ";
+        _appendJsonString(out, e.Library);
+        out += ",\n    \"targetOffset\": ";
+        _appendHexOffset(out, e.TargetOffset);
+        if (e.Weak) out += ",\n    \"weak\": true";
+        out += "\n  }";
+        if (i + 1 < entries.size()) out.push_back(',');
+        out.push_back('\n');
+    }
+
+    out += "]\n";
+    return out;
+}
+
+std::string CallRegistryWriter::WriteNeededLibraries(const std::vector<std::string>& libraries) {
+    std::string out;
+    out.reserve(4 + libraries.size() * 32);
+    out += "[\n";
+    for (std::size_t index = 0; index < libraries.size(); ++index) {
+        out += "  ";
+        _appendJsonString(out, libraries[index]);
+        if (index + 1 < libraries.size()) out.push_back(',');
+        out.push_back('\n');
+    }
+    out += "]\n";
+    return out;
 }
 
 std::string CallRegistryWriter::WriteModuleImports(const std::vector<CallRegistryEntry>& entries) {

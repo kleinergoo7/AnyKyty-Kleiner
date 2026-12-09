@@ -1,6 +1,7 @@
 #include <codegen/x86/X64InstructionDecoder.hpp>
 #include <codegen/x86/X64OpcodeConstants.hpp>
 #include <codegen/CodegenException.hpp>
+#include <array>
 #include <cstring>
 
 namespace Codegen {
@@ -49,7 +50,6 @@ std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t 
 
     if (pos >= available) {
         throw CodegenException("Instruction truncated after prefixes");
-    }
 
     std::uint8_t opcode = data[pos];
     pos += 1;
@@ -62,22 +62,16 @@ std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t 
     bool threeByteEscape = false;
 
     if (opcode == OneByteVex2) {
-        if (pos >= available) {
-            throw CodegenException("Instruction truncated after VEX2 prefix");
-        }
+        if (pos >= available) throw CodegenException("Instruction truncated after VEX2 prefix");
         vexPresent = true;
         vexMap = 1;
         pos += 1;
     } else if (opcode == OneByteVex3) {
-        if (pos >= available) {
-            throw CodegenException("Instruction truncated after VEX3 prefix");
-        }
+        if (pos >= available) throw CodegenException("Instruction truncated after VEX3 prefix");
         vexPresent = true;
         vexMap = static_cast<std::uint8_t>(data[pos] & Vex3MapMask);
         pos += 1;
-        if (pos >= available) {
-            throw CodegenException("Instruction truncated after VEX3 prefix");
-        }
+        if (pos >= available) throw CodegenException("Instruction truncated after VEX3 prefix");
         pos += 1;
     } else if (opcode == XopPrefix && pos < available && (data[pos] & Vex3MapMask) >= XopMapMin) {
         if (pos + 1 >= available) {
@@ -86,28 +80,28 @@ std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t 
         xopMap = static_cast<std::uint8_t>(data[pos] & Vex3MapMask);
         pos += 2;
     } else if (opcode == EvexPrefix) {
-        if (pos + 2 >= available) {
-            throw CodegenException("Instruction truncated after EVEX prefix");
-        }
+        if (pos + 2 >= available) throw CodegenException("Instruction truncated after EVEX prefix");
         evexPresent = true;
         vexMap = static_cast<std::uint8_t>(data[pos] & EvexMapMask);
         pos += 3;
     } else if (opcode == TwoByteOpcodeEscape) {
-        if (pos >= available) {
-            throw CodegenException("Instruction truncated after two-byte opcode escape");
-        }
+        if (pos >= available) throw CodegenException("Instruction truncated after two-byte opcode escape");
         twoByteOpcode = true;
         opcode = data[pos];
         pos += 1;
+        if constexpr (FillInfo) {
+            info.IsTwoByteOpcode = true;
+            info.Opcode = opcode;
+        }
         if (opcode == ThreeByteEscape38 || opcode == ThreeByteEscape3A) {
             threeByteEscape = true;
             threeByteMap = opcode;
-            if (pos >= available) {
-                throw CodegenException("Instruction truncated after three-byte opcode escape");
-            }
+            if (pos >= available) throw CodegenException("Instruction truncated after three-byte opcode escape");
             opcode = data[pos];
             pos += 1;
         }
+    } else if constexpr (FillInfo) {
+        info.Opcode = opcode;
     }
 
     if (vexPresent || evexPresent || xopMap != 0) {
@@ -118,8 +112,10 @@ std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t 
         pos += 1;
     }
 
+    const std::size_t afterOpcodePos = pos;
     bool hasModRm = false;
     std::size_t immediateSize = ImmSizeNone;
+    bool registerOnlyModRm = false;
 
     const bool vectorImmediate = vexMap == 1 && ((opcode >= 0x70 && opcode <= 0x73) || opcode == 0xC2 || opcode == 0xC4 || opcode == 0xC5 || opcode == 0xC6);
 
@@ -135,20 +131,15 @@ std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t 
             hasModRm = false;
         } else {
             hasModRm = true;
-            if (vexMap == Vex3Map0F3A || vectorImmediate) {
+            const bool vectorImmediate = vexMap == 1 && ((opcode >= 0x70 && opcode <= 0x73) || opcode == 0xC2 || opcode == 0xC4 || opcode == 0xC5 || opcode == 0xC6);
+            const std::uint8_t mapImm3a = evexPresent ? EvexMap0F3A : Vex3Map0F3A;
+            if (vexMap == mapImm3a || vectorImmediate)
                 immediateSize = ImmSize8;
-            }
-        }
-    } else if (evexPresent) {
-        hasModRm = true;
-        if (vexMap == EvexMap0F3A || vectorImmediate) {
-            immediateSize = ImmSize8;
         }
     } else if (threeByteEscape) {
         hasModRm = true;
-        if (threeByteMap == ThreeByteEscape3A) {
+        if (threeByteMap == ThreeByteEscape3A)
             immediateSize = ImmSize8;
-        }
     } else if (!twoByteOpcode) {
         if ((opcode >= OneByteModRmRangeAMin && opcode <= OneByteModRmRangeAMax) ||
             (opcode >= OneByteModRmRangeBMin && opcode <= OneByteModRmRangeBMax) ||
@@ -215,6 +206,24 @@ std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t 
             (opcode >= OneByteInOutImm8Min && opcode <= OneByteInOutImm8Max) ||
             opcode == OneByteInt) {
             immediateSize = ImmSize8;
+            break;
+        case ImmKind16:
+            immediateSize = ImmSize16;
+            break;
+        case ImmKindEnter:
+            immediateSize = ImmSizeEnter;
+            break;
+        case ImmKindOp:
+            immediateSize = operandImmediateSize;
+            break;
+        case ImmKindMovReg:
+            immediateSize = rexW ? ImmSize64 : operandImmediateSize;
+            break;
+        case ImmKindMoffs:
+            immediateSize = addressSizeOverride ? ImmSize32 : ImmSize64;
+            break;
+        default:
+            break;
         }
 
         if (opcode == OneByteRetImm16 || opcode == OneByteRetFarImm16) {
@@ -229,14 +238,20 @@ std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t 
             immediateSize = addressSizeOverride ? ImmSize32 : ImmSize64;
         }
     } else {
-        if (opcode == TwoByteExtrqInsertqImm8Imm8) {
-            if (!operandSizeOverride && !repnePrefix) {
+        const std::uint8_t attr = kTwoByteTable[opcode];
+        hasModRm = (attr & kAttrModRm) != 0;
+        registerOnlyModRm = (attr & kAttrRegOnlyModRm) != 0;
+        const std::uint8_t immKind = attr & kAttrImmMask;
+        if (immKind == ImmKind8) {
+            immediateSize = ImmSize8;
+        } else if (immKind == ImmKindOp) {
+            immediateSize = operandImmediateSize;
+        } else if (immKind == ImmKindSse4a78) {
+            if (!operandSizeOverride && !repnePrefix)
                 throw CodegenException("Unsupported 0F 78 opcode without SSE4A prefix");
-            }
-            hasModRm = true;
             immediateSize = ImmSize16;
-        } else if (opcode == TwoByteExtrqInsertqModRm) {
-            if (!operandSizeOverride && !repnePrefix) {
+        } else if (attr & kAttrSse4a79) {
+            if (!operandSizeOverride && !repnePrefix)
                 throw CodegenException("Unsupported 0F 79 opcode without SSE4A prefix");
             }
             hasModRm = true;
@@ -287,13 +302,13 @@ std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t 
         if (pos + immediateSize > available) {
             throw CodegenException("Instruction truncated in immediate operand");
         }
-        return pos + immediateSize;
+        return totalLength;
     }
 
-    if (pos >= available) {
+    if (pos >= available)
         throw CodegenException("Instruction truncated before ModRM byte");
-    }
 
+    const std::size_t modrmPos = pos;
     const std::uint8_t modrm = data[pos];
     pos += 1;
 
@@ -311,23 +326,18 @@ std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t 
     }
 
     if (mod != ModRmModRegister && rm == ModRmRmSibPresent) {
-        if (pos >= available) {
+        if (pos >= available)
             throw CodegenException("Instruction truncated before SIB byte");
-        }
         const std::uint8_t sib = data[pos];
         const auto base = static_cast<std::uint8_t>(sib & SibBaseMask);
         pos += 1;
-
-        if (mod == ModRmModIndirect && base == SibBaseDisp32) {
+        if (mod == ModRmModIndirect && base == SibBaseDisp32)
             pos += Disp32Size;
-        }
     }
 
     if (mod == ModRmModDisp8) {
         pos += Disp8Size;
-    } else if (mod == ModRmModDisp32) {
-        pos += Disp32Size;
-    } else if (mod == ModRmModIndirect && rm == ModRmRmRipRelative) {
+    } else if (mod == ModRmModDisp32 || (mod == ModRmModIndirect && rm == ModRmRmRipRelative)) {
         pos += Disp32Size;
     }
 
@@ -498,28 +508,20 @@ DecodedInstructionInfo X64InstructionDecoder::DecodeInstruction(
             if (mod != ModRmModRegister)
                 info.HasMemoryOperand = true;
             if (reg == 2) {
-                if (mod == ModRmModIndirect && rm == ModRmRmRipRelative) {
-                    info.FlowKind = ControlFlowKind::Call;
-                    info.HasRipRelativeDisp = true;
-                    info.RipRelativeDispOffset = pos + 1;
-                } else {
-                    info.FlowKind = ControlFlowKind::IndirectCall;
-                }
-                return info;
+                info.FlowKind = info.HasRipRelativeDisp ? ControlFlowKind::Call : ControlFlowKind::IndirectCall;
+                return pos;
             }
             if (reg == 4) {
-                if (mod == ModRmModIndirect && rm == ModRmRmRipRelative) {
+                if (info.HasRipRelativeDisp) {
                     std::int32_t disp = 0;
-                    std::memcpy(&disp, data + pos + 1, 4);
+                    std::memcpy(&disp, data + modrmPos + 1, 4);
                     info.FlowKind = ControlFlowKind::UnconditionalJump;
-                    info.HasRipRelativeDisp = true;
-                    info.RipRelativeDispOffset = pos + 1;
                     info.HasBranchTarget = true;
                     info.BranchDisp = disp;
                 } else {
                     info.FlowKind = ControlFlowKind::IndirectJump;
                 }
-                return info;
+                return pos;
             }
             if (reg == 3 || reg == 5) {
                 if (mod == ModRmModIndirect && rm == ModRmRmRipRelative) {
@@ -530,8 +532,10 @@ DecodedInstructionInfo X64InstructionDecoder::DecodeInstruction(
                 return info;
             }
         }
+        if (op == OneByteLea)
+            info.HasMemoryOperand = false;
     } else {
-        if (op == 0x0B) {
+        if (op == TwoByteUd1 || op == TwoByteUd0) {
             info.FlowKind = ControlFlowKind::Trap;
             return info;
         }
@@ -631,6 +635,27 @@ DecodedInstructionInfo X64InstructionDecoder::DecodeInstruction(
         info.SegmentPrefix = 0;
 
     info.FlowKind = ControlFlowKind::Sequential;
+    return pos;
+}
+
+}
+
+std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t available) const {
+    if (const std::size_t fastLen = TryDecodeLengthFast(data, available); fastLen != 0)
+        return fastLen;
+    DecodedInstructionInfo unused{};
+    return DecodeImpl<false>(data, available, unused);
+}
+
+DecodedInstructionInfo X64InstructionDecoder::DecodeInstruction(
+    const std::uint8_t* data,
+    std::size_t available
+) const {
+    DecodedInstructionInfo info{};
+    std::size_t fastLen = 0;
+    if (TryDecodeFast(data, available, info, fastLen))
+        return info;
+    DecodeImpl<true>(data, available, info);
     return info;
 }
 

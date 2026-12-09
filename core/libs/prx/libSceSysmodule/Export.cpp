@@ -39,6 +39,9 @@ constexpr int kRtldNow = 2;
 constexpr std::uint32_t kMeasuredInternalUnloadedModuleId = 0x800000c4u;
 
 const char* findModuleName(const std::uint32_t id) {
+    const auto& tables = flatModuleTables();
+    if (id < kLowTableSize) return tables.lowNames[id];
+    if (id >= kHighTableBase && id - kHighTableBase < kHighTableSize) return tables.highNames[id - kHighTableBase];
     const auto it = kModuleTable.find(id);
     return it != kModuleTable.end() ? it->second : nullptr;
 }
@@ -282,7 +285,7 @@ int APS5_VABI sceSysmoduleLoadModule(std::uint16_t id) {
         return 0;
     }
     std::lock_guard<std::mutex> lock(gMutex);
-    gLoadCount[id]++;
+    incrementLoadCountLocked(id);
     return 0;
 }
 
@@ -323,7 +326,145 @@ int APS5_VABI sceSysmoduleUnloadModule(std::uint16_t id) {
     if (it == gLoadCount.end() || it->second < 1) {
         return SCE_SYSMODULE_ERROR_UNLOADED;
     }
-    it->second--;
+    if (!findModuleName(id)) {
+        if (isMeasuredRejectedInternalId(id)) {
+            return SCE_SYSMODULE_ERROR_INVALID_VALUE;
+        }
+        throw std::runtime_error(std::string("sceSysmoduleLoadModuleInternal: unknown id ") + std::to_string(id));
+    }
+    std::lock_guard<std::mutex> lock(gMutex);
+    incrementLoadCountLocked(id);
+    return 0;
+}
+
+int APS5_VABI sceSysmoduleUnloadModuleInternal(std::uint32_t id) {
+    if ((id & 0x7fffffffu) == 0) {
+        return SCE_SYSMODULE_ERROR_INVALID_VALUE;
+    }
+    if (!findModuleName(id)) {
+        if (isMeasuredRejectedInternalId(id)) {
+            return SCE_SYSMODULE_ERROR_INVALID_VALUE;
+        }
+        throw std::runtime_error(std::string("sceSysmoduleUnloadModuleInternal: unknown id ") + std::to_string(id));
+    }
+    std::lock_guard<std::mutex> lock(gMutex);
+    return decrementLoadCountLocked(id) ? 0 : SCE_SYSMODULE_ERROR_UNLOADED;
+}
+
+int APS5_VABI sceSysmoduleUnloadModuleInternalWithArg(std::uint32_t id, int argc, void* argv, std::uint64_t unk, int* ret) {
+    (void)argc;
+    (void)argv;
+    (void)unk;
+    if ((id & 0x7fffffffu) == 0) {
+        return SCE_SYSMODULE_ERROR_INVALID_VALUE;
+    }
+    if (!findModuleName(id)) {
+        throw std::runtime_error(std::string("sceSysmoduleUnloadModuleInternalWithArg: unknown id ") + std::to_string(id));
+    }
+    std::lock_guard<std::mutex> lock(gMutex);
+    if (!isModuleLoadedLocked(id)) {
+        return SCE_SYSMODULE_ERROR_UNLOADED;
+    }
+    if (ret) {
+        const int val = 0;
+        const int savedErrno = errno;
+        const bool copied = GuestCopyOut_nid_no_patch(ret, &val, sizeof(val));
+        errno = savedErrno;
+        if (!copied) {
+            throw std::runtime_error("sceSysmoduleUnloadModuleInternalWithArg: invalid ret pointer");
+        }
+    }
+    decrementLoadCountLocked(id);
+    return 0;
+}
+
+int APS5_VABI sceSysmoduleIsLoadedInternal(std::uint32_t id) {
+    if ((id & 0x7fffffffu) == 0) {
+        return SCE_SYSMODULE_ERROR_INVALID_VALUE;
+    }
+    if (!findModuleName(id)) {
+        if (id == kMeasuredInternalUnloadedModuleId) {
+            return SCE_SYSMODULE_ERROR_UNLOADED;
+        }
+        if (isMeasuredRejectedInternalId(id) || id == 0x00ffffffu) {
+            return SCE_SYSMODULE_ERROR_INVALID_VALUE;
+        }
+        throw std::runtime_error(std::string("sceSysmoduleIsLoadedInternal: unknown id ") + std::to_string(id));
+    }
+    return isModuleCurrentlyLoaded(id) ? 0 : SCE_SYSMODULE_ERROR_UNLOADED;
+}
+
+int APS5_VABI sceSysmoduleIsCalledFromSysModule(const void* address) {
+    ModuleInfoEx info{};
+    if (sceKernelGetModuleInfoFromAddr(reinterpret_cast<std::uint64_t>(address), 1, &info) != 0) return 0;
+    const auto value = reinterpret_cast<std::uint64_t>(address);
+    bool executable = false;
+    for (std::uint32_t index = 0; index < info.segment_count; ++index) {
+        const auto& segment = info.segments[index];
+        if ((segment.prot & 4) != 0 && value >= segment.address && value - segment.address < segment.size) {
+            executable = true;
+            break;
+        }
+    }
+    if (!executable) return 0;
+    const std::string_view module(info.name);
+    std::lock_guard lock(gMutex);
+    for (const std::uint32_t id : gLoadedIds) {
+        const char* name = findModuleName(id);
+        if (name == nullptr) continue;
+        const std::string_view expected(name);
+        if (module == expected ||
+            (module.size() == expected.size() + 4 && module.starts_with(expected) && module.ends_with(".prx")) ||
+            (module.size() == expected.size() + 10 && module.starts_with(expected) && module.ends_with(".guest.prx"))) return 1;
+    }
+    return 0;
+}
+
+int APS5_VABI sceSysmoduleIsCameraPreloaded() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+KernelModule APS5_VABI sceSysmoduleLoadModuleByNameInternal(const char* fname, std::size_t args, const void* argp, std::uint32_t flags, int* res) {
+    if (fname == nullptr) return static_cast<KernelModule>(SCE_KERNEL_ERROR_EINVAL);
+    char path[0x100];
+    std::string name;
+    const int copyError = CopyGuestString_nid_no_patch(fname, sizeof(path), name);
+    if (copyError == 63) {
+        name.resize(sizeof(path));
+        if (!GuestCopyIn_nid_no_patch(name.data(), fname, sizeof(path))) return static_cast<KernelModule>(SCE_KERNEL_ERROR_EFAULT);
+    } else if (copyError != 0) {
+        return static_cast<KernelModule>(SCE_KERNEL_ERROR_EFAULT);
+    }
+    const char* sandbox = sceKernelGetFsSandboxRandomWord();
+    KernelModule result = static_cast<KernelModule>(SCE_KERNEL_ERROR_ENOENT);
+    const auto attempt = [&](const char* root, const char* tier, const char* ext) {
+        std::snprintf(path, sizeof(path), "/%s/%s/lib/%s.%s", root, tier, name.c_str(), ext);
+        result = sceKernelLoadStartModule(path, args, argp, flags, nullptr, res);
+        return result > 0;
+    };
+    if (sandbox != nullptr &&
+        (attempt(sandbox, "priv_ex", "sprx") || attempt(sandbox, "common_ex", "sprx") ||
+         attempt(sandbox, "priv", "sprx") || attempt(sandbox, "common", "sprx"))) return result;
+    if (attempt("system_ex", "priv_ex", "sprx") || attempt("system_ex", "common_ex", "sprx") ||
+        attempt("system", "priv", "sprx") || attempt("system", "common", "sprx")) return result;
+    if (sandbox != nullptr && (attempt(sandbox, "priv", "prx") || attempt(sandbox, "common", "prx"))) return result;
+    if (attempt("system", "priv", "prx") || attempt("system", "common", "prx")) return result;
+    return result;
+}
+
+int APS5_VABI sceSysmoduleMapLibcForLibkernel() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceSysmodulePreloadModuleForLibkernel() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceSysmoduleUnloadModuleByNameInternal() {
+    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 

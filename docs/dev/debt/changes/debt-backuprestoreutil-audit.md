@@ -1,0 +1,9 @@
+# libSceBackupRestoreUtil
+
+## remove [The uninitialized answers]
+
+## add Unknown function info
+
+- [sceBackupRestoreUtilBackupData, sceBackupRestoreUtilCalcRequiredSize, sceBackupRestoreUtilCancelBackupData, sceBackupRestoreUtilCancelCalcRequiredSize, sceBackupRestoreUtilCancelGetRequiredSize, sceBackupRestoreUtilCancelGetTitles, sceBackupRestoreUtilCancelRestoreData, sceBackupRestoreUtilDeleteBackupData and sceBackupRestoreUtilGetBackupDataInfo](../../../core/libs/prx/libSceBackupRestoreUtil/Export.cpp) (libSceBackupRestoreUtil) - return `0x81300000`, only the 32-bit result being claimed, because `sceBackupRestoreUtilInitialize` throws and the library is never initialized here. In firmware 13.42's `libSceBackupRestoreUtil.sprx` (SHA-256 `7bd336b468f2ace0b5e9959535ff79543a3b68bc6e0d5738c2b00445a1e71aec`), read from disassembly and not run on a console, each loads the pointer at `0xc018` first and returns `0x81300000` when null. Names, signatures and the error's name are unverified.
+
+- [sceBackupRestoreUtilGetBackupParam, sceBackupRestoreUtilGetBackupProgress, sceBackupRestoreUtilGetBackupTelemetryInfo, sceBackupRestoreUtilGetRequiredSize, sceBackupRestoreUtilGetRestoreFailedTitles, sceBackupRestoreUtilGetRestoreProgress, sceBackupRestoreUtilGetRestoreTelemetryInfo, sceBackupRestoreUtilGetTitles, sceBackupRestoreUtilPrepareBackup and sceBackupRestoreUtilRestoreData](../../../core/libs/prx/libSceBackupRestoreUtil/Export.cpp) (libSceBackupRestoreUtil) - return `0x81300000` (32-bit result only) before initialization, matching firmware 13.42 disassembly (`7bd336b468f2ace0b5e9959535ff79543a3b68bc6e0d5738c2b00445a1e71aec`), not run on a console: the pointer at `0xc018` starts null beyond its segment's file data, `sceBackupRestoreUtilInitialize` passes its address on at `0xb5c` and `sceBackupRestoreUtilTerminate` clears it. Names, signatures and the error's name are unverified.

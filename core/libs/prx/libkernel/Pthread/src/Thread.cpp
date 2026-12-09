@@ -1355,6 +1355,7 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
     if (handle == 0)
         throw std::system_error(errno, std::generic_category(), "Creating guest thread");
     p->nativeHandle = reinterpret_cast<void*>(handle);
+    ApplyHostThreadPriority(p.get(), p->priority.load(std::memory_order_relaxed));
     native.release();
     try {
         initialized.get();

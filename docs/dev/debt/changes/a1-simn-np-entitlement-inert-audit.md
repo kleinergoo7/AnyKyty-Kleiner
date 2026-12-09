@@ -1,0 +1,6 @@
+# libSceNpEntitlementAccess
+
+## add Silent stubs
+
+- [sceNpEntitlementAccessRequestServiceEntitlementInfo, sceNpEntitlementAccessPollServiceEntitlementInfo, sceNpEntitlementAccessRequestServiceEntitlementInfoList, sceNpEntitlementAccessPollServiceEntitlementInfoList, sceNpEntitlementAccessRequestUnifiedEntitlementInfo, sceNpEntitlementAccessPollUnifiedEntitlementInfo, sceNpEntitlementAccessRequestUnifiedEntitlementInfoList, sceNpEntitlementAccessPollUnifiedEntitlementInfoList](../../../core/libs/prx/libSceNpEntitlementAccess/Export.cpp) unconditionally return `SCE_NP_ERROR_SIGNED_OUT` (`0x80550006`) without validating arguments, tracking request IDs, or writing results because PSN sign-in is absent. Closes when: entitlement lookup/request state tracking is implemented or console signed-out error precedence is measured and tested.
+- [sceNpEntitlementAccessRequestConsumeServiceEntitlement](../../../core/libs/prx/libSceNpEntitlementAccess/Export.cpp) unconditionally returns `SCE_NP_ERROR_SIGNED_OUT` (`0x80550006`) without validating pointers/counts or creating a request (matching `sceNpEntitlementAccessRequestConsumeUnifiedEntitlement` and `sceNpEntitlementAccessPollConsumeEntitlement`). Closes when: signed-in entitlement consumption and console offline/signed-out validation precedence are implemented and tested.

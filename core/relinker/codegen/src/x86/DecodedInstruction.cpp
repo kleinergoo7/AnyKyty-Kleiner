@@ -1,9 +1,6 @@
 #include <codegen/x86/DecodedInstruction.hpp>
-#include <codegen/x86/X64OpcodeConstants.hpp>
 
 namespace Codegen {
-
-using namespace X64OpcodeConstants;
 
 std::size_t DecodedInstruction::_skipPrefixesAndRex(
     bool* outHasOperandSizePrefix,

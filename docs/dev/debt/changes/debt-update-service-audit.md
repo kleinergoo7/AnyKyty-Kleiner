@@ -1,0 +1,7 @@
+# libSceUpdateService
+
+## add Unknown function info
+
+- [sceUpsrvUpdateCheckDoCheckSystemWithDownloadTypeForSettings, sceUpsrvUpdateCheckDoCheckSystemWithReleaseType, sceUpsrvUpdateConfirmUpdate, sceUpsrvUpdateStartUpdateMode and sceUpsrvUpdateStartUpdateModeWithParam](../../../core/libs/prx/libSceUpdateService/Export.cpp) - parameterless import-resolution placeholders that return `UpdateServiceNotInitialized` (`0x80182402`) without reading arguments because `sceUpsrvInitialize` throws `NotImplemented_nid_no_patch`. Prototypes and post-initialization behavior are unverified. Closes when: initialization, system-update check/confirm/start ABI contracts, and runtime tests are implemented.
+
+- [libSceUpdateServiceUnknown_33Z2z4kXKq0_nid_no_patch, libSceUpdateServiceUnknown_ItlDmxWppec_nid_no_patch, libSceUpdateServiceUnknown_SpnzKCdKA_plus_4_nid_no_patch, libSceUpdateServiceUnknown_sEcvo34_plus_ihg_nid_no_patch, libSceUpdateServiceUnknown_vrw9HD_minus_1Gs0_nid_no_patch and libSceUpdateServiceUnknown_yyy3cEojLOw_nid_no_patch](../../../core/libs/prx/libSceUpdateService/Export.cpp) - unidentified NID-bound parameterless placeholders; five return `0x80182402` (`UpdateServiceNotInitialized`) and `libSceUpdateServiceUnknown_SpnzKCdKA_plus_4_nid_no_patch` returns `0` without reading arguments. Symbol names, signatures, and runtime behavior are unknown. Closes when: NIDs are resolved, signatures and behavior are verified, and runtime tests cover them.
