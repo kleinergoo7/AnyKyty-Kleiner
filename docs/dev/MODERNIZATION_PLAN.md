@@ -776,6 +776,23 @@ spilled; board 5.6/8.0 GiB; local 5.17/8.16 GiB; 3,529 shader modules, 881
 pipelines. The ring is on `kytyGpuRecord`. This is resource/dispatch churn, not
 pipeline compilation.
 
+### Ring root cause and safeguard activation (2026-12-09)
+
+Breadcrumbs name the hang: a non-indexed indirect draw with VS
+`0x6f9e978243267b71` / PS `0x35062359573ec117` (one of the 16-bit count-loop
+shaders) reads a 3D image bound near `0xffff` and runs up to 65,535 iterations
+per pixel, crossing the 10 s amdgpu watchdog. Memory is an amplifier, not the
+trigger.
+
+Critical flaw found: the producer-range validation added earlier lived inside
+the `KYTY_DIAG_COUNT_WORD`-gated diagnostic pass, so **normal gameplay never
+validated** and still rang. Fix: the pass now always validates count-image loops
+(traced 3D image), while observation marks/logging remain env-gated. This is the
+temporary safeguard; the stale/misread source remains to be fixed. A guarded
+run also exposed a separate guest-mirror window-table refusal (same window
+bouncing slots, repack 4x/2 s), in the M3/M5 desk, not the ring cause.
+
+
 
 Input-driven seeded runs (seed-base-7, Cross/Return via xdotool, window-targeted
 screenshots) reach a shader-compile progress screen and then the quarter loading
