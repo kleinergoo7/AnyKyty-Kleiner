@@ -1369,6 +1369,7 @@ private:
 	void BuildManifestModule(uint32_t index, std::span<const uint32_t> code,
 	                         std::span<const uint32_t> back_code, const std::stop_token& stop, bool guest_traversal = false);
 	void FinishStartupIfIdle();
+	void QueueLateModulePreparation();
 	void CreateManifestPipeline(uint32_t index, const std::stop_token& stop);
 	void CreateManifestGraphicsPipeline(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
 	                                    bool from_assets, bool stored, const std::stop_token& stop, bool resumed = false,

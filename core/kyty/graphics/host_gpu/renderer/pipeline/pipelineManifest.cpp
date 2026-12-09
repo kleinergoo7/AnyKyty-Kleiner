@@ -21,6 +21,7 @@
 #endif
 #include "graphics/host_gpu/renderer/pipeline/manifestAdmission.h"
 #include "graphics/host_gpu/renderer/pipeline/manifestStartup.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineLate.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.h"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
@@ -344,7 +345,7 @@ struct PipelineCache::ManifestState {
 	std::unordered_set<uint64_t>       known_code;
 	bool                               known_code_read = false;
 	std::vector<uint8_t>               module_refused;
-	enum class Hold : uint8_t { None, Held, Superseded, Released };
+	enum class Hold : uint8_t { None, Held, Superseded, Released, Late };
 	std::vector<uint32_t>              module_generic;
 	std::vector<Hold>                  module_hold;
 	std::vector<uint32_t>              held_open;
@@ -360,6 +361,11 @@ struct PipelineCache::ManifestState {
 	std::vector<uint8_t>               upgrade_deferred;
 	uint32_t                           superseded_modules   = 0;
 	uint32_t                           superseded_pipelines = 0;
+	uint32_t                           late_modules         = 0;
+	uint32_t                           late_queued          = 0;
+	uint32_t                           late_skipped         = 0;
+	bool                               retain_superseded_code = false;
+	bool                               late_preparation_queued = false;
 	std::vector<std::vector<uint32_t>> module_pipelines;
 	std::vector<uint8_t>               missing_modules;
 	std::vector<uint32_t>              module_rank;
@@ -843,7 +849,9 @@ struct PipelineCache::ManifestState {
 		    index);
 	}
 
-	[[nodiscard]] uint32_t ModulesDone() const { return built + found + failed + generic_refused + superseded_modules; }
+	[[nodiscard]] uint32_t ModulesDone() const {
+		return built + found + failed + generic_refused + superseded_modules + late_modules;
+	}
 
 	[[nodiscard]] uint32_t PipelinesDone() const {
 		return pipelines + pipelines_known + pipelines_failed + pipelines_skipped + superseded_pipelines +
@@ -851,7 +859,8 @@ struct PipelineCache::ManifestState {
 	}
 
 	[[nodiscard]] bool Runnable(uint32_t index) const {
-		return module_hold[index] != Hold::Held && module_hold[index] != Hold::Superseded;
+		return module_hold[index] != Hold::Held && module_hold[index] != Hold::Superseded &&
+		       module_hold[index] != Hold::Late;
 	}
 
 	[[nodiscard]] bool GenericDecided(uint32_t generic) const {
@@ -933,7 +942,10 @@ struct PipelineCache::ManifestState {
 		for (const auto hash: {module.code_hash, module.back_hash}) {
 			if (hash == 0) continue;
 			auto& entry = code.at(hash);
-			if (entry.readers != 0 && --entry.readers == 0) entry.words = nullptr;
+			// Keep the guest code of a superseded exact module resident so the
+			// bounded late-preparation pass can translate it without waiting for
+			// a guest mapping that never happens for a cache-only session.
+			if (entry.readers != 0 && --entry.readers == 0 && !retain_superseded_code) entry.words = nullptr;
 		}
 	}
 
@@ -1339,6 +1351,32 @@ std::filesystem::path ManifestSeedPath() {
 	return value != nullptr && *value != '\0' ? Common::PathFromUtf8(value) : std::filesystem::path {};
 }
 
+// Post-start preparation of exact stages the startup window left to their
+// generic forms, including mesh programs that run as compute without native
+// mesh shaders. It is a background pass; the render thread never waits for it.
+uint32_t LatePrepareLimit() {
+	static const uint32_t limit = [] {
+		const char* value = std::getenv("KYTY_PIPELINE_LATE_PREPARE");
+		if (value == nullptr || *value == '\0') return 2048u;
+		uint64_t parsed = 0;
+		if (!ParseNumber(std::string_view(value), parsed, 10)) return 2048u;
+		return static_cast<uint32_t>(std::min<uint64_t>(parsed, 1u << 20));
+	}();
+	return limit;
+}
+
+uint64_t LatePrepareWordLimit() {
+	static const uint64_t limit = [] {
+		const char* value = std::getenv("KYTY_PIPELINE_LATE_PREPARE_MB");
+		if (value == nullptr || *value == '\0') return uint64_t {0};
+		uint64_t mib = 0;
+		if (!ParseNumber(std::string_view(value), mib, 10)) return uint64_t {0};
+		if (mib > (std::numeric_limits<uint64_t>::max() >> 20u)) return std::numeric_limits<uint64_t>::max();
+		return mib << 20u >> 2u;
+	}();
+	return limit;
+}
+
 }
 
 bool PipelineCache::HasStartupPipelineData() {
@@ -1372,7 +1410,8 @@ void PipelineCache::StartManifestWorkers() {
 		                                            m_restore_jobs.size());
 		const bool prepare_samplers = !state.sampler_plan_modules.empty();
 		state.startup_total += prepare_samplers ? 1u : 0u;
-		state.startup_done = state.found + state.superseded_modules + state.superseded_pipelines;
+		state.startup_done =
+		    state.found + state.superseded_modules + state.superseded_pipelines + state.late_modules;
 		state.scanning.store(!state.code.empty() || prepare_samplers, std::memory_order_relaxed);
 		state.startup = state.startup_total != state.startup_done;
 		if (state.startup) {
@@ -1634,8 +1673,9 @@ void PipelineCache::OpenManifest() {
 	const bool record = Config::PipelineManifestRecord() || warm;
 	const auto title  = PipelineCacheTitleId();
 	m_manifest.reset(new ManifestState());
-	m_manifest->restore_jobs         = &m_restore_jobs;
-	m_manifest->defer_before_lookups = !m_graphics.precache_rebuild_vulkan;
+	m_manifest->restore_jobs           = &m_restore_jobs;
+	m_manifest->defer_before_lookups   = !m_graphics.precache_rebuild_vulkan;
+	m_manifest->retain_superseded_code = LatePrepareLimit() != 0;
 	auto& state = *m_manifest;
 	const auto workers = ManifestWorkerCount();
 	state.admission.SetLimit(static_cast<uint32_t>(workers));
@@ -1906,19 +1946,10 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 	std::vector<uint32_t> indices(loaded.modules.size(), ManifestPipeline::NoStage);
 	std::vector<uint32_t> new_modules;
 	std::vector<uint32_t> new_pipelines;
-	uint32_t unsupported = 0;
-	const auto supported = [&](const ManifestModule& module) {
-		return module.stage != ShaderType::Mesh || m_graphics.mesh_shader_enabled;
-	};
+	uint32_t              unsupported = 0;
 	std::vector<uint64_t> identities(loaded.modules.size());
 	for (uint32_t i = 0; i < loaded.modules.size(); i++) {
-		const auto& module = loaded.modules[i];
-		identities[i]      = ManifestModuleIdentity(module, StaticKey(module));
-		if (!supported(module)) {
-			++unsupported;
-			ManifestLog("[kyty-startup] unresolved_module stage={} program={:016x} variant={:016x} reason=unsupported_stage",
-			            static_cast<unsigned>(module.stage), module.ProgramHash(), identities[i]);
-		}
+		identities[i] = ManifestModuleIdentity(loaded.modules[i], StaticKey(loaded.modules[i]));
 	}
 	std::unique_lock records_lock(state.mutex);
 	const auto       locked = std::chrono::steady_clock::now();
@@ -1927,7 +1958,6 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 #endif
 	auto next_module = static_cast<uint32_t>(state.warm_modules.size());
 	for (uint32_t i = 0; i < loaded.modules.size(); i++) {
-		if (!supported(loaded.modules[i])) continue;
 		const auto [found, inserted] = state.warm_index.try_emplace(identities[i], next_module);
 		if (inserted) {
 			new_modules.push_back(i);
@@ -1939,9 +1969,15 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 	records_lock.unlock();
 	for (uint32_t i = 0; i < loaded.pipelines.size(); i++) {
 		auto& pipeline = loaded.pipelines[i];
-		const bool unsupported_stage = std::ranges::any_of(pipeline.stages, [&](auto stage) {
-			return stage != ManifestPipeline::NoStage && indices[stage] == ManifestPipeline::NoStage;
+		const bool mesh_stage = std::ranges::any_of(pipeline.stages, [&](auto stage) {
+			return stage != ManifestPipeline::NoStage && stage < loaded.modules.size() &&
+			       loaded.modules[stage].stage == ShaderType::Mesh;
 		});
+		const bool unsupported_stage =
+		    (mesh_stage && !m_graphics.mesh_shader_enabled) ||
+		    std::ranges::any_of(pipeline.stages, [&](auto stage) {
+			    return stage != ManifestPipeline::NoStage && indices[stage] == ManifestPipeline::NoStage;
+		    });
 		if (unsupported_stage) {
 			++unsupported;
 			ManifestLog("[kyty-startup] unresolved_graphics variant={:016x} reason=unsupported_stage",
@@ -2019,6 +2055,7 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 		for (const auto loaded_index: new_modules) {
 			state.warm_modules.push_back(std::move(loaded.modules[loaded_index]));
 			const auto& module = state.warm_modules.back();
+			const bool late = module.stage == ShaderType::Mesh && !m_graphics.mesh_shader_enabled;
 			state.missing_code.push_back(0);
 			state.module_rank.push_back(UseRank(module.ProgramHash()));
 			state.module_words.push_back(0);
@@ -2028,15 +2065,20 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 			state.module_refused.push_back(0);
 			state.module_pipelines.emplace_back();
 			state.module_generic.push_back(ManifestNoStage);
-			state.module_hold.push_back(ManifestState::Hold::None);
+			state.module_hold.push_back(late ? ManifestState::Hold::Late : ManifestState::Hold::None);
 			state.held_open.push_back(0);
 			state.held_wanted.push_back(0);
 			state.generic_pipelines.emplace_back();
 			state.generic_exacts.emplace_back();
+			if (late) {
+				++state.late_modules;
+				if (state.startup) ++state.startup_done;
+			}
 		}
 		std::vector<uint32_t> held;
 		for (uint32_t index = first_module; index < state.warm_modules.size(); ++index) {
 			const auto& module = state.warm_modules[index];
+			if (state.module_hold[index] == ManifestState::Hold::Late) continue;
 			if (!ManifestServedByGenericForm(module)) continue;
 			const auto generic = ManifestGenericForm(module);
 			const auto found   = state.warm_index.find(ManifestModuleIdentity(generic, StaticKey(generic)));
@@ -4389,7 +4431,8 @@ void PipelineCache::FinishStartupIfIdle() {
 		PostDueDriverCache(true);
 	}
 	const auto unresolved_modules = std::ranges::count(state.modules, nullptr) - state.generic_refused -
-	                                static_cast<std::ptrdiff_t>(state.superseded_modules);
+	                                static_cast<std::ptrdiff_t>(state.superseded_modules) -
+	                                static_cast<std::ptrdiff_t>(state.late_modules);
 	const auto unresolved_graphics = std::ranges::count_if(state.missing_modules, ManifestPipelineUnresolved);
 	for (size_t i = 0; i < state.missing_modules.size(); ++i) {
 		if (!ManifestPipelineUnresolved(state.missing_modules[i])) continue;
@@ -4397,7 +4440,10 @@ void PipelineCache::FinishStartupIfIdle() {
 		            ManifestPipelineIdentity(state.warm_pipelines[i]));
 	}
 	for (size_t i = 0; i < state.modules.size(); ++i) {
-		if (state.modules[i] != nullptr || state.module_hold[i] == ManifestState::Hold::Superseded) continue;
+		if (state.modules[i] != nullptr || state.module_hold[i] == ManifestState::Hold::Superseded ||
+		    state.module_hold[i] == ManifestState::Hold::Late) {
+			continue;
+		}
 		const auto& record = state.warm_modules[i];
 		if (state.module_refused[i] != 0) {
 			ManifestLog("[kyty-startup] generic_refused stage={} program={:016x} variant={:016x} reason={}",
@@ -4444,6 +4490,83 @@ void PipelineCache::FinishStartupIfIdle() {
 		            "at a time; {} startup pipelines a draw or dispatch needed first came from the driver cache at once",
 		            state.deferred_compiles, state.compile_queue.BackgroundLimit(), state.first_use_loads);
 	}
+	QueueLateModulePreparation();
+}
+
+void PipelineCache::QueueLateModulePreparation() {
+	auto& state = *m_manifest;
+	if (state.late_preparation_queued) return;
+	state.late_preparation_queued = true;
+	const auto limit = LatePrepareLimit();
+	if (limit == 0) {
+		ManifestLog("Pipeline manifest: late module preparation disabled; {} exact stages stay lazy", state.late_modules);
+		return;
+	}
+	std::vector<LateModuleCandidate> candidates;
+	candidates.reserve(state.warm_modules.size());
+	const auto words_of = [&](const ManifestModule& module) {
+		uint64_t words = 0;
+		for (const auto hash: {module.code_hash, module.back_hash}) {
+			if (hash == 0) continue;
+			const auto found = state.code.find(hash);
+			if (found != state.code.end() && found->second.words != nullptr) words += found->second.words->size();
+		}
+		return words;
+	};
+	uint32_t held_candidates = 0;
+	for (uint32_t index = 0; index < state.warm_modules.size(); ++index) {
+		if (state.modules[index] != nullptr) continue;
+		const auto hold = state.module_hold[index];
+		if (hold != ManifestState::Hold::Late && hold != ManifestState::Hold::Superseded &&
+		    hold != ManifestState::Hold::Held) {
+			continue;
+		}
+		if (state.missing_code[index] != 0) continue;
+		if (hold == ManifestState::Hold::Superseded) {
+			const auto generic = state.module_generic[index];
+			if (generic == ManifestNoStage) continue;
+		}
+		const auto& module = state.warm_modules[index];
+		// Late graphics stages are the measured first-draw cost. Preparing an
+		// exact compute stage would create its compute pipeline here, and large
+		// compute pipelines take seconds each; their pipelines are already
+		// restored from the binary cache when first used.
+		if (module.stage == ShaderType::Compute) continue;
+		held_candidates += hold == ManifestState::Hold::Held ? 1u : 0u;
+		candidates.push_back({.index                  = index,
+		                      .rank                   = state.module_rank[index],
+		                      .code_words             = words_of(module),
+		                      .referenced_by_pipeline = !state.module_pipelines[index].empty(),
+		                      .mesh_as_compute        = hold == ManifestState::Hold::Late});
+	}
+	const auto selected          = SelectLateModules(candidates, limit, LatePrepareWordLimit());
+	const auto superseded_before = state.superseded_modules;
+	state.late_queued            = static_cast<uint32_t>(selected.size());
+	state.late_skipped           = static_cast<uint32_t>(candidates.size() - selected.size());
+	for (const auto index: selected) {
+		const auto hold = state.module_hold[index];
+		if (hold == ManifestState::Hold::Late) {
+			if (state.late_modules != 0) --state.late_modules;
+			state.module_hold[index] = ManifestState::Hold::Held;
+			state.held_wanted[index] = 1;
+			state.QueueModule(index);
+		} else if (hold == ManifestState::Hold::Superseded) {
+			state.ReviveExact(index);
+			state.held_wanted[index] = 1;
+			state.DecideExact(index);
+		} else {
+			// An exact stage held for a generic form that no startup pipeline
+			// needed. Build it now; a later generic decision no longer has to
+			// translate it on the render thread.
+			state.held_wanted[index] = 1;
+			state.QueueModule(index);
+		}
+	}
+	ManifestLog("[kyty-startup] late module preparation: {} candidates ({} held), {} queued, {} over budget; "
+	            "limit {} modules, {} words; {} exact stages were superseded",
+	            candidates.size(), held_candidates, state.late_queued, state.late_skipped, limit,
+	            LatePrepareWordLimit(), superseded_before);
+	state.available.notify_all();
 }
 
 bool PipelineCache::WaitForStartupManifest(std::chrono::milliseconds timeout, uint32_t& done,
