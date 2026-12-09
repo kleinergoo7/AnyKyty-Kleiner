@@ -287,6 +287,28 @@ BackendStatus VulkanBackend::DrawIndexed(VkCommandBuffer cmd, const GraphicsPipe
 	                              vertex_offset, first_instance, true, true);
 }
 
+BackendStatus VulkanBackend::DrawBoundReplay(VkCommandBuffer cmd, VkPipeline pipeline, VkPipelineLayout layout,
+                                             uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
+                                             uint32_t first_instance) {
+	if (cmd == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "DrawBoundReplay: null command buffer");
+	}
+	if (pipeline == VK_NULL_HANDLE || layout == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::PipelineInvalid, "DrawBoundReplay: invalid pipeline/layout");
+	}
+	if (vertex_count == 0 || instance_count == 0) {
+		return BackendStatus::Failure(BackendError::InvalidArgument,
+		                              "DrawBoundReplay: vertex/instance count must be nonzero");
+	}
+	if (dispatch_.cmd_bind_pipeline == nullptr || dispatch_.cmd_draw == nullptr) {
+		return BackendStatus::Failure(BackendError::MissingDispatch,
+		                              "DrawBoundReplay: incomplete Vulkan draw dispatch (bind-pipeline/draw)");
+	}
+	dispatch_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+	dispatch_.cmd_draw(cmd, vertex_count, instance_count, first_vertex, first_instance);
+	return BackendStatus::Success();
+}
+
 BackendStatus VulkanBackend::DrawReplay(VkCommandBuffer cmd, const GraphicsPipeline& pipeline, VkDescriptorSet set,
                                         uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
                                         uint32_t first_instance) {

@@ -107,6 +107,9 @@ public:
 	                                VkDescriptorSet set, uint32_t index_count, uint32_t instance_count,
 	                                uint32_t first_index, int32_t vertex_offset,
 	                                uint32_t first_instance) override;
+	BackendStatus DrawBoundReplay(VkCommandBuffer cmd, VkPipeline pipeline, VkPipelineLayout layout,
+	                              uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
+	                              uint32_t first_instance) override;
 	GraphicsPipelineResult AdoptGraphicsPipeline(const GraphicsPipelineDesc& desc) override;
 	void                   ReleaseGraphicsPipeline(GraphicsPipeline& pipeline) noexcept override;
 	BackendStatus DrawIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, uint32_t count,

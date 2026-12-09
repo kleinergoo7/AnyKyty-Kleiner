@@ -72,6 +72,11 @@ bool CompositeEnvValueEnabled(const char* value) noexcept {
 	return !(value[0] == '0' && value[1] == '\0');
 }
 
+bool DrawEnabledFromEnv() noexcept {
+	return CompositeEnvValueEnabled(std::getenv("KYTY_NATIVE_BACKEND_DRAW")) ||
+	       CompositeEnvValueEnabled(std::getenv("KYTY_RAGE_NATIVE_DRAW"));
+}
+
 bool CompositeEnabledFromEnv() noexcept {
 	// Legacy alias retained for existing harnesses/scripts.
 	return CompositeEnvValueEnabled(std::getenv("KYTY_NATIVE_BACKEND_COMPOSITE")) ||

@@ -315,6 +315,14 @@ public:
 	                                        VkDescriptorSet set, uint32_t index_count, uint32_t instance_count,
 	                                        uint32_t first_index, int32_t vertex_offset,
 	                                        uint32_t first_instance) = 0;
+	// Bound-pipeline replay (CP hookup v1): binds the adopted pipeline and
+	// draws, nothing else. Descriptors/viewport/scissor are owned by the
+	// frozen preparation that already recorded them; pass state is not
+	// re-required (stream replay). Inputs are POD so the whole call is
+	// trivially copyable into a CommandStream record.
+	virtual BackendStatus DrawBoundReplay(VkCommandBuffer cmd, VkPipeline pipeline, VkPipelineLayout layout,
+	                                      uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
+	                                      uint32_t first_instance) = 0;
 	// Wrap caller-owned handles without ownership (no registration, no
 	// destroy, no dispatch/device requirement): validates pipeline+layout
 	// and a nonzero caller pipeline_state_hash, carries the template key
@@ -384,6 +392,7 @@ protected:
 [[nodiscard]] TemplateKey MakeCompositeTemplateKey(const CompositePipelineDesc& desc);
 [[nodiscard]] bool        CompositeEnvValueEnabled(const char* value) noexcept;
 [[nodiscard]] bool        CompositeEnabledFromEnv() noexcept;
+[[nodiscard]] bool        DrawEnabledFromEnv() noexcept;
 // Compute analogue: resolved SPIR-V (empty span -> embedded default kernel,
 // hashed identically to passing the embedded words explicitly), entry point,
 // storage-buffer binding schema plus the explicit push-constant schema
