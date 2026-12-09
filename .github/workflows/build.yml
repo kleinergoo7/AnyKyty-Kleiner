@@ -2,9 +2,9 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'experimental/rage-native-backend']
   pull_request:
-    branches: [main]
+    branches: [main, 'experimental/rage-native-backend']
     types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:

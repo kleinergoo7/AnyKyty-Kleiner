@@ -36,8 +36,8 @@
 // This component owns no GPU resources and submits nothing. All public
 // methods are mutex-guarded. No exceptions, no RTTI, no Vulkan.
 
-#include "graphics/rage_native/resourceBroker/commandTemplate.h"
-#include "graphics/rage_native/resourceBroker/resourceTypes.h"
+#include "graphics/native_backend/resourceBroker/commandTemplate.h"
+#include "graphics/native_backend/resourceBroker/resourceTypes.h"
 
 #include <cstdint>
 #include <mutex>
@@ -47,7 +47,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace Libs::Graphics::RageNative {
+namespace Libs::Graphics::NativeBackend {
 
 class ResourceBroker {
 public:
@@ -164,4 +164,4 @@ private:
 	std::unordered_map<uint64_t, std::vector<UsageDeclaration>> pass_usages_; // pass value -> declarations
 };
 
-} // namespace Libs::Graphics::RageNative
+} // namespace Libs::Graphics::NativeBackend

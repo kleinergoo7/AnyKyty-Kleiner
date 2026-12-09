@@ -6,7 +6,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-sys.path.insert(0, str(ROOT / "tools" / "rage-native"))
+sys.path.insert(0, str(ROOT / "tools" / "native-backend"))
 
 from shader_catalog import (LARGE_SPIRV_WORDS, Catalog, CatalogEntry,
                             classify_invalidation, evaluate_gate, schedule_aot)

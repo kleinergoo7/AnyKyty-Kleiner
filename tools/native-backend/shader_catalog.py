@@ -19,7 +19,7 @@ import json
 from dataclasses import dataclass, field
 
 FORMAT_VERSION = 1
-DOMAIN = b"kyty-rage-native-shader-catalog-v1\x00"
+DOMAIN = b"kyty-native-backend-shader-catalog-v1\x00"
 # Mirrors LargeSpirvWords in pipelineManifest.cpp (24f47fa475).
 LARGE_SPIRV_WORDS = 50_000
 
@@ -72,7 +72,7 @@ class CatalogEntry:
     spirv_words: int = 0
     code_words: int = 0
     source: str = "manifest"
-    pass_id: str = ""           # RAGE/AGC pass signature when known (stream B/C)
+    pass_id: str = ""           # native/AGC pass signature when known (stream B/C)
     referenced_by_pipeline: bool = False
     mesh_as_compute: bool = False
     use_rank: int = 2**32 - 1   # .use order; UINT32_MAX = unranked

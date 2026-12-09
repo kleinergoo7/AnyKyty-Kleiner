@@ -1,6 +1,6 @@
 > **Superseded (2026-12-09).** This roadmap is frozen as reference. The
-> authoritative development plan is now `docs/dev/RAGE_NATIVE_BACKEND_PLAN.md`
-> on branch `experimental/rage-native-backend`. Frozen copy:
+> authoritative development plan is now `docs/dev/NATIVE_BACKEND_BACKEND_PLAN.md`
+> on branch `experimental/native-backend-backend`. Frozen copy:
 > `docs/dev/frozen/MODERNIZATION_PLAN_v3.1.md` at checkpoint
 > `559b861423` / tag `checkpoint/original-renderer-frozen-2026-12-09`.
 

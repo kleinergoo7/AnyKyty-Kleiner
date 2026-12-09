@@ -4,23 +4,23 @@
 // template-key stability, cleanup-on-failure, or the exact recorded
 // bind/dispatch call sequence, without ever touching a real driver.
 //
-// Guarded by RAGE_NATIVE_COMPUTE_BACKEND_TEST_MAIN for the same reason as
+// Guarded by NATIVE_BACKEND_COMPUTE_BACKEND_TEST_MAIN for the same reason as
 // backendTest.cpp: core/kyty/CMakeLists.txt globs graphics/**/*.cpp into
 // kyty_gpu, and without the guard this TU would add a second main().
 //
 // Wiring needed (integrator, tests/CMakeLists.txt is not edited here): add a
-// `rage_native_compute_backend_tests` target mirroring the backend one in
-// COMPOSITE_POC.md §4 (this TU + rageBackend.cpp + vulkanBackend.cpp +
-// resourceBroker.cpp + commandTemplate.cpp, RAGE_NATIVE_COMPUTE_BACKEND_TEST_MAIN=1).
+// `native_backend_compute_backend_tests` target mirroring the backend one in
+// COMPOSITE_POC.md §4 (this TU + nativeBackend.cpp + vulkanBackend.cpp +
+// resourceBroker.cpp + commandTemplate.cpp, NATIVE_BACKEND_COMPUTE_BACKEND_TEST_MAIN=1).
 // NOTE: tests/backendTest.cpp lines 209-215 still assert Dispatch/
 // DispatchIndirect == NotImplemented; that expectation is superseded by this
 // file (Dispatch now fails PipelineInvalid/InvalidArgument/MissingDispatch
 // before recording, or records for real) and must be updated by its owner.
 
-#include "graphics/rage_native/backend/computeShaders.h"
-#include "graphics/rage_native/backend/vulkanBackend.h"
+#include "graphics/native_backend/backend/computeShaders.h"
+#include "graphics/native_backend/backend/vulkanBackend.h"
 
-#ifdef RAGE_NATIVE_COMPUTE_BACKEND_TEST_MAIN
+#ifdef NATIVE_BACKEND_COMPUTE_BACKEND_TEST_MAIN
 
 #include <array>
 #include <cstdint>
@@ -32,7 +32,7 @@
 
 namespace {
 
-using namespace Libs::Graphics::RageNative;
+using namespace Libs::Graphics::NativeBackend;
 
 int g_checks   = 0;
 int g_failures = 0;
@@ -41,7 +41,7 @@ void Check(bool condition, const char* what) {
 	g_checks += 1;
 	if (!condition) {
 		g_failures += 1;
-		std::fprintf(stderr, "rage_native_compute_backend: FAIL: %s\n", what);
+		std::fprintf(stderr, "native_backend_compute_backend: FAIL: %s\n", what);
 	}
 }
 
@@ -639,9 +639,9 @@ int main() {
 		      "DestroyComputePipeline destroys the pipeline once and zeroes the handle");
 	}
 
-	std::printf("rage_native_compute_backend: %s (%d checks, %d failures)\n", g_failures == 0 ? "ok" : "FAILED",
+	std::printf("native_backend_compute_backend: %s (%d checks, %d failures)\n", g_failures == 0 ? "ok" : "FAILED",
 	            g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;
 }
 
-#endif // RAGE_NATIVE_COMPUTE_BACKEND_TEST_MAIN
+#endif // NATIVE_BACKEND_COMPUTE_BACKEND_TEST_MAIN

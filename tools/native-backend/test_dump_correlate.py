@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Synthetic tests for dump_correlate.py (stdlib only).
 
-Run: python3 tools/rage-native/test_dump_correlate.py
-  or python3 -m pytest tools/rage-native/test_dump_correlate.py
-  or python3 -m unittest discover -s tools/rage-native -p 'test_dump_correlate.py'
+Run: python3 tools/native-backend/test_dump_correlate.py
+  or python3 -m pytest tools/native-backend/test_dump_correlate.py
+  or python3 -m unittest discover -s tools/native-backend -p 'test_dump_correlate.py'
 
 All fixtures are synthetic filenames/JSONL built in memory (or a temp
 dir for the CLI test); no dump segment file is ever created or read.

@@ -1,9 +1,9 @@
-#include "graphics/rage_native/resourceBroker/resourceBroker.h"
+#include "graphics/native_backend/resourceBroker/resourceBroker.h"
 
 #include <mutex>
 #include <string>
 
-namespace Libs::Graphics::RageNative {
+namespace Libs::Graphics::NativeBackend {
 namespace {
 
 std::string AccessString(AccessMode access) {
@@ -149,4 +149,4 @@ ValidationResult ResourceBroker::ValidateTemplate(const CommandTemplate& tmpl, c
 	return result;
 }
 
-} // namespace Libs::Graphics::RageNative
+} // namespace Libs::Graphics::NativeBackend

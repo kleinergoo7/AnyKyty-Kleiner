@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(rage_native_rust_probe CXX)
+project(native_backend_rust_probe CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,7 +23,7 @@ if(WIN32 AND NOT RN_PROBE_RUST_TARGET STREQUAL "x86_64-pc-windows-gnu")
     message(FATAL_ERROR "probe supports x86_64-pc-windows-gnu only, got ${RN_PROBE_RUST_TARGET}")
 endif()
 
-set(RN_PROBE_LIB "${CMAKE_BINARY_DIR}/rage-native-rust/${RN_PROBE_RUST_TARGET}/release/librage_native_probe.a")
+set(RN_PROBE_LIB "${CMAKE_BINARY_DIR}/native-backend-rust/${RN_PROBE_RUST_TARGET}/release/libnative_backend_probe.a")
 
 set(RN_PROBE_CARGO_ENV "CARGO_NET_OFFLINE=true")
 if(WIN32)
@@ -47,7 +47,7 @@ add_custom_command(
         "${RN_PROBE_CARGO}" build --release --locked --offline --lib
         --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
         --target "${RN_PROBE_RUST_TARGET}"
-        --target-dir "${CMAKE_BINARY_DIR}/rage-native-rust"
+        --target-dir "${CMAKE_BINARY_DIR}/native-backend-rust"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/lib.rs" "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml" "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.lock"
     VERBATIM USES_TERMINAL)
 add_custom_target(rn_probe_staticlib DEPENDS "${RN_PROBE_LIB}")

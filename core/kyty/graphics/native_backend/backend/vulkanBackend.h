@@ -5,15 +5,15 @@
 // exercise every validation/failure path without linking the loader.
 // LoadVulkanDispatch() fills the table from a PFN_vkGetDeviceProcAddr.
 
-#include "graphics/rage_native/backend/compositeShaders.h"
-#include "graphics/rage_native/backend/computeShaders.h"
-#include "graphics/rage_native/backend/rageBackend.h"
+#include "graphics/native_backend/backend/compositeShaders.h"
+#include "graphics/native_backend/backend/computeShaders.h"
+#include "graphics/native_backend/backend/nativeBackend.h"
 
 #include <vulkan/vulkan_core.h>
 
 #include <vector>
 
-namespace Libs::Graphics::RageNative {
+namespace Libs::Graphics::NativeBackend {
 
 struct VulkanDispatch {
 	PFN_vkCreateShaderModule        create_shader_module        = nullptr;
@@ -63,7 +63,7 @@ struct VulkanDispatch {
 
 [[nodiscard]] VulkanDispatch LoadVulkanDispatch(PFN_vkGetDeviceProcAddr get_proc, VkDevice device) noexcept;
 
-class VulkanBackend final : public IRageBackend {
+class VulkanBackend final : public INativeBackend {
 public:
 	VulkanBackend(VkDevice device, VulkanDispatch dispatch, ResourceBroker& broker) noexcept;
 	~VulkanBackend() override;
@@ -132,4 +132,4 @@ private:
 	ComputePipeline bound_compute_pipeline_{};
 };
 
-} // namespace Libs::Graphics::RageNative
+} // namespace Libs::Graphics::NativeBackend

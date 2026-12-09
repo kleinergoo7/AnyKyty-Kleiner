@@ -2,15 +2,15 @@
 // Vulkan, no MemoryTracker: FakeBackingStore stands in for the future
 // adapter over MemoryTracker/GuestMirror/VMA (see ../resourceBroker/*.h).
 //
-// The whole file is guarded by RAGE_NATIVE_RESOURCE_BROKER_TEST_MAIN because
+// The whole file is guarded by NATIVE_BACKEND_RESOURCE_BROKER_TEST_MAIN because
 // core/kyty/CMakeLists.txt globs graphics/**/*.cpp into kyty_gpu: without the
 // guard this TU would put a second main() into the library. The standalone
 // tests/CMakeLists.txt defines the macro for the test target only. When the
 // kyty build compiles this TU the macro is absent and it is empty.
 
-#include "graphics/rage_native/resourceBroker/resourceBroker.h"
+#include "graphics/native_backend/resourceBroker/resourceBroker.h"
 
-#ifdef RAGE_NATIVE_RESOURCE_BROKER_TEST_MAIN
+#ifdef NATIVE_BACKEND_RESOURCE_BROKER_TEST_MAIN
 
 #include <array>
 #include <cstdint>
@@ -21,7 +21,7 @@
 
 namespace {
 
-using namespace Libs::Graphics::RageNative;
+using namespace Libs::Graphics::NativeBackend;
 
 int g_checks = 0;
 int g_failures = 0;
@@ -30,7 +30,7 @@ void Check(bool condition, const char* what) {
 	g_checks += 1;
 	if (!condition) {
 		g_failures += 1;
-		std::fprintf(stderr, "rage_native_resource_broker: FAIL: %s\n", what);
+		std::fprintf(stderr, "native_backend_resource_broker: FAIL: %s\n", what);
 	}
 }
 
@@ -402,9 +402,9 @@ int main() {
 	}
 	Check(broker.Release(tok21.value).ok, "cleanup release buf");
 
-	std::printf("rage_native_resource_broker: %s (%d checks, %d failures)\n", g_failures == 0 ? "ok" : "FAILED",
+	std::printf("native_backend_resource_broker: %s (%d checks, %d failures)\n", g_failures == 0 ? "ok" : "FAILED",
 	            g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;
 }
 
-#endif // RAGE_NATIVE_RESOURCE_BROKER_TEST_MAIN
+#endif // NATIVE_BACKEND_RESOURCE_BROKER_TEST_MAIN

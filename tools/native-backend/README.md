@@ -1,4 +1,4 @@
-# tools/rage-native — AGC tap inventory prototype (Workstream B)
+# tools/native-backend — AGC tap inventory prototype (Workstream B)
 
 Offline prototype only. **No runtime behavior changes.** Design:
 `docs/dev/experimental/AGC_TAP_DESIGN.md`.
@@ -6,9 +6,9 @@ Offline prototype only. **No runtime behavior changes.** Design:
 ## Run
 
 ```sh
-python3 tools/rage-native/test_agc_pass_inventory.py
-python3 tools/rage-native/agc_pass_inventory.py --bin stream.bin --queue 0
-python3 tools/rage-native/agc_pass_inventory.py --tap-jsonl tap.jsonl \
+python3 tools/native-backend/test_agc_pass_inventory.py
+python3 tools/native-backend/agc_pass_inventory.py --bin stream.bin --queue 0
+python3 tools/native-backend/agc_pass_inventory.py --tap-jsonl tap.jsonl \
     --reference draws=12 --reference dispatches=3
 ```
 
@@ -20,8 +20,8 @@ offsets/provenance plus explicit unknown buckets
 ## Inventory gate (L5)
 
 ```sh
-python3 tools/rage-native/test_inventory_gate.py
-python3 tools/rage-native/inventory_gate.py --tap tap.jsonl \
+python3 tools/native-backend/test_inventory_gate.py
+python3 tools/native-backend/inventory_gate.py --tap tap.jsonl \
     --reference-log game.log --window last --out verdict.json
 ```
 

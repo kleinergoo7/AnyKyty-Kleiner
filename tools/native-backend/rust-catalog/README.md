@@ -1,7 +1,7 @@
 # rage-catalog (standalone, default-OFF)
 
 Offline Rust implementation of the AOT shader-catalog prototype in
-`tools/rage-native/shader_catalog.py` (workstream E / stream L6), adopted for
+`tools/native-backend/shader_catalog.py` (workstream E / stream L6), adopted for
 offline-only use by `docs/dev/experimental/RUST_EVALUATION.md` §3.3. It is a
 standalone binary: no C++ runtime, CMake build, `PipelineCache`, recompiler,
 Vulkan, or cache file is touched, and no output of this tool may be fed to
@@ -14,7 +14,7 @@ parity" below).
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH" CARGO_NET_OFFLINE=true
-cd tools/rage-native/rust-catalog
+cd tools/native-backend/rust-catalog
 cargo test  --locked --offline --release
 cargo build --locked --offline --release
 ./target/release/rage-catalog --help
@@ -22,7 +22,7 @@ cargo build --locked --offline --release
 
 Zero crates.io dependencies (std only, own SHA-256 + canonical-JSON), so
 `--offline --locked` works from a cold cargo cache. This follows the
-zero-dependency precedent of `tools/rage-native/rust-probe/` and the
+zero-dependency precedent of `tools/native-backend/rust-probe/` and the
 "zero-dep preferred" rule in `RUST_EVALUATION.md` §4.2. The local cargo cache
 on the development machine contains no `sha2` and no `xxhash-rust` crate
 (checked 2026-12-09; `serde`/`serde_json` are present but unused), so nothing
@@ -97,7 +97,7 @@ Parity with `shader_catalog.py` is exact and tested:
   outside `0x20..=0x7e` as lowercase `\uXXXX` (astral characters as UTF-16
   surrogate pairs), duplicate object keys last-wins.
 - `_digest` replicates `hashlib.sha256` over
-  `b"kyty-rage-native-shader-catalog-v1\x00"` followed by each part prefixed
+  `b"kyty-native-backend-shader-catalog-v1\x00"` followed by each part prefixed
   with its length as little-endian `u64`; module/pipeline/catalog key field
   selection (including the prototype's `mods` quirk: `[module_key]` when
   `pipeline == ""`, else `[]`) is reproduced field-for-field.
@@ -108,7 +108,7 @@ Parity with `shader_catalog.py` is exact and tested:
   Regenerate them from the Python prototype with:
 
   ```sh
-  python3 tools/rage-native/rust-catalog/tools/gen_vectors.py
+  python3 tools/native-backend/rust-catalog/tools/gen_vectors.py
   ```
 
   `cargo test` then checks digests, byte-for-byte `Catalog.dumps()` text,

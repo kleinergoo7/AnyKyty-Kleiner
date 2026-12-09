@@ -1,10 +1,10 @@
 # AGC submit tap — discovery design (Workstream B, Phase 1)
 
 **Status:** design + offline prototype; no runtime wiring in this change.
-**Branch:** `experimental/rage-native-backend` @ `e79ca78584`. Frozen reference
+**Branch:** `experimental/native-backend-backend` @ `e79ca78584`. Frozen reference
 `modernization/m3-m4` @ `559b861423` untouched (original renderer, shader
 compiler, PM4 path, pipeline cache).
-**Plan:** `docs/dev/RAGE_NATIVE_BACKEND_PLAN.md` §3.1 layer 2, §4 Phase 1:
+**Plan:** `docs/dev/NATIVE_BACKEND_BACKEND_PLAN.md` §3.1 layer 2, §4 Phase 1:
 "Pass list matches reference draw/dispatch/barrier counts".
 
 The tap is a **discovery mechanism**: it records what the guest submitted,
@@ -249,7 +249,7 @@ an unexplained delta fails the gate. Frame-window rollup then checks
 
 ## 6. Prototype (this change, no runtime wiring)
 
-`tools/rage-native/agc_pass_inventory.py` — standalone Python (stdlib only)
+`tools/native-backend/agc_pass_inventory.py` — standalone Python (stdlib only)
 implementing exactly the §3 walk + §4 counting rules over:
 
 - a raw little-endian dword stream (`--bin file --queue N`), and
@@ -260,9 +260,9 @@ implementing exactly the §3 walk + §4 counting rules over:
 Indirect buffers are *not* dereferenced from raw bins (no guest memory);
 they are recorded as `IndirectBuffer` ops with the `indirect_unreadable`
 bucket — the same honest outcome as submitScan on GPU-written buffers.
-`tools/rage-native/test_agc_pass_inventory.py` covers synthetic
+`tools/native-backend/test_agc_pass_inventory.py` covers synthetic
 draw/dispatch/barrier/flip/marker/indirect/rewind/conditional streams.
-`tools/rage-native/README.md` specifies the future C++ wiring
+`tools/native-backend/README.md` specifies the future C++ wiring
 (env flag `KYTY_AGC_TAP=<path>`, default off; hook at T0+T1+T2 only) so the
 runtime change, when made, is a reviewed ~30-line addition following the
 `FrameRecorder` accept-lambda shape — explicitly **not** made here, because

@@ -3,7 +3,7 @@ use crate::sha256::{digest_hex, sha256_hex};
 use std::collections::BTreeMap;
 
 pub const FORMAT_VERSION: i64 = 1;
-pub const DOMAIN: &[u8] = b"kyty-rage-native-shader-catalog-v1\x00";
+pub const DOMAIN: &[u8] = b"kyty-native-backend-shader-catalog-v1\x00";
 pub const LARGE_SPIRV_WORDS: i64 = 50_000;
 
 pub const SOURCES: [&str; 6] = ["capture", "manifest", "pass", "seed", "runtime", "inventory"];

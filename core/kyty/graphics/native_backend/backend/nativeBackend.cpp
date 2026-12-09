@@ -1,11 +1,11 @@
-#include "graphics/rage_native/backend/compositeShaders.h"
-#include "graphics/rage_native/backend/computeShaders.h"
-#include "graphics/rage_native/backend/rageBackend.h"
+#include "graphics/native_backend/backend/compositeShaders.h"
+#include "graphics/native_backend/backend/computeShaders.h"
+#include "graphics/native_backend/backend/nativeBackend.h"
 
 #include <cstdlib>
 #include <string>
 
-namespace Libs::Graphics::RageNative {
+namespace Libs::Graphics::NativeBackend {
 namespace {
 
 constexpr uint64_t kFnvOffset = 1469598103934665603ull;
@@ -44,7 +44,7 @@ bool SpirVWordsValid(std::span<const uint32_t> words) noexcept {
 
 TemplateKey MakeCompositeTemplateKey(const CompositePipelineDesc& desc) {
 	TemplateKey key;
-	key.pass_signature_hash   = HashText(kFnvOffset, "rage_native/composite/v1");
+	key.pass_signature_hash   = HashText(kFnvOffset, "native_backend/composite/v1");
 	const std::span<const uint32_t> vertex_spirv =
 	    desc.vertex_spirv.empty() ? std::span<const uint32_t>(kCompositeVertexSpirV, kCompositeVertexSpirVCount)
 	                              : desc.vertex_spirv;
@@ -57,7 +57,7 @@ TemplateKey MakeCompositeTemplateKey(const CompositePipelineDesc& desc) {
 	key.pipeline_state_hash   = HashText(key.pipeline_state_hash, desc.vertex_entry);
 	key.pipeline_state_hash   = HashText(key.pipeline_state_hash, desc.fragment_entry);
 	key.binding_schema_hash   = HashText(kFnvOffset, "composite:set0/binding0:combined_image_sampler:fragment");
-	key.descriptor_layout_tag = "rage_composite_v1/set0-binding0-sampled";
+	key.descriptor_layout_tag = "native_composite_v1/set0-binding0-sampled";
 	key.barrier_pattern_hash  = HashText(kFnvOffset, "composite:undefined->color_attachment,draw3,color_attachment->after");
 	key.queue_family          = desc.queue_family;
 	key.feature_set_tag       = desc.feature_set_tag;
@@ -72,11 +72,15 @@ bool CompositeEnvValueEnabled(const char* value) noexcept {
 	return !(value[0] == '0' && value[1] == '\0');
 }
 
-bool CompositeEnabledFromEnv() noexcept { return CompositeEnvValueEnabled(std::getenv("KYTY_RAGE_NATIVE_COMPOSITE")); }
+bool CompositeEnabledFromEnv() noexcept {
+	// Legacy alias retained for existing harnesses/scripts.
+	return CompositeEnvValueEnabled(std::getenv("KYTY_NATIVE_BACKEND_COMPOSITE")) ||
+	       CompositeEnvValueEnabled(std::getenv("KYTY_RAGE_NATIVE_COMPOSITE"));
+}
 
 TemplateKey MakeComputeTemplateKey(const ComputePipelineDesc& desc) {
 	TemplateKey key;
-	key.pass_signature_hash   = HashText(kFnvOffset, "rage_native/compute/v1");
+	key.pass_signature_hash   = HashText(kFnvOffset, "native_backend/compute/v1");
 	const std::span<const uint32_t> spirv =
 	    desc.spirv.empty() ? std::span<const uint32_t>(kComputeFillSpirV, kComputeFillSpirVCount) : desc.spirv;
 	key.pipeline_state_hash   = HashWords(spirv);
@@ -90,7 +94,7 @@ TemplateKey MakeComputeTemplateKey(const ComputePipelineDesc& desc) {
 	key.binding_schema_hash = Mix(key.binding_schema_hash, static_cast<uint64_t>(desc.push_constant_offset));
 	key.binding_schema_hash =
 	    Mix(key.binding_schema_hash, static_cast<uint64_t>(desc.push_constant_size) * 1315423911ull);
-	key.descriptor_layout_tag = "rage_compute_v1/set0-binding0-storage-buffer+push8";
+	key.descriptor_layout_tag = "native_compute_v1/set0-binding0-storage-buffer+push8";
 	key.barrier_pattern_hash  = HashText(kFnvOffset, "compute:dispatch(compute_shader)");
 	key.queue_family          = desc.queue_family;
 	key.feature_set_tag       = desc.feature_set_tag;
@@ -102,6 +106,9 @@ TemplateKey MakeComputeTemplateKey(const ComputePipelineDesc& desc) {
 
 bool ComputeEnvValueEnabled(const char* value) noexcept { return CompositeEnvValueEnabled(value); }
 
-bool ComputeEnabledFromEnv() noexcept { return ComputeEnvValueEnabled(std::getenv("KYTY_RAGE_NATIVE_COMPUTE")); }
+bool ComputeEnabledFromEnv() noexcept {
+	return ComputeEnvValueEnabled(std::getenv("KYTY_NATIVE_BACKEND_COMPUTE")) ||
+	       ComputeEnvValueEnabled(std::getenv("KYTY_RAGE_NATIVE_COMPUTE"));
+}
 
-} // namespace Libs::Graphics::RageNative
+} // namespace Libs::Graphics::NativeBackend

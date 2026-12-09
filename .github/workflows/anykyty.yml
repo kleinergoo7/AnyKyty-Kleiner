@@ -2,12 +2,12 @@ name: AnyKyty
 
 on:
   push:
-    branches: [AnyKyty, 'test/**', '!test/integrate-*']
+    branches: [AnyKyty, 'test/**', '!test/integrate-*', 'experimental/rage-native-backend']
     paths-ignore:
       - '**.md'
       - LICENSE
   pull_request:
-    branches: [AnyKyty]
+    branches: [AnyKyty, 'experimental/rage-native-backend']
     types: [opened, synchronize, reopened]
   schedule:
     - cron: '17 4 * * *'

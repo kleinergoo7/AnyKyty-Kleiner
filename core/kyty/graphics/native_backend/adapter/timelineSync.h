@@ -31,7 +31,7 @@
 // receiver must WaitFor the point before accepting. That external wait
 // is the caller's obligation, pinned by the sequence docs and tests.
 
-#include "graphics/rage_native/resourceBroker/resourceTypes.h"
+#include "graphics/native_backend/resourceBroker/resourceTypes.h"
 
 #include <atomic>
 #include <cstdint>
@@ -40,7 +40,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #endif
 
-namespace Libs::Graphics::RageNative {
+namespace Libs::Graphics::NativeBackend {
 
 class ResourceBroker;
 
@@ -141,4 +141,4 @@ private:
 };
 #endif // defined(ANYPS5_KYTY)
 
-} // namespace Libs::Graphics::RageNative
+} // namespace Libs::Graphics::NativeBackend

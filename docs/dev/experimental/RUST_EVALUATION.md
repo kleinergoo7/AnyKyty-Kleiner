@@ -1,7 +1,7 @@
 # Rust evaluation — stream H (living document)
 
 **Status:** probe-measured 2026-12-09; decisions below are per component,
-not a blanket adopt/reject. Plan authority: `RAGE_NATIVE_BACKEND_PLAN.md`
+not a blanket adopt/reject. Plan authority: `NATIVE_BACKEND_BACKEND_PLAN.md`
 §2 ("Rust only where measurable benefit is demonstrated"), §3.2, §6.
 This document records each decision as required by §6.
 
@@ -94,7 +94,7 @@ validation. Scores: `++` strong, `+` favourable, `0` neutral,
   that C++ topo-sort is a measured frame-time line item, **and**
   (b) the graph is built per-frame (not once per pass template).
   Until then: implement the same deterministic Kahn algorithm in C++
-  inside `rage_native/pass`, with cycle-detection tests mirroring the
+  inside `native_backend/pass`, with cycle-detection tests mirroring the
   probe (`graph_orders_and_detects_cycle`).
 
 ### 3.2 Command-template cache — REJECT for the runtime cache
@@ -123,7 +123,7 @@ validation. Scores: `++` strong, `+` favourable, `0` neutral,
   tool or isolated loader, not the per-bind hot lookup. Adopt only
   with a measured cold-cache/malformed-store test suite.
 - **Decision:** runtime template cache in C++
-  (`rage_native/commandCache`), custom-hash `unordered_map` following
+  (`native_backend/commandCache`), custom-hash `unordered_map` following
   the `PipelineCache` precedent; keep the probe's
   validate-before-lookup test cases as the C++ test list.
 
@@ -136,7 +136,7 @@ validation. Scores: `++` strong, `+` favourable, `0` neutral,
   `PipelineCache` by `ProgramKey` — already built, already measured
   by the project's own PGO profile.
 - Stream E already prototyped the *shape* in Python
-  (`tools/rage-native/shader_catalog.py`: canonical digests, states,
+  (`tools/native-backend/shader_catalog.py`: canonical digests, states,
   gate accounting) and explicitly warns its digests are not
   wire-compatible with the C++ store. That warning is the main risk
   for any second implementation, Rust included: **the key must be the
@@ -182,7 +182,7 @@ validation. Scores: `++` strong, `+` favourable, `0` neutral,
   the Rust annotator when a new annotation need appears whose input
   is binary/untrusted or whose volume makes Python a measured drag.
 - **Decision:** adopt Rust as the default language for *new*
-  standalone capture-analysis tools under `tools/rage-native/`,
+  standalone capture-analysis tools under `tools/native-backend/`,
   subject to the §5 FFI-free rules (they don't apply — that's the
   point) and vendored-deps rule (§4).
 
@@ -251,7 +251,7 @@ scrutiny:
   silently via cargo.
 - The probe has **zero dependencies** (std only), so it adds no
   licence surface. That is deliberate and should stay the default:
-  every crate added to a rage-native component needs a
+  every crate added to a native-backend component needs a
   `THIRD_PARTY_NOTICES.md` row and a licence check before merge.
 - Linking a Rust staticlib into the GPL binary is not a licence
   event by itself (the quickstart already ships statically linked
@@ -262,7 +262,7 @@ scrutiny:
 - Today: `--locked` + whatever is in `~/.cargo` (148 crates cached on
   this machine; `anykyty-core`'s 23 locked crates rebuild offline,
   proven §5). A clean machine cannot.
-- Production rule for rage-native Rust: **zero-dep preferred; any
+- Production rule for native-backend Rust: **zero-dep preferred; any
   dependency must be vendored** (`cargo vendor` into the repo or a
   pinned snapshot the CI image carries) and the build must pass
   `CARGO_NET_OFFLINE=true cargo build --locked --offline` from a
@@ -294,7 +294,7 @@ scrutiny:
 
 ## 5. Probe evidence (measurable results)
 
-Probe lives at `tools/rage-native/rust-probe/` (zero dependencies,
+Probe lives at `tools/native-backend/rust-probe/` (zero dependencies,
 new files only; no C++ runtime touched). Machine: AMD Ryzen 7 5800X,
 16 threads, Linux 7.3.7 (Fedora 45), cargo/rustc 1.100.1. All cargo
 invocations used `--locked --offline` with `CARGO_NET_OFFLINE=true`;
@@ -428,7 +428,7 @@ the need for C++-side discipline and sanitizer tests.
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH" CARGO_NET_OFFLINE=true
-cd tools/rage-native/rust-probe
+cd tools/native-backend/rust-probe
 cargo test   --locked --offline --release
 cargo build  --locked --offline --release --bin bench
 ./target/release/bench 200000
@@ -445,20 +445,20 @@ llvm-readobj --file-headers --coff-imports /tmp/opencode/rn-winllvm/rn_probe_lin
 
 ## 6. Cargo + CMake integration sketch (production, not applied)
 
-The probe `tools/rage-native/rust-probe/CMakeLists.txt` is the
+The probe `tools/native-backend/rust-probe/CMakeLists.txt` is the
 working sketch. Productionising it into the main build means:
 
-1. **Option, default OFF**: `ANYPS5_RAGE_NATIVE_RUST` (like
+1. **Option, default OFF**: `ANYPS5_NATIVE_BACKEND_RUST` (like
    `ANYPS5_KYTY_DLL`), so the four-toolchain matrix stays green with
    Rust absent until a component passes its §3 gates.
 2. **Custom command, not Corrosion**: follow the existing
    `ExternalProject_Add(kyty_gpu)` precedent's *shape* but simpler —
    `add_custom_command` running
    `cargo build --release --locked --offline --lib --target <triple>
-   --target-dir ${CMAKE_BINARY_DIR}/rage-native-rust`, `DEPENDS` on
+   --target-dir ${CMAKE_BINARY_DIR}/native-backend-rust`, `DEPENDS` on
    the crate sources + `Cargo.lock`, output declared as the
    `lib<name>.a` byproduct, then an `IMPORTED` static target
-   (`rage_native_policy`) that dependents link. No `FetchContent`,
+   (`native_backend_policy`) that dependents link. No `FetchContent`,
    no network, no corrosion submodule to vendor.
 3. **Triple from `CMAKE_SYSTEM_NAME`** only (`x86_64-unknown-linux-gnu`
    / `x86_64-pc-windows-gnu`); pass `CC_/AR_/CARGO_TARGET_*_LINKER`
@@ -519,6 +519,6 @@ path must not require cargo at all.
 | Capture annotator | **Adopt (standalone tool)** | Process isolation; parser safety by construction; shipped precedent (`anykyty-tool`). No perf claim made. |
 | Lifetime policy | **Conditional adopt (runtime)** | Sharp invariants in the exact §3.3/§8 defect class; 50k-op randomized tests pass; ~6 ns/op at broker granularity. Four gates §3.5. |
 
-*Probe artefact: `tools/rage-native/rust-probe/` (this workstream,
+*Probe artefact: `tools/native-backend/rust-probe/` (this workstream,
 new files only). No existing C++ runtime file was modified. No
 network was used; no commit was made.*

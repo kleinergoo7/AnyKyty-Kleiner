@@ -1,11 +1,11 @@
-#include "graphics/rage_native/adapter/timelineSync.h"
+#include "graphics/native_backend/adapter/timelineSync.h"
 
-#include "graphics/rage_native/resourceBroker/resourceBroker.h"
+#include "graphics/native_backend/resourceBroker/resourceBroker.h"
 
 #include <chrono>
 #include <thread>
 
-namespace Libs::Graphics::RageNative {
+namespace Libs::Graphics::NativeBackend {
 
 bool FakeTimeline::Wait(uint64_t value, uint64_t timeout_ns) const {
 	if (CompletedValue() >= value) return true;
@@ -88,4 +88,4 @@ bool VulkanTimelineSemaphore::Wait(uint64_t value, uint64_t timeout_ns) const {
 }
 #endif // defined(ANYPS5_KYTY)
 
-} // namespace Libs::Graphics::RageNative
+} // namespace Libs::Graphics::NativeBackend

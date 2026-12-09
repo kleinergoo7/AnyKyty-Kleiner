@@ -3,12 +3,12 @@
 // Phase 2 composite PoC + Phase 3 compute PoC backend (plan §3.2/§4):
 // pass-scoped native backend interface. No runtime hookup: presentation and
 // guest compute still run the frozen path until an integrator wires this in
-// behind KYTY_RAGE_NATIVE_COMPOSITE / KYTY_RAGE_NATIVE_COMPUTE (see
+// behind KYTY_NATIVE_BACKEND_COMPOSITE / KYTY_NATIVE_BACKEND_COMPUTE (see
 // docs/dev/experimental/COMPOSITE_POC.md, COMPUTE_POC.md).
 
-#include "graphics/rage_native/resourceBroker/commandTemplate.h"
-#include "graphics/rage_native/resourceBroker/resourceBroker.h"
-#include "graphics/rage_native/resourceBroker/resourceTypes.h"
+#include "graphics/native_backend/resourceBroker/commandTemplate.h"
+#include "graphics/native_backend/resourceBroker/resourceBroker.h"
+#include "graphics/native_backend/resourceBroker/resourceTypes.h"
 
 #include <vulkan/vulkan_core.h>
 
@@ -18,7 +18,7 @@
 #include <string>
 #include <vector>
 
-namespace Libs::Graphics::RageNative {
+namespace Libs::Graphics::NativeBackend {
 
 enum class BackendError : uint8_t {
 	Ok = 0,
@@ -193,11 +193,11 @@ struct DrawDesc {
 	uint32_t first_instance = 0;
 };
 
-class IRageBackend {
+class INativeBackend {
 public:
-	virtual ~IRageBackend() = default;
-	IRageBackend(const IRageBackend&) = delete;
-	IRageBackend& operator=(const IRageBackend&) = delete;
+	virtual ~INativeBackend() = default;
+	INativeBackend(const INativeBackend&) = delete;
+	INativeBackend& operator=(const INativeBackend&) = delete;
 
 	// §3.2 pass-scoped operations. BeginPass declares usages and acquires
 	// broker tokens; EndPass releases them and mints the handoff SyncPoint.
@@ -269,7 +269,7 @@ public:
 	virtual void                  DestroyComputePipeline(ComputePipeline& pipeline) noexcept = 0;
 
 protected:
-	IRageBackend() = default;
+	INativeBackend() = default;
 };
 
 // Pure helpers (no Vulkan dispatch touched; unit-testable without a GPU).
@@ -287,4 +287,4 @@ protected:
 [[nodiscard]] bool        ComputeEnvValueEnabled(const char* value) noexcept;
 [[nodiscard]] bool        ComputeEnabledFromEnv() noexcept;
 
-} // namespace Libs::Graphics::RageNative
+} // namespace Libs::Graphics::NativeBackend

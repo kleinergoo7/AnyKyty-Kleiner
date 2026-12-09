@@ -4,8 +4,8 @@
 
 **PS5 games as native Linux and Windows programs, with the Kyty graphics core on Vulkan.**
 
-[![Manual Linux build](https://img.shields.io/github/actions/workflow/status/kleinergoo7/AnyKyty-Kleiner/manual-linux.yml?branch=experimental%2Frage-native-backend&event=workflow_dispatch&label=Linux%20build)](https://github.com/kleinergoo7/AnyKyty-Kleiner/actions/workflows/manual-linux.yml)
-[![Manual Windows build](https://img.shields.io/github/actions/workflow/status/kleinergoo7/AnyKyty-Kleiner/manual-windows.yml?branch=experimental%2Frage-native-backend&event=workflow_dispatch&label=Windows%20build)](https://github.com/kleinergoo7/AnyKyty-Kleiner/actions/workflows/manual-windows.yml)
+[![Manual Linux build](https://img.shields.io/github/actions/workflow/status/kleinergoo7/AnyKyty-Kleiner/manual-linux.yml?branch=experimental%2Fnative-backend-backend&event=workflow_dispatch&label=Linux%20build)](https://github.com/kleinergoo7/AnyKyty-Kleiner/actions/workflows/manual-linux.yml)
+[![Manual Windows build](https://img.shields.io/github/actions/workflow/status/kleinergoo7/AnyKyty-Kleiner/manual-windows.yml?branch=experimental%2Fnative-backend-backend&event=workflow_dispatch&label=Windows%20build)](https://github.com/kleinergoo7/AnyKyty-Kleiner/actions/workflows/manual-windows.yml)
 [![Licence: GPL-2.0](https://img.shields.io/badge/licence-GPL--2.0-blue)](LICENSE)
 [![Platforms: Linux, Windows](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-0a7bbb)](docs/BUILDING.md)
 [![GPUs: NVIDIA, AMD](https://img.shields.io/badge/GPUs-NVIDIA%20%7C%20AMD-555555)](#status)

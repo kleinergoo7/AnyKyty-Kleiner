@@ -26,9 +26,9 @@
 #include "graphics/host_gpu/renderer/rayTracingCheck.h"
 #include "graphics/host_gpu/renderer/waveSplitCheck.h"
 #include "graphics/host_gpu/renderer/render.h"
-#include "graphics/rage_native/adapter/memoryTrackerBacking.h"
-#include "graphics/rage_native/backend/vulkanBackend.h"
-#include "graphics/rage_native/resourceBroker/resourceBroker.h"
+#include "graphics/native_backend/adapter/memoryTrackerBacking.h"
+#include "graphics/native_backend/backend/vulkanBackend.h"
+#include "graphics/native_backend/resourceBroker/resourceBroker.h"
 #include <unordered_map>
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "common/skipLog.h"
@@ -296,19 +296,19 @@ namespace {
 
 // RAGE-native compute PoC state (Phase 3, COMPUTE_POC.md §3): process-lifetime
 // backend/broker/pipeline for the buffer-fill arm. Env-gated by
-// KYTY_RAGE_NATIVE_COMPUTE (default off); any failure falls back to the
+// KYTY_NATIVE_BACKEND_COMPUTE (default off); any failure falls back to the
 // frozen FillBuffer path with nothing recorded.
 struct NativeComputeState {
-	std::unique_ptr<RageNative::MemoryTrackerBackingStore> backing;
-	std::unique_ptr<RageNative::ResourceBroker>            broker;
-	std::unique_ptr<RageNative::VulkanBackend>             backend;
-	RageNative::ComputePipeline                            pipeline{};
+	std::unique_ptr<NativeBackend::MemoryTrackerBackingStore> backing;
+	std::unique_ptr<NativeBackend::ResourceBroker>            broker;
+	std::unique_ptr<NativeBackend::VulkanBackend>             backend;
+	NativeBackend::ComputePipeline                            pipeline{};
 	bool                                                     tried = false;
 	bool                                                     failed = false;
 	vk::DescriptorPool                                     pool = nullptr;
 	std::uint32_t                                          sets_used = 0;
 	std::mutex                                             mutex;
-	std::unordered_map<std::uint64_t, RageNative::ResourceHandle> handles;
+	std::unordered_map<std::uint64_t, NativeBackend::ResourceHandle> handles;
 };
 
 NativeComputeState& NativeComputeStateInstance() {
@@ -323,17 +323,17 @@ bool NativeComputeEnsure(GraphicContext& graphics) {
 	state.tried = true;
 	const auto fail = [&](const char* what) {
 		Log::WriteToConsoleAndLog(
-		    fmt::format("rage-native compute: disabled ({}); frozen fill path unchanged\n", what));
+		    fmt::format("native-backend compute: disabled ({}); frozen fill path unchanged\n", what));
 		state.failed = true;
 		return false;
 	};
-	state.backing = std::make_unique<RageNative::MemoryTrackerBackingStore>(nullptr, nullptr);
-	state.broker = std::make_unique<RageNative::ResourceBroker>(*state.backing);
+	state.backing = std::make_unique<NativeBackend::MemoryTrackerBackingStore>(nullptr, nullptr);
+	state.broker = std::make_unique<NativeBackend::ResourceBroker>(*state.backing);
 	const auto device = static_cast<VkDevice>(graphics.device);
-	state.backend = std::make_unique<RageNative::VulkanBackend>(
-	    device, RageNative::LoadVulkanDispatch(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, device),
+	state.backend = std::make_unique<NativeBackend::VulkanBackend>(
+	    device, NativeBackend::LoadVulkanDispatch(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, device),
 	    *state.broker);
-	RageNative::ComputePipelineDesc desc {};
+	NativeBackend::ComputePipelineDesc desc {};
 	desc.queue_family = graphics.queue_family;
 	const auto props = graphics.GetPhysicalDeviceProperties();
 	desc.device_tag = fmt::format("vendor:{:x} device:{:x}", props.vendorID, props.deviceID);
@@ -351,7 +351,7 @@ bool NativeComputeEnsure(GraphicContext& graphics) {
 	if (graphics.device.createDescriptorPool(&pool_info, nullptr, &state.pool) != vk::Result::eSuccess) {
 		return fail("descriptor pool creation");
 	}
-	Log::WriteToConsoleAndLog("rage-native compute: native buffer-fill arm enabled (KYTY_RAGE_NATIVE_COMPUTE)\n");
+	Log::WriteToConsoleAndLog("native-backend compute: native buffer-fill arm enabled (KYTY_NATIVE_BACKEND_COMPUTE)\n");
 	return true;
 }
 
@@ -364,11 +364,11 @@ bool NativeComputeRecordFill(CommandBuffer& command, Buffer& dst, std::uint64_t 
 	auto& graphics = command.GetContext().GetGraphics();
 	auto handle_it = state.handles.find(addr);
 	if (handle_it == state.handles.end()) {
-		RageNative::MemoryTrackerBackingStore::GuestRangeDescriptor descriptor {};
+		NativeBackend::MemoryTrackerBackingStore::GuestRangeDescriptor descriptor {};
 		descriptor.vaddr = addr;
 		descriptor.size = size;
-		descriptor.kind = RageNative::ResourceKind::Buffer;
-		descriptor.residency = RageNative::ResidencyTier::DeviceLocal;
+		descriptor.kind = NativeBackend::ResourceKind::Buffer;
+		descriptor.residency = NativeBackend::ResidencyTier::DeviceLocal;
 		descriptor.name = "native.compute.fill.dst";
 		const auto backing = state.backing->RegisterGuestRange(std::move(descriptor));
 		if (backing == 0) return false;
@@ -394,10 +394,10 @@ bool NativeComputeRecordFill(CommandBuffer& command, Buffer& dst, std::uint64_t 
 	write.descriptorCount = 1;
 	write.pBufferInfo = &buffer_info;
 	graphics.device.updateDescriptorSets(1, &write, 0, nullptr);
-	RageNative::PassDesc pass_desc {};
+	NativeBackend::PassDesc pass_desc {};
 	pass_desc.id = {1};
-	pass_desc.usages = {{handle_it->second, RageNative::AccessMode::ReadWrite,
-	                     RageNative::PipelineStageAbstract::ComputeShader}};
+	pass_desc.usages = {{handle_it->second, NativeBackend::AccessMode::ReadWrite,
+	                     NativeBackend::PipelineStageAbstract::ComputeShader}};
 	if (!state.backend->BeginPass(pass_desc)) return false;
 	const auto elements = static_cast<std::uint32_t>(size / sizeof(std::uint32_t));
 	if (elements == 0 || set == nullptr) {
@@ -503,11 +503,11 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 			return false;
 		}
 		bool native_done = false;
-		const auto fill_groups = RageNative::ComputeFillGroupCount(static_cast<std::uint32_t>(size / 4));
-		if (RageNative::ComputeEnabledFromEnv()) {
+		const auto fill_groups = NativeBackend::ComputeFillGroupCount(static_cast<std::uint32_t>(size / 4));
+		if (NativeBackend::ComputeEnabledFromEnv()) {
 			static std::atomic<uint32_t> native_diag_logged {0};
 			if (native_diag_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
-				LOGF("rage-native compute eligibility: size=%llu groups=%u mode=0x%x thread_dims=%d "
+				LOGF("native-backend compute eligibility: size=%llu groups=%u mode=0x%x thread_dims=%d "
 				     "gpu_modified=%d shader=0x%016" PRIx64 "\n",
 				     static_cast<unsigned long long>(size), fill_groups, mode,
 				     input.dispatch_thread_dimensions ? 1 : 0,
@@ -517,7 +517,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		}
 		if (size != 0 && (size % 4) == 0 && fill_groups <= m_context.GetGraphics().physical_device_properties.limits.maxComputeWorkGroupCount[0] &&
 		    (mode == 0x41u || mode == 0x61u) &&
-		    RageNative::ComputeEnabledFromEnv() && NativeComputeEnsure(m_context.GetGraphics())) {
+		    NativeBackend::ComputeEnabledFromEnv() && NativeComputeEnsure(m_context.GetGraphics())) {
 			auto& buffer_cache = m_context.GetBufferCache();
 			{
 				const bool gpu_modified = buffer_cache.IsRegionGpuModified(descriptor.Base48(), size);
@@ -537,7 +537,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 						native_done = true;
 						static std::atomic<uint32_t> native_fill_logged {0};
 						if (native_fill_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
-							LOGF("rage-native compute fill: native dispatch addr=0x%016" PRIx64 " size=%llu value=0x%08x gpu_modified=%d\n",
+							LOGF("native-backend compute fill: native dispatch addr=0x%016" PRIx64 " size=%llu value=0x%08x gpu_modified=%d\n",
 							     descriptor.Base48(), static_cast<unsigned long long>(size), packed_clear,
 							     gpu_modified ? 1 : 0);
 						}

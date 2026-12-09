@@ -5,16 +5,16 @@
 // compile-checked there). FakeTimeline stands in for
 // VulkanTimelineSemaphore.
 //
-// Guarded by RAGE_NATIVE_ADAPTER_TEST_MAIN because core/kyty/CMakeLists.txt
+// Guarded by NATIVE_BACKEND_ADAPTER_TEST_MAIN because core/kyty/CMakeLists.txt
 // globs graphics/**/*.cpp into kyty_gpu: without the guard this TU would
 // put a main() into the library. The standalone tests/CMakeLists.txt
 // defines the macro for this test target only; in kyty_gpu the TU is empty.
 
-#include "graphics/rage_native/adapter/memoryTrackerBacking.h"
-#include "graphics/rage_native/adapter/timelineSync.h"
-#include "graphics/rage_native/resourceBroker/resourceBroker.h"
+#include "graphics/native_backend/adapter/memoryTrackerBacking.h"
+#include "graphics/native_backend/adapter/timelineSync.h"
+#include "graphics/native_backend/resourceBroker/resourceBroker.h"
 
-#ifdef RAGE_NATIVE_ADAPTER_TEST_MAIN
+#ifdef NATIVE_BACKEND_ADAPTER_TEST_MAIN
 
 #include <cstdint>
 #include <cstdio>
@@ -23,7 +23,7 @@
 
 namespace {
 
-using namespace Libs::Graphics::RageNative;
+using namespace Libs::Graphics::NativeBackend;
 
 int g_checks = 0;
 int g_failures = 0;
@@ -32,7 +32,7 @@ void Check(bool condition, const char* what) {
 	g_checks += 1;
 	if (!condition) {
 		g_failures += 1;
-		std::fprintf(stderr, "rage_native_adapter: FAIL: %s\n", what);
+		std::fprintf(stderr, "native_backend_adapter: FAIL: %s\n", what);
 	}
 }
 
@@ -175,9 +175,9 @@ int main() {
 	Check(broker.Release(receiver.value).ok, "release receiver token");
 	Check(broker.DetachResource(h).ok, "cleanup detach");
 
-	std::printf("rage_native_adapter: %s (%d checks, %d failures)\n", g_failures == 0 ? "ok" : "FAILED", g_checks,
+	std::printf("native_backend_adapter: %s (%d checks, %d failures)\n", g_failures == 0 ? "ok" : "FAILED", g_checks,
 	            g_failures);
 	return g_failures == 0 ? 0 : 1;
 }
 
-#endif // RAGE_NATIVE_ADAPTER_TEST_MAIN
+#endif // NATIVE_BACKEND_ADAPTER_TEST_MAIN

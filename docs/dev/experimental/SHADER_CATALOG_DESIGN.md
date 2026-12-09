@@ -1,8 +1,8 @@
 # AOT shader catalog design (workstream E, plan §3.5)
 
-**Status:** design + offline prototype (`tools/rage-native/shader_catalog.py`,
+**Status:** design + offline prototype (`tools/native-backend/shader_catalog.py`,
 18 stdlib tests passing). No existing pipeline/shader code modified; no
-commit/push. Production integration into `core/kyty/graphics/rage_native/
+commit/push. Production integration into `core/kyty/graphics/native_backend/
 shaderCatalog` is future work gated on streams B/F interfaces.
 
 **Binding semantics (plan §0):** all FPS numbers below are
@@ -268,7 +268,7 @@ Adopts `24f47fa475` verbatim as catalog policy:
 
 ---
 
-## 7. Prototype (`tools/rage-native/`)
+## 7. Prototype (`tools/native-backend/`)
 
 `shader_catalog.py` (stdlib only): canonical catalog/module/pipeline keys,
 entry validation, dedupe+conflict, invalidation classification, AOT
@@ -280,7 +280,7 @@ persistence round-trip + corruption, invalidation (device/stamp/scope),
 scheduling order and FIFO split, and gate shapes for the six-late-pixel
 (input38) and foreground-large-compute (4.9 s stall) regressions.
 
-Run: `cd tools/rage-native && python3 -m unittest test_shader_catalog -v`
+Run: `cd tools/native-backend && python3 -m unittest test_shader_catalog -v`
 (18/18 OK, verified). This is a format/scheduling prototype only — it does
 not read seed-base-8, call the recompiler, or talk to Vulkan.
 

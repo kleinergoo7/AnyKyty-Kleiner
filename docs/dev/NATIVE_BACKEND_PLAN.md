@@ -2,7 +2,7 @@
 
 **Status:** approved and active
 **Date:** 2026-12-09
-**Branch:** `experimental/rage-native-backend`
+**Branch:** `experimental/native-backend-backend`
 **Frozen reference:** `modernization/m3-m4` at `559b861423`, tag
 `checkpoint/original-renderer-frozen-2026-12-09` (copy:
 `docs/dev/frozen/MODERNIZATION_PLAN_v3.1.md`)
@@ -50,7 +50,7 @@ alone will **not** fix, because they are shared:
 - Unserved large compute variants, stale count-image provenance
   (`0xffff0000`) not yet source-fixed.
 
-Hypothesis to test, not assume: a RAGE/AGC-level native backend that
+Hypothesis to test, not assume: a native/AGC-level native backend that
 intercepts identified rendering passes, owns resources explicitly, and
 translates directly to Vulkan can avoid generic PM4 interpretation churn
 **and** expose the shared shader/sync/resource defects at a higher level
@@ -106,9 +106,9 @@ else falls back explicitly at a pass/queue boundary.
 
 ### 3.2 Native backend interface
 
-New code root: `core/kyty/graphics/rage_native/` (`backend`, `pass`,
+New code root: `core/kyty/graphics/native_backend/` (`backend`, `pass`,
 `resourceBroker`, `commandCache`, `shaderCatalog`, `fallback`), tools in
-`tools/rage-native/`. C++ hot path; Rust only for isolated components
+`tools/native-backend/`. C++ hot path; Rust only for isolated components
 (§6).
 
 Pass-scoped operations:
@@ -146,7 +146,7 @@ explicit, timeline-synchronized, and recorded.
 Cache reusable **command templates**, never raw recorded Vulkan command
 buffers replayed blindly.
 
-Template key: pass signature (RAGE/AGC state hash), pipeline state,
+Template key: pass signature (native/AGC state hash), pipeline state,
 descriptor layout + dynamic-binding schema, resource generations,
 barrier pattern, queue family, device/driver feature set.
 
@@ -213,10 +213,10 @@ fix; the missing stage is a frontend/platform scaler or display pass.
 | C RAGE identification | guest-binary signatures/call sites | `INTERCEPTION_MAP.md` with confidence |
 | D Hang root cause | shared shader/sync/resource defects | Root cause or precise scope + reproducer |
 | E Shader/pipeline AOT | catalog, binaries, manifest | Zero-late-compile gate |
-| F Resource broker/templates | `rage_native/resourceBroker`, `commandCache` | Ownership, validated templates |
+| F Resource broker/templates | `native_backend/resourceBroker`, `commandCache` | Ownership, validated templates |
 | G Mesh/reductions | mesh fallback, resolution scaling | Bounded fallback, reversible tiers |
 | H Rust evaluation | isolated new components | Measured adopt/reject per component |
-| I Capture/replay/validation | `tools/rage-native`, capture harness | Pixel/perf comparison vs reference |
+| I Capture/replay/validation | `tools/native-backend`, capture harness | Pixel/perf comparison vs reference |
 | J Upstream research | existing `docs/dev/research/` | Architecture reuse, licensing |
 
 Reuse existing research (`00`–`11`, M1/M2) and capture/replay
@@ -284,13 +284,13 @@ All changes are new files; the frozen renderer is untouched.
 
 | Stream | Deliverable | Status |
 |---|---|---|
-| B AGC tap | `AGC_TAP_DESIGN.md`, `tools/rage-native/agc_pass_inventory.py` (tests pass) | Single tap at `Entry::SubmitDescriptor` (`EntryGpu.cpp:620`); no register shadow exists — reuse `submitScan` pattern |
+| B AGC tap | `AGC_TAP_DESIGN.md`, `tools/native-backend/agc_pass_inventory.py` (tests pass) | Single tap at `Entry::SubmitDescriptor` (`EntryGpu.cpp:620`); no register shadow exists — reuse `submitScan` pattern |
 | C RAGE ID | `INTERCEPTION_MAP.md` | No genuine RAGE VA exists in evidence; Layer-1 is a promotion procedure (stable T0 signature ∧ stable caller PC ∧ strict replay). Phase-3 targets: direct compute, non-indirect indexed opaque draw, register/resolve tap |
 | D Hang cause | `HANG_ROOT_CAUSE.md` | Input38 hung op NOT identified (breadcrumbs were off); r8 rerun negative (no ring, CPU stall) ⇒ trigger is progression/timing-dependent. E1b (exact harness + breadcrumbs) required. Class R ≠ Class D5581 |
 | E Shader AOT | `SHADER_CATALOG_DESIGN.md`, `shader_catalog.py` (18 tests) | Key mirrors manifest identities; device/compiler stamp = invalidation only |
-| F Broker | `core/kyty/graphics/rage_native/resourceBroker/*` (116 checks, ASan/UBSan clean) | **Facade** over backing store (C1 resolved); real MemoryTracker/VMA adapter + timeline mapping are the next integration step |
+| F Broker | `core/kyty/graphics/native_backend/resourceBroker/*` (116 checks, ASan/UBSan clean) | **Facade** over backing store (C1 resolved); real MemoryTracker/VMA adapter + timeline mapping are the next integration step |
 | G Mesh/reductions | `MESH_AND_REDUCTIONS.md` | 5581 precondition: creation-time validation + single-producer stamping; tiers T0–T5 reversible, reference mode strict |
-| H Rust | `RUST_EVALUATION.md`, `tools/rage-native/rust-probe/` (7/7 tests) | Adopt offline: catalog parser, annotator. Conditional: lifetime policy behind broker (4 gates). Reject: template-cache runtime (25–31 ns vs 9–11 ns C++), scheduler defer |
+| H Rust | `RUST_EVALUATION.md`, `tools/native-backend/rust-probe/` (7/7 tests) | Adopt offline: catalog parser, annotator. Conditional: lifetime policy behind broker (4 gates). Reject: template-cache runtime (25–31 ns vs 9–11 ns C++), scheduler defer |
 | I Validation | `VALIDATION_PROTOCOL.md`, `rage_compare.py` (tests pass) | SSIM ≥0.99/max-diff ≤2 gate + strict-replay gate reported separately; loading FPS rejected as gameplay evidence |
 | J Upstream | `UPSTREAM_SYNTHESIS.md` | GPL-2.0-only reuse; GPL-3 facts-only; KI-21 Apache SPIRV-Tools must not widen |
 
@@ -363,7 +363,7 @@ VAs only — dump and ROM are not necessarily the same version (see
 (guest fatal) recorded in `HANG_ROOT_CAUSE.md`. 13 new binaries merged
 into seed-base-8 (2,820).
 Composite PoC result (2026-12-09, PRX `48daddbd…`): native present arm
-enabled via `KYTY_RAGE_NATIVE_COMPOSITE=1` in `Swapchain::RecordPresentCommands`
+enabled via `KYTY_NATIVE_BACKEND_COMPOSITE=1` in `Swapchain::RecordPresentCommands`
 (plain-blit arm only, frozen fallback on any failure). 120 s seeded input run:
 1,856 frames, no errors/ring; screenshot shows the compile-progress screen
 rendered through the native composite (fullscreen-triangle FS sampling the

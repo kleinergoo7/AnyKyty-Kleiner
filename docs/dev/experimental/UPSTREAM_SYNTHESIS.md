@@ -1,11 +1,11 @@
 # Upstream / alternative-architecture synthesis for the RAGE-native backend
 
 - Date: 2026-12-09
-- Branch: `experimental/rage-native-backend`
+- Branch: `experimental/native-backend-backend`
 - Stream: J (plan §5J). **Synthesis only — no code changes, no new research.**
 - Method: skimmed `docs/dev/research/00`–`11` plus `M1-2026-12-07.md`,
   `M2-2026-12-07.md`, cross-checked against
-  `docs/dev/RAGE_NATIVE_BACKEND_PLAN.md` (rev 1.0), `NOTICE`,
+  `docs/dev/NATIVE_BACKEND_BACKEND_PLAN.md` (rev 1.0), `NOTICE`,
   `THIRD_PARTY_NOTICES.md`. Report numbers below (`[05]`, `[M1]` …) refer
   to files in `docs/dev/research/`.
 
@@ -35,7 +35,7 @@
 
 ---
 
-## 1. What genuinely applies to a RAGE/AGC native backend
+## 1. What genuinely applies to a native/AGC native backend
 
 ### 1.1 Recompilation — shader recompilation yes, whole-game recompilation no
 

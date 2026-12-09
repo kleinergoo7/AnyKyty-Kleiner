@@ -38,7 +38,7 @@
 // not call back into the broker (broker calls the store under its mutex;
 // see resourceBroker.h).
 
-#include "graphics/rage_native/resourceBroker/resourceTypes.h"
+#include "graphics/native_backend/resourceBroker/resourceTypes.h"
 
 #include <cstdint>
 #include <mutex>
@@ -51,7 +51,7 @@ class GuestMirror;
 class MemoryTracker;
 } // namespace Libs::Graphics
 
-namespace Libs::Graphics::RageNative {
+namespace Libs::Graphics::NativeBackend {
 
 // Live guest-dirty queries over a guest range. Production implementation:
 // MemoryTrackerDirtyQuery (below, ANYPS5_KYTY builds only). Implementations
@@ -165,4 +165,4 @@ private:
 };
 #endif // defined(ANYPS5_KYTY)
 
-} // namespace Libs::Graphics::RageNative
+} // namespace Libs::Graphics::NativeBackend

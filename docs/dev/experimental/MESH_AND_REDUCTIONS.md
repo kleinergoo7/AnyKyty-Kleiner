@@ -1,8 +1,8 @@
 # Mesh/task fallback + reversible reductions (Workstream G)
 
 **Status:** research/design only. No runtime code changed by this document.
-**Scope:** `docs/dev/RAGE_NATIVE_BACKEND_PLAN.md` §3.6–3.7, Phase 6 gate.
-**Baseline inspected:** branch `experimental/rage-native-backend` at
+**Scope:** `docs/dev/NATIVE_BACKEND_BACKEND_PLAN.md` §3.6–3.7, Phase 6 gate.
+**Baseline inspected:** branch `experimental/native-backend-backend` at
 `e79ca78584` (frozen reference `559b861423`).
 
 Sections 1–2 describe what exists today, with file:line evidence.

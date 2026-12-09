@@ -1,11 +1,11 @@
-#include "graphics/rage_native/resourceBroker/resourceBroker.h"
+#include "graphics/native_backend/resourceBroker/resourceBroker.h"
 
 #include <algorithm>
 #include <atomic>
 #include <limits>
 #include <utility>
 
-namespace Libs::Graphics::RageNative {
+namespace Libs::Graphics::NativeBackend {
 namespace {
 
 uint64_t NextBrokerId() noexcept {
@@ -436,4 +436,4 @@ BrokerResult<OwnershipToken> ResourceBroker::CancelHandoff(const HandoffToken& h
 	return Result::Success(IssueTokenLocked(handoff.handle, handoff.from_owner));
 }
 
-} // namespace Libs::Graphics::RageNative
+} // namespace Libs::Graphics::NativeBackend

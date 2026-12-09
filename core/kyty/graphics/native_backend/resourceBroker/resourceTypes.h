@@ -1,6 +1,6 @@
 #pragma once
 
-// Phase 0.5 (RAGE_NATIVE_BACKEND_PLAN §3.3-3.4): shared types for the
+// Phase 0.5 (NATIVE_BACKEND_BACKEND_PLAN §3.3-3.4): shared types for the
 // ResourceBroker, under upstream conflict C1 resolution
 // (docs/dev/experimental/UPSTREAM_SYNTHESIS.md §5): the broker is a FACADE
 // over the existing MemoryTracker / guestMirror / VMA infrastructure, NOT a
@@ -22,7 +22,7 @@
 #include <utility>
 #include <vector>
 
-namespace Libs::Graphics::RageNative {
+namespace Libs::Graphics::NativeBackend {
 
 // Broker handle wrapping a backing-store resource identity. `backing_id` is
 // opaque to the broker: the adapter over the existing caches/tracker assigns
@@ -41,7 +41,7 @@ inline constexpr ResourceHandle kInvalidResourceHandle{};
 
 enum class BackendOwner : uint8_t {
 	Unowned = 0, // no active ownership token
-	Native,      // rage-native backend (exclusive)
+	Native,      // native-backend backend (exclusive)
 	Fallback,    // frozen original renderer (exclusive)
 	SharedRead,  // any number of concurrent readers, never writers
 };
@@ -261,4 +261,4 @@ struct ResourceInfo {
 	bool gpu_modified = false;
 };
 
-} // namespace Libs::Graphics::RageNative
+} // namespace Libs::Graphics::NativeBackend

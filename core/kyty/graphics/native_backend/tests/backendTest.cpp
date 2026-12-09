@@ -4,14 +4,14 @@
 // broker ownership around a pass, template-key stability, or failure paths
 // that must return before any Vulkan entry point is touched.
 //
-// Guarded by RAGE_NATIVE_BACKEND_TEST_MAIN for the same reason as
+// Guarded by NATIVE_BACKEND_BACKEND_TEST_MAIN for the same reason as
 // resourceBrokerTest.cpp: core/kyty/CMakeLists.txt globs graphics/**/*.cpp
 // into kyty_gpu, and without the guard this TU would add a second main().
 
-#include "graphics/rage_native/backend/compositeShaders.h"
-#include "graphics/rage_native/backend/vulkanBackend.h"
+#include "graphics/native_backend/backend/compositeShaders.h"
+#include "graphics/native_backend/backend/vulkanBackend.h"
 
-#ifdef RAGE_NATIVE_BACKEND_TEST_MAIN
+#ifdef NATIVE_BACKEND_BACKEND_TEST_MAIN
 
 #include <array>
 #include <cstdint>
@@ -23,7 +23,7 @@
 
 namespace {
 
-using namespace Libs::Graphics::RageNative;
+using namespace Libs::Graphics::NativeBackend;
 
 int g_checks   = 0;
 int g_failures = 0;
@@ -32,7 +32,7 @@ void Check(bool condition, const char* what) {
 	g_checks += 1;
 	if (!condition) {
 		g_failures += 1;
-		std::fprintf(stderr, "rage_native_backend: FAIL: %s\n", what);
+		std::fprintf(stderr, "native_backend_backend: FAIL: %s\n", what);
 	}
 }
 
@@ -294,9 +294,9 @@ int main() {
 		(void)broker.ClearPassUsage(holder_pass);
 	}
 
-	std::printf("rage_native_backend: %s (%d checks, %d failures)\n", g_failures == 0 ? "ok" : "FAILED", g_checks,
+	std::printf("native_backend_backend: %s (%d checks, %d failures)\n", g_failures == 0 ? "ok" : "FAILED", g_checks,
 	            g_failures);
 	return g_failures == 0 ? 0 : 1;
 }
 
-#endif // RAGE_NATIVE_BACKEND_TEST_MAIN
+#endif // NATIVE_BACKEND_BACKEND_TEST_MAIN

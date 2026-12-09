@@ -1,13 +1,13 @@
-#include "graphics/rage_native/backend/vulkanBackend.h"
+#include "graphics/native_backend/backend/vulkanBackend.h"
 
 #include <string>
 #include <utility>
 
-namespace Libs::Graphics::RageNative {
+namespace Libs::Graphics::NativeBackend {
 namespace {
 
 BackendStatus NotImpl(const char* op) {
-	return BackendStatus::Failure(BackendError::NotImplemented, std::string(op) + ": not implemented in rage-native PoC skeleton");
+	return BackendStatus::Failure(BackendError::NotImplemented, std::string(op) + ": not implemented in native-backend PoC skeleton");
 }
 
 template <typename T>
@@ -741,4 +741,4 @@ void VulkanBackend::DestroyComputePipeline(ComputePipeline& pipeline) noexcept {
 	pipeline = {};
 }
 
-} // namespace Libs::Graphics::RageNative
+} // namespace Libs::Graphics::NativeBackend

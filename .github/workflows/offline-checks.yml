@@ -2,7 +2,7 @@ name: Offline checks
 
 on:
   push:
-    branches: [AnyKyty, 'test/**', '!test/integrate-*']
+    branches: [AnyKyty, 'test/**', '!test/integrate-*', 'experimental/rage-native-backend']
     paths:
       - 'core/kyty/**'
       - 'core/relinker/**'
@@ -13,7 +13,7 @@ on:
   # No path filter on pull requests: a workflow that path filters leave out reports nothing, so a check required on it
   # waits forever. The `eligibility` job applies the same paths, and a job it skips is reported as skipped.
   pull_request:
-    branches: [AnyKyty]
+    branches: [AnyKyty, 'experimental/rage-native-backend']
     types: [opened, synchronize, reopened]
   workflow_call:
   workflow_dispatch:

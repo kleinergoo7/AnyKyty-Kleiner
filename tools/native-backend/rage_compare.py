@@ -407,7 +407,7 @@ def main(argv=None):
     p.add_argument("--diff-out", help="write amplified-diff PPM here")
     p.add_argument("--min-ssim", type=float, default=DEFAULT_MIN_SSIM)
     p.add_argument("--max-diff", type=int, default=DEFAULT_MAX_DIFF)
-    p.add_argument("--label", default="rage-native frame comparison")
+    p.add_argument("--label", default="native-backend frame comparison")
     p.add_argument("--report-out", type=Path)
     p.add_argument("--json-out", type=Path)
     args = p.parse_args(argv)

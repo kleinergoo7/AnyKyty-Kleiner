@@ -11,17 +11,17 @@
 // a silent stale bind. TemplateKey also carries the C4 stamp fields
 // (device/driver/feature-set + version) whose change forces a rebuild.
 
-#include "graphics/rage_native/resourceBroker/resourceTypes.h"
+#include "graphics/native_backend/resourceBroker/resourceTypes.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
-namespace Libs::Graphics::RageNative {
+namespace Libs::Graphics::NativeBackend {
 
 struct TemplateKey {
-	uint64_t pass_signature_hash = 0;   // RAGE/AGC pass state hash
+	uint64_t pass_signature_hash = 0;   // native/AGC pass state hash
 	uint64_t pipeline_state_hash = 0;   // pipeline state
 	uint64_t binding_schema_hash = 0;   // descriptor layout + dynamic-binding schema
 	std::string descriptor_layout_tag;  // human-readable layout identity
@@ -139,4 +139,4 @@ struct ValidationResult {
 // One-line, exact description: "binding 'tex' (index 1): FormatMismatch expected='R8_UNORM' actual='R32_UINT'".
 [[nodiscard]] std::string DescribeMismatch(const BindingMismatch& mismatch);
 
-} // namespace Libs::Graphics::RageNative
+} // namespace Libs::Graphics::NativeBackend

@@ -624,7 +624,7 @@ namespace {
 // recorder precedent exactly: observe, then accept/submit unchanged.
 // Enabled only when KYTY_AGC_TAP=<path> is set; KYTY_AGC_TAP_WORDS=1 adds
 // the full dword stream (hex) for the offline inventory walker
-// (tools/rage-native/agc_pass_inventory.py). When disabled this is a single
+// (tools/native-backend/agc_pass_inventory.py). When disabled this is a single
 // cached getenv check. The tap sees the pre-EOP-split guest stream; use
 // submitScan counts as the primary comparator (AGC_TAP_DESIGN.md §4).
 struct AgcTap {

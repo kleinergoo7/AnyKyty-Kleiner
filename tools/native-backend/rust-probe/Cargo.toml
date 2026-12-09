@@ -1,12 +1,12 @@
 [package]
-name = "rage-native-probe"
+name = "native-backend-probe"
 version = "0.1.0"
 edition = "2021"
 description = "Zero-dependency probe for stream H Rust evaluation: lifetime policy, template cache, pass graph"
 license = "GPL-2.0-only"
 
 [lib]
-name = "rage_native_probe"
+name = "native_backend_probe"
 path = "src/lib.rs"
 crate-type = ["staticlib", "rlib"]
 

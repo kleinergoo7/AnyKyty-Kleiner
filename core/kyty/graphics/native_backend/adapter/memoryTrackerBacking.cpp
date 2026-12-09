@@ -1,4 +1,4 @@
-#include "graphics/rage_native/adapter/memoryTrackerBacking.h"
+#include "graphics/native_backend/adapter/memoryTrackerBacking.h"
 
 #include <limits>
 #include <utility>
@@ -9,7 +9,7 @@
 #include "graphics/host_gpu/renderer/cache/guestMirror.h"
 #endif
 
-namespace Libs::Graphics::RageNative {
+namespace Libs::Graphics::NativeBackend {
 namespace {
 
 bool RangeOverflows(uint64_t vaddr, uint64_t size) noexcept {
@@ -134,4 +134,4 @@ bool GuestMirrorResidencyQuery::IsResident(uint64_t vaddr, uint64_t size) const 
 }
 #endif // defined(ANYPS5_KYTY)
 
-} // namespace Libs::Graphics::RageNative
+} // namespace Libs::Graphics::NativeBackend

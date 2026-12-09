@@ -1,4 +1,4 @@
-use rage_native_probe::*;
+use native_backend_probe::*;
 use std::time::Instant;
 
 fn median_ns(samples: &mut Vec<f64>) -> f64 {

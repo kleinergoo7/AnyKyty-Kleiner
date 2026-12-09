@@ -4,14 +4,14 @@
 hookup**. Guest compute still runs the frozen path in every configuration.
 The native compute path becomes reachable only when an integrator performs
 the wiring in §3 behind the env gate in §3.1.
-**Branch/commit base:** `experimental/rage-native-backend` @ `5b39b8ac0d`.
-**Plan/protocol refs:** `RAGE_NATIVE_BACKEND_PLAN.md` §3.2 (interface), §4
+**Branch/commit base:** `experimental/native-backend-backend` @ `5b39b8ac0d`.
+**Plan/protocol refs:** `NATIVE_BACKEND_BACKEND_PLAN.md` §3.2 (interface), §4
 Phase 3 (gate); `VALIDATION_PROTOCOL.md` §7 (exact Phase 3 procedure);
 composite precedent: `COMPOSITE_POC.md` (same injected-dispatch discipline,
 cleanup-on-failure, validate-before-record).
 **Ownership:** all implementation changes are inside
-`core/kyty/graphics/rage_native/backend/**` plus the new macro-guarded test
-`core/kyty/graphics/rage_native/tests/computeBackendTest.cpp`. No other file
+`core/kyty/graphics/native_backend/backend/**` plus the new macro-guarded test
+`core/kyty/graphics/native_backend/tests/computeBackendTest.cpp`. No other file
 was edited (this document excepted, per the workstream brief); test wiring
 and the `backendTest.cpp` expectation update are integrator/L3 follow-ups
 (§4). Nothing is committed.
@@ -20,7 +20,7 @@ and the `backendTest.cpp` expectation update are integrator/L3 follow-ups
 
 | Piece | State |
 |---|---|
-| `IRageBackend::Dispatch` / `DispatchIndirect` | **Real recording** (was `NotImplemented`): dispatch the compute pipeline bound in the active pass via `BindComputePipeline`, re-recording `vkCmdBindPipeline(PIPELINE_BIND_POINT_COMPUTE)` immediately before `vkCmdDispatch` / `vkCmdDispatchIndirect`. All inputs (pass active, cmd, nonzero group counts / non-null + 4-byte-aligned indirect buffer, bound pipeline, complete compute dispatch) validated **before** anything is recorded; failures are `NotInPass` / `InvalidArgument` / `PipelineInvalid` / `MissingDispatch` — never a fabricated success |
+| `INativeBackend::Dispatch` / `DispatchIndirect` | **Real recording** (was `NotImplemented`): dispatch the compute pipeline bound in the active pass via `BindComputePipeline`, re-recording `vkCmdBindPipeline(PIPELINE_BIND_POINT_COMPUTE)` immediately before `vkCmdDispatch` / `vkCmdDispatchIndirect`. All inputs (pass active, cmd, nonzero group counts / non-null + 4-byte-aligned indirect buffer, bound pipeline, complete compute dispatch) validated **before** anything is recorded; failures are `NotInPass` / `InvalidArgument` / `PipelineInvalid` / `MissingDispatch` — never a fabricated success |
 | `RecordComputeDispatch` / `RecordComputeDispatchIndirect` | **Real one-shot recording** (recommended integrator form, mirrors `RecordCompositeDraw`): validates pass/cmd/pipeline/groups-or-buffer **before** the bind is recorded, then records bind(COMPUTE) + dispatch/indirect-dispatch and remembers the pipeline as bound for later pipeline-less `Dispatch*` calls |
 | `BindComputePipeline` / `BindComputeResources` | **Real recording** via injected dispatch, mirroring graphics `BindPipeline`/`BindResources` at the COMPUTE bind point; `BindComputePipeline` also stores the bound pipeline (cleared on `BeginPass`/`EndPass` and on destroy of that pipeline) |
 | `CreateComputePipeline` / `DestroyComputePipeline` | **Real Vulkan**: set-0/binding-0 storage-buffer descriptor-set layout (stage COMPUTE) → pipeline layout → shader module → `vkCreateComputePipelines` (`VkComputePipelineCreateInfo`, caller `pipeline_cache`), shader module destroyed after creation, full cleanup of layout/set-layout/module on every failure step, owned pipelines destroyed by the backend destructor |
@@ -30,7 +30,7 @@ and the `backendTest.cpp` expectation update are integrator/L3 follow-ups
 | Dispatch-table completeness | `VulkanDispatch::compute_complete()` is independent of the graphics entries: a graphics-complete table missing `vkCreateComputePipelines`/`vkCmdDispatch`/`vkCmdDispatchIndirect` fails compute creation/recording as `MissingDispatch` instead of dereferencing null (and vice versa). `LoadVulkanDispatch` fills the three new entry points by name |
 | Pass usage via broker | **Unchanged mechanism, new usages**: `BeginPass` with caller-declared `UsageDeclaration{handle, ReadWrite, PipelineStageAbstract::ComputeShader}` acquires the buffer Native-exclusive (read-only → `SharedRead`), rolls back all tokens on any acquire failure, releases + clears usage on `EndPass`, mints the abstract `SyncPoint` (host-verified, §2) |
 | `DrawIndirect`, `Resolve`, `Copy`, `Present` | **Skeleton**: still `NotImplemented` |
-| Env gate helper | `ComputeEnabledFromEnv()` reads `KYTY_RAGE_NATIVE_COMPUTE` (unset/`""`/`0` = off; same truth table as composite) |
+| Env gate helper | `ComputeEnabledFromEnv()` reads `KYTY_NATIVE_BACKEND_COMPUTE` (unset/`""`/`0` = off; same truth table as composite) |
 
 Injected dispatch: `VulkanBackend` never calls Vulkan entry points directly;
 all calls go through `VulkanDispatch`, filled by
@@ -47,16 +47,16 @@ ownership and must be updated by its owner (§4). Measured effect: the old
 ## 2. Files and verification actually performed (2026-12-09, this machine)
 
 ```
-core/kyty/graphics/rage_native/backend/
-  rageBackend.h/.cpp        + ComputePipelineDesc/ComputePipeline/Result,
-                              compute ops on IRageBackend, MakeComputeTemplateKey,
+core/kyty/graphics/native_backend/backend/
+  nativeBackend.h/.cpp        + ComputePipelineDesc/ComputePipeline/Result,
+                              compute ops on INativeBackend, MakeComputeTemplateKey,
                               ComputeEnabledFromEnv
   vulkanBackend.h/.cpp      + compute dispatch entries, compute_complete(),
                               Create/DestroyComputePipeline, BindCompute*,
                               RecordComputeDispatch*, real Dispatch*
   computeShaders.h          embedded compute SPIR-V words (generated, see header)
   shaders/computeFill.comp  GLSL source for regeneration
-core/kyty/graphics/rage_native/tests/computeBackendTest.cpp   GPU-free test (macro-guarded)
+core/kyty/graphics/native_backend/tests/computeBackendTest.cpp   GPU-free test (macro-guarded)
 ```
 
 Sanctioned fallback used (no full `kyty_gpu`/title build in this workstream):
@@ -64,10 +64,10 @@ single-TU compiles plus a linked host test binary, with kyty flags
 (`-std=c++20 -fno-rtti -fno-exceptions -Wall -Wextra -march=x86-64-v3
 -ffp-contract=off`, includes `core/kyty` + `3rdparty/Vulkan-Headers/include`):
 
-- `clang++` object compiles of `rageBackend.cpp`, `vulkanBackend.cpp`,
+- `clang++` object compiles of `nativeBackend.cpp`, `vulkanBackend.cpp`,
   `computeBackendTest.cpp` (without the test macro): clean.
 - `g++` object compile of `vulkanBackend.cpp`: clean.
-- Linked test binary (test TU with `RAGE_NATIVE_COMPUTE_BACKEND_TEST_MAIN=1`
+- Linked test binary (test TU with `NATIVE_BACKEND_COMPUTE_BACKEND_TEST_MAIN=1`
   + backend + broker TUs), clang **and** g++: **64 checks, 0 failures**.
   Covers: embedded-SPIRV validity/hash, env truth table, template-key
   stability / empty-span resolution / entry/device/queue/feature/SPIR-V
@@ -122,8 +122,8 @@ honour; everything else falls through to the frozen code untouched.
 
 ### 3.2 Eligibility (all must hold; any failure → frozen path, unchanged)
 
-1. `Libs::Graphics::RageNative::ComputeEnabledFromEnv()` — env
-   `KYTY_RAGE_NATIVE_COMPUTE` set to a value other than `""`/`0`. Read once
+1. `Libs::Graphics::NativeBackend::ComputeEnabledFromEnv()` — env
+   `KYTY_NATIVE_BACKEND_COMPUTE` set to a value other than `""`/`0`. Read once
    at executor/context creation, log the state once.
 2. We are in the buffer-fill arm with `ResolveComputeBufferFill(..) == true`
    (`renderCompute.cpp:353-356`), `mode == 0x41u` and
@@ -224,26 +224,26 @@ cross-queue use.
 
 ## 4. Test wiring needed (not edited here — outside ownership)
 
-`core/kyty/graphics/rage_native/tests/CMakeLists.txt` plus the
+`core/kyty/graphics/native_backend/tests/CMakeLists.txt` plus the
 `backendTest.cpp` expectation update are integrator/L3-owned. Add a third
 standalone target mirroring the broker/backend ones:
 
 ```cmake
-add_executable(rage_native_compute_backend_tests
+add_executable(native_backend_compute_backend_tests
     computeBackendTest.cpp
-    ../backend/rageBackend.cpp
+    ../backend/nativeBackend.cpp
     ../backend/vulkanBackend.cpp
     ../resourceBroker/resourceBroker.cpp
     ../resourceBroker/commandTemplate.cpp)
-target_include_directories(rage_native_compute_backend_tests PRIVATE
+target_include_directories(native_backend_compute_backend_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../../.."
     "${CMAKE_CURRENT_SOURCE_DIR}/../../../../3rdparty/Vulkan-Headers/include")
-target_compile_definitions(rage_native_compute_backend_tests PRIVATE RAGE_NATIVE_COMPUTE_BACKEND_TEST_MAIN=1)
-target_compile_features(rage_native_compute_backend_tests PRIVATE cxx_std_20)
+target_compile_definitions(native_backend_compute_backend_tests PRIVATE NATIVE_BACKEND_COMPUTE_BACKEND_TEST_MAIN=1)
+target_compile_features(native_backend_compute_backend_tests PRIVATE cxx_std_20)
 
-add_test(NAME rage_native_compute_backend COMMAND rage_native_compute_backend_tests)
-set_tests_properties(rage_native_compute_backend PROPERTIES
-    PASS_REGULAR_EXPRESSION "rage_native_compute_backend: ok"
+add_test(NAME native_backend_compute_backend COMMAND native_backend_compute_backend_tests)
+set_tests_properties(native_backend_compute_backend PROPERTIES
+    PASS_REGULAR_EXPRESSION "native_backend_compute_backend: ok"
     FAIL_REGULAR_EXPRESSION "FAILED")
 ```
 
@@ -263,7 +263,7 @@ compute-PoC-specific instantiations:
 1. **Pins:** reference = frozen @`559b861423` (or current mainline reference
    build, commit recorded); candidate = native branch with §3 wiring.
    Record commits, GPU/driver, internal resolution, reductions off.
-2. **Gate env:** candidate with `KYTY_RAGE_NATIVE_COMPUTE=1`; reference
+2. **Gate env:** candidate with `KYTY_NATIVE_BACKEND_COMPUTE=1`; reference
    unset. Confirm from logs which arm ran for the fill dispatch (arm
    selection must be visible; the existing fill log at
    `renderCompute.cpp:370-375` is the natural place to mark it).
