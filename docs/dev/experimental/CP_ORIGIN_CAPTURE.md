@@ -1,7 +1,7 @@
 # CP origin capture at draw/dispatch resolution (Workstream P3-B)
 
 **Status:** implemented, logging-only, env-gated. Branch
-`experimental/rage-native-backend` @ `5b39b8ac` (+ this change, uncommitted).
+`experimental/native-backend-backend` @ `5b39b8ac` (+ this change, uncommitted).
 **Design:** `DRAW_ORIGINS.md` §3–4 (host contract + integrator checklist),
 `DUMP_CAPTURE_DESIGN.md` §3.1/§3.2. This change is checklist item §4.3's
 capture calls (the ring and host/guest recorders already existed:
@@ -111,7 +111,7 @@ ninja -C /work/linux-pristine libSceAgcDriver             # 12/12 OK — full li
 Honest notes: the bundle target alone does not link-resolve the new
 reference (archive + partial ThinLTO prelink), hence the extra
 `libSceAgcDriver` link above. The first `libSceAgcDriver` attempt hit a
-transient clang crash in the unrelated `rage_native/tests/backendTest`
+transient clang crash in the unrelated `native_backend/tests/backendTest`
 TU (built fine in the bundle step and on retry); the retry linked clean.
 No runtime/GPU execution was run in this stream: matched-log lines and
 counters still need a guest run with `KYTY_DRAW_ORIGINS=1` /

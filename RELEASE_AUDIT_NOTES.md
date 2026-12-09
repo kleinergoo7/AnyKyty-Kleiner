@@ -1,4 +1,4 @@
-# AnyKyty-Public v0.1.0 release audit notes
+# AnyKyty-Kleiner v0.1.0 release audit notes
 
 Date: 2026-12-05
 Status: **local sanitized repository, not pushed, not public.**
@@ -214,7 +214,7 @@ Expected results:
 ## Blockers and pending actions
 
 - The repository has **not** been pushed anywhere.
-- The GitHub repository `kleinergoo7/AnyKyty-Public` has **not** been created.
+- The GitHub repository `kleinergoo7/AnyKyty-Kleiner` has **not** been created.
 - Visibility has **not** been changed. The private repositories were not
   touched.
 - Publishing requires the owner's explicit approval and the steps in

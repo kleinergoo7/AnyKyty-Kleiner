@@ -1,10 +1,10 @@
 # Validation protocol — RAGE-native capture/replay harness (Workstream I)
 
 **Status:** active harness spec for Phase 2/3 gates in
-`docs/dev/RAGE_NATIVE_BACKEND_PLAN.md` §4/§7. This document describes
+`docs/dev/NATIVE_BACKEND_BACKEND_PLAN.md` §4/§7. This document describes
 *measurement only*: it changes no runtime code. The companion tool is
-`tools/rage-native/rage_compare.py` (tests:
-`tools/rage-native/test_rage_compare.py`).
+`tools/native-backend/rage_compare.py` (tests:
+`tools/native-backend/test_rage_compare.py`).
 
 ## 1. Binding semantics (plan §0/§7, non-negotiable)
 
@@ -69,7 +69,7 @@ outside Git (plan §2).
 `"unknown"` on old captures; never guess it) and `expected.references`
 (FNV-1a hashes of reference display buffers, cross-checked by replay).
 
-## 3. The gate tool: `tools/rage-native/rage_compare.py`
+## 3. The gate tool: `tools/native-backend/rage_compare.py`
 
 Offline, read-only: it launches nothing. Inputs are paired images (PPM
 P6/P3, PNG via Pillow, or raw RGB/RGBA with `--width/--height`) or a replay
@@ -107,7 +107,7 @@ Exit codes: `0` PASS · `1` FAIL/INCONCLUSIVE · `2` INVALID/usage.
 Single pair:
 
 ```sh
-python3 tools/rage-native/rage_compare.py \
+python3 tools/native-backend/rage_compare.py \
   --reference ref.ppm --candidate cand.ppm \
   --state warm --scene-kind composite --claim correctness \
   --late-compiles 0 --report-out report.md --json-out runs.json
@@ -129,8 +129,8 @@ Phase 2/3 procedures below produce):
 ```
 
 ```sh
-python3 tools/rage-native/rage_compare.py --manifest runs.json
-python3 -m unittest discover -s tools/rage-native   # tool self-tests
+python3 tools/native-backend/rage_compare.py --manifest runs.json
+python3 -m unittest discover -s tools/native-backend   # tool self-tests
 ```
 
 Output is a one-page Markdown report (verdict, gate, per-run table,
@@ -188,7 +188,7 @@ late compiles.**
 
 1. Pin both arms: reference = frozen renderer at `559b861423` (or current
    mainline reference build, commit recorded); candidate = native backend
-   build on `experimental/rage-native-backend`. Record full commits, GPU/
+   build on `experimental/native-backend-backend`. Record full commits, GPU/
    driver, internal resolution, settings (reductions off) in the manifest.
 2. Seed both arms from their own warmup replay/title run (own cache per arm);
    verify the seeded store actually loads (nonzero modules) — an unproven

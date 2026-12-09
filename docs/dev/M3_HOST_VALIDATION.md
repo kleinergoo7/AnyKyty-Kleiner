@@ -56,7 +56,7 @@ oversized 96 GiB headroom buffer and failed before exercising capacity.
 
 `mirror_windows`/`mirror_windows_checked` now reach `CheckCapacity` but still
 fail with `capacity refusal changed live mappings`. The post-fix logs are
-`<data-disk>/anykyty-test/phase8-20261208/final/m3-13-final.log` (full 13-test rerun: 11/2/0, 67.45 s) and
+`<evidence-dir>/final/m3-13-final.log` (full 13-test rerun: 11/2/0, 67.45 s) and
 `/tmp/opencode/mirror-windows-new2.log` (mirror-only rerun); the earlier
 `/tmp/opencode/m3-host/REPORT.md` is the pre-fix report and concludes the probe
 is a defect, so it is not the post-fix evidence. The failure message

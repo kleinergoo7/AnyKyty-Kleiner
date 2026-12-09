@@ -3,7 +3,7 @@ name: Labels
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'experimental/rage-native-backend']
     paths: ['.github/workflows/labels.yml']
   workflow_dispatch:
 

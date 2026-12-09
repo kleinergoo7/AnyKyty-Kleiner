@@ -276,7 +276,7 @@ Device limits seen on the reference Polaris RX 580 / RADV path (2026-12-06):
 - Mesa 25.2.8 reports `sparseAddressSpaceSize = 4 GiB`; Mesa 26.3.1 reports
   128 GiB. The runtime therefore needs a Mesa new enough to expose the larger
   sparse space, but even that does not cover ranges above 128 GiB.
-- GTA VI (`GAME00000` 01.002.001) requested a 263.6 GiB contiguous range and was
+- the PS5 title (`GAME00000` 01.002.001) requested a 263.6 GiB contiguous range and was
   refused; a `SIGSEGV` followed in `libSceAgcDriver.prx+0x836b8f`. Treat ranges
   above the device's sparse address space as unsupported by the current design,
   not as a configuration problem.

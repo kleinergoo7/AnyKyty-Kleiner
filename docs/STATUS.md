@@ -26,7 +26,7 @@ which is the authoritative M1–M6 index.
   (group-tagged remap snapshots, indirect fields, enforced reference hashes),
   replay/report tools, the capture diff and the shader differential are
   committed on `modernization/m3-m4`. The host strict round-trip and the
-  twin/mutant differential pass. A complete live GTA VI frame is still not
+  twin/mutant differential pass. A complete live the PS5 title frame is still not
   replayable: the warm-up never reaches a flip, so live-frame and live-remap
   replay remain outstanding. Strict replay deliberately refuses a remap;
   non-strict replay supports at most one remap from the newest snapshot.
@@ -253,7 +253,7 @@ v0.1.0 ships with that evidence and those open limits. It still has less runtime
 validation than its feature set implies; see
 [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
-## 2026-12-06 GTA VI run (GAME00000 01.002.001)
+## 2026-12-06 the PS5 title run (GAME00000 01.002.001)
 
 The optimized v0.1.0 release archive (`fd48c677…fb15`, Release + ThinLTO + PGO,
 libc++, `x86-64-v3`) was run inside the Ubuntu 24.04 chroot with a precompiled

@@ -10,7 +10,7 @@ report that instead of editing host code"), no host file was edited.
 Delivered instead: a ready-to-wire, env-gated header in our tree
 (`core/libs/prx/libSceAgc/Command/include/SubmitTrace.hpp`, mirroring
 `DispatchTrace.hpp`) plus this handoff spec for the libSceAgcDriver owner.
-**Branch:** `experimental/rage-native-backend` @ `1a9db8819c` (+ later docs
+**Branch:** `experimental/native-backend-backend` @ `1a9db8819c` (+ later docs
 commits). Nothing committed/pushed by this workstream.
 
 ---

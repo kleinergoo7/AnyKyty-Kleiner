@@ -26,7 +26,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(cd "$(dirname "$0")/../.." && pwd -P)
-BUILD_ROOT=${BUILD_ROOT:-<data-disk>/anykyty-builds}
+BUILD_ROOT=${BUILD_ROOT:-$HOME/anykyty-builds}
 export LLVM_MINGW_ROOT=${LLVM_MINGW_ROOT:-/opt/llvm-mingw}
 CONFIGS=(linux-clang linux-gcc win-llvm win-gcc)
 

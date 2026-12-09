@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Reproducible development -> AnyKyty-Public sync.
+# Reproducible development -> AnyKyty-Kleiner sync.
 #
 # Default is a dry run: it prints every step and changes nothing.
 #   --apply          rebuild the sanitized repository locally
 #   --replace-dest   allow --apply to replace an existing destination
-#   --push           push to AnyKyty-Public only with an explicit confirmation
+#   --push           push to AnyKyty-Kleiner only with an explicit confirmation
 #
 # Pushing requires both --push and:
 #   ANYPS5_PUBLIC_REMOTE=<ssh or https url>
@@ -17,8 +17,8 @@ REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
 
 SOURCE_REPO=${ANYPS5_PRIVATE_REPO:-$HOME/shared/projects-dev/arch-research/simnJS_AnyPS5}
 SOURCE_REF=${ANYPS5_SOURCE_REF:-release/v0.1.0}
-DEST=${ANYPS5_PUBLIC_REPO:-$HOME/AnyKyty-Public}
-WORK=${ANYPS5_PUBLIC_WORK:-$HOME/AnyKyty-Public-work}
+DEST=${ANYPS5_PUBLIC_REPO:-$HOME/AnyKyty-Kleiner}
+WORK=${ANYPS5_PUBLIC_WORK:-$HOME/AnyKyty-Kleiner-work}
 BRANCH=${ANYPS5_PUBLIC_BRANCH:-main}
 FILTER_REPO=$(command -v git-filter-repo 2>/dev/null || true)
 if [ -z "$FILTER_REPO" ]; then
@@ -181,10 +181,11 @@ if [ "$PUSH" -eq 1 ]; then
   : "${ANYPS5_PUBLIC_PUSH_CONFIRM:?set ANYPS5_PUBLIC_PUSH_CONFIRM=I_UNDERSTAND}"
   [ "$ANYPS5_PUBLIC_PUSH_CONFIRM" = "I_UNDERSTAND" ] || {
     echo "push confirmation value is not I_UNDERSTAND" >&2; exit 1; }
+  public_repo_name=${ANYKYTY_PUBLIC_REPO_NAME:-AnyKyty-Kleiner}
   case "$ANYPS5_PUBLIC_REMOTE" in
-    *AnyKyty-Public*|*AnyKyty-Public.git) : ;;
+    *"$public_repo_name"*|*"$public_repo_name".git) : ;;
     *)
-      echo "refusing to push: remote must name the AnyKyty-Public repository" >&2
+      echo "refusing to push: remote must name the $public_repo_name repository" >&2
       exit 1 ;;
   esac
   git -C "$DEST" push --set-upstream "$ANYPS5_PUBLIC_REMOTE" "$BRANCH"

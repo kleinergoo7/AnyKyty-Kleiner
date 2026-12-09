@@ -4,8 +4,8 @@
 
 **PS5 games as native Linux and Windows programs, with the Kyty graphics core on Vulkan.**
 
-[![Manual Linux build](https://img.shields.io/github/actions/workflow/status/kleinergoo7/AnyKyty-Public/manual-linux.yml?branch=main&event=workflow_dispatch&label=Linux%20build)](https://github.com/kleinergoo7/AnyKyty-Public/actions/workflows/manual-linux.yml)
-[![Manual Windows build](https://img.shields.io/github/actions/workflow/status/kleinergoo7/AnyKyty-Public/manual-windows.yml?branch=main&event=workflow_dispatch&label=Windows%20build)](https://github.com/kleinergoo7/AnyKyty-Public/actions/workflows/manual-windows.yml)
+[![Manual Linux build](https://img.shields.io/github/actions/workflow/status/kleinergoo7/AnyKyty-Kleiner/manual-linux.yml?branch=experimental%2Fnative-backend-backend&event=workflow_dispatch&label=Linux%20build)](https://github.com/kleinergoo7/AnyKyty-Kleiner/actions/workflows/manual-linux.yml)
+[![Manual Windows build](https://img.shields.io/github/actions/workflow/status/kleinergoo7/AnyKyty-Kleiner/manual-windows.yml?branch=experimental%2Fnative-backend-backend&event=workflow_dispatch&label=Windows%20build)](https://github.com/kleinergoo7/AnyKyty-Kleiner/actions/workflows/manual-windows.yml)
 [![Licence: GPL-2.0](https://img.shields.io/badge/licence-GPL--2.0-blue)](LICENSE)
 [![Platforms: Linux, Windows](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-0a7bbb)](docs/BUILDING.md)
 [![GPUs: NVIDIA, AMD](https://img.shields.io/badge/GPUs-NVIDIA%20%7C%20AMD-555555)](#status)
@@ -28,7 +28,7 @@ AnyKyty takes a PS5 game you dumped yourself and turns it into a program your PC
 - **One line, everything in it.** Since 2 Dec 2026, `AnyKyty` is the only branch: the shader model work and architecture v2, which lived on their own branches, are merged into it, with the contributor pull requests of the same week.
 - **No shader compilation in game.** A title's shaders can be translated and compiled before its first launch, so it starts with nothing left to compile: [precook a title](docs/user/PRECOOK.md).
 - **Every run profiles itself.** Each run writes a flamegraph and a short report of where its frame time went, with nothing to set: [profiling](docs/dev/PROFILING.md).
-- **Faster than native Kyty on the same PC.** A Unity title, uncapped: 182.9 FPS on AnyKyty against 112.4 for native Kyty ([measured](#measured)).
+- **Faster than native Kyty on the same PC.** A Unity title, uncapped: 182.9 FPS on AnyKyty against 112.4 for native Kyty ([measured](#measured)). These are presentation-cadence figures for that title’s early scene on contributor hardware — not sustained gameplay performance; see [Measured](#measured) for method and limits.
 - **Linux and Windows, NVIDIA and AMD.** Contributors run titles and tests on GPUs and systems the maintainers don't have.
 - **Built in the open, measured in the open.** More than thirty people besides the maintainer have code in AnyKyty. Every speed change comes with an in-run A/B on the same scene, and AI-assisted work is welcome.
 - **Experiments that pay off.** In an experiment ([#150](https://github.com/simnJS/AnyPS5/issues/150)), a Rust model of the memory tracker replayed 299.6 million in-game calls identically to the C++ tracker, and writing its specification found four bugs in the C++, now fixed. The tracker that ships stays C++.
@@ -70,7 +70,7 @@ As of 2 Dec 2026 (`AnyKyty` at `ea9a09129b2d`). **PS5 titles only**: the Kyty dr
 - **Where the work is.** The maintainers work on one large native PS5 title. The goal is to play it as on the console, in this order: no compilation in game, correct rendering, then frame rate. What they learn on it goes into the shared code, not into title-specific switches.
 - **Earlier reports.** Before 2 Dec, titles on Unity, Unreal Engine 4 and several in-house engines reached the game or played, on Linux and Windows, with NVIDIA and AMD. Those runs used older code, and the old reports were closed with the move to the single line. A new run on this line helps a lot: [report a title](https://github.com/simnJS/AnyPS5/issues/new?template=anykyty_game_test.yml), working or not.
 - **Missing so far.** Any Unreal Engine 5 title, any Intel GPU, and a title that reaches the game on Windows with AMD.
-- **This checkout.** The verified pristine build and the GTA VI
+- **This checkout.** The verified pristine build and the the PS5 title
   (`GAME00000`) test path are documented in [gta6/](gta6/README.md) and
   [gta6/VERIFICATION.md](gta6/VERIFICATION.md).
 
@@ -122,7 +122,7 @@ For a large title, [precook its shaders](docs/user/PRECOOK.md) before the first 
 
 </details>
 
-## GTA VI test path
+## the PS5 title test path
 
 The `gta6/` directory contains the prepare/run harness, the pristine build
 instructions, known runtime gaps and the dated evidence from the RX 580 test

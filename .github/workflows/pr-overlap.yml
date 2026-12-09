@@ -2,7 +2,7 @@ name: PR overlap
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'experimental/rage-native-backend']
   schedule:
     - cron: '15 * * * *'
   workflow_dispatch:

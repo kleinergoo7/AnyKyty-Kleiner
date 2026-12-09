@@ -1,8 +1,8 @@
 # AOT shader catalog design (workstream E, plan §3.5)
 
-**Status:** design + offline prototype (`tools/rage-native/shader_catalog.py`,
+**Status:** design + offline prototype (`tools/native-backend/shader_catalog.py`,
 18 stdlib tests passing). No existing pipeline/shader code modified; no
-commit/push. Production integration into `core/kyty/graphics/rage_native/
+commit/push. Production integration into `core/kyty/graphics/native_backend/
 shaderCatalog` is future work gated on streams B/F interfaces.
 
 **Binding semantics (plan §0):** all FPS numbers below are
@@ -24,7 +24,7 @@ This catalog targets compile stalls, not gameplay FPS by itself.
 | input38 (`MODERNIZATION_PLAN.md:806-818`) | seed-base-8, 240 s: zero mirror refusals, **six late pixel-only graphics compiles**, ring at ~240 s. Those six pixels are the regression shape for the Phase-5 gate (§8). |
 | `shaders.cpp:129-173,300-700` | Driver-compile audit (`KYTY_PIPELINE_COMPILE_AUDIT=1`, `eFailOnPipelineCompileRequired` probe in `CreateAuditedPipeline`); pipeline-binary files keyed by `ComputeBinaryDeviceKey` (vendor/device/driverVersion/driver_id + `pipelineCacheUUID`) and per-pipeline binary keys, validated magic/device/pipeline/count/checksum on restore. |
 | `shader/recompiler/ShaderRecompiler.h:22-141` | Recompiler entry: `PrepareShaderSource → TranslateProgram → CompileProgram(…, specialization, push_data_start)`. `CompileOptions` (wave/subgroup, profile, table mode, generic/no-rt/runtime/table/plain-mip-stats switches, input info, back code) all change output and must enter the stamp (§3). |
-| seed-base-8 (read-only listing, `<data-disk>/anykyty-test/phase8-20261208/pipeline-reliability/seed-base-8/`) | `GAME00000_01.002.001.kpm` 3.4 MiB (2,952 `M` module lines, 3,225 `P` pipeline lines), `.code` 115 MiB, `.use` 213 KiB / 12,881 lines, `GAME00000.bin` 97 MiB (driver cache), `.renderer.bin` 85 KiB, `…compute-v1/` 2,807 per-compute `.bin`, `….linked-v1/` 283 linked `.bin`. Total ≈673 MiB. Private cache: never commit. |
+| seed-base-8 (read-only listing, `<evidence-dir>/pipeline-reliability/seed-base-8/`) | `GAME00000_01.002.001.kpm` 3.4 MiB (2,952 `M` module lines, 3,225 `P` pipeline lines), `.code` 115 MiB, `.use` 213 KiB / 12,881 lines, `GAME00000.bin` 97 MiB (driver cache), `.renderer.bin` 85 KiB, `…compute-v1/` 2,807 per-compute `.bin`, `….linked-v1/` 283 linked `.bin`. Total ≈673 MiB. Private cache: never commit. |
 
 Existing schedulers reused, not reinvented: `compileScheduling.h`
 (`PlanCompileWorkers`: 1–16 workers, 512 MiB/worker memory bound,
@@ -268,7 +268,7 @@ Adopts `24f47fa475` verbatim as catalog policy:
 
 ---
 
-## 7. Prototype (`tools/rage-native/`)
+## 7. Prototype (`tools/native-backend/`)
 
 `shader_catalog.py` (stdlib only): canonical catalog/module/pipeline keys,
 entry validation, dedupe+conflict, invalidation classification, AOT
@@ -280,7 +280,7 @@ persistence round-trip + corruption, invalidation (device/stamp/scope),
 scheduling order and FIFO split, and gate shapes for the six-late-pixel
 (input38) and foreground-large-compute (4.9 s stall) regressions.
 
-Run: `cd tools/rage-native && python3 -m unittest test_shader_catalog -v`
+Run: `cd tools/native-backend && python3 -m unittest test_shader_catalog -v`
 (18/18 OK, verified). This is a format/scheduling prototype only — it does
 not read seed-base-8, call the recompiler, or talk to Vulkan.
 

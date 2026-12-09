@@ -3,10 +3,10 @@
 **Status:** gate script complete + synthetic tests passing; runtime
 wiring (T1/T2/stub counters) is **not** in this change — exact
 insertion points below. Verified against branch
-`experimental/rage-native-backend` (line numbers re-checked at
+`experimental/native-backend-backend` (line numbers re-checked at
 `177afd6d5a`; they drift, so the function names are the anchor).
 Design: `AGC_TAP_DESIGN.md` §3 (schema), §4 (gate), §5.4/§5.6
-(stub bypass / drop counters). Gate: `tools/rage-native/inventory_gate.py`.
+(stub bypass / drop counters). Gate: `tools/native-backend/inventory_gate.py`.
 
 ## 1. What exists today (do not re-spec)
 
@@ -249,7 +249,7 @@ leaving it unexplained. Skip entirely for AGC-only titles.
 ## 6. Reference format (verified, with one correction)
 
 Task brief said "game.log DebugCounters lines". Sampled reality
-(55 logs under `<data-disk>/anykyty-test/phase8-20261208/**/game.log`):
+(55 logs under `<evidence-dir>/**/game.log`):
 **no log contains a DebugCounters line.** The reference that exists
 is the cumulative submit-scan line emitted every ≥10 s by
 `GuestGpu::ScanAhead` (`graphicsRun.cpp`:978–989, call sites
@@ -313,8 +313,8 @@ override exists for discovery runs; defaults are strict).
 
 ```sh
 # 0. Gate self-tests (synthetic, no GPU):
-python3 tools/rage-native/test_agc_pass_inventory.py
-python3 tools/rage-native/test_inventory_gate.py
+python3 tools/native-backend/test_agc_pass_inventory.py
+python3 tools/native-backend/test_inventory_gate.py
 
 # 1. Build (full build, docs/dev/BUILD.md "Full build"):
 git submodule update --init --recursive
@@ -331,7 +331,7 @@ setarch x86_64 -R timeout 600 ./app.elf > /tmp/opencode/agc-gate/game.log 2>&1
 #    (first sample ~10 s in, graphicsRun.cpp:975).
 
 # 3. Gate — capture window = whole run (last cumulative sample):
-python3 tools/rage-native/inventory_gate.py \
+python3 tools/native-backend/inventory_gate.py \
   --tap /tmp/opencode/agc-gate/tap.jsonl \
   --reference-log /tmp/opencode/agc-gate/game.log \
   --window last --out /tmp/opencode/agc-gate/verdict.json
@@ -339,13 +339,13 @@ python3 tools/rage-native/inventory_gate.py \
 #    exit 2 = no reference sample in log / bad input.
 
 # 3b. Or gate a mid-run window (tap started/stopped inside the run):
-python3 tools/rage-native/inventory_gate.py \
+python3 tools/native-backend/inventory_gate.py \
   --tap /tmp/opencode/agc-gate/tap.jsonl \
   --reference-log /tmp/opencode/agc-gate/game.log \
   --window delta --out /tmp/opencode/agc-gate/verdict.json
 
 # 4. Discovery run (gate completeness failures allowed, residuals still reported):
-python3 tools/rage-native/inventory_gate.py --tap tap.jsonl \
+python3 tools/native-backend/inventory_gate.py --tap tap.jsonl \
   --reference-log game.log --allow-stub-bypass --allow-drops --allow-missing-words
 ```
 

@@ -2,12 +2,12 @@
 
 Status: adapter layer implemented and compile-verified; **not yet called
 from any production path**. The broker core
-(`core/kyty/graphics/rage_native/resourceBroker/`) and this adapter
-(`core/kyty/graphics/rage_native/adapter/`) are picked up by the existing
+(`core/kyty/graphics/native_backend/resourceBroker/`) and this adapter
+(`core/kyty/graphics/native_backend/adapter/`) are picked up by the existing
 `kyty_gpu` glob (`file(GLOB_RECURSE ... "graphics/*.cpp")` in
 `core/kyty/CMakeLists.txt:285`, `CONFIGURE_DEPENDS`), so **no CMake edit
 was needed** — verified against the noble build tree, which already
-contains `graphics/rage_native/{resourceBroker,tests}/*.o` objects from
+contains `graphics/native_backend/{resourceBroker,tests}/*.o` objects from
 that glob. No `MemoryTracker`/`GuestMirror`/VMA/renderer file was
 modified; the adapter uses their public headers only.
 
@@ -59,7 +59,7 @@ cpu=false, gpu=true (conservative, matching `MayBeGpuModified`).
   registrant supplies) is not sourced from the buffer/image caches; the
   registration descriptor is the descriptor. Sourcing it from cache
   entries is the integrator follow-up already listed in
-  `rage_native/tests/README.md`.
+  `native_backend/tests/README.md`.
 - **`VulkanTimelineSemaphore::Signal`** is the host signal
   (`vkSignalSemaphore`). It is only truthful after sender completion is
   host-known. Submit-time signalling must use `Handle()` +
@@ -131,9 +131,9 @@ generation must be rebuilt either way (`StaleGeneration`).
 
 ## Tests & build verification (honest status)
 
-- Standalone (host, GPU-free): `cmake -S core/kyty/graphics/rage_native/tests`
-  builds two binaries. `rage_native_resource_broker` (pre-existing, 116
-  checks) and `rage_native_adapter` (new `tests/adapterTest.cpp`, 37
+- Standalone (host, GPU-free): `cmake -S core/kyty/graphics/native_backend/tests`
+  builds two binaries. `native_backend_resource_broker` (pre-existing, 116
+  checks) and `native_backend_adapter` (new `tests/adapterTest.cpp`, 37
   checks: token mapping, live dirty/residency forwarding, unregister /
   token non-reuse, fake-timeline handoff gate, foreign-point rejection).
   Both pass.

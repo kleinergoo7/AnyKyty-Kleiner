@@ -15,7 +15,7 @@ close M3.
 - Command (exact test list):
 
 ```sh
-NOBLE_BINDS="$HOME/arch-work/AnyKyty-Public:/work/src \
+NOBLE_BINDS="$HOME/AnyKyty-Kleiner:/work/src \
   $HOME/arch-work/noble-linux-pristine:/work/linux-pristine" \
   $HOME/arch-work/noble-run.sh sh -lc \
   'cd /work/linux-pristine && ctest -R "^(kyty_shim_mirror_eviction|kyty_shim_atomic_divergent_barrier_gpu|kyty_shim_gpl_multisample_fragment_draw|kyty_shim_compute_execution|kyty_shim_image_heap_exhaustion|kyty_shim_image_heap_dcc_epoch|kyty_shim_wave_split_codegen|kyty_shim_atomic_divergent_barrier|kyty_shim_mirror_windows|kyty_shim_mirror_windows_checked|kyty_shim_gpl_generated_module_lifetime_draw|kyty_shim_wave64_cross_lane|kyty_shim_wave_split_written_reads)$" --output-on-failure --timeout 180'

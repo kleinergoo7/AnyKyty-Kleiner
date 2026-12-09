@@ -27,7 +27,7 @@ stale PRX set, not a missing host application.
   `ef21edba12ea5ac530218c24f5360e07e30cb180`. Later `407ff7a9`/`6beb4ed`
   commits add documentation, tests and CI, not runtime product code.
 - Stage: `<data-disk>/anykyty-runtime-stage/2026-12-08-ef21edba`
-- Game FPKG: `GAME00000_00-GRANDTHEFTAUTO00` (GTA VI), profile
+- Game FPKG: `GAME00000_00-GRANDTHEFTAUTO00` (the PS5 title), profile
   `GAME00000-01.002.001-<profile-id>`.
 - Deployment made in place with rollback copies:
   - `opt/libs.rollback-20261208-1745` (previous PRX set)
@@ -63,7 +63,7 @@ stale PRX set, not a missing host application.
   --env ANYPS5_FULLSCREEN=windowed --env SDL_VIDEODRIVER=x11`.
 - Result: exit 124 at the requested duration, `aborted=False`; the window
   presented 3865 flips and no ring reset/device loss was recorded.
-- Window: `1116x628` (16:9), title `Grand Theft Auto VI`.
+- Window: `1116x628` (16:9), title `the PS5 title`.
 - Guest output: `1920x1080`; mouse mapping reports presented at `1116x628`,
   scale `1.7204 x 1.7197`.
 - Screenshots: `<data-disk>/anykyty-test/screens-ef21-20261208/shot-{1..24}.png`.

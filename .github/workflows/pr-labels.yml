@@ -2,7 +2,7 @@ name: PR labels
 
 on:
   pull_request_target:
-    branches: [main]
+    branches: [main, 'experimental/rage-native-backend']
     types: [opened, edited, reopened, synchronize]
   schedule:
     - cron: '45 * * * *'

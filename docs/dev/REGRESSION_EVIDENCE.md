@@ -13,7 +13,7 @@ end.
 ## M1 unit gate — 29/29
 
 ```sh
-NOBLE_BINDS="$HOME/arch-work/AnyKyty-Public:/work/src \
+NOBLE_BINDS="$HOME/AnyKyty-Kleiner:/work/src \
   $HOME/arch-work/noble-linux-pristine:/work/linux-pristine" \
   $HOME/arch-work/noble-run.sh sh -lc \
   'cd /work/linux-pristine && ctest -R "^(guest_apr_read_.*|shader_scan|gnm_shader_writers|agc_kyty_shaders|kyty_shader_bundle|kyty_shader_store_stamp_boundaries|kyty_shim_shader_store_sources|kyty_shim_shader_store_encode|kyty_shim_atomic_divergent_barrier|kyty_shim_recompiler_loop_guard_barriers|kyty_shim_descriptor_tables.*|kyty_shim_wave_split_codegen|kyty_shim_wqm_exec_active_lanes|kyty_shim_quad_live_value)$" --output-on-failure --timeout 60'

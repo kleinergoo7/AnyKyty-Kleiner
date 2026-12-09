@@ -29,9 +29,9 @@
 #include "graphics/presentation/window/presentFilter.h"
 #include "graphics/presentation/window/surfaceCopy.h"
 #include "graphics/presentation/window/windowInternal.h"
-#include "graphics/rage_native/adapter/memoryTrackerBacking.h"
-#include "graphics/rage_native/backend/vulkanBackend.h"
-#include "graphics/rage_native/resourceBroker/resourceBroker.h"
+#include "graphics/native_backend/adapter/memoryTrackerBacking.h"
+#include "graphics/native_backend/backend/vulkanBackend.h"
+#include "graphics/native_backend/resourceBroker/resourceBroker.h"
 
 #include <algorithm>
 #include <array>
@@ -547,18 +547,18 @@ private:
 	std::vector<std::unique_ptr<UpscaleSlot>> m_upscale_slots;
 
 	// Experimental RAGE-native composite PoC (Phase 2, COMPOSITE_POC.md §3):
-	// env-gated (KYTY_RAGE_NATIVE_COMPOSITE), plain-blit arm only, frozen
+	// env-gated (KYTY_NATIVE_BACKEND_COMPOSITE), plain-blit arm only, frozen
 	// path untouched on any failure. Lazily created on first eligible frame.
 	struct NativeCompositeState {
-		std::unique_ptr<RageNative::MemoryTrackerBackingStore> backing;
-		std::unique_ptr<RageNative::ResourceBroker>            broker;
-		std::unique_ptr<RageNative::VulkanBackend>             backend;
-		RageNative::CompositePipeline                          pipeline{};
+		std::unique_ptr<NativeBackend::MemoryTrackerBackingStore> backing;
+		std::unique_ptr<NativeBackend::ResourceBroker>            broker;
+		std::unique_ptr<NativeBackend::VulkanBackend>             backend;
+		NativeBackend::CompositePipeline                          pipeline{};
 		bool                                                   failed = false;
 		uint64_t                                               src_backing = 0;
 		std::vector<uint64_t>                                  dst_backings;
-		RageNative::ResourceHandle                             src_handle{};
-		std::vector<RageNative::ResourceHandle>                dst_handles;
+		NativeBackend::ResourceHandle                             src_handle{};
+		std::vector<NativeBackend::ResourceHandle>                dst_handles;
 		vk::DescriptorPool                                     pool = nullptr;
 		std::vector<vk::DescriptorSet>                         sets;
 		vk::Sampler                                            sampler = nullptr;
@@ -1672,28 +1672,28 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 
 
 bool Swapchain::NativeCompositeEnsure() {
-	if (!RageNative::CompositeEnabledFromEnv()) return false;
+	if (!NativeBackend::CompositeEnabledFromEnv()) return false;
 	if (m_native_composite != nullptr) return !m_native_composite->failed;
 	auto state = std::make_unique<NativeCompositeState>();
 	auto fail = [&](const char* what) {
-		Log::WriteToConsoleAndLog(fmt::format("rage-native composite: disabled ({}); frozen present path unchanged\n", what));
+		Log::WriteToConsoleAndLog(fmt::format("native-backend composite: disabled ({}); frozen present path unchanged\n", what));
 		state->failed = true;
 		m_native_composite = std::move(state);
 		return false;
 	};
 	auto& graphics = m_window.graphic_ctx;
 	const auto device = static_cast<VkDevice>(graphics.device);
-	state->backing = std::make_unique<RageNative::MemoryTrackerBackingStore>(nullptr, nullptr);
-	state->broker = std::make_unique<RageNative::ResourceBroker>(*state->backing);
-	state->backend = std::make_unique<RageNative::VulkanBackend>(
-	    device, RageNative::LoadVulkanDispatch(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, device),
+	state->backing = std::make_unique<NativeBackend::MemoryTrackerBackingStore>(nullptr, nullptr);
+	state->broker = std::make_unique<NativeBackend::ResourceBroker>(*state->backing);
+	state->backend = std::make_unique<NativeBackend::VulkanBackend>(
+	    device, NativeBackend::LoadVulkanDispatch(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, device),
 	    *state->broker);
 	const auto register_range = [&](std::uint64_t vaddr, const char* name) {
-		RageNative::MemoryTrackerBackingStore::GuestRangeDescriptor descriptor{};
+		NativeBackend::MemoryTrackerBackingStore::GuestRangeDescriptor descriptor{};
 		descriptor.vaddr = vaddr;
 		descriptor.size = 64ull << 20;
-		descriptor.kind = RageNative::ResourceKind::Image;
-		descriptor.residency = RageNative::ResidencyTier::DeviceLocal;
+		descriptor.kind = NativeBackend::ResourceKind::Image;
+		descriptor.residency = NativeBackend::ResidencyTier::DeviceLocal;
 		descriptor.name = name;
 		return state->backing->RegisterGuestRange(std::move(descriptor));
 	};
@@ -1712,7 +1712,7 @@ bool Swapchain::NativeCompositeEnsure() {
 		if (!attached) return fail("swapchain attach");
 		state->dst_handles.push_back(attached.value);
 	}
-	RageNative::CompositePipelineDesc desc{};
+	NativeBackend::CompositePipelineDesc desc{};
 	desc.color_format = static_cast<VkFormat>(m_format);
 	desc.queue_family = graphics.queue_family;
 	const auto props = graphics.GetPhysicalDeviceProperties();
@@ -1749,7 +1749,7 @@ bool Swapchain::NativeCompositeEnsure() {
 	if (graphics.device.allocateDescriptorSets(&alloc_info, state->sets.data()) != vk::Result::eSuccess) {
 		return fail("descriptor set allocation");
 	}
-	Log::WriteToConsoleAndLog("rage-native composite: native present arm enabled (KYTY_RAGE_NATIVE_COMPOSITE)\n");
+	Log::WriteToConsoleAndLog("native-backend composite: native present arm enabled (KYTY_NATIVE_BACKEND_COMPOSITE)\n");
 	m_native_composite = std::move(state);
 	return true;
 }
@@ -1795,12 +1795,12 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		graphics.device.updateDescriptorSets(1, &write, 0, nullptr);
 		source->Transit(vk_command, vk::ImageLayout::eShaderReadOnlyOptimal,
 		                vk::AccessFlagBits2::eShaderRead);
-		RageNative::PassDesc pass_desc {};
+		NativeBackend::PassDesc pass_desc {};
 		pass_desc.id = {1};
 		pass_desc.usages = {
-		    {native.src_handle, RageNative::AccessMode::Read, RageNative::PipelineStageAbstract::FragmentShader},
-		    {native.dst_handles[m_image_index], RageNative::AccessMode::Write,
-		     RageNative::PipelineStageAbstract::ColorAttachmentOutput}};
+		    {native.src_handle, NativeBackend::AccessMode::Read, NativeBackend::PipelineStageAbstract::FragmentShader},
+		    {native.dst_handles[m_image_index], NativeBackend::AccessMode::Write,
+		     NativeBackend::PipelineStageAbstract::ColorAttachmentOutput}};
 		if (native.backend->BeginPass(pass_desc)) {
 			const auto recorded = native.backend->RecordCompositeDraw(
 			    static_cast<VkCommandBuffer>(vk_command.Direct()), native.pipeline,

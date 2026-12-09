@@ -70,7 +70,7 @@ What is verified: the v4 capture format and replay tools, group-tagged remap
 snapshots, the capture-diff mutation cases, the host strict round-trip
 (`frames_compared 2`, `pixels_identical 1.000000`), manifest-hash enforcement,
 and the shader differential twin/mutant test on the host GPU. What is
-incomplete: the live GTA VI warm-up does present frames (the 240 s session presented
+incomplete: the live the PS5 title warm-up does present frames (the 240 s session presented
 3865 flips), but a complete live title frame capture/replay and a live remap
 round-trip are still outstanding. Strict replay
 accepts every increasing group-tagged remap and restores each boundary group;
@@ -124,8 +124,8 @@ provenance.
 - [M2 status report](research/M2-2026-12-07.md)
 - [Project status](../STATUS.md)
 - [Known issues](../KNOWN_ISSUES.md)
-- [GTA VI known issues](../../gta6/KNOWN_ISSUES.md)
-- [GTA VI verification](../../gta6/VERIFICATION.md)
+- [the PS5 title known issues](../../gta6/KNOWN_ISSUES.md)
+- [the PS5 title verification](../../gta6/VERIFICATION.md)
 
 ### Fresh-cache M1 rerun (2026-12-09, `aab62aaa24`)
 

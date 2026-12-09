@@ -1054,7 +1054,8 @@ def integration_commit(number, base, head, words):
     timestamp = max(int(git("show", "-s", "--format=%ct", sha)) for sha in (base, head))
     date = f"{timestamp + 1} +0000"
     return git(
-        "-c", "user.name=Simon", "-c", "user.email=git@simnjs.fr",
+        "-c", "user.name=" + os.environ.get("ANYKYTY_MAINTAINER_NAME", "kleinergoo7"),
+        "-c", "user.email=" + os.environ.get("ANYKYTY_MAINTAINER_EMAIL", "348551191+kleinergoo7@users.noreply.github.com"),
         "-c", "commit.gpgSign=false", "commit-tree", tree,
         "-p", base, "-p", head, "-m", subject,
         env={**os.environ, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date},

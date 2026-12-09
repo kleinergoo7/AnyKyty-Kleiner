@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify a sanitized AnyKyty-Public checkout. Read-only. Exit 1 on any failure.
+# Verify a sanitized AnyKyty-Kleiner checkout. Read-only. Exit 1 on any failure.
 # Search patterns are base64-encoded so this file itself does not match them.
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"

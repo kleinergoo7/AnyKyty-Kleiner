@@ -47,7 +47,7 @@ cmake --build <data-disk>/anykyty-builds/win-gcc-full-nolto --parallel 16
 ```
 
 Result: the final one-revision full default target completed (`aab62aaa24`).
-The archived log `<data-disk>/anykyty-test/phase8-20261208/final/win-gcc.log` ends
+The archived log `<evidence-dir>/final/win-gcc.log` ends
 after the last link step, and an appended `ninja -n` check exits 0; the earlier
 `...-build-complete.log`/`build4.log` citations are historical. The hashes below
 are from the final tree. Root `build.ninja` has zero `-flto`
