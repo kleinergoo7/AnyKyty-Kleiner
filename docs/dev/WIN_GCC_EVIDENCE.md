@@ -46,7 +46,7 @@ cmake -S . -B <data-disk>/anykyty-builds/win-gcc-full-nolto -G Ninja \
 cmake --build <data-disk>/anykyty-builds/win-gcc-full-nolto --parallel 16
 ```
 
-Result: the final one-revision full default target completed (`fe0dfcc96e1b`).
+Result: the final one-revision full default target completed (`aab62aaa24`).
 The archived log `<data-disk>/anykyty-test/phase8-20261208/final/win-gcc.log` ends
 after the last link step, and an appended `ninja -n` check exits 0; the earlier
 `...-build-complete.log`/`build4.log` citations are historical. The hashes below
@@ -88,10 +88,10 @@ FFmpeg build; this is a reproducibility gap, not a GCC compile failure.
 
 - Parallel `llvm-readobj --file-headers --coff-imports --coff-exports --unwind`
   and `llvm-objdump -p` over the relinker, ABI executable and 413 unpatched
-  PRX files: **415 checked, 0 failures**. `scripts/ci/matrix.sh static win-gcc` now
+  Historical targeted scope: **415 checked, 0 failures** at `fe0dfcc96e1b`. The final `aab62aaa24` scope is **827 checked / 0 failures** (413 patched + 413 unpatched + relinker). `scripts/ci/matrix.sh static win-gcc` now
   scans all `.exe`/`.dll`/`.prx` artifacts; its final run checked **3,991
   artifacts with rc 0** (`/tmp/opencode/matrix-static-final.log`). That is a
-  superset of the targeted 415 check (413 unpatched PRX + relinker + ABI), which
+  superset of the historical 415 check (413 unpatched PRX + relinker + ABI), which
   was also rerun manually with 0 failures. The recorded manual run is in the
   build-tree evidence logs.
 - ABI executable: COFF x86-64, console subsystem, 85 `.pdata`/`.xdata` entries,
