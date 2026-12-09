@@ -630,19 +630,28 @@ namespace {
 struct AgcTap {
     std::FILE* file = nullptr;
     bool       words = false;
-    bool       tried = false;
+    std::once_flag init_once;
     std::mutex mutex;
     std::atomic<std::uint64_t> serial {0};
+    std::atomic<std::uint64_t> next_group {1};
+    std::atomic<std::uint64_t> stub_hits {0};
+    std::atomic<std::uint64_t> dropped {0};
 
     void Init() {
-        if (tried) return;
-        tried = true;
+        std::call_once(init_once, [this] {
         const char* path = std::getenv("KYTY_AGC_TAP");
         if (path == nullptr || *path == '\0') return;
         file = std::fopen(path, "a");
         if (const char* w = std::getenv("KYTY_AGC_TAP_WORDS"); w != nullptr && std::string_view(w) == "1") words = true;
+        });
     }
 };
+
+struct AgcTapGroupTls {
+    std::uint64_t id = 0, prev_id = 0;
+    std::uint32_t index = 0, count = 0, prev_index = 0, prev_count = 0;
+};
+thread_local AgcTapGroupTls g_tap_group;
 
 AgcTap& Tap() {
     static AgcTap tap;
@@ -744,6 +753,16 @@ void TapSubmit(const Packet& descriptor, std::uint32_t queue, const void* host_r
     if (tap.file == nullptr) return;
     const auto serial = tap.serial.fetch_add(1, std::memory_order_relaxed) + 1;
     const auto guest_pc = CaptureSubmitOrigin(descriptor);
+    // T2 flip joins: snapshot pending EOP flips before tap.mutex (lock order).
+    std::vector<std::pair<std::uint32_t, AgcDriver::FlipInfo>> pending_flips;
+    if (queue == 0 && descriptor.addr != nullptr) {
+        std::lock_guard lock(state().eopMutex);
+        for (const auto& flip : state().eopFlips) pending_flips.emplace_back(flip.token, flip.info);
+    }
+    auto& group_tls = g_tap_group;
+    const std::uint64_t group_id = group_tls.id;
+    const std::uint32_t group_index = group_tls.count != 0 ? group_tls.index++ : 0;
+    const std::uint32_t group_count = group_tls.count;
     std::lock_guard lock(tap.mutex);
     // host_ra is a host-shim PC (ASLR; matches no guest dump segment) and is
     // recorded only under its own honest name. caller_pc is the guest PC from
@@ -757,6 +776,32 @@ void TapSubmit(const Packet& descriptor, std::uint32_t queue, const void* host_r
                  static_cast<unsigned long long>(guest_pc),
                  guest_pc != 0 ? "builder_trace" : "unavailable",
                  static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(host_ra)));
+    std::fprintf(tap.file, ",\"group\":%llu,\"group_index\":%u,\"group_count\":%u,\"stub_hits\":%llu,\"drops\":%llu",
+                 static_cast<unsigned long long>(group_id), group_index, group_count,
+                 static_cast<unsigned long long>(tap.stub_hits.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(tap.dropped.load(std::memory_order_relaxed)));
+    if (queue == 0) {
+        std::vector<std::uint32_t> tokens;
+        tokens.reserve(pending_flips.size());
+        for (const auto& [token, info] : pending_flips) tokens.push_back(token);
+        const auto points = pending_flips.empty()
+            ? std::vector<EopFlipPoint>{}
+            : FindEopFlipPoints(std::span<const std::uint32_t>(descriptor.addr, descriptor.dw_num), tokens);
+        std::fputs(",\"flip_join\":[", tap.file);
+        bool first = true;
+        for (const auto& point : points) {
+            const auto found = std::find_if(pending_flips.begin(), pending_flips.end(),
+                                            [&](const auto& pending) { return pending.first == point.token; });
+            if (found == pending_flips.end()) continue;
+            const auto& info = found->second;
+            std::fprintf(tap.file, "%s{\"token\":%u,\"offset_dw\":%llu,\"handle\":%d,\"index\":%d,\"mode\":%d,\"argument\":%d}",
+                         first ? "" : ",", point.token,
+                         static_cast<unsigned long long>(point.end),
+                         info.handle, info.index, info.mode, info.argument);
+            first = false;
+        }
+        std::fputc(']', tap.file);
+    }
     if (tap.words && descriptor.addr != nullptr) {
         std::fputs(",\"words\":\"", tap.file);
         for (std::uint32_t i = 0; i < descriptor.dw_num; ++i) {
@@ -764,7 +809,9 @@ void TapSubmit(const Packet& descriptor, std::uint32_t queue, const void* host_r
         }
         std::fputc('"', tap.file);
     }
-    std::fputs("}\n", tap.file);
+    if (std::fputs("}\n", tap.file) == EOF) {
+        tap.dropped.fetch_add(1, std::memory_order_relaxed);
+    }
     if (tap.words) std::fflush(tap.file);
 }
 
@@ -813,6 +860,33 @@ std::vector<std::uint32_t> FrameCapturePendingEopTokens() {
     return tokens;
 }
 #endif
+
+std::uint64_t AgcTapBeginGroup(std::uint32_t count) {
+    auto& tap = KytyShim::Entry::Tap();
+    tap.Init();
+    if (tap.file == nullptr) return 0;
+    auto& tls = KytyShim::Entry::g_tap_group;
+    tls.prev_id = tls.id; tls.prev_index = tls.index; tls.prev_count = tls.count;
+    tls.id = tap.next_group.fetch_add(1, std::memory_order_relaxed) + 1;
+    tls.index = 0; tls.count = count;
+    return tls.id;
+}
+
+void AgcTapEndGroup() {
+    auto& tls = KytyShim::Entry::g_tap_group;
+    tls.id = tls.prev_id; tls.index = tls.prev_index; tls.count = tls.prev_count;
+}
+
+void AgcTapNoteStubBypass(const char* site) {
+    auto& tap = KytyShim::Entry::Tap();
+    tap.Init();
+    const auto hits = tap.stub_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (tap.file == nullptr) return;
+    std::lock_guard lock(tap.mutex);
+    std::fprintf(tap.file, "{\"type\":\"stub\",\"site\":\"%s\",\"stub_hits\":%llu}\n",
+                 site != nullptr ? site : "?", static_cast<unsigned long long>(hits));
+    std::fflush(tap.file);
+}
 
 void Submit(const Packet* packet, std::uint32_t queue) try {
     KernelNoteGpuSubmit_nid_no_patch();

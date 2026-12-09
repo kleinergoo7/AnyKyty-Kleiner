@@ -17,6 +17,28 @@ Exit code 1 with a `MISMATCH:` line if any `--reference` count disagrees
 offsets/provenance plus explicit unknown buckets
 (`malformed`, `noncanonical`, `indirect_unreadable`, `rewind_truncated`).
 
+## Inventory gate (L5)
+
+```sh
+python3 tools/rage-native/test_inventory_gate.py
+python3 tools/rage-native/inventory_gate.py --tap tap.jsonl \
+    --reference-log game.log --window last --out verdict.json
+```
+
+Consumes tap JSONL (words walked by `agc_pass_inventory`, or stamped
+`ops`/`counts`) plus reference counts from a run's game.log
+(`[kyty-submit-scan]` cumulative lines — the design §4.1 comparator;
+generic `Draws=`/`Dispatches=` DebugCounters-style lines are parsed as
+secondary) or `--reference-json`. Emits the Phase-1 verdict JSON:
+per-queue draw/dispatch/barrier counts T0 vs reference, every residual
+assigned to a named bucket with packet-offset evidence. Exit 0 only if
+all residuals are bucketed and no completeness hard-failure is present
+(stub bypass, dropped records, words missing, dw mismatch, duplicate
+serials, group gaps). Spec for the remaining C++ wiring (T1 groups in
+`SubmitMany`, T2 `flip_join` in `TapSubmit`, `tap_bypass_stub_hits`
+stub sites) and exact integrator run commands:
+`docs/dev/experimental/INVENTORY_GATE.md`.
+
 ## Future runtime wiring (spec — NOT applied in this change)
 
 Enable with `KYTY_AGC_TAP=<path.jsonl>` (default off; an unreadable value

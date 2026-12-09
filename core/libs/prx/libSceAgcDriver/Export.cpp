@@ -1,4 +1,5 @@
 #include "prx/libc/include/general/ExportMacros.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/include/AgcDriver.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include <cstdint>
@@ -54,6 +55,7 @@ int APS5_VABI sceAgcDriverGetWorkloadStreamInfo(void) {
 }
 
 int APS5_VABI sceAgcDriverIDHSSubmit(void) {
+    AgcDriver::AgcTapNoteStubBypass("sceAgcDriverIDHSSubmit");
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -74,6 +76,7 @@ int APS5_VABI sceAgcDriverPatchClearState(void) {
 }
 
 int APS5_VABI sceAgcDriverSetFlip(void) {
+    AgcDriver::AgcTapNoteStubBypass("sceAgcDriverSetFlip");
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -99,11 +102,13 @@ int APS5_VABI sceAgcDriverSetupRegisterShadow(void) {
 }
 
 int APS5_VABI sceAgcDriverSubmitToHDRScopesACQ(void) {
+    AgcDriver::AgcTapNoteStubBypass("sceAgcDriverSubmitToHDRScopesACQ");
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAgcDriverSuspendPointSubmit(void) {
+    AgcDriver::AgcTapNoteStubBypass("sceAgcDriverSuspendPointSubmit");
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }

@@ -24,6 +24,8 @@ int AgcDriver::SubmitMany(std::uint32_t* const* addresses, const std::uint32_t* 
     if (!addresses || !sizes) throw std::runtime_error("AGC driver: null multi-submit arrays");
     AgcDriver::GuestMemory::CheckRange(addresses, count * sizeof(*addresses), alignof(std::uint32_t*));
     AgcDriver::GuestMemory::CheckRange(sizes, count * sizeof(*sizes), alignof(std::uint32_t));
+    AgcDriver::AgcTapBeginGroup(count);
+    struct TapGroupGuard { ~TapGroupGuard() { AgcDriver::AgcTapEndGroup(); } } tap_guard;
     for (std::uint32_t i = 0; i < count; ++i) {
         if (sizes[i] != 0 && addresses[i] == nullptr) {
             throw std::runtime_error("AGC driver: null multi-submit command buffer");
