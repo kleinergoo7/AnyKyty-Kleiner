@@ -39,10 +39,12 @@ struct CountWordDiagnostics {
 // "0". The environment is read once.
 [[nodiscard]] bool CountWordDiagnosticsRequested();
 
-// Inserts one CountWordMark per `induction <= bound` loop. When `enabled` is
-// false the program is left byte-for-byte untouched. The loop comparison and
-// all operands are only read, never modified.
-CountWordDiagnostics InstrumentCountWordDiagnostics(Program& program, bool enabled);
+// Validates every count-shaped `induction <= bound` loop in place (the consumer
+// condition is ANDed with the producer range). Validation always runs. When
+// `observe` is true it additionally inserts one CountWordMark per loop; when
+// false the program is otherwise left byte-for-byte untouched. The loop
+// comparison and all operands are only read, never modified.
+CountWordDiagnostics InstrumentCountWordDiagnostics(Program& program, bool observe);
 
 // The shader publishes ~start, which is nonzero whenever a count-word site ran.
 // A zero dword is therefore "the site never executed", not a zero-valued word.

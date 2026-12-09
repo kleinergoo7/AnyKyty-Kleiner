@@ -78,9 +78,10 @@ bool CountWordDiagnosticsRequested() {
 	return requested;
 }
 
-CountWordDiagnostics InstrumentCountWordDiagnostics(Program& program, bool enabled) {
+CountWordDiagnostics InstrumentCountWordDiagnostics(Program& program, bool observe) {
 	CountWordDiagnostics diagnostics;
-	if (!enabled) return diagnostics;
+	// Validation is always applied to count-image loops; observation marks are
+	// only emitted when the diagnostic env is set.
 
 	struct Pending {
 		Block*  placement = nullptr;
@@ -213,9 +214,11 @@ CountWordDiagnostics InstrumentCountWordDiagnostics(Program& program, bool enabl
 				entry.site.validated = true;
 			}
 		}
-		entry.placement->AppendNewInst(ValueOpcode::CountWordMark, {entry.bound, entry.start});
-		++diagnostics.sites;
-		diagnostics.details.push_back(entry.site);
+		if (observe) {
+			entry.placement->AppendNewInst(ValueOpcode::CountWordMark, {entry.bound, entry.start});
+			++diagnostics.sites;
+			diagnostics.details.push_back(entry.site);
+		}
 	}
 	program.count_word_diagnostics = diagnostics.sites;
 	return diagnostics;
