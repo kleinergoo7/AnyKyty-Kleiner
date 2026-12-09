@@ -1464,6 +1464,30 @@ bool PipelineCache::WantManifestGraphics(const GraphicsPipelineKey& key) {
 	return want != ManifestWant::Unknown;
 }
 
+bool PipelineCache::QueueLateCompute(const ShaderModule& module) {
+	if (!m_manifest_warm || m_manifest == nullptr || !m_compile_compute_pipelines) return false;
+	// Small compute pipelines finish on the foreground in a few milliseconds.
+	// Large ones can take seconds; a first-use draw must not freeze the title
+	// for them. Queue the creation on a manifest worker and let the dispatch
+	// skip that frame instead.
+	if (module.spirv_words <= LargeSpirvWords) return false;
+	auto& state = *m_manifest;
+	{
+		std::scoped_lock lock(m_async_mutex);
+		if (m_claimed_compute.contains(module.id) || m_async_pending_compute.contains(module.id)) return true;
+	}
+	{
+		std::scoped_lock lock(state.mutex);
+		if (state.HoldsLargeCompute(module.id) || state.large_compute_running.contains(module.id)) return true;
+		state.large_compute.push_back({&module, false});
+		state.available.notify_all();
+	}
+	ManifestLog("[kyty-demand] compute pipeline {:016x} shader={:016x} words={} queued in the manifest; "
+	            "this dispatch is skipped instead of compiling it on the render thread",
+	            module.id, module.info.shader_hash, module.spirv_words);
+	return true;
+}
+
 bool PipelineCache::WantManifestCompute(uint64_t module_id) {
 	if (m_manifest == nullptr) return false;
 	auto&            state = *m_manifest;

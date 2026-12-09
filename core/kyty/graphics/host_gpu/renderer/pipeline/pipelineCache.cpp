@@ -6932,6 +6932,11 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 		complete_manifest(false);
 		return &pipeline;
 	}
+	if (QueueLateCompute(module)) {
+		Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, module.info.shader_hash);
+		complete_manifest(false);
+		return nullptr;
+	}
 #endif
 
 	if (graphics_debug_dump_enabled()) {

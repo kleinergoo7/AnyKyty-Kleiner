@@ -131,6 +131,9 @@ struct PipelineCacheTestAccess {
 	static void QueueLargeCompute(PipelineCache& cache, const ShaderModule& module) {
 		cache.QueueLargeComputeForTest(module);
 	}
+	static bool QueueLateCompute(PipelineCache& cache, const ShaderModule& module) {
+		return cache.QueueLateCompute(module);
+	}
 	static size_t LargeComputeQueued(const PipelineCache& cache) { return cache.LargeComputeForTest(); }
 	static bool DemandedCompute(const PipelineCache& cache, uint64_t id) { return cache.DemandedComputeForTest(id); }
 	static void RemoveLargeCompute(PipelineCache& cache, uint64_t id) { cache.RemoveLargeComputeForTest(id); }
@@ -984,6 +987,28 @@ void DemandFallsBackWithoutDriverWorkers(GraphicContext& graphics, const std::ve
 	Check(!Access::DemandedCompute(cache, job.module.id), "the no-worker fallback left a demanded_compute entry");
 	Check(!Access::ComputePending(cache, job.module.id), "the no-worker fallback left a pending entry");
 	Check(Access::LargeComputeQueued(cache) == 0, "the no-worker fallback left the large job queued");
+}
+
+void LateLargeComputeIsQueuedNotCompiledForeground(GraphicContext& graphics, const std::vector<uint32_t>& code) {
+	NoImageHeap heap;
+	Module      large(graphics, code, 0xd4a0020u);
+	Module      small(graphics, code, 0xd4a0021u);
+	large.module.info.shader_hash = 0xd4a0020u;
+	small.module.info.shader_hash = 0xd4a0021u;
+	large.module.spirv_words      = 60'000;
+	small.module.spirv_words      = 100;
+	PipelineCache cache(graphics, &heap, {}, true, 1, 1);
+	Access::CloseManifest(cache);
+	Access::MarkManifestWarm(cache);
+	Access::SetManifestWorkers(cache, 0, 0, false);
+
+	Check(Access::QueueLateCompute(cache, large.module),
+	      "a large late compute pipeline is queued for a manifest worker");
+	Check(Access::QueueLateCompute(cache, large.module),
+	      "a repeated demand sees its queued late compute pipeline");
+	Check(Access::LargeComputeQueued(cache) == 1, "a repeated demand does not duplicate the late compute job");
+	Check(!Access::QueueLateCompute(cache, small.module),
+	      "a small late compute pipeline keeps the existing foreground path");
 }
 
 void DemandFallsBackOnCancellation(GraphicContext& graphics, const std::vector<uint32_t>& code) {
@@ -2189,6 +2214,7 @@ int Run(GraphicContext& graphics, bool demand_only = false) {
 	if (demand_only) {
 		DemandHandoffTakesQueuedLargeJob(graphics, code);
 		DemandFallsBackWithoutDriverWorkers(graphics, code);
+		LateLargeComputeIsQueuedNotCompiledForeground(graphics, code);
 		DemandFallsBackOnCancellation(graphics, code);
 		DemandFallsBackOnVanishedJob(graphics, code);
 		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = g_create_graphics_pipelines;
@@ -2211,6 +2237,7 @@ int Run(GraphicContext& graphics, bool demand_only = false) {
 	}
 	DemandHandoffTakesQueuedLargeJob(graphics, code);
 	DemandFallsBackWithoutDriverWorkers(graphics, code);
+	LateLargeComputeIsQueuedNotCompiledForeground(graphics, code);
 	DemandFallsBackOnCancellation(graphics, code);
 	DemandFallsBackOnVanishedJob(graphics, code);
 	BoundedShutdownDefersOnBlockedCompiles(graphics, code);

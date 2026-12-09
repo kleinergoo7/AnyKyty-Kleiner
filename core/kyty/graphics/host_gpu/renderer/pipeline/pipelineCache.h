@@ -1394,6 +1394,7 @@ private:
 	bool   DemandedComputeForTest(uint64_t module_id) const;
 	void   RemoveLargeComputeForTest(uint64_t module_id);
 	void   SetManifestWorkersForTest(uint32_t workers, uint32_t drivers, bool stopping);
+	bool   QueueLateCompute(const ShaderModule& module);
 	struct ManifestBacklog {
 		uint32_t modules         = 0;
 		uint32_t compute_modules = 0;
