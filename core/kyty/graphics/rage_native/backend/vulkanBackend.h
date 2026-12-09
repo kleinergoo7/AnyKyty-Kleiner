@@ -1,11 +1,12 @@
 #pragma once
 
-// Vulkan implementation of the composite PoC skeleton. All Vulkan entry
-// points go through an injected dispatch table so the GPU-free test can
+// Vulkan implementation of the composite + compute PoC backends. All Vulkan
+// entry points go through an injected dispatch table so the GPU-free test can
 // exercise every validation/failure path without linking the loader.
 // LoadVulkanDispatch() fills the table from a PFN_vkGetDeviceProcAddr.
 
 #include "graphics/rage_native/backend/compositeShaders.h"
+#include "graphics/rage_native/backend/computeShaders.h"
 #include "graphics/rage_native/backend/rageBackend.h"
 
 #include <vulkan/vulkan_core.h>
@@ -32,6 +33,9 @@ struct VulkanDispatch {
 	PFN_vkCmdPipelineBarrier        cmd_pipeline_barrier        = nullptr;
 	PFN_vkCmdBeginRendering         cmd_begin_rendering         = nullptr;
 	PFN_vkCmdEndRendering           cmd_end_rendering           = nullptr;
+	PFN_vkCreateComputePipelines    create_compute_pipelines    = nullptr;
+	PFN_vkCmdDispatch               cmd_dispatch                = nullptr;
+	PFN_vkCmdDispatchIndirect       cmd_dispatch_indirect       = nullptr;
 
 	[[nodiscard]] bool complete() const noexcept {
 		return create_shader_module != nullptr && destroy_shader_module != nullptr &&
@@ -42,6 +46,18 @@ struct VulkanDispatch {
 		       cmd_set_viewport != nullptr && cmd_set_scissor != nullptr && cmd_draw != nullptr &&
 		       cmd_push_constants != nullptr && cmd_pipeline_barrier != nullptr &&
 		       cmd_begin_rendering != nullptr && cmd_end_rendering != nullptr;
+	}
+
+	// Compute-only completeness: deliberately independent of the graphics-only
+	// entries above, so a graphics-complete table that lacks the compute
+	// entry points fails compute creation/recording as MissingDispatch
+	// instead of dereferencing null (and vice versa).
+	[[nodiscard]] bool compute_complete() const noexcept {
+		return create_shader_module != nullptr && destroy_shader_module != nullptr &&
+		       create_descriptor_set_layout != nullptr && destroy_descriptor_set_layout != nullptr &&
+		       create_pipeline_layout != nullptr && destroy_pipeline_layout != nullptr &&
+		       create_compute_pipelines != nullptr && destroy_pipeline != nullptr &&
+		       cmd_bind_pipeline != nullptr && cmd_dispatch != nullptr && cmd_dispatch_indirect != nullptr;
 	}
 };
 
@@ -67,6 +83,13 @@ public:
 	                           uint32_t stride) override;
 	BackendStatus Dispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z) override;
 	BackendStatus DispatchIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset) override;
+	BackendStatus BindComputePipeline(VkCommandBuffer cmd, const ComputePipeline& pipeline) override;
+	BackendStatus BindComputeResources(VkCommandBuffer cmd, const ComputePipeline& pipeline,
+	                                   VkDescriptorSet set) override;
+	BackendStatus RecordComputeDispatch(VkCommandBuffer cmd, const ComputePipeline& pipeline, uint32_t x,
+	                                    uint32_t y, uint32_t z) override;
+	BackendStatus RecordComputeDispatchIndirect(VkCommandBuffer cmd, const ComputePipeline& pipeline,
+	                                            VkBuffer buffer, VkDeviceSize offset) override;
 	BackendStatus Barrier(VkCommandBuffer cmd, const ImageBarrierDesc& barrier) override;
 	BackendStatus Resolve(VkCommandBuffer cmd, VkImage src, VkImage dst) override;
 	BackendStatus Copy(VkCommandBuffer cmd, VkImage src, VkImage dst) override;
@@ -80,8 +103,12 @@ public:
 	BackendStatus             RecordCompositeDraw(VkCommandBuffer cmd, const CompositePipeline& pipeline,
 	                                              const CompositeDrawDesc& draw) override;
 
+	ComputePipelineResult CreateComputePipeline(const ComputePipelineDesc& desc) override;
+	void                  DestroyComputePipeline(ComputePipeline& pipeline) noexcept override;
+
 private:
 	[[nodiscard]] BackendStatus RequireDispatch() const noexcept;
+	[[nodiscard]] BackendStatus RequireComputeDispatch() const noexcept;
 	void                        ReleasePassTokensLocked() noexcept;
 
 	VkDevice                  device_;
@@ -92,6 +119,11 @@ private:
 	std::vector<OwnershipToken> tokens_;
 	SyncPoint                 last_sync_point_{};
 	std::vector<CompositePipeline> owned_pipelines_;
+	std::vector<ComputePipeline>   owned_compute_pipelines_;
+	// Pipeline bound by BindComputePipeline/RecordComputeDispatch* in the
+	// active pass; consumed by the pipeline-less Dispatch/DispatchIndirect.
+	// Cleared on BeginPass/EndPass and when that pipeline is destroyed.
+	ComputePipeline bound_compute_pipeline_{};
 };
 
 } // namespace Libs::Graphics::RageNative

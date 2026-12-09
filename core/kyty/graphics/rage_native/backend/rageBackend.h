@@ -1,9 +1,10 @@
 #pragma once
 
-// Phase 2 composite PoC backend skeleton (plan §3.2/§4): pass-scoped native
-// backend interface. No runtime hookup: presentation still runs the frozen
-// path until an integrator wires this in behind KYTY_RAGE_NATIVE_COMPOSITE
-// (see docs/dev/experimental/COMPOSITE_POC.md).
+// Phase 2 composite PoC + Phase 3 compute PoC backend (plan §3.2/§4):
+// pass-scoped native backend interface. No runtime hookup: presentation and
+// guest compute still run the frozen path until an integrator wires this in
+// behind KYTY_RAGE_NATIVE_COMPOSITE / KYTY_RAGE_NATIVE_COMPUTE (see
+// docs/dev/experimental/COMPOSITE_POC.md, COMPUTE_POC.md).
 
 #include "graphics/rage_native/resourceBroker/commandTemplate.h"
 #include "graphics/rage_native/resourceBroker/resourceBroker.h"
@@ -112,6 +113,48 @@ struct CompositeDrawDesc {
 	VkDescriptorSet descriptor_set    = VK_NULL_HANDLE;
 };
 
+// Compute pipeline creation descriptor. An empty `spirv` span selects the
+// embedded PoC kernel (computeShaders.h: 1-workgroup zero-fill of a 64-word
+// std430 storage buffer at set 0 / binding 0) exactly as the composite
+// descriptor selects the embedded VS/PS; the created layout therefore always
+// declares set 0 / binding 0 as a COMPUTE-stage storage buffer, and any
+// caller SPIR-V must use that interface. `device_tag`/`driver_tag`/
+// `feature_set_tag`(+version) and `queue_family` are carried into the
+// TemplateKey verbatim (stamps whose change forces a rebuild, §3.4).
+struct ComputePipelineDesc {
+	std::span<const uint32_t> spirv{};
+	const char*               entry              = "main";
+	VkPipelineCache           pipeline_cache     = VK_NULL_HANDLE;
+	uint32_t                  queue_family       = 0;
+	std::string               device_tag;
+	std::string               driver_tag;
+	std::string               feature_set_tag    = "compute-baseline";
+	uint64_t                  feature_set_version = 1;
+};
+
+// Task-named ComputePipelineHandle{layout,pipeline,template_key}; `set_layout`
+// is carried alongside (as in CompositePipeline) because the layout owns it.
+struct ComputePipeline {
+	VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+	VkPipelineLayout      layout     = VK_NULL_HANDLE;
+	VkPipeline            pipeline   = VK_NULL_HANDLE;
+	TemplateKey           template_key{};
+
+	[[nodiscard]] bool valid() const noexcept {
+		return set_layout != VK_NULL_HANDLE && layout != VK_NULL_HANDLE && pipeline != VK_NULL_HANDLE;
+	}
+};
+
+struct ComputePipelineResult {
+	bool              ok = false;
+	ComputePipeline   value{};
+	BackendError      error = BackendError::Ok;
+	VkResult          vk_result = VK_SUCCESS;
+	std::string       message;
+
+	[[nodiscard]] explicit operator bool() const noexcept { return ok; }
+};
+
 struct ImageBarrierDesc {
 	VkImage         image = VK_NULL_HANDLE;
 	VkImageLayout   old_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -152,8 +195,23 @@ public:
 	virtual BackendStatus Draw(VkCommandBuffer cmd, const DrawDesc& draw) = 0;
 	virtual BackendStatus DrawIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, uint32_t count,
 	                                   uint32_t stride) = 0;
+	// Compute recording (real, Phase 3 PoC): Dispatch/DispatchIndirect dispatch
+	// the compute pipeline most recently bound with BindComputePipeline in this
+	// pass, re-recording vkCmdBindPipeline(COMPUTE) immediately before
+	// vkCmdDispatch/vkCmdDispatchIndirect. All inputs are validated before
+	// anything is recorded; with no pipeline bound they fail PipelineInvalid
+	// (never NotImplemented, never a fabricated success). Prefer the one-shot
+	// RecordComputeDispatch* forms, which take the pipeline explicitly and
+	// validate buffer/dimensions before the bind is recorded.
 	virtual BackendStatus Dispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z) = 0;
 	virtual BackendStatus DispatchIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset) = 0;
+	virtual BackendStatus BindComputePipeline(VkCommandBuffer cmd, const ComputePipeline& pipeline) = 0;
+	virtual BackendStatus BindComputeResources(VkCommandBuffer cmd, const ComputePipeline& pipeline,
+	                                           VkDescriptorSet set) = 0;
+	virtual BackendStatus RecordComputeDispatch(VkCommandBuffer cmd, const ComputePipeline& pipeline, uint32_t x,
+	                                            uint32_t y, uint32_t z) = 0;
+	virtual BackendStatus RecordComputeDispatchIndirect(VkCommandBuffer cmd, const ComputePipeline& pipeline,
+	                                                    VkBuffer buffer, VkDeviceSize offset) = 0;
 	virtual BackendStatus Barrier(VkCommandBuffer cmd, const ImageBarrierDesc& barrier) = 0;
 	virtual BackendStatus Resolve(VkCommandBuffer cmd, VkImage src, VkImage dst) = 0;
 	virtual BackendStatus Copy(VkCommandBuffer cmd, VkImage src, VkImage dst) = 0;
@@ -169,6 +227,13 @@ public:
 	virtual BackendStatus             RecordCompositeDraw(VkCommandBuffer cmd, const CompositePipeline& pipeline,
 	                                                      const CompositeDrawDesc& draw) = 0;
 
+	// Compute PoC: create/reuse a compute pipeline (set 0/binding 0 storage
+	// buffer layout + one COMPUTE stage) from caller SPIR-V, or the embedded
+	// default kernel when `desc.spirv` is empty. Same injected-dispatch and
+	// cleanup-on-failure discipline as CreateCompositePipeline.
+	virtual ComputePipelineResult CreateComputePipeline(const ComputePipelineDesc& desc) = 0;
+	virtual void                  DestroyComputePipeline(ComputePipeline& pipeline) noexcept = 0;
+
 protected:
 	IRageBackend() = default;
 };
@@ -179,5 +244,11 @@ protected:
 [[nodiscard]] TemplateKey MakeCompositeTemplateKey(const CompositePipelineDesc& desc);
 [[nodiscard]] bool        CompositeEnvValueEnabled(const char* value) noexcept;
 [[nodiscard]] bool        CompositeEnabledFromEnv() noexcept;
+// Compute analogue: resolved SPIR-V (empty span -> embedded default kernel,
+// hashed identically to passing the embedded words explicitly), entry point,
+// storage-buffer binding schema, queue family and device/driver/feature tags.
+[[nodiscard]] TemplateKey MakeComputeTemplateKey(const ComputePipelineDesc& desc);
+[[nodiscard]] bool        ComputeEnvValueEnabled(const char* value) noexcept;
+[[nodiscard]] bool        ComputeEnabledFromEnv() noexcept;
 
 } // namespace Libs::Graphics::RageNative
