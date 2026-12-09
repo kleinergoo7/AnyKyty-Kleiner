@@ -28,6 +28,7 @@ revision history.
 | 2.1 | 2026-12-09 | Capture-first implementation at `aab62aaa24`: targeted ranges/out-of-band triggers/producer-consumer/front-end records, periodic and pure-sampler snapshots; M4b demand liveness+vanished-job test; per-frame FSR window lifecycle; four full 413-PRX builds at one revision (Linux Clang/GCC, win-gcc, win-llvm full guest). Fresh unguarded M1 still fails at 588 s with a ring timeout; count-image bytes remain GPU-local/uncaptured. |
 | 2.2 | 2026-12-09 | Post-review execution: renderer-owned async GPU readback first, then count-image/sharder correctness and loading/FSR capture, pipeline reliability (`StartupJobsYieldToTheTitle`, warm-store RADV SIGSEGV), fresh unguarded 900 s M1, four-build/regression/review final gate. Preserve `aab62aaa24`; no M5/M6. |
 | 2.3 | 2026-12-09 | Safe checkpoint after post-review execution: renderer-owned GPU readback, runtime count-word proof and producer-range validation, loading diagnostics, startup-yield/SIGSEGV fixes, 907 s M1 with no device loss but blocked FPS from fresh-cache recipe loss; manifest/binary seed WIP preserved separately. No final four-build/review at this checkpoint; no M5/M6. |
+| 3.0 | 2026-12-09 | Performance/gameplay pivot: target 3-5 actual rendered FPS. Priority order is pipeline infrastructure (seed/recipe/binary/async/demand), gameplay progression (unknown PM4, 193 s loss), rendering correctness (count image, loading art), measured profiling, GPU optimization, reversible graphics reductions, profiling-driven M5 memory work, isolated M6 Rust prototypes, then four-build/regression/two-review final gate. Cold 666 s compilation evidence is preserved as valid cold-cache data; benchmark states are cold/warm/steady-state. |
 
 | 1.3 | 2026-12-08 | Phase 5 inventory: Linux GCC and both Windows relinker components build; Windows PE static checks pass. Linux Clang must build in the Ubuntu noble rootfs (host Fedora clang lacks libc++ headers). M4a first batch reverted: upstream has no common ancestor and its diff removes local features; targeted model port required. |
 
@@ -706,3 +707,164 @@ Outstanding blockers / dependencies:
    committed source.
 
 No emulator, build, test or background job remains running. No M5/M6.
+
+
+## 23. Master plan v3.0 — stable gameplay at 3-5 actual FPS (2026-12-09)
+
+This section supersedes the out-of-scope statements for M5/M6 in earlier
+sections. All other prior requirements remain in force.
+
+### Objective and acceptance
+
+Demonstrate reproducible, correctly rendered, stable, player-controlled
+gameplay at **3-5 actual rendered FPS or higher** (baseline approximately
+0.3 FPS), or establish a genuine unavoidable barrier after exhausting reasonable
+alternatives.
+
+Acceptance requires:
+
+- actual rendered FPS measured from the frame profile/flips, not presentation
+  cadence;
+- correct rendering and playable progression through loading, start menu and
+  gameplay;
+- no ring reset/device loss; desktop stable;
+- no blocking foreground pipeline compilation in steady state;
+- cold, warm and steady-state cache performance reported separately;
+- four toolchains at one final revision, Linux regressions, offline Windows
+  static checks and two independent comprehensive reviews;
+- preserved FPKG streaming, four-toolchain portability, ThinLTO/PGO,
+  cross-vendor behavior, persistent artifacts and desktop stability.
+
+### Current checkpoint
+
+- Docs/checkpoint commit: `73b7973366` (this revision supersedes it).
+- Verified feature commit: `581f01932d` (readback, count-word validation,
+  loading diagnostics).
+- Pipeline checkpoint: `d31b2fc9ee` (startup-yield/SIGSEGV fixes, compile
+  metrics, WIP manifest/binary seed).
+- Tested Linux PRX: `0bf918b9...` (pre-seed).
+- Preserved WS4 WIP:
+  `<data-disk>/anykyty-test/phase8-20261208/unfinished/ws4-compute-sync/`.
+- Cold-cache M1 evidence: `m1/fresh-0x6d316672657377/` (907 s, no device loss,
+  666 s foreground compilation, ~0 FPS at the end). This remains valid
+  cold-cache evidence.
+- Seeded short runs: cold 14 foreground compiles vs 1 with a manifest seed;
+  both-seed runs reached 0 foreground compiles through 118-180 s. Full gate
+  incomplete: manifest-only stalled after 180 s; 1920x1080 both-seed aborted on
+  an unknown PM4 packet at 123 s; 1280x720 both-seed device-lost at 193 s.
+
+### Priorities and dependencies
+
+```
+P0 checkpoint + benchmark harness
+  -> P1 pipeline infrastructure
+       -> P1b gameplay progression (PM4, 193 s loss)
+       -> P1c rendering correctness (count image, loading art)
+  -> P2 measured profiling (after foreground compile is no longer dominant)
+       -> P3 GPU optimization
+       -> P4 reversible graphics reductions
+       -> P5 M5 profiling-driven memory work
+  -> P6 isolated M6 Rust prototypes (gated, optional)
+  -> final gate
+```
+
+### P0 — Baseline and benchmark discipline
+
+- Preserve checkpoints and WS4 artifacts before architectural changes.
+- Benchmark harness must distinguish:
+  - **cold**: empty cache, no recipes/binaries;
+  - **warm**: configuration-matched `.kpm`/`.code`/compute binaries/driver cache;
+  - **steady-state gameplay**: warm cache with no compile stalls.
+- `final/run_m1_fresh.sh` currently deletes `.kpm`/`.code`; that is the cold
+  benchmark. Add/retain a warm/seeded harness that preserves recipes and
+  binaries (use WS4 `run_m1_fresh_seeded.sh` as the starting point).
+- Establish the best currently reproducible benchmark using reachable
+  loading/rendering scenes. Establish the gameplay benchmark when gameplay
+  becomes accessible; do not block implementation on unavailable gameplay.
+- Record actual rendered FPS, frame-time p50/p90/worst, stall seconds,
+  foreground/startup/promoted/async compile counts, VRAM/GTT, and rendering
+  correctness under equivalent scene/save/resolution/build/cache conditions.
+- Focused short reproductions precede expensive 900 s runs.
+
+### P1 — Pipeline infrastructure (absolute first priority)
+
+Continue WS4 before architectural rewrites:
+
+- manifest seed (`KYTY_PIPELINE_MANIFEST_SEED`) and compute-binary seed
+  (`KYTY_PIPELINE_BINARY_SEED_DIR`), keeping current entries authoritative;
+- missing recipe/code-store discovery and compatibility across stamps, title
+  updates and device changes;
+- persistent pipeline binaries, warm reuse and actual driver-compile counts;
+- dependency-aware asynchronous compilation and demand-priority scheduling so
+  late compute sections never block the render thread in `compute-sync`;
+- queue forward progress, cancellation, vanished-job recovery, bounded stores;
+- investigate and resolve the 193 s seeded device loss.
+
+Acceptance: 900 s gameplay with no long foreground compile stall/no device
+loss; warm reuse demonstrably serving pipelines; steady-state blocking
+foreground compiles effectively zero. Binary seeding stays experimental until
+this gate passes.
+
+### P1b — Gameplay progression
+
+- Decode and implement correct semantics for the unknown PM4 packet that
+  aborted the 1920x1080 seeded run; never ignore unsupported operations.
+- Ensure loading -> start menu -> player-controlled gameplay progress.
+- Keep the 193 s device-loss investigation coupled here.
+
+### P1c — Rendering correctness
+
+- Root-cause the stale/misread count-image `0xffff0000` source (storage-vs-
+  sampled alias, stale/mask-plane content, missing barrier or lifetime).
+  Invalid-count rejection is a temporary safeguard, not the complete fix.
+- Capture the skipped rect-list loading draw's texture extent, rect constants,
+  vertex/user data and target state; fix quarter-screen rendering at source;
+  no unconditional stretch.
+- Verify correct full-surface loading and gameplay rendering at 1116x628,
+  1280x720 and 1920x1080.
+
+### P2 — Measured profiling
+
+Use `_FrameProfile`/flamegraph/report infrastructure. Measure shader
+translation, mesh/task emulation, synchronization/queue waits, memory transfers,
+VRAM/GTT pressure, draws/dispatches and thin-path shares. Rank bottlenecks by
+measured frame-time impact; optimize in that order. Benchmark each change
+individually and cumulatively.
+
+### P3-P5 — GPU optimization, graphics reductions, M5
+
+- Optimize shader translation, compute-based mesh/task emulation,
+  resource/synchronization management and submission overlap, prioritizing
+  upstream/research-validated fixes.
+- Evaluate reversible game-side reductions and internal-resolution scaling
+  without removing essential rendering.
+- Permit targeted VRAM/GTT tiering/residency/eviction/allocation work only where
+  profiling shows benefit; avoid a large memory-system rewrite before immediate
+  FPS gains are exhausted.
+
+### P6 — M6 Rust evaluation
+
+Isolated prototypes for compilation scheduling, cache management, offline
+precooking, diagnostics and memory-policy decisions. Keep C++ for the renderer,
+shader compiler and Vulkan resource ownership unless compelling benchmark
+evidence justifies a rewrite. Adopt only after measurable performance,
+reliability or maintainability benefit and regression/portability validation.
+
+### Parallel waves and ownership
+
+- **Wave A:** pipeline seeds/cache/async; PM4 semantics + 193 s loss;
+  count-image root cause; loading rect-list capture/source; profiling harness.
+- **Wave B:** profiling analysis; GPU optimization; graphics reductions; M5
+  profiling-driven memory; isolated Rust prototypes.
+- **Wave C:** gameplay/M1 benchmark, four-build/regressions, two reviews.
+- Disjoint file ownership; builds/runtime serialized with the persistent lock;
+  main process owns commits, master plan, benchmarks, docs and evidence.
+
+### Stop condition
+
+Stop only at reproducible 3-5 actual FPS stable player-controlled gameplay with
+essential requirements resolved, or after a genuine unavoidable barrier is
+established by exhausting reasonable alternatives. No premature stop at an
+intermediate milestone, single failed test or incomplete diagnostic.
+
+No emulator, build, test or background job is running at this checkpoint.
