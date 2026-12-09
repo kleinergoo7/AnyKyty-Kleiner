@@ -156,6 +156,32 @@ jobs:
             cmake --build build --target relinker --parallel "$BUILD_JOBS" 2>&1 | tee build.log
           fi
 
+      - name: Audit shipped binaries for SPIRV-Tools (KI-21)
+        if: inputs.mode == 'full' && !inputs.dry_run
+        run: |
+          set -euo pipefail
+          # Intent guard: a shipped configure must never enable the test-only
+          # SPIRV-Tools linkage (the symbol audit below catches the result
+          # regardless of intent; see docs/dev/experimental/LICENSING_HARDENING.md).
+          for cache in build/CMakeCache.txt build/core/kyty/CMakeCache.txt; do
+            if [ -f "$cache" ] && grep -Eq '^KYTY_TESTS_IN_PRX(:[^=]*)?=(ON|TRUE|YES|1)' "$cache"; then
+              echo "::error::KYTY_TESTS_IN_PRX is enabled in $cache; SPIRV-Tools (Apache-2.0) test linkage must never ship (KI-21)"
+              exit 1
+            fi
+          done
+          artifacts=()
+          for artifact in \
+            build/core/libs/libs/libSceAgcDriver.prx \
+            build/core/libs/libs/unpatched/libSceAgcDriver.prx \
+            build/core/kyty/libkyty_gpu.a; do
+            if [ ! -f "$artifact" ]; then
+              echo "::error::expected shipped artifact missing: $artifact"
+              exit 1
+            fi
+            artifacts+=("$artifact")
+          done
+          ./scripts/ci/check-shipped-spirv.sh "${artifacts[@]}"
+
       - name: Configure and check pkgstream
         if: inputs.mode == 'full'
         run: |
