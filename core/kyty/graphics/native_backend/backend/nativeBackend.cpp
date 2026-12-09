@@ -111,4 +111,23 @@ bool ComputeEnabledFromEnv() noexcept {
 	       ComputeEnvValueEnabled(std::getenv("KYTY_RAGE_NATIVE_COMPUTE"));
 }
 
+TemplateKey MakeGraphicsTemplateKey(const GraphicsPipelineDesc& desc) {
+	TemplateKey key;
+	// Caller-supplied pass signature wins; zero resolves to the fixed
+	// adopted-graphics stamp so identical descs hash identically.
+	key.pass_signature_hash =
+	    desc.pass_signature_hash != 0 ? desc.pass_signature_hash
+	                                  : HashText(kFnvOffset, "native_backend/graphics-adopted/v1");
+	key.pipeline_state_hash   = desc.pipeline_state_hash;
+	key.binding_schema_hash   = desc.binding_schema_hash;
+	key.descriptor_layout_tag = desc.descriptor_layout_tag;
+	key.barrier_pattern_hash  = desc.barrier_pattern_hash;
+	key.queue_family          = desc.queue_family;
+	key.feature_set_tag       = desc.feature_set_tag;
+	key.feature_set_version   = desc.feature_set_version;
+	key.device_tag            = desc.device_tag;
+	key.driver_tag            = desc.driver_tag;
+	return key;
+}
+
 } // namespace Libs::Graphics::NativeBackend

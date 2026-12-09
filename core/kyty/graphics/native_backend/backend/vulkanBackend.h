@@ -29,6 +29,7 @@ struct VulkanDispatch {
 	PFN_vkCmdSetViewport            cmd_set_viewport            = nullptr;
 	PFN_vkCmdSetScissor             cmd_set_scissor             = nullptr;
 	PFN_vkCmdDraw                   cmd_draw                    = nullptr;
+	PFN_vkCmdDrawIndexed            cmd_draw_indexed            = nullptr;
 	PFN_vkCmdPushConstants          cmd_push_constants          = nullptr;
 	PFN_vkCmdPipelineBarrier        cmd_pipeline_barrier        = nullptr;
 	PFN_vkCmdBeginRendering         cmd_begin_rendering         = nullptr;
@@ -59,6 +60,17 @@ struct VulkanDispatch {
 		       create_compute_pipelines != nullptr && destroy_pipeline != nullptr &&
 		       cmd_bind_pipeline != nullptr && cmd_dispatch != nullptr && cmd_dispatch_indirect != nullptr;
 	}
+
+	// Draw-recording completeness for ADOPTED pipelines: deliberately
+	// independent of every create/destroy entry (adopted guest pipelines
+	// need no creation dispatch) and of cmd_draw_indexed, which only the
+	// indexed ops require and check additionally per-op (the
+	// RecordComputeFill bind/push precedent). complete() above is
+	// unchanged, so composite creation keeps its existing strictness.
+	[[nodiscard]] bool draw_complete() const noexcept {
+		return cmd_bind_pipeline != nullptr && cmd_bind_descriptor_sets != nullptr &&
+		       cmd_set_viewport != nullptr && cmd_set_scissor != nullptr && cmd_draw != nullptr;
+	}
 };
 
 [[nodiscard]] VulkanDispatch LoadVulkanDispatch(PFN_vkGetDeviceProcAddr get_proc, VkDevice device) noexcept;
@@ -79,6 +91,24 @@ public:
 	BackendStatus PushConstants(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags stage,
 	                            uint32_t offset, std::span<const uint8_t> data) override;
 	BackendStatus Draw(VkCommandBuffer cmd, const DrawDesc& draw) override;
+	BackendStatus BindGraphicsPipeline(VkCommandBuffer cmd, const GraphicsPipeline& pipeline) override;
+	BackendStatus BindGraphicsResources(VkCommandBuffer cmd, const GraphicsPipeline& pipeline,
+	                                    VkDescriptorSet set) override;
+	BackendStatus Draw(VkCommandBuffer cmd, const GraphicsPipeline& pipeline, VkDescriptorSet set,
+	                   uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
+	                   uint32_t first_instance) override;
+	BackendStatus DrawIndexed(VkCommandBuffer cmd, const GraphicsPipeline& pipeline, VkDescriptorSet set,
+	                          uint32_t index_count, uint32_t instance_count, uint32_t first_index,
+	                          int32_t vertex_offset, uint32_t first_instance) override;
+	BackendStatus DrawReplay(VkCommandBuffer cmd, const GraphicsPipeline& pipeline, VkDescriptorSet set,
+	                         uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
+	                         uint32_t first_instance) override;
+	BackendStatus DrawIndexedReplay(VkCommandBuffer cmd, const GraphicsPipeline& pipeline,
+	                                VkDescriptorSet set, uint32_t index_count, uint32_t instance_count,
+	                                uint32_t first_index, int32_t vertex_offset,
+	                                uint32_t first_instance) override;
+	GraphicsPipelineResult AdoptGraphicsPipeline(const GraphicsPipelineDesc& desc) override;
+	void                   ReleaseGraphicsPipeline(GraphicsPipeline& pipeline) noexcept override;
 	BackendStatus DrawIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, uint32_t count,
 	                           uint32_t stride) override;
 	BackendStatus Dispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z) override;
@@ -113,8 +143,15 @@ public:
 private:
 	BackendStatus RecordComputeFillImpl(VkCommandBuffer cmd, const ComputePipeline& pipeline, VkDescriptorSet set,
 	                                    uint32_t elements, uint32_t value, bool require_pass);
+	// Shared one-shot bundle draw: `count` is the vertex (non-indexed) or
+	// index (indexed) count; `vertex_offset` is recorded only when indexed.
+	BackendStatus RecordGraphicsDrawImpl(const char* op, VkCommandBuffer cmd, const GraphicsPipeline& pipeline,
+	                                     VkDescriptorSet set, uint32_t count, uint32_t instance_count,
+	                                     uint32_t first, int32_t vertex_offset, uint32_t first_instance,
+	                                     bool indexed, bool require_pass);
 	[[nodiscard]] BackendStatus RequireDispatch() const noexcept;
 	[[nodiscard]] BackendStatus RequireComputeDispatch() const noexcept;
+	[[nodiscard]] BackendStatus RequireDrawDispatch() const noexcept;
 	void                        ReleasePassTokensLocked() noexcept;
 
 	VkDevice                  device_;
