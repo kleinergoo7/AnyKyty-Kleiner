@@ -768,6 +768,15 @@ larger slot is being added. No geometry/stretch changed.
 
 ### Gameplay blocker: late-scene ring timeout (2026-12-09)
 
+Ring evidence from the 400 s input run: `[kyty-image-heap-rebind]` 682 rebinds /
+28,255 away-pending / 26,665 writes per 10 s; `[kyty-write-blocks]` 53,519 guest
+write faults per 18 s; `[kyty-resolve]` execute resolution 56.57 ms/frame
+(dispatches 47.17 ms), resolve thread 11.30 ms; mirror 2.7 GiB local + 3.1 GiB
+spilled; board 5.6/8.0 GiB; local 5.17/8.16 GiB; 3,529 shader modules, 881
+pipelines. The ring is on `kytyGpuRecord`. This is resource/dispatch churn, not
+pipeline compilation.
+
+
 Input-driven seeded runs (seed-base-7, Cross/Return via xdotool, window-targeted
 screenshots) reach a shader-compile progress screen and then the quarter loading
 art, but never gameplay. The 400 s run with `KYTY_GUEST_MIRROR_EARLY=1` still
