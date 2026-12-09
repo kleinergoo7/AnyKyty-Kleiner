@@ -687,11 +687,14 @@ Outstanding blockers / dependencies:
 1. **M1 rendering/FPS acceptance is not met.** The 907 s run spent 666 s in
    `compute-sync` foreground compilation and reached ~0 FPS at the end. WS4
    found the harness cause: `final/run_m1_fresh.sh` deletes `.kpm`/`.code`, so
-   the run was not configuration-matched. The manifest/binary seed is a WIP
-   mitigation; the full 900 s both-seed run was terminated at the safe
-   checkpoint, so it is short-run verified only. The next M1 must preserve
-   configuration-matched recipes/code (clear only translated shader/driver
-   caches, or seed them) and rerun 900 s.
+   the run was not configuration-matched. The manifest/binary seed is WIP:
+   cold vs seeded 60 s runs moved 14 foreground compiles to 1, and both-seed
+   runs showed 0 foreground compiles through 118-180 s, but the full gate did
+   not complete. Manifest-only stalled again after 180 s with 564+ pipelines
+   left; the 1920x1080 both-seed run aborted at 123 s on an unrelated unknown
+   PM4 packet; the 1280x720 both-seed run device-lost at 193 s. Binary seeding
+   is experimental and not safe for the acceptance gate. The next M1 must
+   preserve configuration-matched recipes/code and rerun 900 s.
 2. **Loading-art source unresolved.** Live draw states are full-size
    1920x1080, viewport/scissor full, FSR disabled; the quarter-screen is not a
    half target/viewport. The skipped rect-list draw's enriched texture/rect
