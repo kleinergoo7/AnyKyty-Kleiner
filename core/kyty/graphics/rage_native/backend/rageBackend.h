@@ -114,23 +114,44 @@ struct CompositeDrawDesc {
 };
 
 // Compute pipeline creation descriptor. An empty `spirv` span selects the
-// embedded PoC kernel (computeShaders.h: 1-workgroup zero-fill of a 64-word
-// std430 storage buffer at set 0 / binding 0) exactly as the composite
+// embedded generalized fill kernel (computeShaders.h: local_size_x=64,
+// unbounded std430 storage buffer at set 0 / binding 0, 8-byte push
+// constants {uint count; uint value;} at offset 0) exactly as the composite
 // descriptor selects the embedded VS/PS; the created layout therefore always
-// declares set 0 / binding 0 as a COMPUTE-stage storage buffer, and any
-// caller SPIR-V must use that interface. `device_tag`/`driver_tag`/
+// declares set 0 / binding 0 as a COMPUTE-stage storage buffer plus ONE
+// COMPUTE-stage push-constant range, and any caller SPIR-V must use that
+// interface. The push_* fields describe that single range (defaults are the
+// embedded kernel's interface and the only values CreateComputePipeline
+// accepts); they are hashed explicitly into the TemplateKey binding schema
+// so a push-schema change forces a rebuild. `device_tag`/`driver_tag`/
 // `feature_set_tag`(+version) and `queue_family` are carried into the
 // TemplateKey verbatim (stamps whose change forces a rebuild, §3.4).
 struct ComputePipelineDesc {
 	std::span<const uint32_t> spirv{};
-	const char*               entry              = "main";
-	VkPipelineCache           pipeline_cache     = VK_NULL_HANDLE;
-	uint32_t                  queue_family       = 0;
+	const char*               entry                = "main";
+	VkPipelineCache           pipeline_cache       = VK_NULL_HANDLE;
+	uint32_t                  queue_family         = 0;
+	VkShaderStageFlags        push_constant_stage  = VK_SHADER_STAGE_COMPUTE_BIT;
+	uint32_t                  push_constant_offset = 0;
+	uint32_t                  push_constant_size   = 8;
 	std::string               device_tag;
 	std::string               driver_tag;
-	std::string               feature_set_tag    = "compute-baseline";
-	uint64_t                  feature_set_version = 1;
+	std::string               feature_set_tag      = "compute-baseline";
+	uint64_t                  feature_set_version  = 1;
 };
+
+// Push-constant block for the embedded generalized fill kernel (and the
+// interface every compute pipeline layout created here declares): `count`
+// dwords are filled with `value`. One workgroup covers 64 dwords.
+struct ComputeFillPushConstants {
+	uint32_t count = 0;
+	uint32_t value = 0;
+};
+inline constexpr uint32_t kComputeFillLocalSizeX      = 64;
+inline constexpr uint32_t kComputeFillPushConstantSize = static_cast<uint32_t>(sizeof(ComputeFillPushConstants));
+[[nodiscard]] constexpr uint32_t ComputeFillGroupCount(uint32_t elements) noexcept {
+	return elements == 0 ? 0 : (elements - 1) / kComputeFillLocalSizeX + 1;
+}
 
 // Task-named ComputePipelineHandle{layout,pipeline,template_key}; `set_layout`
 // is carried alongside (as in CompositePipeline) because the layout owns it.
@@ -212,6 +233,15 @@ public:
 	                                            uint32_t y, uint32_t z) = 0;
 	virtual BackendStatus RecordComputeDispatchIndirect(VkCommandBuffer cmd, const ComputePipeline& pipeline,
 	                                                    VkBuffer buffer, VkDeviceSize offset) = 0;
+	// One-shot generalized fill for the embedded kernel interface: validates
+	// pass/cmd/pipeline/set/elements (elements==0 is InvalidArgument and
+	// records nothing) before recording anything, then binds the pipeline
+	// (COMPUTE), binds `set` at set 0, pushes {elements, value} (8 bytes,
+	// COMPUTE stage, offset 0) and dispatches
+	// (ceil(elements/64), 1, 1) groups. Also remembers the pipeline as bound
+	// for later pipeline-less Dispatch* calls, like RecordComputeDispatch*.
+	virtual BackendStatus RecordComputeFill(VkCommandBuffer cmd, const ComputePipeline& pipeline,
+	                                        VkDescriptorSet set, uint32_t elements, uint32_t value) = 0;
 	virtual BackendStatus Barrier(VkCommandBuffer cmd, const ImageBarrierDesc& barrier) = 0;
 	virtual BackendStatus Resolve(VkCommandBuffer cmd, VkImage src, VkImage dst) = 0;
 	virtual BackendStatus Copy(VkCommandBuffer cmd, VkImage src, VkImage dst) = 0;
@@ -246,7 +276,9 @@ protected:
 [[nodiscard]] bool        CompositeEnabledFromEnv() noexcept;
 // Compute analogue: resolved SPIR-V (empty span -> embedded default kernel,
 // hashed identically to passing the embedded words explicitly), entry point,
-// storage-buffer binding schema, queue family and device/driver/feature tags.
+// storage-buffer binding schema plus the explicit push-constant schema
+// (stage/offset/size from the desc, hashed into binding_schema_hash),
+// queue family and device/driver/feature tags.
 [[nodiscard]] TemplateKey MakeComputeTemplateKey(const ComputePipelineDesc& desc);
 [[nodiscard]] bool        ComputeEnvValueEnabled(const char* value) noexcept;
 [[nodiscard]] bool        ComputeEnabledFromEnv() noexcept;

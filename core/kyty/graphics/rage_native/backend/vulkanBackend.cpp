@@ -336,6 +336,37 @@ BackendStatus VulkanBackend::RecordComputeDispatchIndirect(VkCommandBuffer cmd, 
 	return BackendStatus::Success();
 }
 
+BackendStatus VulkanBackend::RecordComputeFill(VkCommandBuffer cmd, const ComputePipeline& pipeline,
+                                               VkDescriptorSet set, uint32_t elements, uint32_t value) {
+	if (!in_pass_) return BackendStatus::Failure(BackendError::NotInPass, "RecordComputeFill: no active pass");
+	if (cmd == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "RecordComputeFill: null command buffer");
+	}
+	if (!pipeline.valid()) {
+		return BackendStatus::Failure(BackendError::PipelineInvalid, "RecordComputeFill: invalid pipeline");
+	}
+	if (set == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "RecordComputeFill: null descriptor set");
+	}
+	if (elements == 0) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "RecordComputeFill: element count must be nonzero");
+	}
+	const BackendStatus dispatch_status = RequireComputeDispatch();
+	if (!dispatch_status) return dispatch_status;
+	if (dispatch_.cmd_bind_descriptor_sets == nullptr || dispatch_.cmd_push_constants == nullptr) {
+		return BackendStatus::Failure(BackendError::MissingDispatch,
+		                              "RecordComputeFill: incomplete Vulkan compute dispatch (bind-resources/push-constants)");
+	}
+	dispatch_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline);
+	bound_compute_pipeline_ = pipeline;
+	dispatch_.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout, 0, 1, &set, 0, nullptr);
+	const ComputeFillPushConstants push{elements, value};
+	dispatch_.cmd_push_constants(cmd, pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+	                             static_cast<uint32_t>(sizeof(push)), &push);
+	dispatch_.cmd_dispatch(cmd, ComputeFillGroupCount(elements), 1, 1);
+	return BackendStatus::Success();
+}
+
 BackendStatus VulkanBackend::Barrier(VkCommandBuffer cmd, const ImageBarrierDesc& barrier) {
 	if (cmd == VK_NULL_HANDLE) return BackendStatus::Failure(BackendError::InvalidArgument, "Barrier: null command buffer");
 	if (barrier.image == VK_NULL_HANDLE) return BackendStatus::Failure(BackendError::InvalidArgument, "Barrier: null image");
@@ -595,6 +626,11 @@ ComputePipelineResult VulkanBackend::CreateComputePipeline(const ComputePipeline
 	if (desc.entry == nullptr || desc.entry[0] == '\0') {
 		return FailComputePipe(BackendError::InvalidArgument, "CreateComputePipeline: empty shader entry point");
 	}
+	if (desc.push_constant_stage != VK_SHADER_STAGE_COMPUTE_BIT || desc.push_constant_offset != 0 ||
+	    desc.push_constant_size != kComputeFillPushConstantSize) {
+		return FailComputePipe(BackendError::InvalidArgument,
+		                       "CreateComputePipeline: push-constant schema must be one COMPUTE range at offset 0, 8 bytes");
+	}
 	const std::span<const uint32_t> spirv = desc.spirv.empty() ? DefaultComputeSpirV() : desc.spirv;
 	if (!SpirVWordsValid(spirv)) {
 		return FailComputePipe(BackendError::InvalidSpirV, "CreateComputePipeline: invalid SPIR-V (size/magic)");
@@ -620,10 +656,16 @@ ComputePipelineResult VulkanBackend::CreateComputePipeline(const ComputePipeline
 		return FailComputePipe(BackendError::VulkanFailure, "CreateComputePipeline: vkCreateDescriptorSetLayout failed", result);
 	}
 
+	VkPushConstantRange push_range{};
+	push_range.stageFlags = desc.push_constant_stage;
+	push_range.offset     = desc.push_constant_offset;
+	push_range.size       = desc.push_constant_size;
 	VkPipelineLayoutCreateInfo layout_info{};
-	layout_info.sType            = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-	layout_info.setLayoutCount   = 1;
-	layout_info.pSetLayouts      = &created.set_layout;
+	layout_info.sType                   = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	layout_info.setLayoutCount          = 1;
+	layout_info.pSetLayouts             = &created.set_layout;
+	layout_info.pushConstantRangeCount  = 1;
+	layout_info.pPushConstantRanges     = &push_range;
 	result = dispatch_.create_pipeline_layout(device_, &layout_info, nullptr, &created.layout);
 	if (result != VK_SUCCESS) {
 		DestroyComputePipeline(created);

@@ -90,6 +90,8 @@ public:
 	                                    uint32_t y, uint32_t z) override;
 	BackendStatus RecordComputeDispatchIndirect(VkCommandBuffer cmd, const ComputePipeline& pipeline,
 	                                            VkBuffer buffer, VkDeviceSize offset) override;
+	BackendStatus RecordComputeFill(VkCommandBuffer cmd, const ComputePipeline& pipeline, VkDescriptorSet set,
+	                                uint32_t elements, uint32_t value) override;
 	BackendStatus Barrier(VkCommandBuffer cmd, const ImageBarrierDesc& barrier) override;
 	BackendStatus Resolve(VkCommandBuffer cmd, VkImage src, VkImage dst) override;
 	BackendStatus Copy(VkCommandBuffer cmd, VkImage src, VkImage dst) override;

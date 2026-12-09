@@ -286,18 +286,40 @@ compute-PoC-specific instantiations:
 ## 6. Known skeleton limits / next steps
 
 - The compute pipeline layout declares **exactly one** binding (set 0 /
-  binding 0, storage buffer, COMPUTE) and **no push-constant range** —
-  caller SPIR-V must use that interface, and pushing constants through
-  this layout is invalid Vulkan until a range is added.
+  binding 0, storage buffer, COMPUTE) plus **one push-constant range**
+  (COMPUTE, offset 0, 8 bytes: `{uint count; uint value;}`) — caller
+  SPIR-V must use that interface (`ComputePipelineDesc.push_constant_*`
+  describe the range, are the only values `CreateComputePipeline`
+  accepts, and are hashed explicitly into the template key's binding
+  schema). The embedded kernel is **generalized** (see next bullet);
+  §3.3's "no push data" note is superseded for the fill hookup.
 - `Barrier` remains image-only (color aspect, mip/layer 0, count 1); the
   §3.4 post-dispatch memory barrier is integrator-recorded until a buffer
   barrier op lands.
-- Only the zero-fill sub-case is covered by the embedded kernel; other
-  fill values/kinds and general guest compute (arbitrary SPIR-V, descriptor
-  sets, push descriptors via `PipelineCache::GetComputePipeline`) stay on
-  the frozen path. Generalizing means caller SPIR-V + per-dispatch
-  descriptor construction by the integrator, with
-  `ValidateTemplate` (§3.4) still unwired in the backend.
+- The embedded kernel is **generalized** beyond the original 64-dword
+  zero-fill: `local_size_x=64`, unbounded std430 `uint values[]` at set
+  0/binding 0, 8-byte push constants `{count, value}`, guard
+  `gl_GlobalInvocationID.x < count` (253 SPIR-V words in
+  `computeShaders.h`, byte-verified against fresh glslangValidator
+  output). The one-shot `RecordComputeFill(cmd, pipeline, set, elements,
+  value)` validates before recording anything, binds pipeline+set,
+  pushes `{elements, value}`, and dispatches `ceil(elements/64)`
+  groups (`elements == 0` is rejected and dispatches nothing) — so
+  real title fills such as `0xC000` bytes (0x3000 dwords → 192 groups)
+  are covered. **Integrator follow-up (hookup eligibility, owned by the
+  integrator, not widened here):** §3.2 items 3–4 can widen from
+  `packed_clear == 0 && size == 256` to **any dword-multiple size with
+  the resolved push value** (`size % 4 == 0`, `elements = size/4 > 0`,
+  `value = packed_clear`) passed through `RecordComputeFill`. Documented
+  caps the integrator must enforce: `elements` must fit the bound
+  descriptor's SSBO range (integrator-built set sized to the fill), and
+  `ceil(elements/64)` must not exceed the device's
+  `maxComputeWorkGroupCount[0]` (queried by the integrator; Vulkan
+  guarantees ≥ 65535, i.e. ≥ 4,194,240 dwords) — the backend does not
+  query device limits. Other fill kinds and general guest compute
+  (arbitrary SPIR-V, descriptor sets, push descriptors via
+  `PipelineCache::GetComputePipeline`) stay on the frozen path;
+  `ValidateTemplate` (§3.4) is still unwired in the backend.
 - `DrawIndirect`/`Resolve`/`Copy`/`Present` are `NotImplemented`.
 - No `SyncPoint`→timeline-semaphore mapping (§3.4).
 - `Dispatch`/`DispatchIndirect` depend on pass-scoped bound-pipeline state

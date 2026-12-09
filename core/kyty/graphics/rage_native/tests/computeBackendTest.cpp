@@ -61,7 +61,7 @@ struct FakeVk {
 	int           create_layout = 0, destroy_layout = 0;
 	int           create_module = 0, destroy_module = 0;
 	int           create_compute = 0, destroy_pipeline = 0;
-	int           bind_pipeline = 0, bind_sets = 0, dispatch = 0, dispatch_indirect = 0;
+	int           bind_pipeline = 0, bind_sets = 0, dispatch = 0, dispatch_indirect = 0, push_constants = 0;
 	VkPipelineBindPoint last_bind_point = VK_PIPELINE_BIND_POINT_GRAPHICS;
 	VkPipelineBindPoint last_bind_sets_point = VK_PIPELINE_BIND_POINT_GRAPHICS;
 	VkPipeline    bound_pipeline = VK_NULL_HANDLE;
@@ -72,9 +72,16 @@ struct FakeVk {
 	std::array<uint32_t, 3> last_dims{};
 	VkBuffer      last_indirect_buffer = VK_NULL_HANDLE;
 	VkDeviceSize  last_indirect_offset = 0;
-	int           bind_seq = -1, dispatch_seq = -1, indirect_seq = -1;
+	int           bind_seq = -1, dispatch_seq = -1, indirect_seq = -1, bind_sets_seq = -1, push_seq = -1;
+	uint32_t      last_layout_push_count = 0, last_layout_push_offset = 0xFFFFFFFFu, last_layout_push_size = 0;
+	VkShaderStageFlags last_layout_push_stage = 0;
+	VkPipelineLayout last_push_layout = VK_NULL_HANDLE;
+	VkShaderStageFlags last_push_stage = 0;
+	uint32_t      last_push_offset = 0xFFFFFFFFu, last_push_size = 0, last_push_count = 0, last_push_value = 0;
 
-	[[nodiscard]] int recorded_calls() const { return bind_pipeline + bind_sets + dispatch + dispatch_indirect; }
+	[[nodiscard]] int recorded_calls() const {
+		return bind_pipeline + bind_sets + dispatch + dispatch_indirect + push_constants;
+	}
 	VkDeviceSizedHandle NextHandle() { return reinterpret_cast<VkDeviceSizedHandle>(static_cast<uintptr_t>(next += 0x1000)); }
 };
 
@@ -88,9 +95,15 @@ VkResult FakeCreateSetLayout(VkDevice, const VkDescriptorSetLayoutCreateInfo*, c
 	return VK_SUCCESS;
 }
 void FakeDestroySetLayout(VkDevice, VkDescriptorSetLayout, const VkAllocationCallbacks*) { g_fake.destroy_set_layout += 1; }
-VkResult FakeCreateLayout(VkDevice, const VkPipelineLayoutCreateInfo*, const VkAllocationCallbacks*,
+VkResult FakeCreateLayout(VkDevice, const VkPipelineLayoutCreateInfo* infos, const VkAllocationCallbacks*,
                           VkPipelineLayout* out) {
 	g_fake.create_layout += 1;
+	g_fake.last_layout_push_count = infos != nullptr ? infos->pushConstantRangeCount : 0;
+	if (infos != nullptr && infos->pushConstantRangeCount > 0 && infos->pPushConstantRanges != nullptr) {
+		g_fake.last_layout_push_stage = infos->pPushConstantRanges[0].stageFlags;
+		g_fake.last_layout_push_offset = infos->pPushConstantRanges[0].offset;
+		g_fake.last_layout_push_size = infos->pPushConstantRanges[0].size;
+	}
 	if (g_fake.fail == FailStage::PipelineLayout) return VK_ERROR_INITIALIZATION_FAILED;
 	*out = reinterpret_cast<VkPipelineLayout>(g_fake.NextHandle());
 	return VK_SUCCESS;
@@ -124,7 +137,24 @@ void FakeBindPipeline(VkCommandBuffer, VkPipelineBindPoint point, VkPipeline pip
 void FakeBindSets(VkCommandBuffer, VkPipelineBindPoint point, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet*,
                   uint32_t, const uint32_t*) {
 	g_fake.bind_sets += 1;
+	g_fake.bind_sets_seq = ++g_fake.sequence;
 	g_fake.last_bind_sets_point = point;
+}
+void FakePushConstants(VkCommandBuffer, VkPipelineLayout layout, VkShaderStageFlags stage, uint32_t offset,
+                       uint32_t size, const void* values) {
+	g_fake.push_constants += 1;
+	g_fake.push_seq = ++g_fake.sequence;
+	g_fake.last_push_layout = layout;
+	g_fake.last_push_stage = stage;
+	g_fake.last_push_offset = offset;
+	g_fake.last_push_size = size;
+	g_fake.last_push_count = 0;
+	g_fake.last_push_value = 0;
+	if (values != nullptr && size >= 8) {
+		const uint32_t* words = static_cast<const uint32_t*>(values);
+		g_fake.last_push_count = words[0];
+		g_fake.last_push_value = words[1];
+	}
 }
 void FakeDispatch(VkCommandBuffer, uint32_t x, uint32_t y, uint32_t z) {
 	g_fake.dispatch += 1;
@@ -158,6 +188,7 @@ VulkanDispatch FakeComputeDispatch() {
 	d.destroy_pipeline = &FakeDestroyPipeline;
 	d.cmd_bind_pipeline = &FakeBindPipeline;
 	d.cmd_bind_descriptor_sets = &FakeBindSets;
+	d.cmd_push_constants = &FakePushConstants;
 	d.cmd_dispatch = &FakeDispatch;
 	d.cmd_dispatch_indirect = &FakeDispatchIndirect;
 	return d;
@@ -236,6 +267,12 @@ int main() {
 	Check(SpirVWordsValid(std::span<const uint32_t>(kComputeFillSpirV, kComputeFillSpirVCount)),
 	      "embedded compute SPIR-V has valid header");
 	Check(kComputeFillSpirVCount > 5, "embedded compute SPIR-V non-trivial size");
+	Check(kComputeFillSpirVCount == 253, "generalized embedded compute SPIR-V word count (253, glslang-verified)");
+	Check(ComputeFillGroupCount(0) == 0 && ComputeFillGroupCount(1) == 1 &&
+	              ComputeFillGroupCount(kComputeFillLocalSizeX) == 1 &&
+	              ComputeFillGroupCount(kComputeFillLocalSizeX + 1) == 2 &&
+	              kComputeFillPushConstantSize == 8,
+	      "ComputeFillGroupCount math (0->0, 1->1, 64->1, 65->2) and 8-byte push block");
 	Check(HashWords(std::span<const uint32_t>(kComputeFillSpirV, kComputeFillSpirVCount)) !=
 	              HashWords(std::span<const uint32_t>(kCompositeVertexSpirV, kCompositeVertexSpirVCount)),
 	      "embedded compute SPIR-V differs from composite vertex SPIR-V");
@@ -282,6 +319,17 @@ int main() {
 		changed.spirv = mutated;
 		Check(MakeComputeTemplateKey(changed).pipeline_state_hash != a.pipeline_state_hash,
 		      "compute template key reacts to SPIR-V words");
+		changed = BaseDesc();
+		changed.push_constant_size = 16;
+		const TemplateKey push_size_changed = MakeComputeTemplateKey(changed);
+		Check(push_size_changed != a && push_size_changed.binding_schema_hash != a.binding_schema_hash,
+		      "compute template key reacts to push-constant size (binding schema)");
+		changed = BaseDesc();
+		changed.push_constant_offset = 4;
+		changed.push_constant_stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+		const TemplateKey push_layout_changed = MakeComputeTemplateKey(changed);
+		Check(push_layout_changed != a && push_layout_changed.binding_schema_hash != a.binding_schema_hash,
+		      "compute template key reacts to push-constant offset/stage (binding schema)");
 	}
 
 	FakeBackingStore backing;
@@ -311,6 +359,14 @@ int main() {
 		bad.spirv = bad_words;
 		Check(PipeFailsWith(backend.CreateComputePipeline(bad), BackendError::InvalidSpirV),
 		      "compute creation with bad SPIR-V magic rejected");
+		bad = BaseDesc();
+		bad.push_constant_size = 16;
+		Check(PipeFailsWith(backend.CreateComputePipeline(bad), BackendError::InvalidArgument),
+		      "compute creation with non-8-byte push-constant size rejected");
+		bad = BaseDesc();
+		bad.push_constant_stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+		Check(PipeFailsWith(backend.CreateComputePipeline(bad), BackendError::InvalidArgument),
+		      "compute creation with non-COMPUTE push-constant stage rejected");
 	}
 	Check(PipeFailsWith(backend.CreateComputePipeline(BaseDesc()), BackendError::MissingDispatch),
 	      "valid compute inputs with empty dispatch fail as MissingDispatch before any Vulkan call");
@@ -347,6 +403,10 @@ int main() {
 		              g_fake.last_stage == VK_SHADER_STAGE_COMPUTE_BIT,
 		      "vkCreateComputePipelines received cache, one COMPUTE stage");
 		Check(g_fake.created_pipeline == created.value.pipeline, "created pipeline handle recorded");
+		Check(g_fake.last_layout_push_count == 1 &&
+	              g_fake.last_layout_push_stage == VK_SHADER_STAGE_COMPUTE_BIT &&
+	              g_fake.last_layout_push_offset == 0 && g_fake.last_layout_push_size == 8,
+		      "compute pipeline layout declares ONE COMPUTE push range (offset 0, 8 bytes)");
 	}
 	{
 		const int modules_before = g_fake.destroy_module;
@@ -393,6 +453,9 @@ int main() {
 		Check(empty_dispatch_backend.RecordComputeDispatch(FakeCmd(), FakePipeline(), 1, 1, 1).error ==
 		              BackendError::MissingDispatch,
 		      "RecordComputeDispatch with empty dispatch fails MissingDispatch recording nothing");
+		Check(empty_dispatch_backend.RecordComputeFill(FakeCmd(), FakePipeline(), FakeSet(), 1, 0).error ==
+		              BackendError::MissingDispatch,
+		      "RecordComputeFill with empty dispatch fails MissingDispatch recording nothing");
 		Check(empty_dispatch_backend.EndPass().ok, "empty-dispatch backend EndPass");
 	}
 
@@ -403,6 +466,8 @@ int main() {
 		const int recorded_before = g_fake.recorded_calls();
 		Check(fake_backend.Dispatch(FakeCmd(), 1, 1, 1).error == BackendError::NotInPass &&
 		              fake_backend.RecordComputeDispatch(FakeCmd(), created_pipeline, 1, 1, 1).error ==
+		                  BackendError::NotInPass &&
+		              fake_backend.RecordComputeFill(FakeCmd(), created_pipeline, FakeSet(), 64, 0).error ==
 		                  BackendError::NotInPass &&
 		              g_fake.recorded_calls() == recorded_before,
 		      "compute dispatch outside a pass rejected, nothing recorded");
@@ -453,13 +518,19 @@ int main() {
 		    fake_backend.RecordComputeDispatchIndirect(FakeCmd(), created_pipeline, FakeBuffer(), 2);
 		const BackendStatus s11 = fake_backend.BindComputePipeline(nullptr, created_pipeline);
 		const BackendStatus s12 = fake_backend.BindComputeResources(FakeCmd(), created_pipeline, VK_NULL_HANDLE);
+		const BackendStatus s13 = fake_backend.RecordComputeFill(nullptr, created_pipeline, FakeSet(), 1, 0);
+		const BackendStatus s14 = fake_backend.RecordComputeFill(FakeCmd(), ComputePipeline{}, FakeSet(), 1, 0);
+		const BackendStatus s15 = fake_backend.RecordComputeFill(FakeCmd(), created_pipeline, VK_NULL_HANDLE, 1, 0);
+		const BackendStatus s16 = fake_backend.RecordComputeFill(FakeCmd(), created_pipeline, FakeSet(), 0, 0);
 		Check(s1.error == BackendError::InvalidArgument && s2.error == BackendError::InvalidArgument &&
 		              s3.error == BackendError::PipelineInvalid && s4.error == BackendError::InvalidArgument &&
 		              s5.error == BackendError::InvalidArgument && s6.error == BackendError::PipelineInvalid &&
 		              s7.error == BackendError::PipelineInvalid && s8.error == BackendError::InvalidArgument &&
 		              s9.error == BackendError::InvalidArgument && s10.error == BackendError::InvalidArgument &&
-		              s11.error == BackendError::InvalidArgument && s12.error == BackendError::InvalidArgument,
-		      "compute pre-record rejections: null cmd/buffer, zero or misaligned args, unbound/invalid pipeline");
+		              s11.error == BackendError::InvalidArgument && s12.error == BackendError::InvalidArgument &&
+		              s13.error == BackendError::InvalidArgument && s14.error == BackendError::PipelineInvalid &&
+		              s15.error == BackendError::InvalidArgument && s16.error == BackendError::InvalidArgument,
+		      "compute pre-record rejections: null cmd/buffer/set, zero elements/groups, misaligned, unbound/invalid pipeline");
 		Check(g_fake.recorded_calls() == recorded_before, "every rejected compute op recorded nothing");
 		Check(s3.error != BackendError::NotImplemented && s7.error != BackendError::NotImplemented,
 		      "Dispatch/RecordComputeDispatch no longer report NotImplemented");
@@ -485,6 +556,28 @@ int main() {
 		Check(fake_backend.BindComputeResources(FakeCmd(), created_pipeline, FakeSet()).ok &&
 		              g_fake.last_bind_sets_point == VK_PIPELINE_BIND_POINT_COMPUTE,
 		      "BindComputeResources binds descriptor set at COMPUTE point");
+		Check(fake_backend.RecordComputeFill(FakeCmd(), created_pipeline, FakeSet(), 1, 0x11111111u).ok &&
+		              g_fake.last_dims == std::array<uint32_t, 3>{1, 1, 1} &&
+		              g_fake.last_push_count == 1 && g_fake.last_push_value == 0x11111111u &&
+		              g_fake.last_push_stage == VK_SHADER_STAGE_COMPUTE_BIT && g_fake.last_push_offset == 0 &&
+		              g_fake.last_push_size == 8 && g_fake.last_push_layout == created_pipeline.layout &&
+		              g_fake.last_bind_sets_point == VK_PIPELINE_BIND_POINT_COMPUTE &&
+		              g_fake.bind_seq < g_fake.bind_sets_seq && g_fake.bind_sets_seq < g_fake.push_seq &&
+		              g_fake.push_seq < g_fake.dispatch_seq,
+		      "RecordComputeFill(1 elem) binds pipeline+set, pushes {1,value}, dispatches (1,1,1) in order");
+		Check(fake_backend.RecordComputeFill(FakeCmd(), created_pipeline, FakeSet(), 64, 0).ok &&
+		              g_fake.last_dims == std::array<uint32_t, 3>{1, 1, 1} && g_fake.last_push_count == 64 &&
+		              g_fake.last_push_value == 0,
+		      "RecordComputeFill(64 elems) dispatches (1,1,1) pushing {64,0}");
+		Check(fake_backend.RecordComputeFill(FakeCmd(), created_pipeline, FakeSet(), 65, 0xDEADBEEFu).ok &&
+		              g_fake.last_dims == std::array<uint32_t, 3>{2, 1, 1} && g_fake.last_push_count == 65 &&
+		              g_fake.last_push_value == 0xDEADBEEFu,
+		      "RecordComputeFill(65 elems) dispatches (2,1,1) pushing {65,value}");
+		Check(fake_backend.RecordComputeFill(FakeCmd(), created_pipeline, FakeSet(), 0x3000u, 0xABCDEF01u).ok &&
+		              g_fake.last_dims == std::array<uint32_t, 3>{192, 1, 1} &&
+		              g_fake.last_push_count == 0x3000u && g_fake.last_push_value == 0xABCDEF01u &&
+		              fake_backend.Dispatch(FakeCmd(), 1, 1, 1).ok,
+		      "RecordComputeFill(0xC000 bytes = 0x3000 elems) dispatches 192 groups and leaves pipeline bound");
 	}
 
 	Check(fake_backend.DrawIndirect(FakeCmd(), FakeBuffer(), 0, 1, 16).error == BackendError::NotImplemented &&
