@@ -155,10 +155,25 @@ extern "C" int RunKytyPm4FsrTraceTest() {
 			}
 		}
 
+		// The published window is consumed once, so a later full-size frame
+		// cannot reuse it without rewriting the registers.
+		{
+			const auto taken = cp.TakeFsrWindow(1920, 1080);
+			if (!taken.Valid() || taken.Width() != 960 || taken.Height() != 540) {
+				throw std::runtime_error("the published FSR window was not consumed");
+			}
+			if (cp.TakeFsrWindow(1920, 1080).Valid()) {
+				throw std::runtime_error("a consumed FSR window was reused by a later frame");
+			}
+		}
+
 		// PA_SC_FSR_ENABLE=0 must leave the current path untouched.
 		send_context(Libs::Graphics::Pm4::PA_SC_FSR_ENABLE, 0);
 		if (cp.GetCtx().GetFsr().Window(1920, 1080).Valid()) {
 			throw std::runtime_error("disabled FSR still requested a window upscale");
+		}
+		if (cp.TakeFsrWindow(1920, 1080).Valid()) {
+			throw std::runtime_error("disabled FSR still consumed a window");
 		}
 
 		std::printf("%s: ok\n", name);

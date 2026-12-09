@@ -775,6 +775,10 @@ struct Replay {
         case FrameCallKind::SparseBind:
         case FrameCallKind::SyncState:
         case FrameCallKind::ShaderCapture:
+        case FrameCallKind::RangeAccess:
+        case FrameCallKind::RegisterWrite:
+        case FrameCallKind::CommandBuffer:
+        case FrameCallKind::Present:
             return;
         }
         throw std::runtime_error("frame replay: unknown call kind");

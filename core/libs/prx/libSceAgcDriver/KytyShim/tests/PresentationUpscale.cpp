@@ -1,3 +1,5 @@
+#include "graphics/guest_gpu/fsrState.h"
+#include "graphics/presentation/window/presentFilter.h"
 #include "graphics/presentation/window/surfaceCopy.h"
 #include "prx/libSceAgcDriver/Execution/include/UpscaleMode.hpp"
 
@@ -302,6 +304,115 @@ void TestDynamicResolutionScalingTransitions() {
     Require(!DecidesUpscale(true, drs_frames[5], target_1080p), "1440p downscaled to 1080p DRS frame decided upscale");
 }
 
+Libs::Graphics::HW::FsrState ArmingFsrState(uint32_t target_width, uint32_t target_height) {
+    Libs::Graphics::HW::FsrState state;
+    state.SetEnable(1);
+    state.SetWindowLeft(0);
+    state.SetWindowRight(960);
+    state.SetControlPointY(0, 0);
+    state.SetControlPointY(1, 540);
+    state.SetTargetExtent(target_width, target_height);
+    return state;
+}
+
+void TestFsrWindowLifecycle() {
+    using Libs::Graphics::HW::FsrWindowLatch;
+
+    FsrWindowLatch latch;
+    auto state = ArmingFsrState(1920, 1080);
+    const auto first = latch.Take(state, 1920, 1080);
+    Require(first.Valid() && first.left == 0 && first.top == 0 && first.Width() == 960 &&
+                first.Height() == 540,
+            "a fresh 960x540 FSR window was not resolved into a 1920x1080 target");
+
+    // A later full-size frame must not reuse the window unless the title writes
+    // the registers again.
+    Require(!latch.Take(state, 1920, 1080).Valid(),
+            "a consumed FSR window was reused by a later full-size frame");
+
+    // A per-frame rewrite re-arms exactly once.
+    state.SetWindowRight(960);
+    Require(latch.Take(state, 1920, 1080).Valid(), "a rewritten FSR window was not re-armed");
+    Require(!latch.Take(state, 1920, 1080).Valid(), "a rewritten FSR window was reused twice");
+
+    // A window stamped against a different target is dropped even if it is
+    // fresh, so a 960x540 loading target cannot leak into 1920x1080.
+    state = ArmingFsrState(960, 540);
+    Require(!latch.Take(state, 1920, 1080).Valid(),
+            "an FSR window stamped for 960x540 upscaled a 1920x1080 frame");
+
+    // Rewriting for the new target is accepted.
+    state = ArmingFsrState(1920, 1080);
+    Require(latch.Take(state, 1920, 1080).Valid(),
+            "an FSR window rewritten for 1920x1080 was rejected");
+
+    // Explicit reset/disable returns the path to the no-op state.
+    state.Reset();
+    Require(!latch.Take(state, 1920, 1080).Valid(), "a reset FSR state still upscaled");
+
+    Libs::Graphics::HW::FsrState disabled;
+    disabled.SetWindowLeft(0);
+    disabled.SetWindowRight(960);
+    disabled.SetControlPointY(0, 0);
+    disabled.SetControlPointY(1, 540);
+    disabled.SetTargetExtent(1920, 1080);
+    Require(!disabled.Enabled() && !disabled.Window(1920, 1080).Valid(),
+            "PA_SC_FSR_ENABLE=0 resolved an upscale window");
+    Require(!latch.Take(disabled, 1920, 1080).Valid(),
+            "PA_SC_FSR_ENABLE=0 was not a presentation no-op");
+
+    // A window that already covers the target is not an upscale.
+    auto full = ArmingFsrState(960, 540);
+    full.SetWindowRight(960);
+    Require(!full.Window(960, 540).Valid(),
+            "an FSR window covering the target requested an upscale");
+}
+
+void TestHostFilterPlan() {
+    using Libs::Graphics::PlanPresentFilters;
+    const vk::Extent2D full {1920, 1080};
+    const vk::Extent2D half {960, 540};
+    const vk::Rect2D full_rect {{0, 0}, full};
+    const vk::Rect2D half_rect {{0, 0}, half};
+
+    // The guest window is honoured when the host mode is unset or explicitly
+    // FSR, even though the source frame itself is full size.
+    auto plan = PlanPresentFilters(false, false, false, true, true, false, full, full_rect);
+    Require(plan.fsr && !plan.native_rcas && !plan.native_cmaa2,
+            "unset ANYPS5_UPSCALE ignored a guest FSR window");
+    plan = PlanPresentFilters(true, false, false, true, true, false, full, full_rect);
+    Require(plan.fsr, "ANYPS5_UPSCALE=fsr ignored a guest FSR window");
+
+    // Native post filters must neither force FSR nor claim the quarter-size
+    // source is a native 1:1 frame.
+    plan = PlanPresentFilters(false, true, false, true, true, false, full, full_rect);
+    Require(!plan.UsesFilter(), "ANYPS5_UPSCALE=rcas forced a filter over a guest FSR window");
+    plan = PlanPresentFilters(false, false, true, true, true, false, full, full_rect);
+    Require(!plan.UsesFilter(), "ANYPS5_UPSCALE=cmaa2 forced a filter over a guest FSR window");
+
+    // A full-size frame without a guest window is not upscaled by FSR mode.
+    plan = PlanPresentFilters(true, false, false, false, true, false, full, full_rect);
+    Require(!plan.UsesFilter(), "ANYPS5_UPSCALE=fsr upscaled a full-size frame");
+
+    // Ordinary scaling and native 1:1 filtering still work.
+    plan = PlanPresentFilters(true, false, false, false, true, false, half, full_rect);
+    Require(plan.fsr, "ANYPS5_UPSCALE=fsr did not upscale a smaller source");
+    plan = PlanPresentFilters(false, true, false, false, true, false, full, full_rect);
+    Require(plan.native_rcas && !plan.fsr, "native RCAS no longer runs at 1:1");
+    plan = PlanPresentFilters(false, false, true, false, true, false, full, full_rect);
+    Require(plan.native_cmaa2 && !plan.fsr, "native CMAA2 no longer runs at 1:1");
+    plan = PlanPresentFilters(false, true, false, false, true, false, half, half_rect);
+    Require(plan.native_rcas, "native RCAS no longer runs on a 1:1 smaller presentation");
+    plan = PlanPresentFilters(false, false, true, false, true, false, half, full_rect);
+    Require(!plan.UsesFilter(), "native CMAA2 ran on a scaled presentation");
+
+    // Converted HDR sources and absent sources never take a filter path.
+    plan = PlanPresentFilters(true, false, false, true, true, true, full, full_rect);
+    Require(!plan.UsesFilter(), "a converted source took a filter path");
+    plan = PlanPresentFilters(true, false, false, true, false, false, {}, full_rect);
+    Require(!plan.UsesFilter(), "an absent source took a filter path");
+}
+
 void TestSlotRotationInvariants() {
     constexpr uint32_t image_count = 3;
     uint32_t frame_index = 0;
@@ -325,6 +436,8 @@ int main() {
     TestCmaa2BilateralEdgeSearch();
     TestNativeRcasFilterMath();
     TestDynamicResolutionScalingTransitions();
+    TestFsrWindowLifecycle();
+    TestHostFilterPlan();
     TestSlotRotationInvariants();
     std::puts("kyty_shim_presentation_upscale: ok");
     return 0;

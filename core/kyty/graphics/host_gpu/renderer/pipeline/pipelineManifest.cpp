@@ -371,6 +371,9 @@ struct PipelineCache::ManifestState {
 		bool from_assets;
 	};
 	std::deque<ComputeJob>             large_compute;
+	// Large jobs a worker has taken. Kept separately from the promotion entry
+	// so a foreground demand can tell "queued" from "being compiled".
+	std::unordered_set<uint64_t>       large_compute_running;
 	std::condition_variable_any        available;
 	uint32_t                           running = 0;
 
@@ -402,8 +405,13 @@ struct PipelineCache::ManifestState {
 	PrecompileMean                        pipeline_time;
 
 	std::condition_variable   workers_done;
-	size_t                    workers_active     = 0;
-	bool                      code_thread_active = false;
+	size_t                    workers_active        = 0;
+	// Workers allowed to run large-compute jobs, and whether the manifest has
+	// been asked to stop. A foreground demand may only keep waiting while one
+	// of these workers can still take its job.
+	size_t                    driver_workers_active = 0;
+	bool                      stopping              = false;
+	bool                      code_thread_active    = false;
 	bool                      watcher_active     = false;
 	bool                      saver_active       = false;
 	std::vector<std::jthread> threads;
@@ -1342,19 +1350,22 @@ void PipelineCache::StartManifestWorkers() {
 	{
 		std::scoped_lock lock(state.mutex);
 		for (size_t i = 0; i < workers; i++) {
-			state.threads.emplace_back([this, i, driver_workers, prefer_translation](const std::stop_token& stop) {
+			const bool allow_large = i < driver_workers;
+			if (allow_large) ++state.driver_workers_active;
+			state.threads.emplace_back([this, i, allow_large, prefer_translation](const std::stop_token& stop) {
 				struct ActiveGuard {
 					ManifestState& state_ref;
+					bool           large;
 					~ActiveGuard() {
 						{
 							std::scoped_lock guard_lock(state_ref.mutex);
 							--state_ref.workers_active;
+							if (large && state_ref.driver_workers_active != 0) --state_ref.driver_workers_active;
 						}
 						state_ref.workers_done.notify_all();
 					}
 				};
-				const ActiveGuard active_guard {*m_manifest};
-				const bool allow_large = i < driver_workers;
+				const ActiveGuard active_guard {*m_manifest, allow_large};
 				ManifestWorker(stop, allow_large, prefer_translation && !allow_large);
 			});
 			++state.workers_active;
@@ -1412,6 +1423,70 @@ bool PipelineCache::ManifestComputeQueued(uint64_t module_id) {
 	return state.HoldsLargeCompute(module_id);
 }
 
+ComputeDemandLiveness PipelineCache::ComputeDemandState(uint64_t module_id) {
+	ComputeDemandLiveness liveness;
+	liveness.stopping = m_async_stopping;
+	const auto queued_in = [module_id](const std::deque<AsyncPipelineJob>& jobs) {
+		return std::ranges::any_of(jobs, [module_id](const AsyncPipelineJob& job) {
+			return job.compute && job.module != nullptr && job.module->id == module_id;
+		});
+	};
+	liveness.async_queued = queued_in(m_async_jobs) || queued_in(m_async_sibling_jobs);
+#if defined(ANYPS5_KYTY)
+	liveness.async_queued = liveness.async_queued || queued_in(m_rehydrate_jobs);
+#endif
+	liveness.async_running = m_async_running_compute.contains(module_id);
+	liveness.async_serviceable = !m_async_stopping && (!m_async_threads.empty()
+#if defined(ANYPS5_KYTY)
+	                                                   || !m_rehydrate_threads.empty()
+#endif
+	);
+	if (m_manifest == nullptr) return liveness;
+
+	auto& state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	const bool large_work = state.HoldsLargeCompute(module_id) || state.large_compute_running.contains(module_id);
+	liveness.manifest_running = state.large_compute_running.contains(module_id);
+	liveness.manifest_queued = state.HoldsLargeCompute(module_id) ||
+	                           state.compile_queue.Any([module_id](const ManifestState::DeferredCompile& job) {
+		                           return job.compute_module_id == module_id;
+	                           }) ||
+	                           (state.compute_promotion.Holds(module_id) && !liveness.manifest_running);
+	liveness.manifest_serviceable =
+	    !state.stopping && !state.admission_closed && state.workers_active != 0 &&
+	    (!large_work || state.driver_workers_active != 0 || state.admission.Playing());
+	return liveness;
+}
+
+void PipelineCache::AbandonDemandedCompute(uint64_t module_id) {
+	if (m_manifest == nullptr) return;
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	state.demanded_compute.erase(module_id);
+	const auto removed = std::erase_if(state.large_compute, [module_id](const ManifestState::ComputeJob& job) {
+		return job.module != nullptr && job.module->id == module_id;
+	});
+	if (removed != 0 && state.startup && state.startup_total >= removed) {
+		// The foreground is compiling this job now; it is no longer a queued
+		// startup job, so keep the startup totals consistent.
+		state.startup_total -= static_cast<uint32_t>(removed);
+	}
+	if (state.compute_promotion.Compiling(module_id)) {
+		// A worker is already inside the driver for this module. Do not tear
+		// its promotion down underneath it; it will publish or fail normally.
+		return;
+	}
+	if (auto stolen = state.compile_queue.Steal(
+	        [module_id](const ManifestState::DeferredCompile& job) { return job.compute_module_id == module_id; })) {
+		if (state.startup && stolen->counted) {
+			++state.startup_done;
+			if (state.startup_wait) state.startup_wait->last_progress = std::chrono::steady_clock::now();
+		}
+		state.compute_promotion.End(module_id);
+		state.available.notify_all();
+	}
+}
+
 std::optional<bool> PipelineCache::TakeQueuedManifestCompute(uint64_t module_id) {
 	if (m_graphics.precache_rebuild_vulkan || m_manifest == nullptr || module_id == 0) return std::nullopt;
 	auto&            state = *m_manifest;
@@ -1420,6 +1495,7 @@ std::optional<bool> PipelineCache::TakeQueuedManifestCompute(uint64_t module_id)
 	auto stolen = state.compile_queue.Steal(
 	    [module_id](const ManifestState::DeferredCompile& job) { return job.compute_module_id == module_id; });
 	if (!stolen) return std::nullopt;
+	state.demanded_compute.erase(module_id);
 	state.compute_promotion.End(module_id);
 	++state.running;
 	return stolen->counted;
@@ -2114,6 +2190,10 @@ void PipelineCache::RequestStopManifest() {
 	}
 	{
 		std::scoped_lock lock(state.mutex);
+		state.stopping = true;
+		// No worker may take these demands after this point; the foreground
+		// fallback compiles them instead of waiting on a stopped manifest.
+		state.demanded_compute.clear();
 		if (state.watcher.joinable()) state.watcher.request_stop();
 		if (state.saver.joinable()) state.saver.request_stop();
 		if (state.code_thread.joinable()) state.code_thread.request_stop();
@@ -2145,6 +2225,11 @@ void PipelineCache::CloseManifest() {
 	state.watcher = {};
 	if (m_manifest_warm) {
 		ShaderSetMapListener(nullptr, nullptr);
+		{
+			std::scoped_lock lock(state.mutex);
+			state.stopping = true;
+			state.demanded_compute.clear();
+		}
 		state.code_thread = {};
 		for (auto& thread: state.threads) {
 			thread.request_stop();
@@ -4462,6 +4547,13 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 					compute = state.large_compute.front();
 					state.large_compute.pop_front();
 				}
+				if (compute->module != nullptr) {
+					// A worker owns the job from this point: a waiting dispatch
+					// must see it as running, not vanished, and the demand flag
+					// must never outlive the job.
+					state.demanded_compute.erase(compute->module->id);
+					state.large_compute_running.insert(compute->module->id);
+				}
 			} else if (restore_job != m_restore_jobs.end()) {
 				restore = *restore_job;
 				m_restore_jobs.erase(restore_job);
@@ -4516,6 +4608,7 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 		{
 			std::scoped_lock lock(state.mutex);
 			state.running--;
+			if (compute && compute->module != nullptr) state.large_compute_running.erase(compute->module->id);
 			const bool left = std::exchange(t_manifest_deferred, false);
 			if (deferred) state.compile_queue.Done();
 			if (state.startup && (deferred ? deferred->counted : !left)) {
@@ -5222,7 +5315,13 @@ void PipelineCache::PrepareManifestLibraries(const GraphicsPipelineKey& key, con
 
 void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bool from_assets, const std::stop_token& stop,
                                                   bool resumed) {
-	if (!m_compile_compute_pipelines) return;
+	if (!m_compile_compute_pipelines) {
+		if (m_manifest != nullptr) {
+			std::scoped_lock lock(m_manifest->mutex);
+			m_manifest->demanded_compute.erase(module.id);
+		}
+		return;
+	}
 #if defined(ANYPS5_KYTY)
 	std::atomic_ref<bool>(module.pipeline_requested).store(true, std::memory_order_relaxed);
 #endif
@@ -5299,6 +5398,7 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 	{
 		std::scoped_lock lock(state.mutex);
 		state.compute_promotion.End(module.id);
+		state.demanded_compute.erase(module.id);
 	}
 	const bool created = ran && pipeline.pipeline != nullptr && pipeline.pipeline_layout != nullptr;
 	if (created && !cache_hit) {
@@ -5439,6 +5539,12 @@ bool PipelineCache::WaitForManifestCompletion(std::chrono::milliseconds timeout)
 void PipelineCache::ManifestProgress(bool force) {
 	auto&            state = *m_manifest;
 	std::scoped_lock lock(state.mutex);
+	// Forward progress: a demand that no longer has a queued or running job
+	// must not stay in the set and keep a future dispatch waiting.
+	std::erase_if(state.demanded_compute, [&](uint64_t module_id) {
+		return !state.HoldsLargeCompute(module_id) && !state.compute_promotion.Holds(module_id) &&
+		       !state.large_compute_running.contains(module_id);
+	});
 	const auto       now = std::chrono::steady_clock::now();
 	const bool       idle = state.module_jobs.empty() && state.pipeline_jobs.empty() && state.large_compute.empty() &&
 	                  m_restore_jobs.empty() && state.compile_queue.Empty() && state.running == 0;
@@ -5650,6 +5756,46 @@ void PipelineCache::RecordManifestModuleForTest(const std::filesystem::path& pat
 	state.recorded.modules.push_back(std::move(module));
 	++state.added_modules;
 	state.dirty = true;
+}
+
+void PipelineCache::QueueLargeComputeForTest(const ShaderModule& module, bool from_assets) {
+	if (m_manifest == nullptr) return;
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	state.large_compute.push_back({&module, from_assets});
+	state.available.notify_all();
+}
+
+size_t PipelineCache::LargeComputeForTest() const {
+	if (m_manifest == nullptr) return 0;
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	return state.large_compute.size();
+}
+
+bool PipelineCache::DemandedComputeForTest(uint64_t module_id) const {
+	if (m_manifest == nullptr) return false;
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	return state.demanded_compute.contains(module_id);
+}
+
+void PipelineCache::RemoveLargeComputeForTest(uint64_t module_id) {
+	if (m_manifest == nullptr) return;
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	std::erase_if(state.large_compute, [module_id](const ManifestState::ComputeJob& job) {
+		return job.module != nullptr && job.module->id == module_id;
+	});
+}
+
+void PipelineCache::SetManifestWorkersForTest(uint32_t workers, uint32_t drivers, bool stopping) {
+	if (m_manifest == nullptr) return;
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	state.workers_active        = workers;
+	state.driver_workers_active = drivers;
+	state.stopping              = stopping;
 }
 
 void PipelineCache::SaveManifestRecording() {

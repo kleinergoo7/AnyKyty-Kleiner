@@ -133,8 +133,25 @@ public:
 		return m_fsr_snapshot;
 	}
 	void PublishFsrState() {
+		const auto&    target        = m_ctx.GetRenderTarget(0);
+		const uint32_t target_width  = target.attrib2.width + 1u;
+		const uint32_t target_height = target.attrib2.height + 1u;
 		std::lock_guard lock(m_fsr_mutex);
 		m_fsr_snapshot = m_ctx.GetFsr();
+		m_fsr_snapshot.SetTargetExtent(target_width, target_height);
+	}
+	// Returns the per-frame FSR window and consumes it.  A window written for
+	// one frame is not reused by a later frame, and a frame whose extent does
+	// not match the published target drops it instead of rescaling the old
+	// geometry into the new target.
+	[[nodiscard]] HW::FsrRect TakeFsrWindow(uint32_t target_width, uint32_t target_height) {
+		std::lock_guard lock(m_fsr_mutex);
+		return m_fsr_latch.Take(m_fsr_snapshot, target_width, target_height);
+	}
+	void ResetFsrState() {
+		std::lock_guard lock(m_fsr_mutex);
+		m_fsr_snapshot.Reset();
+		m_fsr_latch.Reset();
 	}
 	HW::UserConfig& GetUcfg() {
 		m_ucfg_dirty = true;
@@ -293,6 +310,7 @@ private:
 	alignas(64) HW::Context m_ctx;
 	mutable std::mutex m_fsr_mutex;
 	HW::FsrState       m_fsr_snapshot;
+	HW::FsrWindowLatch m_fsr_latch;
 	std::optional<HW::Context> m_saved_ctx;
 	HW::UserConfig m_ucfg;
 	HW::Shader     m_sh_ctx;

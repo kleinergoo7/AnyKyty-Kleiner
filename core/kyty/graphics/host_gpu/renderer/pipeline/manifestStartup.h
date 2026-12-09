@@ -78,6 +78,44 @@ template <class Jobs, class Wanted>
 	return std::nullopt;
 }
 
+// A foreground dispatch waits for a compute job another worker owns. A job
+// that is still queued or running with a live worker is worth waiting for; a
+// job that vanished, errored out, or has no worker left that can take it must
+// not wedge the render thread, so the foreground compiles it itself.
+struct ComputeDemandLiveness {
+	bool stopping = false;
+	// The manifest still holds the job (large-compute FIFO, deferred compile,
+	// or promotion) or an async/rehydrate worker is running it.
+	bool manifest_queued = false;
+	bool manifest_running = false;
+	bool manifest_serviceable = false;
+	bool async_queued = false;
+	bool async_running = false;
+	bool async_serviceable = false;
+};
+
+enum class ComputeDemandAction : uint8_t { Wait, CompileFallback };
+
+[[nodiscard]] constexpr ComputeDemandAction ComputeDemandNext(const ComputeDemandLiveness& liveness) {
+	if (liveness.stopping) return ComputeDemandAction::CompileFallback;
+	if (liveness.manifest_queued || liveness.manifest_running) {
+		return liveness.manifest_serviceable ? ComputeDemandAction::Wait : ComputeDemandAction::CompileFallback;
+	}
+	if (liveness.async_queued || liveness.async_running) {
+		return liveness.async_serviceable ? ComputeDemandAction::Wait : ComputeDemandAction::CompileFallback;
+	}
+	// Nothing owns the pending entry any more: a worker failed, was cancelled,
+	// or the queue entry was dropped. Compiling here is the recovery.
+	return ComputeDemandAction::CompileFallback;
+}
+
+[[nodiscard]] constexpr const char* ComputeDemandFallbackReason(const ComputeDemandLiveness& liveness) {
+	if (liveness.stopping) return "async-stopping";
+	if (liveness.manifest_running || liveness.manifest_queued) return "manifest-worker-unavailable";
+	if (liveness.async_running || liveness.async_queued) return "async-worker-unavailable";
+	return "job-vanished";
+}
+
 inline constexpr uint8_t ManifestPipelineFailed  = UINT8_MAX;
 inline constexpr uint8_t ManifestPipelineSkipped = UINT8_MAX - 1;
 

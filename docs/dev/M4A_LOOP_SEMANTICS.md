@@ -122,8 +122,16 @@ unguarded run must not reuse those variants as an implicit cap: set a distinct
 
 All four known hashes are the same shader family: a scalar loop bounded by
 `s39 >> 24` (<=255), a mask loop that clears one bit per iteration (<=32), and a
-16-bit guest count loop (<=65,535). Only the count loop can reach the 16,384
-diagnostic guard. The count is read from a 3D `R32_UINT` image at
+16-bit guest count loop. Only the count loop can reach the 16,384 diagnostic
+guard. Reconciling the producer ISA sharpens the bound: the z=0 word is a plane
+range `[low16, high16]` and the producer clamps both halves to <=11 before the
+pack at `0x038c` (`0x0144` low, `0x0148` high). The 384-record consumer buffer
+at `0x106c180000` (stride 512) is exactly filled by `high16 = 11`
+(`s44 = 11*32+31 = 383`). A correct count loop therefore runs at most **12**
+iterations; a 16,384 guard hit proves the consumed word is not valid producer
+z=0 output (stale/uninitialized data, or a different texel/plane than the write
+due to tiling/NSA-z/format), not a legitimate 65,535-iteration workload. The
+count is read from a 3D `R32_UINT` image at
 `0xfbd7e10000` (160x90x13, tile 5), high 16 bits at the `IMAGE_LOAD`/shift PCs;
 the producer is compute shader `1c55d7dcf0bd821d` (and `01a41c887b7d7b42` writes
 the same image). The 400 s capture covers only `0x400000..0xfa01400000` and
@@ -139,6 +147,11 @@ malformed if max_byte_index >= bound_buffer_bytes
 ```
 
 `0xffff` alone is not proof; it must be compared with the actual bound
-descriptor. The next step is a targeted out-of-band/range capture of the count
-image and producer inputs; the current recorder has no such range-list trigger.
-No cap or semantic shortcut was added.
+descriptor. Because the producer clamps to <=11, a 16,384 guard hit is itself
+evidence of an invalid/stale read rather than a legitimate count. The next step
+is a targeted out-of-band/range capture of the count image and producer inputs;
+the capture trigger (`APS5_FRAME_CAPTURE_RANGES`, `APS5_FRAME_CAPTURE_AT_PRESENT`,
+`APS5_FRAME_CAPTURE_AFTER_MS`) is landing in the shared tree. The analysis
+command and strict zero-vs-missing decoder are in
+`<data-disk>/anykyty-test/phase8-20261208/shader-count/`. No cap or semantic
+shortcut was added.

@@ -55,6 +55,8 @@ public:
 	[[nodiscard]] bool WaitForIdleUntil(std::chrono::steady_clock::time_point deadline);
 	[[nodiscard]] int GetFrameNum() const;
 	[[nodiscard]] HW::FsrState GetFsrState() const;
+	[[nodiscard]] HW::FsrRect  TakeFsrWindow(uint32_t target_width,
+	                                         uint32_t target_height) const;
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
 	[[nodiscard]] static bool IsCommandProcessorThread() noexcept;

@@ -204,6 +204,14 @@ void NoteSubmission(Libs::Graphics::GuestGpu& gpu, std::uint32_t queue) {
 
 namespace AgcDriver {
 
+namespace {
+std::atomic<bool> g_frame_capture_backing_only{false};
+}
+
+void SetFrameCaptureBackingOnly(bool enabled) {
+    g_frame_capture_backing_only.store(enabled, std::memory_order_release);
+}
+
 #if !defined(ANYPS5_KYTY_DLL)
 void StartFrameCaptureSerials() {
     static_cast<void>(KytyShim::Entry::SerialLabels());
@@ -218,7 +226,8 @@ bool ReadFrameCaptureMemory(std::uint64_t address, std::span<std::byte> destinat
     namespace Memory = Libs::LibKernel::Memory;
     if (destination.empty()) return true;
     if (address > std::numeric_limits<std::uintptr_t>::max() - destination.size()) return false;
-    if (KytyShim::Entry::GpuStarted() && Libs::Graphics::GuestRange{address, destination.size()}.Valid()) {
+    if (!g_frame_capture_backing_only.load(std::memory_order_acquire) &&
+        KytyShim::Entry::GpuStarted() && Libs::Graphics::GuestRange{address, destination.size()}.Valid()) {
         auto& renderer = KytyShim::Entry::Renderer();
         auto& buffers = renderer.GetBufferCache();
         bool read = false;

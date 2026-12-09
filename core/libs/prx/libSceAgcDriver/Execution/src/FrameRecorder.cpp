@@ -26,8 +26,18 @@ namespace AgcDriver {
 namespace {
 
 constexpr auto WaitLimit = std::chrono::seconds(10);
+[[maybe_unused]] const int CaptureModuleLoadLog =
+    (std::fprintf(stderr, "[frame-capture] recorder module loaded\n"), 0);
 constexpr std::uint64_t MinimumFreeBytes = std::uint64_t{4} << 30;
 constexpr std::size_t PageBytes = 4096;
+
+bool SnapshotMemoryMode(const char* text) {
+    if (text == nullptr || *text == '\0') return false;
+    const std::string_view value(text);
+    if (value == "snapshot" || value == "snapshots" || value == "1") return true;
+    if (value == "delta" || value == "0") return false;
+    throw std::runtime_error("frame capture: APS5_FRAME_CAPTURE_MEMORY must be delta or snapshot");
+}
 
 std::uint64_t Number(const char* text, std::uint64_t fallback) {
     if (text == nullptr || *text == '\0') return fallback;
@@ -69,6 +79,10 @@ std::string CaptureSettings() {
         "KYTY_SHADER_CACHE", "KYTY_PIPELINE_MANIFEST", "KYTY_PIPELINE_BINARIES", "KYTY_NATIVE_RT",
         "KYTY_DEBUG_LOOP_ITERATIONS", "KYTY_GUARD_PIXEL_LOOPS", "KYTY_WAVE_SPLIT_CHECK",
         "KYTY_FALLBACKS", "KYTY_MEMORY_BUDGET_MB", "KYTY_GUEST_MIRROR_MAX_MIB",
+        "APS5_FRAME_CAPTURE_RANGES", "APS5_FRAME_CAPTURE_AT_PRESENT",
+        "APS5_FRAME_CAPTURE_AFTER_MS", "APS5_FRAME_CAPTURE_DURATION_MS",
+        "APS5_FRAME_CAPTURE_REGISTERS", "APS5_FRAME_CAPTURE_MEMORY",
+        "APS5_FRAME_CAPTURE_ONLY_RANGES",
     };
     std::string out;
     for (const auto* name : names) {
@@ -122,6 +136,126 @@ std::uint64_t Hash(std::span<const std::byte> bytes) {
     }
     for (const auto byte : bytes) value = (value ^ static_cast<std::uint64_t>(byte)) * 0x100000001b3ull;
     return value;
+}
+
+constexpr std::size_t MaxCommandBufferBytes = std::size_t{4} << 20;
+constexpr std::size_t MaxRegisterWrites = 1u << 16u;
+constexpr std::uint32_t Pm4RegisterSelectorMask = 0x70000000u;
+
+std::uint32_t NormalizePm4Register(std::uint32_t offset) {
+    return offset & ~Pm4RegisterSelectorMask;
+}
+
+std::size_t Pm4PacketWords(std::uint32_t header) {
+    if ((header >> 30u) == 2u || header == 0xffff1000u) return 1;
+    if ((header >> 30u) == 0u) return 1;
+    return static_cast<std::size_t>((header >> 16u) & 0x3fffu) + 2u;
+}
+
+struct ParsedRegisterWrite {
+    FrameRegisterSpace space = FrameRegisterSpace::Context;
+    std::uint32_t offset = 0;
+    std::uint32_t value = 0;
+    std::uint32_t opcode = 0;
+    std::uint32_t index = 0;
+    bool indirect = false;
+};
+
+FrameRegisterSpace RegisterSpaceForOpcode(std::uint32_t opcode) {
+    switch (opcode) {
+    case 0x69: case 0x9f: return FrameRegisterSpace::Context;
+    case 0x64: case 0x79: case 0x7a: return FrameRegisterSpace::Uconfig;
+    case 0x76: case 0x63: return FrameRegisterSpace::Shader;
+    case 0x68: return FrameRegisterSpace::Config;
+    case 0x78: return FrameRegisterSpace::Queue;
+    default: return FrameRegisterSpace::Context;
+    }
+}
+
+std::vector<ParsedRegisterWrite> ParsePm4RegisterWrites(std::span<const std::uint32_t> words,
+                                                       const std::function<bool(std::uint64_t, std::span<std::byte>)>& read,
+                                                       bool* truncated) {
+    std::vector<ParsedRegisterWrite> writes;
+    *truncated = false;
+    for (std::size_t cursor = 0; cursor < words.size();) {
+        const auto header = words[cursor];
+        const auto packetWords = Pm4PacketWords(header);
+        if (packetWords == 0 || cursor + packetWords > words.size()) {
+            *truncated = true;
+            break;
+        }
+        const auto packet = words.subspan(cursor, packetWords);
+        cursor += packetWords;
+        if ((header >> 30u) != 3u || packetWords < 3) continue;
+        const auto opcode = (header >> 8u) & 0xffu;
+        const bool direct = opcode == 0x68 || opcode == 0x69 || opcode == 0x76 || opcode == 0x78 || opcode == 0x79 || opcode == 0x7a;
+        const bool indirect = opcode == 0x63 || opcode == 0x64 || opcode == 0x9f;
+        if (!direct && !indirect) continue;
+        if (direct) {
+            const auto space = RegisterSpaceForOpcode(opcode);
+            auto offset = opcode == 0x7a ? (packet[1] & 0x0fffffffu) : NormalizePm4Register(packet[1]);
+            for (std::size_t value = 2; value < packet.size(); ++value) {
+                if (writes.size() >= MaxRegisterWrites) {
+                    *truncated = true;
+                    return writes;
+                }
+                writes.push_back({space, offset + static_cast<std::uint32_t>(value - 2),
+                                  packet[value], opcode, static_cast<std::uint32_t>(value - 2), false});
+            }
+            continue;
+        }
+        if (packet.size() < 5) continue;
+        const auto address = (static_cast<std::uint64_t>(packet[1]) & 0xfffffffcu) |
+                             (static_cast<std::uint64_t>(packet[2]) << 32u);
+        const auto control = packet[3];
+        const auto count = packet[4] & 0x3fffu;
+        if (count == 0) continue;
+        const bool interleaved = (control & 0x80000000u) != 0;
+        const auto dwords = static_cast<std::size_t>(count) * (interleaved ? 2u : 1u);
+        std::vector<std::byte> storage(dwords * sizeof(std::uint32_t));
+        if (!read(address, storage)) {
+            *truncated = true;
+            continue;
+        }
+        const auto* data = reinterpret_cast<const std::uint32_t*>(storage.data());
+        for (std::uint32_t index = 0; index < count; ++index) {
+            if (writes.size() >= MaxRegisterWrites) {
+                *truncated = true;
+                return writes;
+            }
+            const auto raw = interleaved ? data[index * 2] : ((control & 0xffffu) + index);
+            const auto value = interleaved ? data[index * 2 + 1] : data[index];
+            writes.push_back({RegisterSpaceForOpcode(opcode), NormalizePm4Register(raw), value,
+                              opcode, index, true});
+        }
+    }
+    return writes;
+}
+
+std::optional<std::pair<std::uint64_t, std::uint64_t>> DescriptorGuestRange(const FrameCaptureHook::Descriptor& descriptor) {
+    if (descriptor.count < 2) return std::nullopt;
+    if (descriptor.kind == FrameCaptureHook::DescriptorKind::Buffer) {
+        if (descriptor.count < 3) return std::nullopt;
+        const auto address = static_cast<std::uint64_t>(descriptor.words[0]) |
+                             (static_cast<std::uint64_t>(descriptor.words[1] & 0xffffu) << 32u);
+        if (address == 0) return std::nullopt;
+        const auto stride = (descriptor.words[1] >> 16u) & 0x3fffu;
+        const auto records = descriptor.words[2];
+        const auto bytes = stride == 0 ? static_cast<std::uint64_t>(records)
+                                       : static_cast<std::uint64_t>(stride) * records;
+        return std::pair{address, bytes};
+    }
+    if (descriptor.kind == FrameCaptureHook::DescriptorKind::Image) {
+        const auto base = ((static_cast<std::uint64_t>(descriptor.words[0]) |
+                            (static_cast<std::uint64_t>(descriptor.words[1]) << 32u)) &
+                           0xffffffffffull)
+                          << 8u;
+        if (base == 0) return std::nullopt;
+        // The image extent is not needed to attribute a watched range; the
+        // recorder records the intersection with the watched range itself.
+        return std::pair{base, std::uint64_t{0}};
+    }
+    return std::nullopt;
 }
 
 template <std::size_t Size>
@@ -178,20 +312,116 @@ FrameRecorder* FrameRecorder::Active() {
         const char* directory = std::getenv("APS5_FRAME_CAPTURE");
         if (directory == nullptr || *directory == '\0') return nullptr;
         const char* trigger = std::getenv("APS5_FRAME_CAPTURE_TRIGGER");
-        const auto atBoundary = Number(std::getenv("APS5_FRAME_CAPTURE_AT_FLIP"), 1);
-        const auto frames = Number(std::getenv("APS5_FRAME_CAPTURE_FRAMES"), 10);
-        if (frames == 0) throw std::runtime_error("frame capture: APS5_FRAME_CAPTURE_FRAMES must be at least 1");
-        auto capture = std::unique_ptr<FrameRecorder>(new FrameRecorder(directory, trigger != nullptr ? trigger : "", atBoundary, frames));
+        FrameCaptureTriggerConfig triggerConfig;
+        triggerConfig.atFlip = Number(std::getenv("APS5_FRAME_CAPTURE_AT_FLIP"), 1);
+        triggerConfig.frames = Number(std::getenv("APS5_FRAME_CAPTURE_FRAMES"), 10);
+        triggerConfig.afterMs = Number(std::getenv("APS5_FRAME_CAPTURE_AFTER_MS"), 0);
+        triggerConfig.atPresent = Number(std::getenv("APS5_FRAME_CAPTURE_AT_PRESENT"), 0) != 0;
+        triggerConfig.triggerFile = trigger != nullptr && *trigger != '\0';
+        if (triggerConfig.frames == 0) throw std::runtime_error("frame capture: APS5_FRAME_CAPTURE_FRAMES must be at least 1");
+        const char* ranges = std::getenv("APS5_FRAME_CAPTURE_RANGES");
+        auto watched = ParseFrameCaptureRanges(ranges != nullptr ? ranges : "");
+        const auto durationMs = Number(std::getenv("APS5_FRAME_CAPTURE_DURATION_MS"), 0);
+        RegisterCaptureMode registerMode = RegisterCaptureMode::Targeted;
+        if (const char* registers = std::getenv("APS5_FRAME_CAPTURE_REGISTERS"); registers != nullptr) {
+            const std::string_view mode(registers);
+            if (mode == "0" || mode == "off" || mode == "none") registerMode = RegisterCaptureMode::Off;
+            else if (mode == "all") registerMode = RegisterCaptureMode::All;
+            else if (mode == "targeted" || mode == "1") registerMode = RegisterCaptureMode::Targeted;
+            else throw std::runtime_error("frame capture: APS5_FRAME_CAPTURE_REGISTERS must be off, targeted or all");
+        }
         StartFrameCaptureSerials();
+        auto capture = std::unique_ptr<FrameRecorder>(new FrameRecorder(
+            directory, trigger != nullptr ? trigger : "", triggerConfig, std::move(watched), durationMs, registerMode,
+            SnapshotMemoryMode(std::getenv("APS5_FRAME_CAPTURE_MEMORY")),
+            Number(std::getenv("APS5_FRAME_CAPTURE_ONLY_RANGES"), 0) != 0,
+            Number(std::getenv("APS5_FRAME_CAPTURE_SNAPSHOT_MS"), 0),
+            Number(std::getenv("APS5_FRAME_CAPTURE_SAMPLE_MS"), 0)));
         return capture.release();
     }();
     return recorder != nullptr && !recorder->done.load(std::memory_order_acquire) ? recorder : nullptr;
 }
 
-FrameRecorder::FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, std::uint64_t atBoundary,
-                             std::uint64_t frames)
-    : directory(std::move(directory)), trigger(std::move(trigger)), atBoundary(atBoundary),
-      origin(std::chrono::steady_clock::now()), frames(frames) {}
+FrameRecorder::FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger,
+                             FrameCaptureTriggerConfig triggerConfig, std::vector<FrameCaptureRange> watchedRanges,
+                             std::uint64_t durationMs, RegisterCaptureMode registerMode, bool snapshotMemory, bool onlyWatched,
+                             std::uint64_t snapshotIntervalMs, std::uint64_t sampleIntervalMs)
+    : directory(std::move(directory)), trigger(std::move(trigger)), triggerConfig(triggerConfig),
+      watchedRanges(std::move(watchedRanges)), durationMs(durationMs), registerMode(registerMode),
+      snapshotMemory(snapshotMemory), onlyWatched(onlyWatched), snapshotIntervalMs(snapshotIntervalMs),
+      samplerOnly(sampleIntervalMs != 0 && snapshotMemory), sampleIntervalMs(sampleIntervalMs),
+      origin(std::chrono::steady_clock::now()), frames(triggerConfig.frames) {
+    // Snapshots read host backing only. The renderer readback is illegal on the
+    // GPU/CP thread and unsafe from a helper thread; GPU-local ranges therefore
+    // need a future GPU-thread readback and stay visibly zero/unreadable here.
+    SetFrameCaptureBackingOnly(snapshotMemory);
+    if (samplerOnly) {
+        writer = std::make_unique<FrameCaptureWriter>(this->directory);
+        hostCapture.store(true, std::memory_order_release);
+        collectRanges(ranges);
+        std::fprintf(stderr, "[frame-capture] sampler: every %llu ms, ranges=%zu\n",
+                     static_cast<unsigned long long>(sampleIntervalMs), ranges.size());
+        std::thread([this] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(this->sampleIntervalMs));
+                try {
+                    std::lock_guard lock(mutex);
+                    snapshotRanges(++memoryGroups);
+                    std::fprintf(stderr, "[frame-capture] sampler snapshot group %llu\n",
+                                 static_cast<unsigned long long>(memoryGroups));
+                } catch (const std::exception& failure) {
+                    std::fprintf(stderr, "[frame-capture] sampler snapshot failed: %s\n", failure.what());
+                }
+            }
+        }).detach();
+        return;
+    }
+    if (triggerConfig.afterMs == 0 && durationMs == 0 && !triggerConfig.triggerFile) return;
+    std::fprintf(stderr, "[frame-capture] armed: after_ms=%llu duration_ms=%llu snapshot=%d ranges=%zu\n",
+                 static_cast<unsigned long long>(triggerConfig.afterMs),
+                 static_cast<unsigned long long>(durationMs), snapshotMemory ? 1 : 0, watchedRanges.size());
+    std::thread([this] {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (done.load(std::memory_order_acquire)) return;
+            try {
+                std::lock_guard lock(mutex);
+                if (state == State::Waiting) {
+                    if (this->triggerConfig.triggerFile) {
+                        if (shouldStartLocked(FrameCaptureStartEvent::Timer)) start();
+                        continue;
+                    }
+                    if (this->triggerConfig.afterMs == 0 ||
+                        (!this->snapshotMemory && unrecordedAccepts != 0)) continue;
+                    const auto elapsedMs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - origin).count());
+                    if (elapsedMs < this->triggerConfig.afterMs) continue;
+                    if (shouldStartLocked(FrameCaptureStartEvent::Timer)) {
+                        std::fprintf(stderr, "[frame-capture] timer trigger at %llu ms\n",
+                                     static_cast<unsigned long long>(elapsedMs));
+                        start();
+                    }
+                } else if (state == State::Recording) {
+                    maybeStopAtDurationLocked();
+                    if (this->snapshotIntervalMs != 0) {
+                        const auto nowMs = static_cast<std::uint64_t>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - origin).count());
+                        if (nowMs >= nextSnapshotMs) {
+                            nextSnapshotMs = nowMs + this->snapshotIntervalMs;
+                            snapshotRanges(++memoryGroups);
+                            std::fprintf(stderr, "[frame-capture] periodic snapshot at %llu ms (group %llu)\n",
+                                         static_cast<unsigned long long>(nowMs),
+                                         static_cast<unsigned long long>(memoryGroups));
+                        }
+                    }
+                }
+            } catch (const std::exception& failure) {
+                stop(failure.what());
+            }
+        }
+    }).detach();
+}
 
 FrameCall FrameRecorder::make(FrameCallKind kind) const {
     FrameCall call;
@@ -254,7 +484,7 @@ void FrameRecorder::SetTessellationFactorRing(std::uint64_t address, std::uint32
         return;
     }
     try {
-        emitMemory(false);
+        if (!snapshotMemory) emitMemory(false);
         write(std::move(call));
     } catch (const std::exception& failure) {
         stop(failure.what());
@@ -268,17 +498,46 @@ void FrameRecorder::Submit(const Packet& packet, std::uint32_t queue, const std:
     call.size = packet.dw_num;
     call.flags = packet.flags;
     try {
-        maybeStartAtFirstSubmit();
+        maybeStartAtEvent(FrameCaptureStartEvent::Submit);
     } catch (const std::exception& failure) {
         stop(failure.what());
     }
     handOff(std::move(call), accept);
 }
 
-void FrameRecorder::maybeStartAtFirstSubmit() {
-    if (atBoundary != 0) return;
-    std::lock_guard lock(mutex);
-    if (state == State::Waiting && unrecordedAccepts == 0) start();
+bool FrameRecorder::shouldStartLocked(FrameCaptureStartEvent event) {
+    if (state != State::Waiting) return false;
+    const auto elapsedMs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - origin).count());
+    FrameCaptureTriggerState input;
+    input.event = event;
+    input.elapsedMs = elapsedMs;
+    input.boundaries = boundaries;
+    if (!trigger.empty()) {
+        std::ifstream file(trigger);
+        if (file) {
+            input.triggerFileSeen = true;
+            std::uint64_t requested = 0;
+            if (file >> requested && requested != 0) input.triggerFrames = requested;
+        }
+    }
+    auto config = triggerConfig;
+    const auto reason = EvaluateFrameCaptureTrigger(config, input);
+    if (reason == FrameCaptureStartReason::None) return false;
+    triggerConfig = config;
+    frames = config.frames;
+    startReason = reason;
+    return true;
+}
+
+void FrameRecorder::maybeStartAtEvent(FrameCaptureStartEvent event) {
+    {
+        std::lock_guard lock(mutex);
+        if (!shouldStartLocked(event)) return;
+        if (!snapshotMemory && unrecordedAccepts != 0) return;
+        start();
+        return;
+    }
 }
 
 void FrameRecorder::Flip(const FlipInfo& info, const std::function<void()>& accept) {
@@ -323,24 +582,147 @@ void FrameRecorder::Suspend(const std::function<void()>& accept) {
 }
 
 void FrameRecorder::PresentBuffer(const DisplayBuffer& buffer) {
-    std::lock_guard lock(displayMutex);
-    if (collectDisplay) displayBuffers[buffer.address] = buffer;
+    bool startNeeded = false;
+    bool recordPresent = false;
+    {
+        std::lock_guard lock(mutex);
+        if (state == State::Waiting) {
+            startNeeded = shouldStartLocked(FrameCaptureStartEvent::Present) &&
+                          (snapshotMemory || unrecordedAccepts == 0);
+        } else if (state == State::Recording) {
+            recordPresent = true;
+        }
+    }
+    if (startNeeded) {
+        try {
+            std::lock_guard lock(mutex);
+            if (state == State::Waiting && (snapshotMemory || unrecordedAccepts == 0)) start();
+        } catch (const std::exception& failure) {
+            stop(failure.what());
+        }
+    }
+    {
+        std::lock_guard lock(displayMutex);
+        if (collectDisplay) displayBuffers[buffer.address] = buffer;
+    }
+    if (recordPresent) {
+        std::lock_guard lock(mutex);
+        if (state != State::Recording) return;
+        auto call = make(FrameCallKind::Present);
+        call.address = buffer.address;
+        call.size = AgcDriverDisplayBufferSize_nid_postfix(buffer);
+        call.values = {buffer.pixelFormat, buffer.width, buffer.height, buffer.tilingMode,
+                       static_cast<std::uint64_t>(FramePresentFlags::OutOfBand)};
+        try {
+            flushSparseLocked();
+            if (!snapshotMemory) emitMemory(false);
+            write(std::move(call));
+            if (!snapshotMemory) maybeStopAtDurationLocked();
+        } catch (const std::exception& failure) {
+            stop(failure.what());
+        }
+    }
 }
 
-void FrameRecorder::write(FrameCall call) {
-    if (!memoryStale && call.kind == FrameCallKind::Submit && !covers(call.address, call.size * sizeof(std::uint32_t))) {
+void FrameRecorder::maybeStopAtDurationLocked() {
+    if (state != State::Recording || durationMs == 0 || stoppedAtDuration) return;
+    const auto elapsedMs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - origin).count());
+    if (elapsedMs - std::min(elapsedMs, startedAtMs) < durationMs) return;
+    stoppedAtDuration = true;
+    try {
+        finish();
+    } catch (const std::exception& failure) {
+        stop(failure.what());
+    }
+}
+
+std::uint64_t FrameRecorder::write(FrameCall call) {
+    if (!memoryStale && !onlyWatched && call.kind == FrameCallKind::Submit &&
+        !covers(call.address, call.size * sizeof(std::uint32_t))) {
         throw std::runtime_error("the submitted command buffer is outside captured memory");
     }
-    if (!memoryStale && call.kind == FrameCallKind::SetTessellationFactorRing && !covers(call.address, call.size)) {
+    if (!memoryStale && !onlyWatched && call.kind == FrameCallKind::SetTessellationFactorRing &&
+        !covers(call.address, call.size)) {
         throw std::runtime_error("the tessellation factor ring is outside captured memory");
     }
-    if (!memoryStale && (call.kind == FrameCallKind::RegisterShader || call.kind == FrameCallKind::ResolveShaderAbi) &&
+    if (!memoryStale && !onlyWatched &&
+        (call.kind == FrameCallKind::RegisterShader || call.kind == FrameCallKind::ResolveShaderAbi) &&
         call.address != 0 && !covers(call.address, sizeof(Shader))) {
         throw std::runtime_error("a shader registration header is outside captured memory");
     }
     call.ordinal = ordinal.fetch_add(1, std::memory_order_relaxed) + 1;
     std::tie(call.accepted, call.completed) = Progress();
     writer->WriteCall(call);
+    const auto assigned = call.ordinal;
+    if (call.kind == FrameCallKind::Submit) {
+        try {
+            writeCommandBufferRecords(call);
+        } catch (const std::exception& failure) {
+            std::fprintf(stderr, "[frame-capture] command-buffer parse dropped: %s\n", failure.what());
+        }
+    }
+    return assigned;
+}
+
+void FrameRecorder::writeCommandBufferRecords(const FrameCall& submit) {
+    if (registerMode == RegisterCaptureMode::Off || memoryStale || submit.size == 0) return;
+    const auto bytes = static_cast<std::uint64_t>(submit.size) * sizeof(std::uint32_t);
+    const bool targeted = watched(submit.address, bytes);
+    if (registerMode == RegisterCaptureMode::Targeted && !targeted) return;
+    const auto readable = std::min<std::uint64_t>(bytes, MaxCommandBufferBytes);
+    std::vector<std::uint32_t> storage(static_cast<std::size_t>(readable / sizeof(std::uint32_t)));
+    const auto storageBytes = std::span<std::byte>(reinterpret_cast<std::byte*>(storage.data()),
+                                                   storage.size() * sizeof(std::uint32_t));
+    if (!ReadFrameCaptureMemory(submit.address, storageBytes)) {
+        auto call = make(FrameCallKind::CommandBuffer);
+        call.address = submit.address;
+        call.size = submit.size;
+        call.queue = submit.queue;
+        call.values = {submit.ordinal, submit.size, 0,
+                       static_cast<std::uint64_t>(FrameCommandBufferFlags::Unreadable) |
+                           static_cast<std::uint64_t>(targeted ? FrameCommandBufferFlags::Targeted : 0) |
+                           static_cast<std::uint64_t>(writingPrologue ? FrameCommandBufferFlags::OutOfBand : 0)};
+        write(std::move(call));
+        return;
+    }
+    bool parseTruncated = false;
+    const auto words = std::span<const std::uint32_t>(storage.data(), storage.size());
+    const auto read = [](std::uint64_t address, std::span<std::byte> destination) {
+        return ReadFrameCaptureMemory(address, destination);
+    };
+    auto writes = ParsePm4RegisterWrites(words, read, &parseTruncated);
+    if (readable < bytes) parseTruncated = true;
+    std::uint64_t flags = 0;
+    if (targeted) flags |= FrameCommandBufferFlags::Targeted;
+    if (writingPrologue) flags |= FrameCommandBufferFlags::OutOfBand;
+    if (parseTruncated || writes.size() == MaxRegisterWrites) flags |= FrameCommandBufferFlags::Truncated;
+    if (!writes.empty()) flags |= FrameCommandBufferFlags::RegisterWrites;
+    auto buffer = make(FrameCallKind::CommandBuffer);
+    buffer.address = submit.address;
+    buffer.size = submit.size;
+    buffer.queue = submit.queue;
+    buffer.values = {submit.ordinal, submit.size, writes.size(), flags};
+    write(std::move(buffer));
+    for (const auto& parsed : writes) {
+        auto call = make(FrameCallKind::RegisterWrite);
+        call.address = submit.address;
+        call.size = submit.size;
+        call.queue = submit.queue;
+        call.flags = 0;
+        if (FrameRegisterIsFsr(parsed.space, parsed.offset)) call.flags |= FrameRegisterWriteFlags::Fsr;
+        if (FrameRegisterIsFsrWindow(parsed.space, parsed.offset)) call.flags |= FrameRegisterWriteFlags::FsrWindow;
+        if (writingPrologue) call.flags |= FrameRegisterWriteFlags::OutOfBand;
+        if (targeted) call.flags |= FrameRegisterWriteFlags::Targeted;
+        if (parsed.indirect) call.flags |= FrameRegisterWriteFlags::Indirect;
+        call.values = {static_cast<std::uint64_t>(parsed.space), parsed.offset, parsed.value,
+                       parsed.opcode, parsed.index, submit.ordinal};
+        write(std::move(call));
+    }
+}
+
+bool FrameRecorder::watched(std::uint64_t address, std::uint64_t bytes) const {
+    return !WatchedFrameCaptureOverlaps(address, bytes, watchedRanges).empty();
 }
 
 void FrameRecorder::HostCaptureThunk(const FrameCaptureHook::OperationState& state) {
@@ -435,7 +817,7 @@ void FrameRecorder::HostCapture(const FrameCaptureHook::OperationState& state) {
     if (!hostCapture.load(std::memory_order_acquire)) return;
     std::lock_guard lock(hostMutex);
     if (!writer) return;
-    const auto record = [this](FrameCall call) {
+    const auto recordCall = [this](FrameCall call) {
         call.ordinal = ordinal.fetch_add(1, std::memory_order_relaxed) + 1;
         std::tie(call.accepted, call.completed) = Progress();
         writer->WriteCall(call);
@@ -444,7 +826,7 @@ void FrameRecorder::HostCapture(const FrameCaptureHook::OperationState& state) {
         auto pipeline = make(FrameCallKind::PipelineKey);
         pipeline.values = {state.stage, state.shaderHash, state.moduleId, state.waveSize,
                            state.hostSubgroupSize, state.lanePairs};
-        record(std::move(pipeline));
+        recordCall(std::move(pipeline));
 
         auto descriptors = make(FrameCallKind::DescriptorState);
         descriptors.values = {state.descriptors.size()};
@@ -457,7 +839,7 @@ void FrameRecorder::HostCapture(const FrameCaptureHook::OperationState& state) {
                 });
             }
         }
-        record(std::move(descriptors));
+        recordCall(std::move(descriptors));
 
         auto resources = make(FrameCallKind::ResourceState);
         resources.values.push_back(state.ranges.size());
@@ -465,11 +847,11 @@ void FrameRecorder::HostCapture(const FrameCaptureHook::OperationState& state) {
             resources.values.push_back(range.address);
             resources.values.push_back(range.size);
         }
-        record(std::move(resources));
+        recordCall(std::move(resources));
 
         auto sync = make(FrameCallKind::SyncState);
         sync.values = {state.stage, static_cast<std::uint64_t>(state.operation), state.shaderHash};
-        record(std::move(sync));
+        recordCall(std::move(sync));
 
         // Indirect dispatch/draw inputs. The renderer supplies the source
         // address; a non-zero length may be supplied too. When it is not, the
@@ -540,28 +922,149 @@ void FrameRecorder::HostCapture(const FrameCaptureHook::OperationState& state) {
                 capture.primitive.push_back({static_cast<std::uint32_t>(index * 4 + word), words[word]});
             }
         }
-        record(std::move(capture));
+        const auto shaderOrdinal = record(std::move(capture));
+        if (!watchedRanges.empty()) emitRangeAccess(state, shaderOrdinal);
     } catch (const std::exception& failure) {
         std::fprintf(stderr, "[frame-capture] host shader record dropped: %s\n", failure.what());
     }
 }
 
-void FrameRecorder::record(FrameCall call, const std::function<void()>& accept) {
+void FrameRecorder::emitRangeAccess(const FrameCaptureHook::OperationState& state, std::uint64_t shaderOrdinal) {
+    struct Candidate {
+        std::uint64_t address;
+        std::uint64_t bytes;
+        std::uint32_t kind;
+        std::uint32_t index;
+        std::uint32_t access;
+    };
+    std::vector<Candidate> candidates;
+    const auto descriptorFor = [&](std::uint32_t kind, std::uint32_t index) -> const FrameCaptureHook::Descriptor* {
+        for (const auto& descriptor : state.descriptors) {
+            if (static_cast<std::uint32_t>(descriptor.kind) == kind && descriptor.index == index) return &descriptor;
+        }
+        return nullptr;
+    };
+    for (std::size_t index = 0; index < state.ranges.size(); ++index) {
+        const auto& range = state.ranges[index];
+        const auto kind = range.descriptorKind != 0 ? range.descriptorKind
+                                                    : static_cast<std::uint32_t>(FrameCaptureHook::DescriptorKind::Buffer);
+        const auto descriptorIndex = range.descriptorKind != 0 ? range.descriptorIndex : static_cast<std::uint32_t>(index);
+        const auto* descriptor = descriptorFor(kind, descriptorIndex);
+        candidates.push_back({range.address, range.size, kind, descriptorIndex,
+                              range.access != 0 ? range.access : (descriptor != nullptr ? descriptor->access : 0)});
+    }
+    for (const auto& descriptor : state.descriptors) {
+        const auto guest = DescriptorGuestRange(descriptor);
+        if (!guest.has_value()) continue;
+        // Buffer descriptors duplicate state.ranges; only image descriptors
+        // need the extra attribution path here.
+        if (descriptor.kind != FrameCaptureHook::DescriptorKind::Image) continue;
+        candidates.push_back({guest->first, guest->second,
+                              static_cast<std::uint32_t>(descriptor.kind), descriptor.index, descriptor.access});
+    }
+    for (const auto& candidate : candidates) {
+        const auto bytes = candidate.bytes;
+        const bool imageWithUnknownExtent = candidate.kind == static_cast<std::uint32_t>(FrameCaptureHook::DescriptorKind::Image) && bytes == 0;
+        auto overlaps = WatchedFrameCaptureOverlaps(candidate.address, imageWithUnknownExtent ? 1 : bytes, watchedRanges);
+        if (imageWithUnknownExtent) {
+            // An image descriptor gives a base address but not a trustworthy
+            // guest extent here. Attribute the watched range that contains the
+            // base address instead of inventing an image size.
+            for (const auto& range : watchedRanges) {
+                if (candidate.address >= range.address && candidate.address < range.address + range.bytes) {
+                    overlaps = {FrameCaptureRange{candidate.address, range.address + range.bytes - candidate.address}};
+                    break;
+                }
+            }
+        }
+        for (const auto& overlap : overlaps) {
+            const auto direction = [&]() {
+                if ((candidate.access & 2u) != 0) {
+                    return (candidate.access & 1u) != 0 ? FrameRangeDirection::ReadWrite : FrameRangeDirection::Producer;
+                }
+                if ((candidate.access & 1u) != 0) return FrameRangeDirection::Consumer;
+                return FrameRangeDirection::Unknown;
+            }();
+            auto call = make(FrameCallKind::RangeAccess);
+            call.address = overlap.address;
+            call.size = overlap.bytes;
+            std::uint64_t flags = FrameRangeAccessFlags::Watched;
+            if (direction != FrameRangeDirection::Unknown) flags |= FrameRangeAccessFlags::Supplied;
+            else flags |= FrameRangeAccessFlags::Inferred;
+            if (candidate.kind == static_cast<std::uint32_t>(FrameCaptureHook::DescriptorKind::Image)) {
+                flags |= FrameRangeAccessFlags::Image;
+            } else if (candidate.kind == static_cast<std::uint32_t>(FrameCaptureHook::DescriptorKind::Buffer)) {
+                flags |= FrameRangeAccessFlags::Buffer;
+            }
+            if (descriptorFor(candidate.kind, candidate.index) != nullptr) flags |= FrameRangeAccessFlags::Descriptor;
+            call.flags = static_cast<std::uint32_t>(flags);
+            call.values = {state.shaderHash, state.moduleId, static_cast<std::uint64_t>(state.operation),
+                           state.stage, candidate.kind, candidate.index, overlap.address, overlap.bytes,
+                           static_cast<std::uint64_t>(direction), flags, shaderOrdinal};
+            if (direction == FrameRangeDirection::Unknown && pendingRangeAccess.size() < 4096) {
+                pendingRangeAccess.push_back({call});
+            }
+            record(std::move(call));
+        }
+    }
+}
+
+void FrameRecorder::resolvePendingRangeAccess(std::span<const std::pair<std::uint64_t, std::uint64_t>> changed) {
+    if (pendingRangeAccess.empty()) return;
+    auto pending = std::move(pendingRangeAccess);
+    pendingRangeAccess.clear();
+    std::vector<bool> used(changed.size(), false);
+    for (auto& item : pending) {
+        auto& call = item.call;
+        if (call.values.size() < 11) continue;
+        const auto address = call.values[6];
+        const auto bytes = call.values[7];
+        const auto end = address + bytes;
+        bool written = false;
+        for (std::size_t index = 0; index < changed.size(); ++index) {
+            const auto& [changedAddress, changedBytes] = changed[index];
+            if (used[index] || changedAddress >= end || address >= changedAddress + changedBytes) continue;
+            used[index] = true;
+            written = true;
+        }
+        const auto direction = written ? FrameRangeDirection::Producer : FrameRangeDirection::Consumer;
+        auto observed = call;
+        observed.values[8] = static_cast<std::uint64_t>(direction);
+        auto flags = static_cast<std::uint32_t>(observed.values[9]);
+        flags |= FrameRangeAccessFlags::Inferred |
+                 (written ? FrameRangeAccessFlags::ObservedWrite : FrameRangeAccessFlags::ObservedRead);
+        observed.values[9] = flags;
+        observed.flags = flags;
+        write(std::move(observed));
+    }
+}
+
+std::uint64_t FrameRecorder::record(FrameCall call, const std::function<void()>& accept) {
     std::lock_guard lock(mutex);
     if (accept) accept();
     try {
         if (state == State::Waiting) prologue.push_back(std::move(call));
         if (state == State::Recording) {
             flushSparseLocked();
-            if (call.kind != FrameCallKind::RegisterVideoOutput && call.kind != FrameCallKind::UnregisterVideoOutput) emitMemory(false);
-            write(std::move(call));
+            if (!snapshotMemory && call.kind != FrameCallKind::RegisterVideoOutput &&
+                call.kind != FrameCallKind::UnregisterVideoOutput) {
+                emitMemory(false);
+            }
+            const auto assigned = write(std::move(call));
+            if (!snapshotMemory) maybeStopAtDurationLocked();
+            return assigned;
         }
     } catch (const std::exception& failure) {
         stop(failure.what());
     }
+    return 0;
 }
 
 void FrameRecorder::handOff(FrameCall call, const std::function<bool()>& accept) {
+    if (samplerOnly) {
+        accept();
+        return;
+    }
     std::unique_lock lock(mutex);
     if (state != State::Recording) {
         const bool waiting = state == State::Waiting;
@@ -586,7 +1089,7 @@ void FrameRecorder::handOff(FrameCall call, const std::function<bool()>& accept)
     }
     try {
         flushSparseLocked();
-        emitMemory(false);
+        if (!snapshotMemory) emitMemory(false);
         write(std::move(call));
     } catch (const std::exception& failure) {
         stop(failure.what());
@@ -599,6 +1102,7 @@ void FrameRecorder::handOff(FrameCall call, const std::function<bool()>& accept)
         throw;
     }
     if (flipped) frameBoundaryLocked();
+    if (!snapshotMemory) maybeStopAtDurationLocked();
 }
 
 void FrameRecorder::frameBoundaryLocked() {
@@ -609,24 +1113,22 @@ void FrameRecorder::frameBoundaryLocked() {
             if (++recordedFrames == frames) finish();
             return;
         }
-        if (trigger.empty()) {
-            if (atBoundary != 0 && boundaries < atBoundary) return;
-        } else {
-            std::ifstream input(trigger);
-            if (!input) return;
-            std::uint64_t requested = 0;
-            if (input >> requested && requested != 0) frames = requested;
-        }
-        if (unrecordedAccepts == 0) start();
+        if (!shouldStartLocked(FrameCaptureStartEvent::Flip)) return;
+        if (snapshotMemory || unrecordedAccepts == 0) start();
     } catch (const std::exception& failure) {
         stop(failure.what());
     }
 }
 
 void FrameRecorder::start() {
-    const SettledHold hold(true);
+    std::optional<SettledHold> hold;
+    bool settled = true;
+    if (!snapshotMemory) {
+        hold.emplace(true);
+        settled = hold->held;
+    }
     const auto [accepted, completed] = Progress();
-    if (!hold.held || accepted != completed) {
+    if (!settled || (!snapshotMemory && accepted != completed)) {
         if (++attempts == 600) stop("the GPU did not go idle at any requested frame boundary");
         return;
     }
@@ -643,10 +1145,23 @@ void FrameRecorder::start() {
     ranges.clear();
     collectRanges(ranges);
     mappingFingerprint = Fingerprint(ranges);
+    startedAtMs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - origin).count());
     writer = std::make_unique<FrameCaptureWriter>(directory);
+    std::fprintf(stderr, "[frame-capture] start: snapshot=%d onlyWatched=%d ranges=%zu\n",
+                 snapshotMemory ? 1 : 0, onlyWatched ? 1 : 0, ranges.size());
+    // Mark the capture live before the first snapshot so a watched range that
+    // is not mapped yet is recorded as explicitly unreadable instead of
+    // aborting the capture before it starts.
+    hostCapture.store(true, std::memory_order_release);
     emitMemory(true);
+    std::fprintf(stderr, "[frame-capture] start: initial snapshot done, unreadable=%llu\n",
+                 static_cast<unsigned long long>(unreadableBytes));
+    writingPrologue = true;
     for (auto& call : prologue) write(std::move(call));
+    writingPrologue = false;
     prologue.clear();
+    writer->Flush();
     if (initialTessellationRing) {
         write(std::move(*initialTessellationRing));
         initialTessellationRing.reset();
@@ -686,11 +1201,22 @@ void FrameRecorder::start() {
     hostCapture.store(true, std::memory_order_release);
     FrameCaptureHook::SetSink(&FrameRecorder::HostCaptureThunk);
     FrameCaptureHook::SetSparseSink(&FrameRecorder::SparseBindThunk);
-    std::fprintf(stderr, "[frame-capture] started at frame boundary %llu\n", static_cast<unsigned long long>(startBoundary));
+    std::fprintf(stderr, "[frame-capture] started at frame boundary %llu (%s trigger)\n",
+                 static_cast<unsigned long long>(startBoundary), FrameCaptureStartReasonName(startReason));
 }
 
 void FrameRecorder::finish() {
-    if (!WaitForIdle()) throw std::runtime_error("the GPU did not go idle after the last frame");
+    if (!snapshotMemory && !WaitForIdle()) {
+        throw std::runtime_error("the GPU did not go idle after the last frame");
+    }
+    if (snapshotMemory) {
+        try {
+            snapshotRanges(memoryGroups + 1);
+        } catch (const std::exception& failure) {
+            memoryStale = true;
+            std::fprintf(stderr, "[frame-capture] final snapshot failed: %s\n", failure.what());
+        }
+    }
     deviceIdentity = FrameCaptureHook::GetDeviceIdentity();
     if (!memoryStale && allocationGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {
         if (!MappingsChanged()) {
@@ -712,7 +1238,6 @@ void FrameRecorder::finish() {
         collectDisplay = false;
         presented.swap(displayBuffers);
     }
-    if (presented.empty()) throw std::runtime_error("no display buffer was presented");
     references.clear();
     std::uint64_t index = 0;
     for (const auto& [address, buffer] : presented) {
@@ -749,6 +1274,14 @@ void FrameRecorder::finish() {
         referenceJson += entry;
     }
     const auto identityJson = identity.available ? "{" + FrameDeviceIdentityJson(identity) + "}" : "null";
+    std::string rangeJson;
+    for (const auto& range : watchedRanges) {
+        char entry[128];
+        std::snprintf(entry, sizeof(entry), "%s{\"address\":%llu,\"bytes\":%llu}",
+                      rangeJson.empty() ? "" : ",", static_cast<unsigned long long>(range.address),
+                      static_cast<unsigned long long>(range.bytes));
+        rangeJson += entry;
+    }
     const auto header = std::string("{\"magic\":\"aps5-frame-capture 1\"") +
         ",\"calls_format\":4" +
         ",\"commit\":" + JsonString(APS5_TRACE_COMMIT) +
@@ -759,6 +1292,12 @@ void FrameRecorder::finish() {
         ",\"device_identity\":" + identityJson +
         ",\"settings\":{" + CaptureSettings() + "}" +
         ",\"expected\":{\"references\":[" + referenceJson + "]}" +
+        ",\"capture_ranges\":[" + rangeJson + "]" +
+        ",\"start_reason\":" + JsonString(FrameCaptureStartReasonName(startReason)) +
+        ",\"out_of_band\":" + (startReason == FrameCaptureStartReason::Present ? "true" : "false") +
+        ",\"after_ms\":" + std::to_string(triggerConfig.afterMs) +
+        ",\"duration_ms\":" + std::to_string(durationMs) +
+        ",\"started_at_ms\":" + std::to_string(startedAtMs) +
         ",\"remaps\":" + std::to_string(remaps) +
         ",\"memory_complete\":" + (memoryStale ? "false" : "true") +
         ",\"arena_base\":" + std::to_string(arenaBase) +
@@ -780,6 +1319,7 @@ void FrameRecorder::finish() {
         writer.reset();
     }
     ranges.clear();
+    pendingRangeAccess.clear();
     state = State::Done;
     StopFrameCaptureSerials();
     done.store(true, std::memory_order_release);
@@ -811,6 +1351,7 @@ void FrameRecorder::snapshotRanges(std::uint64_t group) {
             offset += bytes.size();
         }
     }
+    writer->Flush();
 }
 
 void FrameRecorder::handleGuestRemap() {
@@ -909,6 +1450,7 @@ void FrameRecorder::emitMemory(bool snapshot) {
     bool changed = false;
     const auto group = memoryGroups + 1;
     std::vector<std::byte> bytes;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> changedPages;
     for (auto& range : ranges) {
         std::size_t page = 0;
         for (std::uint64_t offset = 0; offset < range.bytes;) {
@@ -929,6 +1471,7 @@ void FrameRecorder::emitMemory(bool snapshot) {
                     writer->WriteDelta(group, completed, range.address + offset + inChunk, data);
                     range.hashes[page] = hash;
                     changed = true;
+                    changedPages.emplace_back(range.address + offset + inChunk, data.size());
                 }
             }
             offset += bytes.size();
@@ -940,6 +1483,7 @@ void FrameRecorder::emitMemory(bool snapshot) {
         call.values = {group, 0};
         write(std::move(call));
     }
+    resolvePendingRangeAccess(changedPages);
     if (!memoryStale && allocationGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {
         if (!hostCapture.load(std::memory_order_acquire)) {
             throw std::runtime_error("guest memory mappings changed while reading the capture");
@@ -953,6 +1497,16 @@ void FrameRecorder::emitMemory(bool snapshot) {
 }
 
 void FrameRecorder::collectRanges(std::vector<Range>& target) {
+    if (onlyWatched && !watchedRanges.empty()) {
+        for (const auto& range : watchedRanges) {
+            if (range.bytes == 0) continue;
+            target.push_back({range.address, range.bytes, FrameRangeKind::Watched, 0x04,
+                              FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu, {}});
+        }
+        std::ranges::sort(target, {}, &Range::address);
+        if (target.empty()) throw std::runtime_error("frame capture: no watched ranges to capture");
+        return;
+    }
     std::uintptr_t arenaBase = 0;
     std::size_t arenaBytes = 0;
     GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
@@ -1015,6 +1569,18 @@ void FrameRecorder::collectRanges(std::vector<Range>& target) {
     }
     if (target.empty()) throw std::runtime_error("no committed guest ranges to capture");
     std::ranges::sort(target, {}, &Range::address);
+    if (!watchedRanges.empty()) {
+        std::vector<FrameCaptureRange> covered;
+        covered.reserve(target.size());
+        for (const auto& range : target) covered.push_back({range.address, range.bytes});
+        std::vector<FrameCaptureRange> uncovered;
+        AppendUncoveredFrameCaptureRanges(watchedRanges, covered, uncovered);
+        for (const auto& range : uncovered) {
+            target.push_back({range.address, range.bytes, FrameRangeKind::Watched, 0x04,
+                              FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu, {}});
+        }
+        std::ranges::sort(target, {}, &Range::address);
+    }
 }
 
 bool FrameRecorder::covers(std::uint64_t address, std::uint64_t bytes) const {
@@ -1047,6 +1613,7 @@ void FrameRecorder::stop(const char* reason) noexcept {
     ranges.clear();
     prologue.clear();
     reservations.clear();
+    pendingRangeAccess.clear();
     {
         std::lock_guard sparseLock(sparseMutex);
         pendingSparse.clear();
