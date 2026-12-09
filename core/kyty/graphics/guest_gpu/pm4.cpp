@@ -139,7 +139,23 @@ void DumpPm4PacketStream(Common::File* file, const uint32_t* cmd_buffer, uint32_
 				}
 				break;
 			}
-			case PacketType::Type0:
+			case PacketType::Type0: {
+				len = PacketSizeDw(cmd_id) - 1u;
+
+				EXIT_NOT_IMPLEMENTED(len >= dw);
+
+				if (len == 0) {
+					file->Printf("NOP\n");
+				} else {
+					file->Printf("<TYPE0 base=0x%04" PRIx32 "> CNT:%u\n", cmd_id & 0xffffu,
+					             len);
+				}
+
+				for (uint32_t i = 0; i < len; i++) {
+					file->Printf("      | 0x%08" PRIx32 " | \n", cmd[i]);
+				}
+				break;
+			}
 			case PacketType::Type1:
 			case PacketType::Type2:
 				file->Printf("<unsupported TYPE%u packet>\n", static_cast<uint32_t>(packet_type));

@@ -6,11 +6,13 @@
 #include "common/frameProfile.h"
 #include "common/spscQueue.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <immintrin.h>
 #include <memory>
@@ -43,6 +45,7 @@ public:
 	void Copy(void* destination, const void* source, size_t size) {
 		Queue(destination, source, size);
 		m_source_copies = m_queued + m_pending.count;
+		TrackGuestRange(source, size, m_source_copies);
 	}
 	void CopyInline(void* destination, const void* source, size_t size) {
 		if (size > RingChunkSize) {
@@ -64,6 +67,7 @@ public:
 		if (m_pending.count == BatchSize) {
 			(void)Flush();
 		}
+		TrackGuestRange(reinterpret_cast<const void*>(a), static_cast<size_t>(b), m_queued + m_pending.count);
 	}
 	uint64_t Flush() {
 		if (m_pending.count != 0) {
@@ -89,8 +93,59 @@ public:
 		KYTY_FRAME_STAGE(WaitCopies);
 		m_completed.WaitFor(m_source_copies);
 	}
+	// Wait only for copies that read the guest range a callback is about to
+	// write. The copy worker reads the source on its own thread, so a write to
+	// a disjoint range cannot reorder against it. Jobs are numbered in queue
+	// order and complete in that order, so the highest overlapping number is
+	// enough to cover every earlier overlapping job.
+	void WaitForGuestWrites(uint64_t begin, uint64_t end) {
+		if (begin >= end) {
+			return;
+		}
+		PruneGuestRanges();
+		if (m_guest_ranges.empty()) {
+			return;
+		}
+		(void)Flush();
+		const auto completed = m_completed.Load();
+		uint64_t   needed    = 0;
+		for (const auto& range: m_guest_ranges) {
+			if (range.count <= completed) {
+				continue;
+			}
+			if (range.end > begin && end > range.begin) {
+				needed = std::max(needed, range.count);
+			}
+		}
+		if (needed != 0) {
+			WaitFor(needed);
+		}
+	}
 
 private:
+	struct GuestRange {
+		uint64_t begin = 0;
+		uint64_t end   = 0;
+		uint64_t count = 0;
+	};
+
+	void TrackGuestRange(const void* source, size_t size, uint64_t count) {
+		const auto begin = reinterpret_cast<uint64_t>(source);
+		if (size == 0 || begin == 0) {
+			return;
+		}
+		PruneGuestRanges();
+		const auto end = begin + size < begin ? UINT64_MAX : begin + size;
+		m_guest_ranges.push_back({begin, end, count});
+	}
+
+	void PruneGuestRanges() {
+		const auto completed = m_completed.Load();
+		while (!m_guest_ranges.empty() && m_guest_ranges.front().count <= completed) {
+			m_guest_ranges.pop_front();
+		}
+	}
+
 	static constexpr size_t RingChunkSize = size_t {128} << 10u;
 	static constexpr size_t RingChunks    = 64;
 
@@ -156,6 +211,7 @@ private:
 	uint64_t    m_queued = 0;
 	std::atomic<uint64_t> m_published {0};
 	uint64_t    m_source_copies = 0;
+	std::deque<GuestRange>           m_guest_ranges;
 	std::unique_ptr<std::byte[]>     m_ring = std::make_unique<std::byte[]>(RingChunkSize * RingChunks);
 	std::array<uint64_t, RingChunks> m_ring_users {};
 	size_t                           m_ring_chunk  = 0;

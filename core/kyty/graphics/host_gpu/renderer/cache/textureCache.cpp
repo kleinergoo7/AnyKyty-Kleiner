@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/cache/completionInvalidation.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
+#include "graphics/host_gpu/renderer/image/imageTrace.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -2720,6 +2721,9 @@ void TextureCache::InitializeImage(ImageId id) {
 		return;
 	}
 	if (upload && image.IsPartiallyCpuDirty() && UploadImageLayers(image)) {
+		// The native image now mirrors guest memory; any earlier GPU write was
+		// replaced by this upload, so the image is no longer GPU-modified.
+		image.ClearGpuModified();
 		image.RefreshComplete();
 		SyncGpuModifiedPages(image);
 		return;
@@ -2732,6 +2736,7 @@ void TextureCache::InitializeImage(ImageId id) {
 		}
 		UploadImage(image, *source, source_offset);
 		image.ClearBufferModified();
+		image.ClearGpuModified();
 	}
 	image.RefreshComplete();
 	SyncGpuModifiedPages(image);
@@ -4168,6 +4173,7 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 	const auto metadata_base_layer = desc.view_info.base_layer;
 
 	ImageId                  result {};
+	bool                     new_image = false;
 	std::optional<ImageInfo> full_chain;
 	{
 		Common::ScopedLock lock {m_lock};
@@ -4338,6 +4344,7 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 		}
 		if (!result) {
 			result         = InsertImage(desc.info, desc.Allocation());
+			new_image      = true;
 			auto& inserted = m_slot_images[result];
 			if (m_buffer_cache.HasGpuDirtyBytes(inserted.info.data.address,
 			                                    inserted.info.data.size)) {
@@ -4354,6 +4361,20 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 		}
 		image.tick_accessed_last = m_gc_tick;
 		TouchImage(image);
+		if (ImageTrace::EnabledFor(desc.info.data.address, desc.info.data.size)) {
+			ImageTrace::NoteImageResolved(
+			    "FindImage", desc.info.data.address, desc.info.data.size, result.index, image.serial,
+			    new_image, static_cast<uint32_t>(desc.type),
+			    static_cast<uint32_t>(candidates.size()),
+			    fmt::format("format={} extent={}x{}x{} tile={} recycled={} cpu_dirty={} "
+			                "gpu_modified={} uploads={} writes={}",
+			                static_cast<int>(image.info.pixel_format), image.info.extent.width,
+			                image.info.extent.height, image.info.extent.depth,
+			                static_cast<uint32_t>(image.info.tile_mode),
+			                image.backing.recycled ? 1 : 0, image.IsCpuDirty() ? 1 : 0,
+			                image.IsGpuModified() ? 1 : 0, image.uploads, image.write_count)
+			        .c_str());
+		}
 	}
 	MaterializeColorClear(result, desc, metadata_base_layer);
 	if (desc.type == BindingType::VideoOut &&
@@ -4544,6 +4565,8 @@ void TextureCache::UploadImages(std::vector<ImageId>& ids) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes,
 				                           item.tiled ? image.info.LinearSize() : image.info.data.size);
 				image.ClearBufferModified();
+				// The upload replaced the native content with guest memory.
+				image.ClearGpuModified();
 				image.RefreshComplete();
 				SyncGpuModifiedPages(image);
 			}
@@ -5812,8 +5835,10 @@ bool TextureCache::InvalidateLocked(uint64_t address, uint64_t size) {
 		auto& owner = m_slot_images[id];
 		if (owner.Overlaps(address, size)) {
 			if (TryInvalidatePartial(owner, address, size, PartialDirtyGranule)) {
+				ImageTrace::NoteCpuInvalidate(owner, address, size, true);
 				continue;
 			}
+			ImageTrace::NoteCpuInvalidate(owner, address, size, false);
 			owner.MarkCpuDirty();
 			SyncGpuModifiedPages(owner);
 			UntrackImage(id);

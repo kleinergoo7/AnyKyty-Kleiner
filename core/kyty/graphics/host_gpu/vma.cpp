@@ -578,6 +578,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	const auto category = (image_info.usage & vk::ImageUsageFlagBits::eDepthStencilAttachment)
 	                          ? MemoryTelemetry::Kind::Depth
 	                          : heap_texture ? MemoryTelemetry::Kind::HeapTexture : MemoryTelemetry::Kind::Texture;
+	image.recycled = false;
 	const bool  render_or_depth = category == MemoryTelemetry::Kind::Depth ||
 	                              static_cast<bool>(image_info.usage & vk::ImageUsageFlagBits::eColorAttachment);
 	const float main_priority   = render_or_depth ? 1.0f : heap_texture ? 0.2f : 0.35f;
@@ -602,6 +603,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			image.charge.Reclassify(category);
 			g_recycled_bytes -= found->charge.bytes;
 			g_recycled.erase(found);
+			image.recycled = true;
 		}
 	}
 	if (native_image == VK_NULL_HANDLE) {

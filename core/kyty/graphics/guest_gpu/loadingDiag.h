@@ -150,6 +150,12 @@ struct Sample {
 
 	std::array<TextureInfo, 4> textures {};
 	uint32_t                   texture_count = 0;
+	uint32_t                   image_total  = 0;
+	uint32_t                   table_images = 0;
+	uint32_t                   heap_images  = 0;
+	uint32_t                   ps_inputs    = 0;
+	uint32_t                   param_export_mask = 0;
+	bool                       rect_skip    = false;
 
 	// Flattened shader user data (root constants / vertex constants the guest
 	// made available to the shaders).  Empty for draws that carry none.
@@ -242,6 +248,47 @@ struct Analysis {
 	return analysis;
 }
 
+enum class LoadingSource : uint32_t {
+	Unknown,
+	HalfGeometry,
+	FsrWindow,
+	FullSizeTexture1To1,
+	TextureUpscale,
+};
+
+// Classifies a loading-path draw from the fields the rect-list capture logs.
+// It deliberately separates a full-size 1:1 draw (the quarter is already in
+// the guest texture or a later pass is missing) from geometry that is actually
+// half-size (target/viewport/scissor).
+[[nodiscard]] inline LoadingSource ClassifySource(const Sample& sample, const Analysis& analysis) {
+	if (analysis.fsr_active || analysis.fsr_window_half) return LoadingSource::FsrWindow;
+	if (analysis.target_half || analysis.viewport_half || analysis.scissor_half ||
+	    analysis.vport_scissor_half) {
+		return LoadingSource::HalfGeometry;
+	}
+	if (sample.texture_count != 0 && sample.textures[0].valid && sample.target.Valid()) {
+		const auto& texture = sample.textures[0].extent;
+		if (texture.width < sample.target.width || texture.height < sample.target.height) {
+			return LoadingSource::TextureUpscale;
+		}
+		if (texture.width >= sample.target.width && texture.height >= sample.target.height) {
+			return LoadingSource::FullSizeTexture1To1;
+		}
+	}
+	return LoadingSource::Unknown;
+}
+
+[[nodiscard]] inline const char* SourceName(LoadingSource source) {
+	switch (source) {
+		case LoadingSource::HalfGeometry: return "half geometry";
+		case LoadingSource::FsrWindow: return "FSR window";
+		case LoadingSource::FullSizeTexture1To1: return "full-size texture 1:1";
+		case LoadingSource::TextureUpscale: return "texture upscale";
+		case LoadingSource::Unknown: break;
+	}
+	return "unknown";
+}
+
 [[nodiscard]] inline const char* YesNo(bool value) {
 	return value ? "yes" : "no";
 }
@@ -331,7 +378,11 @@ struct Analysis {
 		    << texture.extent.width << 'x' << texture.extent.height
 		    << " fmt=" << texture.format << " tile=" << texture.tile_mode;
 	}
-	out << "] texture_full=" << YesNo(analysis.texture_full)
+	out << "] images=" << sample.image_total << " table=" << sample.table_images
+	    << " heap=" << sample.heap_images << " ps_inputs=" << sample.ps_inputs
+	    << " param_mask=0x" << std::hex << sample.param_export_mask << std::dec
+	    << " rect_skip=" << YesNo(sample.rect_skip)
+	    << " texture_full=" << YesNo(analysis.texture_full)
 	    << " texture_into_half=" << YesNo(analysis.texture_into_half)
 	    << " indexed=" << YesNo(sample.indexed) << " index_count=" << sample.index_count
 	    << " instance_count=" << sample.instance_count << " prim=" << sample.prim_type
@@ -356,7 +407,8 @@ struct Analysis {
 	    << sample.fsr.control_points_y[2] << ',' << sample.fsr.control_points_y[3]
 	    << "] fsr_alpha_x=[" << sample.fsr.alpha_x[0] << ',' << sample.fsr.alpha_x[1]
 	    << "] fsr_alpha_y=[" << sample.fsr.alpha_y[0] << ',' << sample.fsr.alpha_y[1] << ']'
-	    << " verdict=\"" << analysis.verdict << '"';
+	    << " verdict=\"" << analysis.verdict << '"'
+	    << " source=\"" << SourceName(ClassifySource(sample, analysis)) << '"';
 	return out.str();
 }
 

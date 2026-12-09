@@ -260,6 +260,7 @@ private:
 	uint64_t                   Emit(GpuOperation&& operation);
 	uint64_t                   EmitCallback(GpuCallback&& callback, const GpuGuestWrite& write = {},
 	                                         GuestMemoryEffects effects = GuestMemoryEffects::Unknown,
+	                                         GpuCopyBarrier copy_barrier = GpuCopyBarrier::Drain,
 	                                         std::source_location origin = std::source_location::current());
 	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size,
 	                    const void* value = nullptr,

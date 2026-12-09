@@ -77,6 +77,21 @@ endforeach()
 endif()
 
 if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    add_test_executable(kyty_shim_host_copy_drain_tests
+            ${CMAKE_CURRENT_SOURCE_DIR}/HostCopyDrainOrder.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/HostCopyDrainOrderMain.cpp)
+    target_include_directories(kyty_shim_host_copy_drain_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_host_test_executable(kyty_shim_host_copy_drain_tests)
+    if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_link_libraries(kyty_shim_host_copy_drain_tests PRIVATE stdc++ gcc_eh)
+    endif()
+    target_link_libraries(kyty_shim_host_copy_drain_tests PRIVATE Kyty::gpu libkernel libc)
+    add_test(NAME kyty_shim_host_copy_drain COMMAND kyty_shim_host_copy_drain_tests)
+    set_tests_properties(kyty_shim_host_copy_drain PROPERTIES TIMEOUT 30
+            PASS_REGULAR_EXPRESSION "kyty_shim_host_copy_drain: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+endif()
+
+if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     if(WIN32)
     add_test_executable(kyty_shim_pm4_write_data_tests ${CMAKE_CURRENT_SOURCE_DIR}/Pm4WriteData.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/Pm4WriteDataMain.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
@@ -97,6 +112,29 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_pm4_write_data PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0;KYTY_FALLBACKS=0"
             PASS_REGULAR_EXPRESSION "kyty_shim_pm4_write_data: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+endif()
+
+if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    if(WIN32)
+    add_test_executable(kyty_shim_pm4_nop_tests ${CMAKE_CURRENT_SOURCE_DIR}/Pm4NopPacket.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/Pm4NopPacketMain.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+    target_include_directories(kyty_shim_pm4_nop_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_host_test_executable(kyty_shim_pm4_nop_tests)
+    if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_link_libraries(kyty_shim_pm4_nop_tests PRIVATE stdc++ gcc_eh)
+    endif()
+    target_link_libraries(kyty_shim_pm4_nop_tests PRIVATE
+            "$<TARGET_GENEX_EVAL:kyty_shim_pm4_nop_tests,$<TARGET_PROPERTY:Kyty::gpu,INTERFACE_LINK_LIBRARIES>>"
+            Kyty::gpu libSceAgcDriver libkernel libc)
+    else()
+        target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Pm4NopPacket.cpp)
+        add_test_executable(kyty_shim_pm4_nop_tests ${CMAKE_CURRENT_SOURCE_DIR}/Pm4NopPacketMain.cpp)
+        target_link_libraries(kyty_shim_pm4_nop_tests PRIVATE libSceAgcDriver libkernel libc)
+    endif()
+    add_test(NAME kyty_shim_pm4_nop COMMAND kyty_shim_pm4_nop_tests)
+    set_tests_properties(kyty_shim_pm4_nop PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0;KYTY_FALLBACKS=0"
+            PASS_REGULAR_EXPRESSION "kyty_shim_pm4_nop: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
 
 if(NOT ANYPS5_KYTY_DLL)
@@ -566,6 +604,18 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_frame_capture_readback PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0"
             PASS_REGULAR_EXPRESSION "kyty_shim_frame_capture_readback: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/CountImageSourceTrace.cpp)
+    add_test_executable(kyty_shim_count_image_source_tests
+            ${CMAKE_CURRENT_SOURCE_DIR}/CountImageSourceTraceMain.cpp)
+    configure_host_test_executable(kyty_shim_count_image_source_tests)
+    if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_link_libraries(kyty_shim_count_image_source_tests PRIVATE stdc++ gcc_eh)
+    endif()
+    target_link_libraries(kyty_shim_count_image_source_tests PRIVATE libSceAgcDriver libkernel libc)
+    add_test(NAME kyty_shim_count_image_source COMMAND kyty_shim_count_image_source_tests)
+    set_tests_properties(kyty_shim_count_image_source PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0"
+            PASS_REGULAR_EXPRESSION "kyty_shim_count_image_source: ok" FAIL_REGULAR_EXPRESSION "FAILED")
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/BufferCachePages.cpp)
     add_test_executable(kyty_shim_buffer_cache_pages_tests ${CMAKE_CURRENT_SOURCE_DIR}/BufferCachePagesMain.cpp)
     configure_host_test_executable(kyty_shim_buffer_cache_pages_tests)
@@ -687,6 +737,9 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     target_link_libraries(kyty_shim_compute_pipeline_binaries_tests PRIVATE libSceAgcDriver libkernel libc)
     add_test(NAME kyty_shim_compute_pipeline_binaries COMMAND kyty_shim_compute_pipeline_binaries_tests)
     set_tests_properties(kyty_shim_compute_pipeline_binaries PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "kyty_shim_compute_pipeline_binaries: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_compute_pipeline_binaries_seed COMMAND kyty_shim_compute_pipeline_binaries_tests seed)
+    set_tests_properties(kyty_shim_compute_pipeline_binaries_seed PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "kyty_shim_compute_pipeline_binaries: ok" FAIL_REGULAR_EXPRESSION "FAILED")
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/AsyncPipelineWaits.cpp)
     add_test_executable(kyty_shim_async_pipeline_waits_tests ${CMAKE_CURRENT_SOURCE_DIR}/AsyncPipelineWaitsMain.cpp)

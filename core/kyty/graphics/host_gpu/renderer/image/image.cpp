@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
+#include "graphics/host_gpu/renderer/image/imageTrace.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "kernel/memory.h"
@@ -270,9 +271,23 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		}
 	} else {
 		const bool repeated_write = static_cast<bool>(state.access_mask & repeated_writes);
-		if (merge_readers(state)) return {};
+		if (merge_readers(state)) {
+			ImageTrace::NoteBarrier(*this, false, 0, static_cast<uint64_t>(state.pl_stage),
+			                        static_cast<uint64_t>(state.access_mask),
+			                        static_cast<uint64_t>(destination_stage),
+			                        static_cast<uint64_t>(destination_access),
+			                        static_cast<uint32_t>(state.layout),
+			                        static_cast<uint32_t>(destination_layout));
+			return {};
+		}
 		if (state.layout == destination_layout && state.access_mask == destination_access &&
 		    !repeated_write) {
+			ImageTrace::NoteBarrier(*this, false, 0, static_cast<uint64_t>(state.pl_stage),
+			                        static_cast<uint64_t>(state.access_mask),
+			                        static_cast<uint64_t>(destination_stage),
+			                        static_cast<uint64_t>(destination_access),
+			                        static_cast<uint32_t>(state.layout),
+			                        static_cast<uint32_t>(destination_layout));
 			return {};
 		}
 		if (AttachmentKeepsShaderRead(state.layout, state.access_mask, destination_layout,
@@ -315,6 +330,16 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		LayoutChanged(false);
 	}
 	state = combined;
+	if (!barriers.empty()) {
+		const auto& first = barriers.front();
+		ImageTrace::NoteBarrier(*this, true, static_cast<uint32_t>(barriers.size()),
+		                        static_cast<uint64_t>(first.srcStageMask),
+		                        static_cast<uint64_t>(first.srcAccessMask),
+		                        static_cast<uint64_t>(first.dstStageMask),
+		                        static_cast<uint64_t>(first.dstAccessMask),
+		                        static_cast<uint32_t>(first.oldLayout),
+		                        static_cast<uint32_t>(first.newLayout));
+	}
 	return barriers;
 }
 
@@ -380,6 +405,7 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 	dependency.imageMemoryBarrierCount = 0;
 	dependency.pImageMemoryBarriers    = nullptr;
 	command.pipelineBarrier2(dependency);
+	ImageTrace::NoteUpload(*this, size);
 }
 
 void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer,
@@ -845,6 +871,7 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	    info.data.address, info.data.size, info.extent.width, info.extent.height, info.extent.depth,
 	    static_cast<uint32_t>(info.pixel_format), info.resources.levels, info.resources.layers,
 	    info.samples);
+	ImageTrace::NoteImageCreated(*this);
 }
 
 uint64_t Image::HashGuestEdges() const {
@@ -868,6 +895,7 @@ uint64_t Image::HashGuestEdges() const {
 
 Image::~Image() {
 	KYTY_PROFILER_FUNCTION();
+	ImageTrace::NoteImageDestroyed(*this);
 	for (const auto& cached: views) {
 		m_graphics.device.destroyImageView(cached.view, nullptr);
 	}

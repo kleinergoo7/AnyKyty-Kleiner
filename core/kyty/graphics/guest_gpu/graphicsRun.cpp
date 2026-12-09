@@ -47,6 +47,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <cstdlib>
 #include <optional>
 #include <cstdio>
 #include <deque>
@@ -1196,7 +1197,7 @@ void CommandProcessor::NoteGuestWrite(uint64_t sequence, uint64_t address, uint6
 }
 
 void CommandProcessor::EmitHostCommand(Common::UniqueFunction<void>&& command, std::source_location origin) {
-	EmitCallback(std::move(command), {}, GuestMemoryEffects::Unknown, origin);
+	EmitCallback(std::move(command), {}, GuestMemoryEffects::Unknown, GpuCopyBarrier::Drain, origin);
 }
 
 void CommandProcessor::ReadDecisionMemory(const volatile void* address, void* value,
@@ -1212,12 +1213,14 @@ void CommandProcessor::ReadDecisionMemory(const volatile void* address, void* va
 }
 
 uint64_t CommandProcessor::EmitCallback(GpuCallback&& callback, const GpuGuestWrite& write,
-                                        GuestMemoryEffects effects, std::source_location origin) {
+                                        GuestMemoryEffects effects, GpuCopyBarrier copy_barrier,
+                                        std::source_location origin) {
 	auto operation        = MakeOperation(GpuOperationKind::Callback);
 	if (GpuBreadcrumbs::PerOperation()) operation.callback_name = origin.function_name();
 	operation.callback    = std::move(callback);
 	operation.guest_write = write;
 	operation.memory_effects = effects;
+	operation.copy_barrier   = copy_barrier;
 	return Emit(std::move(operation));
 }
 
@@ -1244,6 +1247,34 @@ constexpr Common::FrameProfile::Counter OperationCounters[] = {
     Common::FrameProfile::Counter::Draws,      Common::FrameProfile::Counter::Dispatches,
     Common::FrameProfile::Counter::Dispatches, Common::FrameProfile::Counter::Callbacks};
 static_assert(std::size(OperationStages) == static_cast<size_t>(GpuOperationKind::Callback) + 1);
+
+// Escape hatch: KYTY_HOST_COPY_CALLBACK_DRAIN=legacy restores the pre-E1 rule
+// of draining the whole host-copy queue before every callback.
+static bool LegacyCallbackCopyDrain() {
+	static const bool legacy = [] {
+		const char* value = std::getenv("KYTY_HOST_COPY_CALLBACK_DRAIN");
+		return value != nullptr &&
+		       (*value == '1' || std::strcmp(value, "legacy") == 0 || std::strcmp(value, "on") == 0);
+	}();
+	return legacy;
+}
+
+static void WaitForCallbackCopies(HostCopyQueue& copies, const GpuOperation& operation) {
+	if (LegacyCallbackCopyDrain() || operation.copy_barrier == GpuCopyBarrier::Drain) {
+		copies.Drain();
+		return;
+	}
+	if (operation.copy_barrier == GpuCopyBarrier::None) {
+		return;
+	}
+	const auto& write = operation.guest_write;
+	if (write.bytes == 0 || write.address > UINT64_MAX - write.bytes) {
+		// The callback may write guest memory but did not describe the range.
+		copies.Drain();
+		return;
+	}
+	copies.WaitForGuestWrites(write.address, write.address + write.bytes);
+}
 
 void CommandProcessor::Execute(GpuOperation& operation) {
 	const Common::FrameProfile::Operation frame_stage(OperationStages[static_cast<size_t>(operation.kind)],
@@ -1275,7 +1306,7 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 		executor.InvalidateRenderTargetMemo();
 		if (auto* copies = GetScheduler().HostCopies();
 		    copies != nullptr && operation.kind == GpuOperationKind::Callback) {
-			copies->Drain();
+			WaitForCallbackCopies(*copies, operation);
 		}
 	}
 	m_renderer.GetBufferCache().SetStreamInPlace(operation.stream_in_place);
@@ -1356,17 +1387,22 @@ void CommandProcessor::BufferInit() {
 }
 
 void CommandProcessor::BufferFlush() {
+	// SubmitRecorded waits for the copies flushed with this submission before
+	// it calls vkQueueSubmit, so draining here would only serialise the
+	// execute thread with work the record thread is already ordered behind.
 	EmitCallback([this] {
 		KYTY_FRAME_STAGE(GuestFlush);
 		GetScheduler().Flush();
-	}, {}, GuestMemoryEffects::Tracked);
+	}, {}, GuestMemoryEffects::Tracked, GpuCopyBarrier::None);
 }
 
 void CommandProcessor::BufferWait() {
+	// Finish submits first and then waits for the GPU tick; the submission
+	// path waits for its host copies, so the callback itself needs no drain.
 	EmitCallback([this] {
 		KYTY_FRAME_STAGE(Sync);
 		GetScheduler().Finish();
-	});
+	}, {}, GuestMemoryEffects::Unknown, GpuCopyBarrier::None);
 }
 
 void CommandProcessor::RunGarbageCollector() {
@@ -1435,7 +1471,7 @@ bool CommandProcessor::WaitForLabelOnCpu(bool write_data) {
 				Common::FrameProfile::Count(write_data ? Counter::LabelSubmitCpuWrite : Counter::LabelSubmitCpuDependency);
 				GetScheduler().Flush();
 			}
-		});
+		}, {}, GuestMemoryEffects::Unknown, GpuCopyBarrier::None);
 	}
 	SuspendPm4();
 	return false;
@@ -1668,7 +1704,7 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 					m_label_write_tick.store(tick, std::memory_order_relaxed);
 					m_label_write_recorded.store(sequence, std::memory_order_release);
 					m_pipeline->NotifyLabelProgress();
-				}, {}, GuestMemoryEffects::Tracked);
+				}, {}, GuestMemoryEffects::Tracked, GpuCopyBarrier::None);
 				Common::FrameProfile::Count(Counter::CpWaitPoint);
 				return passed;
 			}
@@ -1726,7 +1762,8 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 	}
 	probe->sampled_progress_epoch = g_gpu_state != nullptr ? g_gpu_state->ProgressEpoch() : 0;
 	if (m_pipeline != nullptr) {
-		EmitCallback([this, probe] { SampleWait(probe); }, {}, GuestMemoryEffects::Tracked);
+		EmitCallback([this, probe] { SampleWait(probe); }, {}, GuestMemoryEffects::Tracked,
+		             GpuCopyBarrier::None);
 	} else {
 		SampleWait(probe);
 	}
@@ -1824,7 +1861,7 @@ void CommandProcessor::WriteData(uint64_t address, const uint32_t* src, uint32_t
 			for (uint32_t i = 0; i < dw_num; i++, offset += !write_one_address) {
 				buffers.FillBuffer((offset & 0xffffu) * 4u, 4u, src[i], true);
 			}
-		});
+		}, {}, GuestMemoryEffects::Unknown, GpuCopyBarrier::None);
 		return;
 	}
 	auto* dst = reinterpret_cast<uint32_t*>(address);
@@ -1836,7 +1873,7 @@ void CommandProcessor::WriteData(uint64_t address, const uint32_t* src, uint32_t
 
 	const auto sequence = EmitCallback([this, dst, src, dw_num, write_one_address] {
 		ExecuteWriteData(dst, src, dw_num, write_one_address);
-	}, write, GuestMemoryEffects::Tracked);
+	}, write, GuestMemoryEffects::Tracked, GpuCopyBarrier::GuestWrite);
 	NoteGuestWrite(sequence, address, bytes, data, {}, GpuWriteSource::WriteData);
 }
 
@@ -1910,7 +1947,7 @@ bool CommandProcessor::TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource so
 		m_label_write_tick.store(tick, std::memory_order_relaxed);
 		m_label_write_recorded.store(sequence, std::memory_order_release);
 		m_pipeline->NotifyLabelProgress();
-	}, write, GuestMemoryEffects::Tracked);
+	}, write, GuestMemoryEffects::Tracked, GpuCopyBarrier::GuestWrite);
 	NoteGuestWrite(sequence, address, bytes, write.Words().data(), write.publication, source, write.owned);
 	return true;
 }
@@ -1996,7 +2033,7 @@ void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_by
 		done();
 		record(0);
 	}, {.address = dst_address, .bytes = num_bytes, .publication = publication},
-	   GuestMemoryEffects::Tracked);
+	   GuestMemoryEffects::Tracked, GpuCopyBarrier::GuestWrite);
 	NoteGuestWrite(sequence, dst_address, num_bytes, nullptr, publication, GpuWriteSource::Clock);
 }
 
@@ -2039,10 +2076,14 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 		return;
 	}
 	if (!WaitForLabelOnCpu()) return;
+	const GpuGuestWrite dma_write = dst_gds ? GpuGuestWrite {}
+	                                        : GpuGuestWrite {.address = dst_address_or_offset,
+	                                                         .bytes   = num_bytes};
 	const auto sequence = EmitCallback([=, this] {
 		ExecuteDmaData(dst_gds, dst_address_or_offset, src_sel, src_gds,
 		               src_address_or_offset_or_immediate, num_bytes);
-	});
+	}, dma_write, GuestMemoryEffects::Unknown,
+	   dst_gds ? GpuCopyBarrier::Drain : GpuCopyBarrier::GuestWrite);
 	if (!dst_gds) {
 		NoteGuestWrite(sequence, dst_address_or_offset, num_bytes);
 	}
@@ -2725,6 +2766,23 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		const auto        opcode        = (packet_header >> 8u) & 0xffu;
 		execution.m_current_opcode = opcode;
 
+		if (Pm4::IsType0(packet_header)) {
+			const auto packet_dw = Pm4::PacketSizeDw(packet_header);
+			EXIT_IF(packet_dw > remaining_dw);
+			if (!Pm4::IsType0Nop(packet_header)) {
+				EXIT("unsupported PM4 type-0 register write: base=0x%04" PRIx32
+				     ", count=%" PRIu32 ", offset=0x%05" PRIx32 "\n",
+				     packet_header & 0xffffu, (packet_header >> 16u) & 0x3fffu,
+				     cursor.offset_dw);
+			}
+			execution.m_register_read.reset();
+			execution.m_wait_probe.reset();
+			ResumePm4(execution);
+			cursor.offset_dw += packet_dw;
+			note_progress();
+			continue;
+		}
+
 		if (packet_header == 0x80000000u || Pm4::PacketSizeDw(packet_header) == 1u) {
 			execution.m_register_read.reset();
 			execution.m_wait_probe.reset();
@@ -2780,9 +2838,11 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (handler == nullptr) {
 			const auto offset = cursor.offset_dw;
 			LOGF("unknown PM4 packet: data=0x%016" PRIx64 ", num_dw=%" PRIu32
-			     ", offset=0x%05" PRIx32 ", current=0x%016" PRIx64 "\n",
+			     ", offset=0x%05" PRIx32 ", current=0x%016" PRIx64
+			     ", indirect=%d, depth=%zu\n",
 			     reinterpret_cast<uint64_t>(packet - offset), total_dw, offset,
-			     reinterpret_cast<uint64_t>(packet));
+			     reinterpret_cast<uint64_t>(packet), cursor.dump ? 1 : 0,
+			     execution.m_buffer_stack.size());
 			const auto  dump_begin = (offset > 8 ? offset - 8 : 0);
 			const auto  dump_end   = std::min<uint32_t>(total_dw, offset + 16);
 			auto* const base       = packet - offset;
@@ -3818,7 +3878,7 @@ void CommandProcessor::WaitFlipDone(const uint64_t* label) {
 		GetScheduler().Flush();
 		KYTY_FRAME_STAGE(WaitFlip);
 		m_renderer.GetVideoOut().WaitFlipDone(label);
-	});
+	}, {}, GuestMemoryEffects::Unknown, GpuCopyBarrier::None);
 }
 
 void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector, void* address,
@@ -3865,7 +3925,8 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	}
 	const auto sequence = EmitCallback([=, this] {
 		ExecuteReleaseMem(data_sel, interrupt, address, data, interrupt_context_id, publication);
-	}, write, GuestMemoryEffects::Tracked);
+	}, write, GuestMemoryEffects::Tracked,
+	   write.bytes != 0 ? GpuCopyBarrier::GuestWrite : GpuCopyBarrier::Drain);
 	switch (data_sel) {
 		case 1: {
 			const auto value = static_cast<uint32_t>(data);
@@ -4172,9 +4233,14 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 		     event_type, event_index, event_address);
 	}
 
+	const GpuGuestWrite event_write =
+	    event_type == 0x00000039 && event_address != 0
+	        ? GpuGuestWrite {.address = event_address, .bytes = 16u * 2u * sizeof(uint64_t)}
+	        : GpuGuestWrite {};
 	const auto sequence = EmitCallback([this, event_type, event_index, event_address] {
 		ExecuteTriggerEvent(event_type, event_index, event_address);
-	});
+	}, event_write, GuestMemoryEffects::Unknown,
+	   event_type == 0x00000039 ? GpuCopyBarrier::GuestWrite : GpuCopyBarrier::None);
 	if (event_type == 0x00000039) {
 		NoteGuestWrite(sequence, event_address, 16u * 2u * sizeof(uint64_t));
 	}
@@ -4254,7 +4320,8 @@ void CommandProcessor::ExecuteTriggerEvent(uint32_t event_type, uint32_t event_i
 void CommandProcessor::WriteLodStats(void* dst, uint32_t size, uint32_t control) {
 	EmitCallback([this, dst, size, control] {
 		m_renderer.GetLodStats().Report(reinterpret_cast<uint64_t>(dst), size, control);
-	});
+	}, GpuGuestWrite {.address = reinterpret_cast<uint64_t>(dst), .bytes = size},
+	   GuestMemoryEffects::Unknown, GpuCopyBarrier::GuestWrite);
 }
 
 #if defined(ANYPS5_KYTY)
@@ -4291,7 +4358,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 #if defined(ANYPS5_KYTY)
 		NoteAbFlip();
 #endif
-	});
+	}, {}, GuestMemoryEffects::Unknown, GpuCopyBarrier::None);
 }
 
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
@@ -4325,7 +4392,7 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 #if defined(ANYPS5_KYTY)
 		NoteAbFlip();
 #endif
-	});
+	}, {}, GuestMemoryEffects::Unknown, GpuCopyBarrier::None);
 }
 
 bool GuestGpu::IsGpuThread() noexcept {

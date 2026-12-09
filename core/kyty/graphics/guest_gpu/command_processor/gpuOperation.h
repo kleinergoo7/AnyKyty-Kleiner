@@ -70,6 +70,11 @@ struct GpuDispatchArgs {
 
 enum class GpuWriteSource : uint8_t { Other, ReleaseMem, WriteData, DmaData, Clock };
 enum class GuestMemoryEffects : uint8_t { Unknown, Tracked };
+// What a callback needs from the host-copy queue before it runs. Copies read
+// guest memory on the worker thread, so only a guest write to the same range
+// can reorder against them; readback, resource release and external host
+// commands keep the full drain.
+enum class GpuCopyBarrier : uint8_t { Drain, GuestWrite, None };
 
 struct GpuGuestWrite {
 	uint64_t address = 0;
@@ -111,6 +116,7 @@ struct GpuOperation {
 	bool clean = false;
 	bool stream_in_place = false;
 	GuestMemoryEffects memory_effects = GuestMemoryEffects::Unknown;
+	GpuCopyBarrier     copy_barrier   = GpuCopyBarrier::Drain;
 	const void*     table_ticket   = nullptr;
 	uint64_t        scout_sequence = 0;
 	union {
