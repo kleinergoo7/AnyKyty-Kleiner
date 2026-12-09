@@ -8,7 +8,7 @@ objects, which are not native-backend-owned). It deliberately does **not**
 add a backend-owned `CreateGraphicsPipelineFromSpirv` for guest drawing:
 guest pipelines come from `PipelineCache`, so the backend *adopts* their
 handles and records with them.
-**Branch/commit base:** `experimental/rage-native-backend` @ `5c636637e7`.
+**Branch/commit base:** `experimental/engine-native-backend` @ `5c636637e7`.
 **Refs:** `COMPOSITE_POC.md` (Phase 2 composite precedent),
 `COMPUTE_POC.md` (Phase 3 compute precedent, incl. the *Replay stream-mode
 lesson), `VALIDATION_PROTOCOL.md` §7 (Phase 3 gate procedure).
