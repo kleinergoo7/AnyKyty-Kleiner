@@ -1,0 +1,183 @@
+#pragma once
+
+// Phase 2 composite PoC backend skeleton (plan §3.2/§4): pass-scoped native
+// backend interface. No runtime hookup: presentation still runs the frozen
+// path until an integrator wires this in behind KYTY_RAGE_NATIVE_COMPOSITE
+// (see docs/dev/experimental/COMPOSITE_POC.md).
+
+#include "graphics/rage_native/resourceBroker/commandTemplate.h"
+#include "graphics/rage_native/resourceBroker/resourceBroker.h"
+#include "graphics/rage_native/resourceBroker/resourceTypes.h"
+
+#include <vulkan/vulkan_core.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace Libs::Graphics::RageNative {
+
+enum class BackendError : uint8_t {
+	Ok = 0,
+	InvalidArgument,
+	InvalidSpirV,
+	MissingDispatch,
+	AlreadyInPass,
+	NotInPass,
+	PipelineInvalid,
+	BrokerFailure,
+	VulkanFailure,
+	NotImplemented,
+};
+[[nodiscard]] inline const char* ToString(BackendError error) noexcept {
+	switch (error) {
+		case BackendError::Ok: return "Ok";
+		case BackendError::InvalidArgument: return "InvalidArgument";
+		case BackendError::InvalidSpirV: return "InvalidSpirV";
+		case BackendError::MissingDispatch: return "MissingDispatch";
+		case BackendError::AlreadyInPass: return "AlreadyInPass";
+		case BackendError::NotInPass: return "NotInPass";
+		case BackendError::PipelineInvalid: return "PipelineInvalid";
+		case BackendError::BrokerFailure: return "BrokerFailure";
+		case BackendError::VulkanFailure: return "VulkanFailure";
+		case BackendError::NotImplemented: return "NotImplemented";
+	}
+	return "UnknownBackendError";
+}
+
+struct BackendStatus {
+	bool         ok    = false;
+	BackendError error = BackendError::Ok;
+	VkResult     vk_result = VK_SUCCESS;
+	std::string  message;
+
+	[[nodiscard]] explicit operator bool() const noexcept { return ok; }
+	[[nodiscard]] static BackendStatus Success() { return BackendStatus{true, BackendError::Ok, VK_SUCCESS, {}}; }
+	[[nodiscard]] static BackendStatus Failure(BackendError err, std::string msg, VkResult vk = VK_SUCCESS) {
+		return BackendStatus{false, err, vk, std::move(msg)};
+	}
+};
+
+struct PassDesc {
+	PassId                          id{};
+	std::vector<UsageDeclaration>   usages;
+	// Exclusive owner for write accesses; read-only usages use SharedRead.
+	BackendOwner                    write_owner = BackendOwner::Native;
+};
+
+struct CompositePipelineDesc {
+	VkFormat                        color_format = VK_FORMAT_UNDEFINED;
+	std::span<const uint32_t>       vertex_spirv{};
+	std::span<const uint32_t>       fragment_spirv{};
+	const char*                     vertex_entry   = "main";
+	const char*                     fragment_entry = "main";
+	VkPipelineCache                 pipeline_cache = VK_NULL_HANDLE;
+	uint32_t                        queue_family   = 0;
+	std::string                     device_tag;
+	std::string                     driver_tag;
+	std::string                     feature_set_tag = "composite-baseline";
+	uint64_t                        feature_set_version = 1;
+};
+
+struct CompositePipeline {
+	VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+	VkPipelineLayout      layout     = VK_NULL_HANDLE;
+	VkPipeline            pipeline   = VK_NULL_HANDLE;
+	TemplateKey           template_key{};
+
+	[[nodiscard]] bool valid() const noexcept {
+		return set_layout != VK_NULL_HANDLE && layout != VK_NULL_HANDLE && pipeline != VK_NULL_HANDLE;
+	}
+};
+
+struct CompositePipelineResult {
+	bool                 ok = false;
+	CompositePipeline    value{};
+	BackendError         error = BackendError::Ok;
+	VkResult             vk_result = VK_SUCCESS;
+	std::string          message;
+
+	[[nodiscard]] explicit operator bool() const noexcept { return ok; }
+};
+
+struct CompositeDrawDesc {
+	VkImage       target_image        = VK_NULL_HANDLE;
+	VkImageView   target_view         = VK_NULL_HANDLE;
+	VkImageLayout target_layout_before = VK_IMAGE_LAYOUT_UNDEFINED;
+	VkImageLayout target_layout_after  = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	uint32_t      width               = 0;
+	uint32_t      height              = 0;
+	VkDescriptorSet descriptor_set    = VK_NULL_HANDLE;
+};
+
+struct ImageBarrierDesc {
+	VkImage         image = VK_NULL_HANDLE;
+	VkImageLayout   old_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	VkImageLayout   new_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	VkPipelineStageFlags src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+	VkPipelineStageFlags dst_stage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+	VkAccessFlags   src_access = 0;
+	VkAccessFlags   dst_access = 0;
+};
+
+struct DrawDesc {
+	uint32_t vertex_count   = 0;
+	uint32_t instance_count = 1;
+	uint32_t first_vertex   = 0;
+	uint32_t first_instance = 0;
+};
+
+class IRageBackend {
+public:
+	virtual ~IRageBackend() = default;
+	IRageBackend(const IRageBackend&) = delete;
+	IRageBackend& operator=(const IRageBackend&) = delete;
+
+	// §3.2 pass-scoped operations. BeginPass declares usages and acquires
+	// broker tokens; EndPass releases them and mints the handoff SyncPoint.
+	virtual BackendStatus BeginPass(const PassDesc& desc) = 0;
+	virtual BackendStatus EndPass() = 0;
+	[[nodiscard]] virtual bool InPass() const noexcept = 0;
+	// Valid after a successful EndPass: abstract broker timeline point the
+	// submitter must map onto a real timeline-semaphore signal (follow-up).
+	[[nodiscard]] virtual SyncPoint LastSyncPoint() const noexcept = 0;
+
+	virtual BackendStatus BindPipeline(VkCommandBuffer cmd, const CompositePipeline& pipeline) = 0;
+	virtual BackendStatus BindResources(VkCommandBuffer cmd, const CompositePipeline& pipeline,
+	                                    VkDescriptorSet set) = 0;
+	virtual BackendStatus PushConstants(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags stage,
+	                                    uint32_t offset, std::span<const uint8_t> data) = 0;
+	virtual BackendStatus Draw(VkCommandBuffer cmd, const DrawDesc& draw) = 0;
+	virtual BackendStatus DrawIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, uint32_t count,
+	                                   uint32_t stride) = 0;
+	virtual BackendStatus Dispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z) = 0;
+	virtual BackendStatus DispatchIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset) = 0;
+	virtual BackendStatus Barrier(VkCommandBuffer cmd, const ImageBarrierDesc& barrier) = 0;
+	virtual BackendStatus Resolve(VkCommandBuffer cmd, VkImage src, VkImage dst) = 0;
+	virtual BackendStatus Copy(VkCommandBuffer cmd, VkImage src, VkImage dst) = 0;
+	virtual BackendStatus Present(VkCommandBuffer cmd) = 0;
+
+	virtual BrokerResult<HandoffToken> Handoff(const OwnershipToken& token, BackendOwner to_owner,
+	                                           const SyncPoint& sync) = 0;
+
+	// Composite PoC: create/reuse the fullscreen-triangle pipeline and record
+	// one composite draw (entry barrier, dynamic rendering, draw 3, exit barrier).
+	virtual CompositePipelineResult CreateCompositePipeline(const CompositePipelineDesc& desc) = 0;
+	virtual void                      DestroyCompositePipeline(CompositePipeline& pipeline) noexcept = 0;
+	virtual BackendStatus             RecordCompositeDraw(VkCommandBuffer cmd, const CompositePipeline& pipeline,
+	                                                      const CompositeDrawDesc& draw) = 0;
+
+protected:
+	IRageBackend() = default;
+};
+
+// Pure helpers (no Vulkan dispatch touched; unit-testable without a GPU).
+[[nodiscard]] uint64_t    HashWords(std::span<const uint32_t> words) noexcept;
+[[nodiscard]] bool        SpirVWordsValid(std::span<const uint32_t> words) noexcept;
+[[nodiscard]] TemplateKey MakeCompositeTemplateKey(const CompositePipelineDesc& desc);
+[[nodiscard]] bool        CompositeEnvValueEnabled(const char* value) noexcept;
+[[nodiscard]] bool        CompositeEnabledFromEnv() noexcept;
+
+} // namespace Libs::Graphics::RageNative
