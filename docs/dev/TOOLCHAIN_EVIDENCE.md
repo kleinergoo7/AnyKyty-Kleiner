@@ -1,4 +1,4 @@
-# Four-toolchain evidence — 2026-12-08
+# Four-toolchain evidence — 2026-12-09
 
 Status: **all four supported builds have a complete pass: Linux Clang, Linux
 GCC, Windows LLVM-MinGW, and Windows GCC (non-LTO).** Windows artifacts were not
