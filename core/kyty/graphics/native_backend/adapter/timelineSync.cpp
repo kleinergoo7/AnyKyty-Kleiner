@@ -26,6 +26,10 @@ SyncPoint BrokerTimelineSync::MintPoint() const {
 	return broker_.SignalTimeline();
 }
 
+uint64_t BrokerTimelineSync::CompletedValue() const {
+	return timeline_.CompletedValue();
+}
+
 bool BrokerTimelineSync::SignalPoint(const SyncPoint& point) {
 	if (!point.valid() || point.broker_id != broker_.broker_id()) return false;
 	return timeline_.Signal(point.timeline_value);
@@ -67,17 +71,45 @@ uint64_t VulkanTimelineSemaphore::CompletedValue() const {
 	return counter;
 }
 
+namespace {
+
+void BumpHighWater(std::atomic<uint64_t>& high_water, uint64_t value) noexcept {
+	uint64_t current = high_water.load(std::memory_order_acquire);
+	while (current < value &&
+	       !high_water.compare_exchange_weak(current, value, std::memory_order_acq_rel, std::memory_order_acquire)) {
+	}
+}
+
+} // namespace
+
+uint64_t VulkanTimelineSemaphore::NoteSubmittedValue(uint64_t value) {
+	std::lock_guard lock(signal_mutex_);
+	BumpHighWater(last_signalled_, value);
+	return last_signalled_.load(std::memory_order_acquire);
+}
+
 bool VulkanTimelineSemaphore::Signal(uint64_t value) {
 	if (semaphore_ == nullptr || value == 0) return false;
-	if (value <= CompletedValue()) return true; // already reached; timeline signals must increase
+	const std::lock_guard lock(signal_mutex_);
+	// No-op success when the value is already signalled (host or submit-time)
+	// or already completed: vkSignalSemaphore requires a strictly greater
+	// value than the current counter, so a duplicate/lower signal must never
+	// reach the driver. CompletedValue() may lag a queued submit signal,
+	// which is why last_signalled_ is consulted as well.
+	if (value <= last_signalled_.load(std::memory_order_acquire) || value <= CompletedValue()) {
+		return true;
+	}
 	vk::SemaphoreSignalInfo info {};
 	info.semaphore = semaphore_;
 	info.value = value;
-	return device_.signalSemaphore(&info) == vk::Result::eSuccess;
+	if (device_.signalSemaphore(&info) != vk::Result::eSuccess) return false;
+	BumpHighWater(last_signalled_, value);
+	return true;
 }
 
 bool VulkanTimelineSemaphore::Wait(uint64_t value, uint64_t timeout_ns) const {
-	if (semaphore_ == nullptr || value == 0) return false;
+	if (semaphore_ == nullptr) return false;
+	if (value == 0) return true; // counter starts at 0: trivially complete (matches FakeTimeline)
 	if (CompletedValue() >= value) return true;
 	if (timeout_ns == 0) return false;
 	vk::SemaphoreWaitInfo wait_info {};

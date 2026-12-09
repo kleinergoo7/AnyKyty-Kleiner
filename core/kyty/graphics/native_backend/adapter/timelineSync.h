@@ -35,6 +35,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 
 #if defined(ANYPS5_KYTY)
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -99,6 +100,10 @@ public:
 	// Mints the next broker point. Does NOT signal the timeline: the
 	// caller decides when the sender's work is queued/done (see header).
 	[[nodiscard]] SyncPoint MintPoint() const;
+	// Alias of MintPoint() named after the broker operation it wraps;
+	// foreign points are still rejected by SignalPoint/WaitFor below.
+	[[nodiscard]] SyncPoint SignalTimeline() const { return MintPoint(); }
+	[[nodiscard]] uint64_t CompletedValue() const;
 	// Signals the timeline at the point's value (host-signal form).
 	bool SignalPoint(const SyncPoint& point);
 	[[nodiscard]] bool IsCompleted(const SyncPoint& point) const;
@@ -119,6 +124,12 @@ private:
 // the submit path). Signal() is the host signal (vkSignalSemaphore);
 // submit-time signalling uses Handle() with
 // VkTimelineSemaphoreSubmitInfo, as documented in the header comment.
+// Host signals are serialized internally and tracked in a high-water
+// mark (LastSignalledValue); a value already signalled host-side or
+// submit-side (NoteSubmittedValue) or already completed is a no-op
+// success, never a duplicate vkSignalSemaphore. Values must still be
+// signalled in broker mint order: the adapter cannot reorder a
+// submit-time signal the caller has already queued.
 class VulkanTimelineSemaphore final : public ITimeline {
 public:
 	explicit VulkanTimelineSemaphore(vk::Device device);
@@ -134,10 +145,25 @@ public:
 	bool Signal(uint64_t value) override;
 	bool Wait(uint64_t value, uint64_t timeout_ns) const override;
 
+	// Submit-time accounting: when the caller signals Handle() from a
+	// submission via VkTimelineSemaphoreSubmitInfo at `value`, it must call
+	// this so a later host Signal() of the same (or a lower) value is a
+	// no-op instead of an illegal duplicate vkSignalSemaphore. Returns the
+	// new last-signalled high-water mark. Thread-safe; values must still be
+	// submitted in broker mint order by the caller.
+	uint64_t NoteSubmittedValue(uint64_t value);
+	[[nodiscard]] uint64_t LastSignalledValue() const noexcept {
+		return last_signalled_.load(std::memory_order_acquire);
+	}
+
 private:
 	vk::Device device_;
 	vk::Semaphore semaphore_ = nullptr;
 	mutable std::atomic<uint64_t> last_known_ {0};
+	std::atomic<uint64_t> last_signalled_ {0};
+	// Serializes host Signal()/NoteSubmittedValue() high-water updates; the
+	// Vulkan timeline counter itself only ever moves forward.
+	mutable std::mutex signal_mutex_;
 };
 #endif // defined(ANYPS5_KYTY)
 

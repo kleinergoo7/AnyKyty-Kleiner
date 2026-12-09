@@ -38,9 +38,13 @@ BrokerError ResourceBroker::ClassifyHandleLocked(ResourceHandle handle) const no
 	return BrokerError::Ok;
 }
 
-void ResourceBroker::InvalidateOverlayLocked(uint64_t backing_id) {
-	Overlay* overlay = FindOverlayLocked(backing_id);
-	if (overlay == nullptr) return;
+void ResourceBroker::InvalidateOverlayLocked(uint64_t backing_id) const {
+	// overlays_ is mutable (lazy const invalidation); find directly rather
+	// than via FindOverlayLocked, whose const overload would yield a
+	// const Overlay* even though the map itself is mutable.
+	const auto overlay_it = overlays_.find(backing_id);
+	if (overlay_it == overlays_.end()) return;
+	Overlay* overlay = &overlay_it->second;
 	if (overlay->generation == std::numeric_limits<uint32_t>::max()) {
 		overlay->retired = true;
 	} else {
@@ -124,7 +128,13 @@ std::optional<ResourceInfo> ResourceBroker::Lookup(ResourceHandle handle) const 
 	if (ClassifyHandleLocked(handle) != BrokerError::Ok) return std::nullopt;
 	const Overlay* overlay = FindOverlayLocked(handle.backing_id);
 	std::optional<BackingResourceInfo> backing = backing_.QueryResource(handle.backing_id);
-	if (!backing.has_value()) return std::nullopt; // vanished without notification
+	if (!backing.has_value()) {
+		// Vanished without notification: invalidate now (generation bump) so
+		// a backing store re-registering this backing_id cannot resurrect
+		// the stale handle. Previously this left the overlay attached.
+		InvalidateOverlayLocked(handle.backing_id);
+		return std::nullopt;
+	}
 	ResourceInfo info;
 	info.handle = handle;
 	info.backing = *backing;
@@ -136,6 +146,22 @@ std::optional<ResourceInfo> ResourceBroker::Lookup(ResourceHandle handle) const 
 		info.gpu_modified = backing_.IsGuestRangeGpuModified(backing->guest_vaddr, backing->guest_size);
 	}
 	return info;
+}
+
+StatusResult ResourceBroker::PruneDetachedOverlay(uint64_t backing_id) {
+	if (backing_id == 0) return StatusResult::Failure(BrokerError::InvalidArgument, "backing_id 0 is invalid");
+	std::lock_guard lock(mutex_);
+	const auto it = overlays_.find(backing_id);
+	if (it == overlays_.end()) {
+		return StatusResult::Failure(BrokerError::UnknownResource,
+		                             "no overlay tombstone for backing_id " + std::to_string(backing_id));
+	}
+	if (it->second.attached) {
+		return StatusResult::Failure(BrokerError::StillReferenced,
+		                             "backing_id " + std::to_string(backing_id) + " is still attached");
+	}
+	overlays_.erase(it);
+	return StatusResult::Success();
 }
 
 size_t ResourceBroker::attached_resource_count() const {
@@ -161,6 +187,9 @@ StatusResult ResourceBroker::DeclareUsage(PassId pass, std::span<const UsageDecl
 			                             "usage for handle " + HandleString(decl.handle) + " declares no access");
 		}
 		if (!backing_.QueryResource(decl.handle.backing_id).has_value()) {
+			// Lazily invalidate the vanished overlay (generation bump) so the
+			// stale handle cannot resurrect if the backing_id is re-registered.
+			InvalidateOverlayLocked(decl.handle.backing_id);
 			return StatusResult::Failure(BrokerError::UnknownResource,
 			                             "backing resource vanished for handle " + HandleString(decl.handle));
 		}
@@ -189,12 +218,28 @@ BrokerResult<std::vector<BarrierRequirement>> ResourceBroker::DeriveBarriers(Pas
 	std::lock_guard lock(mutex_);
 	const auto it = pass_usages_.find(pass.value);
 	if (it == pass_usages_.end()) return Result::Success({});
+	// Lazily invalidate declarations whose backing resource vanished without
+	// notification (generation bump, usages dropped by the invalidator), so
+	// barriers are never derived for a resurrectable stale handle. Collect
+	// ids first: invalidating mutates pass_usages_ and would spoil `it`.
+	{
+		std::vector<uint64_t> vanished;
+		for (const UsageDeclaration& decl : it->second) {
+			if (ClassifyHandleLocked(decl.handle) == BrokerError::Ok &&
+			    !backing_.QueryResource(decl.handle.backing_id).has_value()) {
+				vanished.push_back(decl.handle.backing_id);
+			}
+		}
+		for (const uint64_t backing_id : vanished) InvalidateOverlayLocked(backing_id);
+	}
+	const auto live = pass_usages_.find(pass.value);
+	if (live == pass_usages_.end() || live->second.empty()) return Result::Success({});
 	struct Pending {
 		BarrierRequirement requirement;
 		bool stage_from_write = false;
 	};
 	std::vector<Pending> merged;
-	for (const UsageDeclaration& decl : it->second) {
+	for (const UsageDeclaration& decl : live->second) {
 		const auto existing = std::find_if(merged.begin(), merged.end(), [&](const Pending& p) {
 			return p.requirement.handle == decl.handle;
 		});

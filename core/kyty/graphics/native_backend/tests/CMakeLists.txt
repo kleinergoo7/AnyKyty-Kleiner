@@ -83,3 +83,22 @@ target_include_directories(native_backend_draw_backend_tests PRIVATE "${CMAKE_CU
 target_compile_definitions(native_backend_draw_backend_tests PRIVATE NATIVE_BACKEND_DRAW_BACKEND_TEST_MAIN=1)
 target_compile_features(native_backend_draw_backend_tests PRIVATE cxx_std_20)
 add_test(NAME native_backend_draw_backend COMMAND native_backend_draw_backend_tests)
+
+# Production-wiring test (factory stack, generation hardening, template
+# persistence). Macro-guarded the same way, so kyty_gpu's glob sees an empty
+# TU there while production/*.cpp are real production TUs for that build.
+add_executable(native_backend_production_tests
+    productionTest.cpp
+    ../production/productionBroker.cpp
+    ../production/templateStore.cpp
+    ../adapter/memoryTrackerBacking.cpp
+    ../adapter/timelineSync.cpp
+    ../resourceBroker/resourceBroker.cpp
+    ../resourceBroker/commandTemplate.cpp)
+target_include_directories(native_backend_production_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
+target_compile_definitions(native_backend_production_tests PRIVATE NATIVE_BACKEND_PRODUCTION_TEST_MAIN=1)
+target_compile_features(native_backend_production_tests PRIVATE cxx_std_20)
+add_test(NAME native_backend_production COMMAND native_backend_production_tests)
+set_tests_properties(native_backend_production PROPERTIES
+    PASS_REGULAR_EXPRESSION "native_backend_production: ok"
+    FAIL_REGULAR_EXPRESSION "FAILED")

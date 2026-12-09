@@ -119,6 +119,10 @@ ValidationResult ResourceBroker::ValidateTemplate(const CommandTemplate& tmpl, c
 			add(MismatchReason::StaleGeneration, HandleString(requirement.expected_handle), "<stale>");
 		} else if (!backing_.QueryResource(requirement.expected_handle.backing_id).has_value()) {
 			add(MismatchReason::UnknownResource, HandleString(requirement.expected_handle), "<backing vanished>");
+			// Lazily invalidate (generation bump) so a later re-registration of
+			// this backing_id cannot resurrect the template's expected handle;
+			// a second requirement on the same id then reports StaleGeneration.
+			InvalidateOverlayLocked(requirement.expected_handle.backing_id);
 		} else if (requirement.required_owner != BackendOwner::Unowned) {
 			const Overlay* overlay = FindOverlayLocked(requirement.expected_handle.backing_id);
 			if (overlay == nullptr || overlay->owner != requirement.required_owner || overlay->in_handoff) {

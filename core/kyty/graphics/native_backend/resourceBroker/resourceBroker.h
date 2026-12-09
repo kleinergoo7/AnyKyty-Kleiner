@@ -73,8 +73,23 @@ public:
 	// are dropped (later Release/Accept calls fail), the generation is
 	// bumped and pass usages are discarded. Unknown backing_id fails.
 	StatusResult InvalidateBackingResource(uint64_t backing_id);
+	// Forgets a detached (non-attached) overlay tombstone, freeing its
+	// per-backing_id map entry. PRECONDITION: the backing store guarantees
+	// this backing_id is never reused (MemoryTrackerBackingStore's monotonic
+	// range tokens satisfy this; a generic store that reuses ids must NOT
+	// prune, or generation restarts at 1 and a stale handle could alias the
+	// next incarnation). Fails UnknownResource with no tombstone and
+	// StillReferenced while attached. The next Attach of a pruned id starts
+	// again at generation 1, which is exactly why the precondition matters.
+	StatusResult PruneDetachedOverlay(uint64_t backing_id);
 	// Live merged view: overlay owner/refcount + backing desc/residency/
 	// dirty state. Nullopt for stale handles or vanished backing resources.
+	// Vanish is detected lazily here: a handle whose backing resource has
+	// vanished without InvalidateBackingResource() is invalidated (generation
+	// bumped, tokens/handoff dropped) before returning nullopt, so a backing
+	// store that later re-registers the same backing_id cannot resurrect the
+	// stale handle. (Lookup is const for callers; the overlay maps are
+	// mutable precisely for this lazy invalidation.)
 	[[nodiscard]] std::optional<ResourceInfo> Lookup(ResourceHandle handle) const;
 	// Count of live overlays (attached backing resources), NOT a global
 	// resource count -- the backing store owns that domain.
@@ -147,8 +162,10 @@ private:
 	// Shared stale-handle classification. Caller holds mutex_.
 	[[nodiscard]] BrokerError ClassifyHandleLocked(ResourceHandle handle) const noexcept;
 	// Drops tokens/handoff/usages for one backing_id and bumps generation.
-	// Caller holds mutex_; overlay must exist.
-	void InvalidateOverlayLocked(uint64_t backing_id);
+	// Caller holds mutex_; overlay must exist. Const because the lazy
+	// vanish-invalidation paths (Lookup/DeriveBarriers/ValidateTemplate) are
+	// const; the maps it mutates are mutable.
+	void InvalidateOverlayLocked(uint64_t backing_id) const;
 	BrokerResult<OwnershipToken> AcquireLocked(ResourceHandle handle, BackendOwner owner, AccessMode access);
 	OwnershipToken IssueTokenLocked(ResourceHandle handle, BackendOwner owner);
 
@@ -158,10 +175,13 @@ private:
 	uint64_t next_token_id_ = 1;
 	uint64_t next_handoff_id_ = 1;
 	uint64_t timeline_value_ = 0;
-	std::unordered_map<uint64_t, Overlay> overlays_; // backing_id -> overlay (+tombstones)
-	std::unordered_map<uint64_t, TokenRecord> active_tokens_;     // token_id -> record
-	std::unordered_map<uint64_t, HandoffRecord> pending_handoffs_; // handoff_id -> record
-	std::unordered_map<uint64_t, std::vector<UsageDeclaration>> pass_usages_; // pass value -> declarations
+	// The overlay/token/handoff/usage maps are mutable so the const query
+	// paths can lazily invalidate a vanished backing resource (generation
+	// bump) under mutex_ instead of leaving a resurrectable stale handle.
+	mutable std::unordered_map<uint64_t, Overlay> overlays_; // backing_id -> overlay (+tombstones)
+	mutable std::unordered_map<uint64_t, TokenRecord> active_tokens_;     // token_id -> record
+	mutable std::unordered_map<uint64_t, HandoffRecord> pending_handoffs_; // handoff_id -> record
+	mutable std::unordered_map<uint64_t, std::vector<UsageDeclaration>> pass_usages_; // pass value -> declarations
 };
 
 } // namespace Libs::Graphics::NativeBackend
