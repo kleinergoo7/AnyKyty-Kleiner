@@ -27,3 +27,24 @@ add_test(NAME rage_native_resource_broker COMMAND rage_native_resource_broker_te
 set_tests_properties(rage_native_resource_broker PROPERTIES
     PASS_REGULAR_EXPRESSION "rage_native_resource_broker: ok"
     FAIL_REGULAR_EXPRESSION "FAILED")
+
+# Adapter-layer test (MemoryTrackerBackingStore range tokens, fake timeline
+# handoff gate). The TU is macro-guarded the same way as
+# resourceBrokerTest.cpp, so kyty_gpu's graphics/**/*.cpp glob still sees an
+# empty TU there. The real MemoryTracker/GuestMirror/Vulkan-backed classes
+# need ANYPS5_KYTY (set by the kyty_gpu target) and are compile-checked in
+# that build instead; this target covers the GPU-free logic over fakes.
+add_executable(rage_native_adapter_tests
+    adapterTest.cpp
+    ../adapter/memoryTrackerBacking.cpp
+    ../adapter/timelineSync.cpp
+    ../resourceBroker/resourceBroker.cpp
+    ../resourceBroker/commandTemplate.cpp)
+target_include_directories(rage_native_adapter_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
+target_compile_definitions(rage_native_adapter_tests PRIVATE RAGE_NATIVE_ADAPTER_TEST_MAIN=1)
+target_compile_features(rage_native_adapter_tests PRIVATE cxx_std_20)
+
+add_test(NAME rage_native_adapter COMMAND rage_native_adapter_tests)
+set_tests_properties(rage_native_adapter PROPERTIES
+    PASS_REGULAR_EXPRESSION "rage_native_adapter: ok"
+    FAIL_REGULAR_EXPRESSION "FAILED")

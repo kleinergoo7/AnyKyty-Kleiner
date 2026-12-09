@@ -1,0 +1,19 @@
+[package]
+name = "rage-catalog"
+version = "0.1.0"
+edition = "2021"
+description = "Offline AOT shader catalog parser/validator/scheduler with Python-prototype digest parity"
+license = "GPL-2.0-only"
+
+[lib]
+name = "rage_catalog"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rage-catalog"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
