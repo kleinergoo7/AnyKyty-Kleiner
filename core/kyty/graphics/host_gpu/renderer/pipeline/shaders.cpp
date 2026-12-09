@@ -1216,7 +1216,13 @@ struct GraphicsLayoutBindings {
 
 	void ApplyLibrary(GraphicContext& graphics, PipelineCache::Pipeline& layout, PipelineLibraryPart part) const {
 		EXIT_IF(!SplitDescriptorSets(graphics));
+		// Single-producer stamping (D5581_FIX.md): library layout objects must
+		// carry the same mesh_record_push / push_stages derivation as Apply().
+		layout.mesh_record_push = mesh_as_compute;
 		layout.push_stages       = GraphicsPushStages(graphics);
+		if (mesh_as_compute) {
+			layout.push_stages |= vk::ShaderStageFlagBits::eCompute | vk::ShaderStageFlagBits::eVertex;
+		}
 		layout.split_sets        = true;
 		const bool fragment_part = part == PipelineLibraryPart::FragmentShader;
 		layout.uses_ray_query    = fragment_part ? fragment_ray_query : pre_ray_query;
@@ -1247,7 +1253,7 @@ public:
 		with_depth = rendering.depth_format != vk::Format::eUndefined ||
 		             rendering.stencil_format != vk::Format::eUndefined;
 		mesh            = stages[0] != nullptr && vertex.info.stage == ShaderType::Mesh;
-		mesh_as_compute = mesh && !graphics.mesh_shader_enabled;
+		mesh_as_compute = MeshAsCompute(graphics, stages[0]);
 		const bool rect_list = static_params.patch_control_points != 0 && stages[1] == nullptr;
 
 		if (vertex.mesh_task) {
@@ -1658,6 +1664,59 @@ public:
 
 }
 
+bool MeshAsCompute(const GraphicContext& graphics, const ShaderModule* stage0) {
+	return stage0 != nullptr && stage0->info.stage == ShaderType::Mesh && !graphics.mesh_shader_enabled;
+}
+
+bool ValidatePipelinePushStages(const PipelineCache::Pipeline&    pipeline,
+                                std::span<const ShaderModule* const> stages, vk::PipelineBindPoint bind_point,
+                                std::string_view route, bool require_mesh_compute_pipeline) {
+	bool ok = true;
+	const auto fail = [&](const ShaderModule* stage, const char* stage_kind) {
+		ok = false;
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "descriptor stage mismatch (creation): route={} stage={} kind={} shader=0x{:016x} push_stages=0x{:x} "
+		    "mesh_record_push={} bind_point={} layout={:p} mesh_compute={:p}\n",
+		    route, stage != nullptr ? static_cast<int>(stage->info.stage) : -1, stage_kind,
+		    stage != nullptr ? stage->info.shader_hash : uint64_t {0},
+		    static_cast<unsigned>(static_cast<VkShaderStageFlags>(pipeline.push_stages)),
+		    pipeline.mesh_record_push ? 1 : 0, static_cast<int>(bind_point),
+		    static_cast<const void*>(pipeline.pipeline_layout),
+		    static_cast<const void*>(pipeline.mesh_compute_pipeline)));
+	};
+	// H3 guard: mesh_record_push without eCompute|eVertex in the push range
+	// would pass the stage check via the exemption yet push into a range the
+	// compute/readback stages cannot see (zeroed guest data).
+	if (pipeline.mesh_record_push &&
+	    !(pipeline.push_stages & vk::ShaderStageFlagBits::eCompute &&
+	      pipeline.push_stages & vk::ShaderStageFlagBits::eVertex)) {
+		const ShaderModule* mesh_stage = nullptr;
+		for (const auto* stage: stages) {
+			if (stage != nullptr && stage->info.stage == ShaderType::Mesh) mesh_stage = stage;
+		}
+		fail(mesh_stage, "mesh_record_push-range");
+	}
+	bool mesh_stage_seen = false;
+	for (const auto* stage: stages) {
+		if (stage == nullptr) continue;
+		const bool is_mesh = stage->info.stage == ShaderType::Mesh;
+		mesh_stage_seen |= is_mesh;
+		// The single documented exemption (MESH_AND_REDUCTIONS.md §2.4(3)):
+		// guest Mesh executed as compute under mesh_record_push. At final
+		// validation the mesh compute pipeline must also exist.
+		const bool mesh_exempt = is_mesh && pipeline.mesh_record_push &&
+		                         (!require_mesh_compute_pipeline || pipeline.mesh_compute_pipeline != nullptr);
+		if (!mesh_exempt && !(pipeline.push_stages & NativeShaderStage(stage->info.stage))) {
+			fail(stage, "uncovered-stage");
+		}
+	}
+	if (pipeline.mesh_record_push && require_mesh_compute_pipeline &&
+	    pipeline.mesh_compute_pipeline == nullptr && !mesh_stage_seen) {
+		fail(nullptr, "mesh_record_push-without-stage-or-compute");
+	}
+	return ok;
+}
+
 struct MeshFallbackSetup {
 	ShaderModule       readback_vs {};
 	GraphicsPipelineKey key {};
@@ -1732,6 +1791,13 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             bool*                                      restored) {
 	GraphicsPipelineState state(graphics, key, stages, true);
 	state.ApplyLayout(pipeline);
+	// Creation-time validation (D5581_FIX.md). This route is void and its
+	// neighbours already EXIT on vkCreate failure, so there is no clean
+	// error channel; failing here (before any recording) with the exact
+	// fields is strictly better than the commit-time 5581 canary.
+	if (!ValidatePipelinePushStages(pipeline, stages, vk::PipelineBindPoint::eGraphics, "internal-layout", false)) {
+		EXIT("descriptor stage mismatch (creation): route=internal-layout\n");
+	}
 	if (state.mesh_as_compute) {
 		// The whole/library paths would build an invalid mesh pipeline from a
 		// GLCompute module; keep the readback path in the internal creation route.
@@ -1748,6 +1814,12 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			EXIT("vkCreateGraphicsPipelines (mesh readback) failed: %s\n",
 			     vk::to_string(result).c_str());
 		}
+		// Final mesh-as-compute validation: the documented exemption now
+		// also requires the mesh compute pipeline PrepareMeshFallback made.
+		if (!ValidatePipelinePushStages(pipeline, stages, vk::PipelineBindPoint::eCompute,
+		                                "internal-mesh-as-compute", true)) {
+			EXIT("descriptor stage mismatch (creation): route=internal-mesh-as-compute\n");
+		}
 		return;
 	}
 	const auto result = state.Create(driver_cache, pipeline.pipeline_layout, {}, pipeline.pipeline);
@@ -1758,24 +1830,40 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		     vk::to_string(result).c_str(), state.mesh ? "ms" : "vs", state.Hash(0), state.Hash(1),
 		     state.Hash(2), state.Hash(3));
 	}
+	if (!ValidatePipelinePushStages(pipeline, stages, vk::PipelineBindPoint::eGraphics, "internal", false)) {
+		EXIT("descriptor stage mismatch (creation): route=internal\n");
+	}
 }
 
 void CreateGraphicsLibraryLayout(GraphicContext& graphics, PipelineCache::Pipeline& layout,
                                  const std::array<const ShaderModule*, 4>& stages, PipelineLibraryPart part) {
-	GraphicsLayoutBindings(stages, layout.native_bindings).ApplyLibrary(graphics, layout, part);
+	const bool mesh_as_compute = MeshAsCompute(graphics, stages[0]);
+	GraphicsLayoutBindings(stages, layout.native_bindings, mesh_as_compute).ApplyLibrary(graphics, layout, part);
+	// Void signature shared with non-owned callers (warmup/manifest): no clean
+	// error channel exists here, so a stamping-invariant failure EXITs at
+	// creation time (full fields logged by the validator) instead of relying
+	// on the commit-time descriptors.cpp:5581 canary mid-record. See D5581_FIX.md.
+	if (!ValidatePipelinePushStages(layout, stages, vk::PipelineBindPoint::eGraphics, "library-layout", false)) {
+		EXIT("descriptor stage mismatch (creation): route=library-layout\n");
+	}
 }
 
 void CreateGraphicsPipelineLayout(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                                   const GraphicsPipelineKey&,
                                   const std::array<const ShaderModule*, 4>& stages) {
-	const bool mesh_as_compute = stages[0] != nullptr &&
-	                             stages[0]->info.stage == ShaderType::Mesh &&
-	                             !graphics.mesh_shader_enabled;
+	const bool mesh_as_compute = MeshAsCompute(graphics, stages[0]);
 	// CreateLayouts() extends the single push range when mesh_record_push is set; it
 	// must be known before the layout is built.
 	pipeline.mesh_record_push = mesh_as_compute;
 	GraphicsLayoutBindings(stages, pipeline.native_bindings, mesh_as_compute)
 	    .Apply(graphics, pipeline);
+	// Void signature shared with non-owned callers (warmup/manifest): no clean
+	// error channel exists here, so a stamping-invariant failure EXITs at
+	// creation time (full fields logged by the validator) instead of relying
+	// on the commit-time descriptors.cpp:5581 canary mid-record. See D5581_FIX.md.
+	if (!ValidatePipelinePushStages(pipeline, stages, vk::PipelineBindPoint::eGraphics, "layout", false)) {
+		EXIT("descriptor stage mismatch (creation): route=layout\n");
+	}
 }
 
 vk::Result CreateGraphicsPipelineWhole(GraphicContext& graphics, const PipelineCache::Pipeline& layout,
@@ -1783,6 +1871,20 @@ vk::Result CreateGraphicsPipelineWhole(GraphicContext& graphics, const PipelineC
                                        const std::array<const ShaderModule*, 4>& stages,
                                        vk::PipelineCache cache, vk::PipelineCreateFlags flags,
                                        vk::Pipeline& out, bool* restored) {
+	// Admission (D5581_FIX.md): the whole-pipeline route cannot honour
+	// mesh-as-compute (no readback VS / mesh_compute_pipeline is created
+	// here; the guest module is GLCompute). Clean Result failure: every
+	// caller already handles a non-success result. Equivalent to the
+	// Now/Fast rejections in pipelineCache.cpp.
+	if (MeshAsCompute(graphics, stages[0])) {
+		if (restored != nullptr) *restored = false;
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "descriptor stage mismatch (creation): route=whole-reject stage={} shader=0x{:016x} "
+		    "mesh_record_push={} mesh_compute={:p}\n",
+		    static_cast<int>(stages[0]->info.stage), stages[0]->info.shader_hash,
+		    layout.mesh_record_push ? 1 : 0, static_cast<const void*>(layout.mesh_compute_pipeline)));
+		return vk::Result::eErrorInitializationFailed;
+	}
 	GraphicsPipelineState state(graphics, key, stages, true);
 	const auto            result = state.Create(cache, layout.pipeline_layout, flags, out);
 	if (restored != nullptr) *restored = state.Restored();
@@ -1801,6 +1903,17 @@ BuiltGraphicsPipelineLibrary CreateGraphicsPipelineLibrary(
     GraphicContext& graphics, vk::PipelineLayout layout, bool, const GraphicsPipelineKey& key,
     const std::array<const ShaderModule*, 4>& stages, PipelineLibraryPart part, vk::PipelineCache cache,
     vk::PipelineCreateFlags flags) {
+	// Admission (D5581_FIX.md): a pre-rasterization library part would embed
+	// the GLCompute mesh module as an eMeshEXT stage. Fragment-only parts
+	// embed no mesh stage and stay allowed. Clean failure: {} is the
+	// existing failure return of this function.
+	if (part == PipelineLibraryPart::PreRasterization && MeshAsCompute(graphics, stages[0])) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "descriptor stage mismatch (creation): route=library-pre-raster-reject stage={} "
+		    "shader=0x{:016x}\n",
+		    static_cast<int>(stages[0]->info.stage), stages[0]->info.shader_hash));
+		return {};
+	}
 	const uint32_t acquired = part == PipelineLibraryPart::PreRasterization ? 0x7u
 	                          : part == PipelineLibraryPart::FragmentShader ? 0x8u
 	                                                                        : 0u;
@@ -2117,6 +2230,26 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                                  const ShaderModule& module, vk::PipelineCache driver_cache,
                                  ComputePipelineCacheMode cache_mode, std::chrono::nanoseconds* driver_time) {
+	// Admission, before any layout is created (D5581_FIX.md, H2): a pure
+	// compute pipeline stamps push_stages=eCompute / mesh_record_push=false
+	// below, so a guest Mesh module could never pass the 5581 coverage rule
+	// against it. The mesh-as-compute GLCompute pipeline is built only by
+	// PrepareMeshFallback on the internal graphics route. Clean Result
+	// failure; correct (Compute-stage) pipelines are unaffected.
+	if (module.info.stage == ShaderType::Mesh) {
+#if defined(ANYPS5_KYTY)
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "descriptor stage mismatch (creation): route=compute-reject stage={} shader=0x{:016x} "
+		    "push_stages=0x{:x} mesh_record_push=0 bind_point={} mesh_compute={:p}\n",
+		    static_cast<int>(module.info.stage), module.info.shader_hash,
+		    static_cast<unsigned>(static_cast<VkShaderStageFlags>(vk::ShaderStageFlagBits::eCompute)),
+		    static_cast<int>(vk::PipelineBindPoint::eCompute),
+		    static_cast<const void*>(pipeline.mesh_compute_pipeline)));
+#else
+		(void)graphics;
+#endif
+		return vk::Result::eErrorInitializationFailed;
+	}
 	const bool lookup = cache_mode == ComputePipelineCacheMode::Lookup;
 	vk::PipelineShaderStageCreateInfo                     comp_shader_stage_info {};
 	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo comp_subgroup_size {};

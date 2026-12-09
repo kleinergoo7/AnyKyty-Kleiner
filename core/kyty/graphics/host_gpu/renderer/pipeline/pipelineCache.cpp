@@ -6443,8 +6443,7 @@ bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const Graphics
                                               const std::array<const ShaderModule*, 4>& stages, GraphicsProbe probe) {
 	// Mesh-as-compute needs the readback setup in CreatePipelineInternal; the
 	// whole/library paths would build an invalid mesh pipeline from a GLCompute module.
-	if (stages[0] != nullptr && stages[0]->info.stage == ShaderType::Mesh &&
-	    !m_graphics.mesh_shader_enabled) {
+	if (MeshAsCompute(m_graphics, stages[0])) {
 		return false;
 	}
 	if (m_graphics.precache_rebuild_vulkan) return false;
@@ -6484,8 +6483,7 @@ bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const Graphic
 	auto& route = PipelineRouteNote();
 	// The library and driver-cache paths never create mesh_compute_pipeline or the
 	// readback vertex shader, so route mesh-as-compute through CreatePipelineInternal.
-	if (stages[0] != nullptr && stages[0]->info.stage == ShaderType::Mesh &&
-	    !m_graphics.mesh_shader_enabled) {
+	if (MeshAsCompute(m_graphics, stages[0])) {
 		route = "mesh-as-compute";
 		return false;
 	}
@@ -6569,6 +6567,24 @@ PipelineCache::Pipeline* PipelineCache::LinkReadyGraphicsPipeline(const Graphics
 		if (m_claimed_graphics.contains(key)) return nullptr;
 		ClaimPipeline(key);
 	}
+	// Mesh-as-compute admission, equivalent to CreateGraphicsPipelineNow/Fast
+	// (D5581_FIX.md): this route never creates mesh_compute_pipeline or the
+	// readback vertex shader, and its pre-rasterization library part would
+	// embed the GLCompute mesh module as an eMeshEXT stage. Stamping
+	// mesh_record_push correctly (CreateGraphicsPipelineLayout) is not
+	// enough: renderDraw's mesh-as-compute block requires
+	// mesh_compute_pipeline != nullptr, so a linked result would silently
+	// skip every mesh draw. Reject cleanly (same cleanup as a failed link);
+	// the synchronous internal route creates it properly.
+	if (MeshAsCompute(m_graphics, stages[0])) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "descriptor stage mismatch (creation): route=link-ready-reject stage={} shader=0x{:016x}\n",
+		    static_cast<int>(stages[0]->info.stage), stages[0]->info.shader_hash));
+		m_unlinkable_graphics.insert(key);
+		std::scoped_lock lock(m_async_mutex);
+		m_claimed_graphics.erase(key);
+		return nullptr;
+	}
 	const auto started = std::chrono::steady_clock::now();
 	Pipeline   created;
 	CreateGraphicsPipelineLayout(m_graphics, created, key, stages);
@@ -6635,8 +6651,7 @@ void PipelineCache::PrepareGraphicsLibraries(const HW::Context& context, const H
 	}
 	// Mesh-as-compute cannot be prepared as a graphics library; defer it to the
 	// internal pipeline creation path.
-	if (stages[0] != nullptr && stages[0]->info.stage == ShaderType::Mesh &&
-	    !m_graphics.mesh_shader_enabled) {
+	if (MeshAsCompute(m_graphics, stages[0])) {
 		return;
 	}
 	struct Last {

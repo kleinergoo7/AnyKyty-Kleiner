@@ -1509,6 +1509,19 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);
 [[nodiscard]] bool ValidNativeGraphicsStages(const GraphicsPipelineKey& key,
                                              const std::array<const ShaderModule*, 4>& stages);
 
+#if defined(ANYPS5_KYTY)
+// Single producer of the mesh-as-compute derivation (guest Mesh stage on a
+// device without native mesh shaders). See D5581_FIX.md.
+[[nodiscard]] bool MeshAsCompute(const GraphicContext& graphics, const ShaderModule* stage0);
+// Creation-time equivalent of the descriptors.cpp:5581 canary: every stage
+// must be covered by pipeline.push_stages, except guest Mesh under
+// mesh_record_push (which additionally requires mesh_compute_pipeline when
+// require_mesh_compute_pipeline is set). Logs the exact mismatch fields.
+[[nodiscard]] bool ValidatePipelinePushStages(const PipelineCache::Pipeline&    pipeline,
+                                              std::span<const ShaderModule* const> stages,
+                                              vk::PipelineBindPoint             bind_point, std::string_view route,
+                                              bool require_mesh_compute_pipeline);
+#endif
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
