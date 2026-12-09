@@ -738,6 +738,32 @@ larger slot is being added. No geometry/stretch changed.
 
 ### Active optimization wave (checkpoint `b1d707cd2f`)
 
+### E1 upload-drain residual removed (checkpoint `5170372a6c`)
+
+`BufferCache::FinishHostCopies()` had one caller, image-heap fill, and drained
+all guest->staging copies. `HostCopyQueue` now tracks destination ranges and
+`UploadMemory()` waits only for copies whose destination overlaps the mapped
+staging range; the global drain is legacy-gated. Regression passes
+(destination-disjoint no wait, overlap waits, bytes intact).
+
+Same-binary A/B 120 s warm, after first present:
+
+| | E1 before | upload new | legacy control |
+|---|---:|---:|---:|
+| frames/span | 2,259/80.09 s | 1,480/51.59 s | 1,399/52.70 s |
+| FPS | 28.21 | 28.69 | 26.54 |
+| p50/p90 | 33.44/42.96 ms | 33.35/36.02 ms | 33.35/35.64 ms |
+| wait_copies total | 11,914 ms | **129.7 ms** | 3,279 ms |
+| upload wait | 11,102 ms | **94.4 ms** | 2,506 ms |
+| upload wait/GiB | 156.9 ms | **10.8 ms** | 124.9 ms |
+
+Phases differ, so FPS is not phase-matched; the per-byte attribution is
+unambiguous. Both runs no failures, 0 skipped/null/defects, no device loss.
+Remaining 94 ms is genuine staging overlap plus protection wait. `<data-disk>` hit
+99%; duplicated benchmark/seed cache copies were pruned, canonical
+`m1/fresh-0x6d316672657377/PipelineCache.pre` retained.
+
+
 - E1 callback drain verified/checkpointed; next host-copy residual is upload-side
   `BufferCache::FinishHostCopies` (~11.1 s).
 - M5 mirror pressure: profile shows 1.8 -> 5.3 GiB growth, wait_copies 1.8 -> 33
