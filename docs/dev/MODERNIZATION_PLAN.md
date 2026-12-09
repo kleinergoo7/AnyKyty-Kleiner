@@ -713,6 +713,23 @@ No emulator, build, test or background job remains running. No M5/M6.
 
 ### Measurement baseline (2026-12-09)
 
+### Measured profiling outcome and active optimization
+
+`profiling/2026-12-09-warm-baseline/REPORT.md` separates startup from steady
+state: first frame 39.317 s; after first present 2,734 frames/125.151 s =
+21.85 FPS, p50 34.5 ms, p90 50.3 ms. Startup is 4,724 preparation jobs / 293.5
+s worker CPU but only 9.3 s driver compile. Steady-state bottleneck #1 is host
+copy draining: `wait_copies` 43.3 s + `callback` 21.3 s = 64.6 s of 106.9 s
+(60.4%), with the queue drained before every callback (55 callbacks/frame).
+The scene drifts 33 -> 51.4 ms as the mirror grows 1,848 -> 5,283 MiB. Late
+transition: 70 graphics + 1 compute post-start compiles, 15.2 s + 8.0 s stalls.
+GPU is not the limit: 6.5 ms busy vs 34-51 ms frames.
+
+Active experiments: E1 host-copy drain (smallest measured change; target
+wait_copies <5 s, late p50 33-36 ms), E3 transition precompile (pipeline stream),
+E4 startup preparation jobs, E5 mirror growth/eviction (after E1 profiling).
+
+
 - Cold: `m1/fresh-0x6d316672657377/`, 907 s, no device loss, 666 s of
   foreground compilation, ~0 FPS end. Valid cold-cache evidence.
 - Warm reachable scene: `bench/warm-0x62656e636831/`, 2,735 frames/172.5 s =
