@@ -780,6 +780,29 @@ pipeline compilation.
 
 ### Ring fix confirmed; next blocker is a descriptor stage mismatch (2026-12-09)
 
+### Mirror-window repack livelock (2026-12-09)
+
+The 240 s diagnostic run (`gameplay/input-0x696e70757437`, seed-base-8) did not
+reach the descriptor mismatch: it aborted at ~85 s with
+`the GPU requested an unadmitted mirror range 0x1009d50000+0x2c0000`. The
+40 GiB mirror had 2,013/2,560 slots used, 0 pinned, 547 free. The range needs
+windows `0x1009/0x100a` adjacent, while another range anchors `0x100a` next to
+`0x100b/0x100c`. Local reclamation moved the shared `0x100a` back and forth;
+after four repacks in 2 s it refused.
+
+First attempt: prefer the higher neighbour in `Relocate` so `0x1009` moves next
+to `0x100a` and the other range keeps its adjacency. This broke the existing
+admission invariant (`kyty_shim_mirror_admission`: "failed host placement
+cancels its admission") and was reverted. The table's placement semantics must
+not change.
+
+New fix: at the repack limit, evict and drop only the requested range's own
+scattered windows, then place them fresh in a free run. The shared neighbour
+stays where the other range anchored it, breaking the cycle without moving it.
+Pinned windows are never dropped; the old refusal remains the fallback. Build
+and the admission test are running; gameplay verification is pending.
+
+
 The unconditional count-loop validation removed the late-scene ring. A 240 s
 seeded input run (`gameplay/input-0x696e70757435`, seed-base-7, M5 early)
 reached a full-screen rendered night-city frame at ~240 s with an empty kernel
