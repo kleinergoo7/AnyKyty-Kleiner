@@ -1,9 +1,11 @@
 # Linux runtime deployment and visual evidence — 2026-12-08
 
 Status: **the branch-exact guest PRX set is staged and deployed, and real Linux
-sessions present frames. The M1 15-minute gate did not pass: the async-off
-attempt ended at 480 s with `VK_ERROR_DEVICE_LOST` after an amdgpu ring timeout.
-The loading/start artwork is half-size at the top-left; its cause is still open.**
+sessions present frames. The M1 15-minute gate did not pass: the latest fresh,
+unguarded, configuration-matched attempt ended at 588 s with an amdgpu ring
+reset/device wedge (`kytyGpuRecord`); earlier 480 s and 203 s runs are
+historical. The loading/start artwork is half-size at the top-left; its cause is
+still open and the loading command buffer/FSR writes remain uncaptured.**
 
 ## Runtime composition
 
@@ -185,6 +187,6 @@ Both attempts are recorded; neither is M1 acceptance.
   no `KYTY_GUARD_PIXEL_LOOPS`, distinct stamp `0x6d316672657368`.
 - Result: **failed** at 588 s with `amdgpu ring gfx timeout`, device wedged;
   the kernel names the `kytyGpuRecord` thread. No guard marks (guard unset).
-  Evidence: `m1/fresh-0x6d316672657368/` (`result.txt`, `kernel.txt`).
+  Evidence: `m1/fresh-0x6d316672657368/` (`session.log` shows exit 65 at 588 s, `kernel.txt`; `result.txt` records only the wrapper rc).
 - The count image remains GPU-local and could not be sampled by host backing;
   see `M4A_LOOP_SEMANTICS.md` and `shader-count/REPORT.md` §5.
