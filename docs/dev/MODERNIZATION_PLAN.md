@@ -26,6 +26,7 @@ revision history.
 | 1.10 | 2026-12-08 | Final one-revision build pass at `fe0dfcc96e1b`: Linux Clang, Linux GCC and win-gcc are full 413-PRX builds; win-llvm is a DLL/host build with 18 PRX (6 PE static incl. the rebuilt `kyty_gpu.prx`), not the 413 guest set. Regressions 34/34 and M3 13/13 (11 pass, 2 skips); M1 and the graphics FSR proof remain open. |
 | 2.0 | 2026-12-08 | Capture-first Phase 8 order: targeted/out-of-band capture and producer-consumer tracking first; then shader count-producer/cost/synchronization analysis; then M4b demand-handoff robustness; then graphics loading-path/FSR capture and source fix; then full Windows LLVM-MinGW guest-library build; then fresh-cache unguarded M1 and the final same-revision four-build/regression/review gate. M3 remains closed; M5/M6 out of scope. |
 | 2.1 | 2026-12-09 | Capture-first implementation at `aab62aaa24`: targeted ranges/out-of-band triggers/producer-consumer/front-end records, periodic and pure-sampler snapshots; M4b demand liveness+vanished-job test; per-frame FSR window lifecycle; four full 413-PRX builds at one revision (Linux Clang/GCC, win-gcc, win-llvm full guest). Fresh unguarded M1 still fails at 588 s with a ring timeout; count-image bytes remain GPU-local/uncaptured. |
+| 2.2 | 2026-12-09 | Post-review execution: renderer-owned async GPU readback first, then count-image/sharder correctness and loading/FSR capture, pipeline reliability (`StartupJobsYieldToTheTitle`, warm-store RADV SIGSEGV), fresh unguarded 900 s M1, four-build/regression/review final gate. Preserve `aab62aaa24`; no M5/M6. |
 
 | 1.3 | 2026-12-08 | Phase 5 inventory: Linux GCC and both Windows relinker components build; Windows PE static checks pass. Linux Clang must build in the Ubuntu noble rootfs (host Fedora clang lacks libc++ headers). M4a first batch reverted: upstream has no common ancestor and its diff removes local features; targeted model port required. |
 
@@ -616,3 +617,37 @@ inert unless the title writes `PA_SC_FSR_ENABLE`; loading path out-of-band).
 Subagents must not edit the same files. Builds/runtime are serialized with the
 persistent build lock; evidence stays under `<data-disk>/anykyty-test/phase8-20261208/`.
 No M5/M6. Windows validation remains offline-only.
+
+
+## 21. Post-review execution — GPU readback first (2026-12-09)
+
+Baseline: source checkpoint `aab62aaa24`, docs tip `c7940eb3db`. Both final
+reviews approved the evidence, but M1 and the count-image/loading proof remain
+blocked because watched images are GPU-local and every available host readback
+path is illegal or blocked.
+
+Order:
+
+1. **readback** — renderer-owned asynchronous staging readback on the GPU
+   thread: image/buffer copy, tiling/subresources/layout transitions, timeline
+   fence/deferred lifetime, bounded host-visible pool. No `HoldSubmissions`, no
+   blocking of the GPU recording thread, no helper-thread Vulkan access.
+2. **shader-count** — capture the actual count image/producer resources; explain
+   how a mathematically <=12-iteration loop reaches 16,384; fix semantics or
+   synchronization, never a permanent cap.
+3. **graphics-loading** — capture the loading draw, viewport/scissor,
+   resolution constants, render-target extent and FSR writes; fix quarter-screen
+   at source; no unconditional stretch.
+4. **pipeline-reliability** — resolve `StartupJobsYieldToTheTitle`; investigate
+   the warm-store RADV SIGSEGV; distinguish manifest restoration from actual
+   elimination of runtime driver compilation.
+5. **M1** — fresh configuration-matched caches, unguarded 900 s, no ring reset;
+   screenshots, rendered FPS, desktop stability.
+6. **final** — four builds at one revision, Linux regressions, offline Windows
+   static validation, both reviews.
+
+Parallel waves: readback + pipeline-reliability start first; shader/graphics
+static preparation in parallel; captures and fixes after readback; M1 after
+fixes; four-build/review last. Disjoint file ownership; builds/runtime serialized
+with the persistent lock; evidence under
+`<data-disk>/anykyty-test/phase8-20261208/`. No M5/M6.
