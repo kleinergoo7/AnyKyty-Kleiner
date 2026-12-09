@@ -717,6 +717,18 @@ No emulator, build, test or background job remains running. No M5/M6.
 
 ### Count-image source status
 
+### Gameplay/PM4 status
+
+The 123 s 1920x1080 seeded abort was decoded: `0x0059b=0xc0032400`
+(IT_DRAW_INDIRECT, 5 dwords), followed by `0x005a0=0x00000000`, a **PM4 type-0
+count-0 NOP/filler**. `ProcessPm4` indexed the type-3 opcode table for header 0
+and used type-3 length, so it aborted. Fix: type-aware `PacketSizeDw` (type-0
+count+1), NOP handling before the type-3 table, explicit rejection of type-0
+register writes, richer unknown-packet logging, and `kyty_shim_pm4_nop`
+regression covering the exact 2,700-dword tail. No unsupported operation is
+ignored.
+
+
 Static analysis rules out producer and reduction errors: a live non-sentinel
 lane reads a real word with `high16=0xffff`; storage/sampled descriptors resolve
 to one Image/serial/VkImage; the storage-write -> shader-read barrier is
