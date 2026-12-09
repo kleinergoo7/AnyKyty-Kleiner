@@ -249,7 +249,7 @@ leaving it unexplained. Skip entirely for AGC-only titles.
 ## 6. Reference format (verified, with one correction)
 
 Task brief said "game.log DebugCounters lines". Sampled reality
-(55 logs under `<data-disk>/anykyty-test/phase8-20261208/**/game.log`):
+(55 logs under `<evidence-dir>/**/game.log`):
 **no log contains a DebugCounters line.** The reference that exists
 is the cumulative submit-scan line emitted every ≥10 s by
 `GuestGpu::ScanAhead` (`graphicsRun.cpp`:978–989, call sites

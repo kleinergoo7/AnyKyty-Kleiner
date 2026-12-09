@@ -628,7 +628,7 @@ inert unless the title writes `PA_SC_FSR_ENABLE`; loading path out-of-band).
 - `final-gates`: runtime, staging, reviews; no product source.
 
 Subagents must not edit the same files. Builds/runtime are serialized with the
-persistent build lock; evidence stays under `<data-disk>/anykyty-test/phase8-20261208/`.
+persistent build lock; evidence stays under `<evidence-dir>/`.
 No M5/M6. Windows validation remains offline-only.
 
 
@@ -663,7 +663,7 @@ Parallel waves: readback + pipeline-reliability start first; shader/graphics
 static preparation in parallel; captures and fixes after readback; M1 after
 fixes; four-build/review last. Disjoint file ownership; builds/runtime serialized
 with the persistent lock; evidence under
-`<data-disk>/anykyty-test/phase8-20261208/`. No M5/M6.
+`<evidence-dir>/`. No M5/M6.
 
 
 ## 22. Safe checkpoint — 2026-12-09
@@ -677,7 +677,7 @@ Repository state:
   contain the WIP manifest/binary seed.
 - Working tree: clean except the documented `3rdparty/jxrlib` and
   `3rdparty/tracy` submodule dirt.
-- WIP preserved: `<data-disk>/anykyty-test/phase8-20261208/unfinished/ws4-compute-sync/`
+- WIP preserved: `<evidence-dir>/unfinished/ws4-compute-sync/`
   (full diff, untracked archive, pipeline sources, REPORT-compute-sync.md, logs).
 
 Completed and verified:
@@ -1117,7 +1117,7 @@ Acceptance requires:
   metrics, WIP manifest/binary seed).
 - Tested Linux PRX: `0bf918b9...` (pre-seed).
 - Preserved WS4 WIP:
-  `<data-disk>/anykyty-test/phase8-20261208/unfinished/ws4-compute-sync/`.
+  `<evidence-dir>/unfinished/ws4-compute-sync/`.
 - Cold-cache M1 evidence: `m1/fresh-0x6d316672657377/` (907 s, no device loss,
   666 s foreground compilation, ~0 FPS at the end). This remains valid
   cold-cache evidence.

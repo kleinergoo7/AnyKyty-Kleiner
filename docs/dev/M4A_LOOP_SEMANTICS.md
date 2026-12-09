@@ -153,7 +153,7 @@ is a targeted out-of-band/range capture of the count image and producer inputs;
 the capture trigger (`APS5_FRAME_CAPTURE_RANGES`, `APS5_FRAME_CAPTURE_AT_PRESENT`,
 `APS5_FRAME_CAPTURE_AFTER_MS`) is landing in the shared tree. The analysis
 command and strict zero-vs-missing decoder are in
-`<data-disk>/anykyty-test/phase8-20261208/shader-count/`. No cap or semantic
+`<evidence-dir>/shader-count/`. No cap or semantic
 shortcut was added.
 
 ## Capture attempt and residual (2026-12-09, `aab62aaa24`)

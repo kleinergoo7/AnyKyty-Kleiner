@@ -276,7 +276,7 @@ def sprx_pattern(sprx_segs_all, target):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--dump", default="<data-disk>/ps5_dump_gta")
+    ap.add_argument("--dump", required=True, help="path to a private guest-memory dump directory (never commit its contents)")
     ap.add_argument("--top", type=int, default=30)
     ap.add_argument("--examples", type=int, default=5)
     ap.add_argument("--json", default=None, help="write derived stats JSON here")

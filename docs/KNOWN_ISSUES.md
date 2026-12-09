@@ -175,7 +175,7 @@ and scene.
 **Status:** open, architectural; failure mode changed post-v0.1.0, not fixed
 
 The mirror admits a contiguous guest range only when it can place every 16 MiB
-window. On 2026-12-06 GTA VI (`GAME00000` 01.002.001) requested
+window. On 2026-12-06 the PS5 title (`GAME00000` 01.002.001) requested
 `0xb617000000+0x41e9000000` (263.6 GiB, 16,873 windows). The release's segmented
 mirror tops out at 20 x 2 GiB = 40 GiB, and RADV Polaris reports only 128 GiB of
 sparse address space with a 4 GiB `maxBufferSize`. That build refused the range
@@ -390,7 +390,7 @@ are the pre-existing old-shader-model limitation; M4a is the proposed dependency
 for the M1 runtime gate.
 
 M2's capture/replay implementation is pushed but acceptance is incomplete. The
-host round-trip and shader differential pass, but the live GTA VI capture stops
+host round-trip and shader differential pass, but the live the PS5 title capture stops
 after a guest remap, its memory image is stale and no complete frame has been
 replayed deterministically.
 

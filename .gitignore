@@ -101,7 +101,6 @@ downloads/
 *.png
 
 *.json
-!gta6/evidence/2026-12-07/m2/*.json
 !CMakePresets.json
 !demo/web/i18n/*.json
 !/docs/run-report.schema.json
@@ -157,10 +156,31 @@ compute-v1/
 *.obj
 libpkgstream.so
 
-# GTA VI verification evidence is intentionally committed
-!gta6/evidence/**/*.png
-!gta6/evidence/**/*.log
+# Commercial-title verification evidence stays private (hash-anchored only;
+# see gta6/evidence/README.md). Text reports remain tracked.
+gta6/evidence/**
+!gta6/evidence/**/README.md
 !gta6/evidence/**/SHA256SUMS
+!gta6/evidence/**/M1-EVIDENCE.md
+!gta6/evidence/**/M2-EVIDENCE.md
 
 # Rust build output
 rust/anykyty-core/target/
+
+# Publication hygiene: dumps, archives, cores, secrets-adjacent files
+*.zar
+*.rpf
+*.dump
+*.dmp
+core
+core.*
+_FrameProfile/
+node_modules/
+*.tgz
+*.7z
+*.jpeg
+*.webp
+*.crt
+*.der
+.netrc
+.envrc

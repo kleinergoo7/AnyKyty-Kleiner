@@ -9,7 +9,7 @@
 set -euo pipefail
 
 ROOT_DIR=$(cd "$(dirname "$0")/../.." && pwd -P)
-OUT=${OUT:-<data-disk>/anykyty-builds/windows-abi-static}
+OUT=${OUT:-$HOME/anykyty-builds/windows-abi-static}
 LLVM_MINGW_ROOT=${LLVM_MINGW_ROOT:-/opt/llvm-mingw}
 JOBS=${JOBS:-8}
 GCC_CXX=${GCC_CXX:-x86_64-w64-mingw32-g++}

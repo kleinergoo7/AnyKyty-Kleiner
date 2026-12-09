@@ -76,7 +76,7 @@
   records, a self-describing manifest (commit, stamps, device identity,
   settings, expected hashes), `--strict --no-synthesize` replay, and a
   capture-diff tool; host round-trip and shader-differential gates pass,
-  live GTA VI capture is a shader-state record but stops at a guest
+  live the PS5 title capture is a shader-state record but stops at a guest
   remap `[M2][09]`. Plan streams B/I should **extend this**, not build a
   parallel format — `[09]` and `[00 §6]` explicitly say "extend
   aps5-frame, do not replace with GFXReconstruct".
@@ -157,7 +157,7 @@ From `[06]` and `[07]` (Mesa 26.2.8 / main, target RX 580):
 
 | Idea / source | Why it does not apply here |
 |---|---|
-| Whole-title recompilation (Leonida/G6Recomp/ReCity lineage) `[03]` | AnyKyty's proven path is relinker + PRX HLE + shader recompilation `[05][11]`; plan §2 mandates reusing it. ReCity is additionally pre-boot (no draws/present) `[03]`. |
+| Whole-title recompilation (the city/G6Recomp/ReCity lineage) `[03]` | AnyKyty's proven path is relinker + PRX HLE + shader recompilation `[05][11]`; plan §2 mandates reusing it. ReCity is additionally pre-boot (no draws/present) `[03]`. |
 | Xbox D3D12.X interception, DXIL SM6.6, GFX10 decoder/IR, root signatures, WDDM residency, `by_hash` rule tables (larp, Victory) `[01][02]` | Wrong ISA (GFX10 vs guest RDNA1/GFX8-host), wrong API, wrong backend (DXIL vs Vulkan/SPIR-V), title-derived tables legally unusable. |
 | Wave64→Wave32 folding (Victory), Wave32-on-wider-host extraction (lichii) `[02][04]` | Direction is inverted: GFX8 host is wave64-native; guest wave32 needs pairing/64-bit masks, not folding down `[06][00 §5]`. |
 | Native mesh/task shaders, hardware RT/BVH on the target `[05][06]` | GFX10.3+ only in RADV; absent on RX 580. Mesh-as-compute + software BVH walks are the fallback, permanently, on this hardware `[05][11]`. |
@@ -183,7 +183,7 @@ present in-tree block any GPL-3 relicensing of the combined work `[10]`.
 | **Linkable with notice / review** | SPIRV-VM (MIT) `[09]`; SPIRV-Tools/SPIRV-Cross (Apache-2.0) `[09][10]` | ⚠️ **Open blocker**: `THIRD_PARTY_NOTICES.md` records that statically linked SPIRV-Tools in `kyty_gpu.prx` is "not yet compatible with GPL-2.0-only" (KI-21) and needs a recorded decision before publication. The native backend must not widen this exposure. |
 | **External only** | SPIRV-Interpreter (MPL-2.0); SwiftShader if linked `[09][10]` | Keep out of the binary. |
 | **Reference only — no code** (GPL-3.0-or-later) | larp/larp-amd `[01]`, Victory/Hydra `[02]`, ProjectReCity `[03]`, Lichii (GPL-3 whole despite per-file SPDX mix) `[04][10]` | Clean-room facts/behaviour only: no copied code, comments, identifier/table choices, or transliterations `[10]`. Separate-process tools are allowed; in-process linking/integration is not. |
-| **Never** | Leonida/G6Recomp mirrors (404/451/DMCA) `[03]`; Marvisak/VIctory (DMCA) `[02][10]`; no-license and non-commercial repos; Hydra's `bcpack-tables.bin` (outside its own licence) `[02]` | Do not mirror, ingest, or use. |
+| **Never** | the city/G6Recomp mirrors (404/451/DMCA) `[03]`; Marvisak/VIctory (DMCA) `[02][10]`; no-license and non-commercial repos; Hydra's `bcpack-tables.bin` (outside its own licence) `[02]` | Do not mirror, ingest, or use. |
 | **Never, regardless of source licence** | Game-derived data: packages, shader dumps/corpora, per-hash rule tables, binary offsets, keys, captures in git `[01][02][10]`, `NOTICE` | Emulator licences grant no rights to game content. Captures stay private; CI uses synthetic fixtures `[00 §6][09]`. |
 
 Rust note (plan §6): any adopted crate needs a per-crate audit —
@@ -309,7 +309,7 @@ matches `[00 §9]` except for C2's candidate list.
   precook → memory; Rust deferred; cherry-pick never merge.
 - `[01]` larp: Xbox/GFX10/GPL-3 — clean-room memory/cache/divergence concepts only.
 - `[02]` Victory/Hydra: Xbox/GPL-3/DMCA — EXEC/BDD/LDS concepts only.
-- `[03]` Leonida/ReCity/G6Recomp: DMCA/pre-boot/GPL-3 — compact-IR +
+- `[03]` the city/ReCity/G6Recomp: DMCA/pre-boot/GPL-3 — compact-IR +
   journal concepts; GPL-2 leads (GTAVI-Recomp, boykopovar) are the takeaway.
 - `[04]` Lichii: Switch/GPL-3 — strongest Polaris host-policy source
   (DCC, silent spill, retention); all claims need local A/B.

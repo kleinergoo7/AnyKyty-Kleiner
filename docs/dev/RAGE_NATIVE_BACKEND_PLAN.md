@@ -330,7 +330,7 @@ All changes are new files; the frozen renderer is untouched.
 
 ## 12. Guest-memory dump integration (2026-12-09, streams K1–K5)
 
-Private dump `<data-disk>/ps5_dump_gta/` (13 GiB, read in place, never in Git)
+Private dump `<private-dump-dir>/` (13 GiB, read in place, never in Git)
 is now a first-class research source alongside captures. Merged database:
 `docs/dev/experimental/DUMP_FUNCTION_DB.md`.
 

@@ -181,10 +181,11 @@ if [ "$PUSH" -eq 1 ]; then
   : "${ANYPS5_PUBLIC_PUSH_CONFIRM:?set ANYPS5_PUBLIC_PUSH_CONFIRM=I_UNDERSTAND}"
   [ "$ANYPS5_PUBLIC_PUSH_CONFIRM" = "I_UNDERSTAND" ] || {
     echo "push confirmation value is not I_UNDERSTAND" >&2; exit 1; }
+  public_repo_name=${ANYKYTY_PUBLIC_REPO_NAME:-AnyKyty-Kleiner}
   case "$ANYPS5_PUBLIC_REMOTE" in
-    *AnyKyty-Public*|*AnyKyty-Public.git) : ;;
+    *"$public_repo_name"*|*"$public_repo_name".git) : ;;
     *)
-      echo "refusing to push: remote must name the AnyKyty-Public repository" >&2
+      echo "refusing to push: remote must name the $public_repo_name repository" >&2
       exit 1 ;;
   esac
   git -C "$DEST" push --set-upstream "$ANYPS5_PUBLIC_REMOTE" "$BRANCH"

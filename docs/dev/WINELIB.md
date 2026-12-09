@@ -188,7 +188,7 @@ setup:
 
 - A native loader that maps the real guest at `0x400000`, applies its
   relocations and loads the real system libraries starts the Kyty runtime and
-  creates the `Grand Theft Auto VI` window, then crashes in
+  creates the `the PS5 title` window, then crashes in
   `GuestHostView::DropHolesLocked` / `WindowContext::CreateVulkan` before the
   first loading-screen present.
 - Rebasing the guest to another low address still reaches the same Vulkan
