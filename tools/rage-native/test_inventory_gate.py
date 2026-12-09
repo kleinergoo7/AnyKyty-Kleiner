@@ -161,7 +161,8 @@ def test_log_parsing_window_delta():
              "draws 4, dispatches 2; seen before 10; queue full 0; ray tracing library programs 0; "
              "indirect draws with a draw index 0; scans ended by rewind 100, unreadable memory 0, "
              "unknown packets 0, budget 0, errors 0; translation errors 0\n")
-    rc, v = run_gate([basic_record()], log_text=line1 + line2, extra_args=["--window", "delta"])
+    # serial aligns with cumulative scan submissions (tap from run start)
+    rc, v = run_gate([basic_record(serial=101)], log_text=line1 + line2, extra_args=["--window", "delta"])
     assert rc == 0 and v["gate"] == "PASS", v
     assert v["reference"]["submit_scan"]["draws"] == 1, v["reference"]
     # generic DebugCounters-style line also parses as secondary reference

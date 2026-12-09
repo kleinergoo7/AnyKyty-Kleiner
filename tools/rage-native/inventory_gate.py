@@ -157,6 +157,13 @@ def load_reference_log(path, window):
                 counters.append(dc)
     ref = {"source": path, "window": window, "submit_scan": _window(scans, window, "submit-scan"),
            "debug_counters": _window(counters, window, "DebugCounters"), "barriers": None}
+    if scans and window in ("last", "delta"):
+        # Align tap serials to the cumulative scan-submission window. Valid
+        # when flip joins are verified empty / no drops (gate checks both);
+        # with EOP splits the serial==scan-submissions mapping is approximate
+        # and residuals surface as failures rather than silently passing.
+        lo = scans[0].get("submissions", 0) if window == "delta" else 0
+        ref["_tap_serial_window"] = (lo, scans[-1].get("submissions", 0))
     if ref["submit_scan"] is None and ref["debug_counters"] is None:
         raise ValueError(f"{path}: no [kyty-submit-scan] or DebugCounters reference lines found")
     return ref
@@ -726,6 +733,11 @@ def main(argv=None):
         reference = None
         if args.reference_log:
             reference = load_reference_log(args.reference_log, args.window)
+            window = reference.pop("_tap_serial_window", None)
+            if window is not None:
+                lo, hi = window
+                records = [r for r in records
+                           if isinstance(r.get("serial"), int) and lo < r["serial"] <= hi]
         elif args.reference_json:
             reference = load_reference_json(args.reference_json)
     except (OSError, ValueError) as exc:
