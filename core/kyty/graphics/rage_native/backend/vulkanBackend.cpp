@@ -338,7 +338,17 @@ BackendStatus VulkanBackend::RecordComputeDispatchIndirect(VkCommandBuffer cmd, 
 
 BackendStatus VulkanBackend::RecordComputeFill(VkCommandBuffer cmd, const ComputePipeline& pipeline,
                                                VkDescriptorSet set, uint32_t elements, uint32_t value) {
-	if (!in_pass_) return BackendStatus::Failure(BackendError::NotInPass, "RecordComputeFill: no active pass");
+	return RecordComputeFillImpl(cmd, pipeline, set, elements, value, true);
+}
+
+BackendStatus VulkanBackend::RecordComputeFillReplay(VkCommandBuffer cmd, const ComputePipeline& pipeline,
+                                                     VkDescriptorSet set, uint32_t elements, uint32_t value) {
+	return RecordComputeFillImpl(cmd, pipeline, set, elements, value, false);
+}
+
+BackendStatus VulkanBackend::RecordComputeFillImpl(VkCommandBuffer cmd, const ComputePipeline& pipeline, VkDescriptorSet set,
+                                                   uint32_t elements, uint32_t value, bool require_pass) {
+	if (require_pass && !in_pass_) return BackendStatus::Failure(BackendError::NotInPass, "RecordComputeFill: no active pass");
 	if (cmd == VK_NULL_HANDLE) {
 		return BackendStatus::Failure(BackendError::InvalidArgument, "RecordComputeFill: null command buffer");
 	}

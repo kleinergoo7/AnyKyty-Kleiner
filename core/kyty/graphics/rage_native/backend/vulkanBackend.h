@@ -92,6 +92,8 @@ public:
 	                                            VkBuffer buffer, VkDeviceSize offset) override;
 	BackendStatus RecordComputeFill(VkCommandBuffer cmd, const ComputePipeline& pipeline, VkDescriptorSet set,
 	                                uint32_t elements, uint32_t value) override;
+	BackendStatus RecordComputeFillReplay(VkCommandBuffer cmd, const ComputePipeline& pipeline, VkDescriptorSet set,
+	                                      uint32_t elements, uint32_t value) override;
 	BackendStatus Barrier(VkCommandBuffer cmd, const ImageBarrierDesc& barrier) override;
 	BackendStatus Resolve(VkCommandBuffer cmd, VkImage src, VkImage dst) override;
 	BackendStatus Copy(VkCommandBuffer cmd, VkImage src, VkImage dst) override;
@@ -109,6 +111,8 @@ public:
 	void                  DestroyComputePipeline(ComputePipeline& pipeline) noexcept override;
 
 private:
+	BackendStatus RecordComputeFillImpl(VkCommandBuffer cmd, const ComputePipeline& pipeline, VkDescriptorSet set,
+	                                    uint32_t elements, uint32_t value, bool require_pass);
 	[[nodiscard]] BackendStatus RequireDispatch() const noexcept;
 	[[nodiscard]] BackendStatus RequireComputeDispatch() const noexcept;
 	void                        ReleasePassTokensLocked() noexcept;

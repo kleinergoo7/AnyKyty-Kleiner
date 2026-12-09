@@ -225,6 +225,18 @@ public:
 		EXIT_IF(m_stream != nullptr || m_direct == nullptr);
 		return m_direct;
 	}
+	[[nodiscard]] bool IsDirect() const noexcept { return m_stream == nullptr && m_direct != nullptr; }
+	// Stream-aware raw recording for backends that need a real VkCommandBuffer
+	// at replay time. The callable must be trivially copyable (stored by value
+	// in the stream); in direct mode it runs immediately.
+	template <typename F>
+	void RecordRaw(F&& function) const {
+		if (m_stream != nullptr) {
+			m_stream->Record(std::forward<F>(function));
+			return;
+		}
+		function(m_direct);
+	}
 	[[nodiscard]] const void* Identity() const noexcept {
 		return m_stream != nullptr ? static_cast<const void*>(m_stream)
 		                           : static_cast<const void*>(static_cast<VkCommandBuffer>(m_direct));

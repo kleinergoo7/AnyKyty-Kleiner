@@ -242,6 +242,10 @@ public:
 	// for later pipeline-less Dispatch* calls, like RecordComputeDispatch*.
 	virtual BackendStatus RecordComputeFill(VkCommandBuffer cmd, const ComputePipeline& pipeline,
 	                                        VkDescriptorSet set, uint32_t elements, uint32_t value) = 0;
+	// Stream-replay variant: pass was begun/ended at record time; replay must
+	// not re-check pass state. All other validation identical.
+	virtual BackendStatus RecordComputeFillReplay(VkCommandBuffer cmd, const ComputePipeline& pipeline,
+	                                              VkDescriptorSet set, uint32_t elements, uint32_t value) = 0;
 	virtual BackendStatus Barrier(VkCommandBuffer cmd, const ImageBarrierDesc& barrier) = 0;
 	virtual BackendStatus Resolve(VkCommandBuffer cmd, VkImage src, VkImage dst) = 0;
 	virtual BackendStatus Copy(VkCommandBuffer cmd, VkImage src, VkImage dst) = 0;

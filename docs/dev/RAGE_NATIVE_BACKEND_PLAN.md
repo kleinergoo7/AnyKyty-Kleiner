@@ -373,4 +373,12 @@ Full-frame diff differs only by compile-progress timing content. This is an
 architectural correctness proof for the present path, NOT gameplay and NOT a
 performance claim (loading/presentation throughput only). Next: Phase 3
 native compute + opaque draw passes.
+Native compute + D5581 closure (2026-12-09, PRX `a89caef0…`): the 5581
+instance was captured (Pixel `0xb504de5b`, empty Pipeline) and root-caused to
+default-inserted empty cache entries surviving deferred compiles — fixed in
+both compute and graphics paths (erase on defer/failure + self-heal), crash
+point passed in 240 s runs. Native buffer-fill compute arm now fires on the
+title’s real fills (0xC000–4 MiB, incl. non-zero value) via stream-safe
+replay recording; skipped operations back to 0. Still loading-scene
+throughput only — not gameplay FPS.
 

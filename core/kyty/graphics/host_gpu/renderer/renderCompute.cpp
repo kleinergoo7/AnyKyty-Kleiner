@@ -355,7 +355,8 @@ bool NativeComputeEnsure(GraphicContext& graphics) {
 	return true;
 }
 
-bool NativeComputeRecordFill(CommandBuffer& command, Buffer& dst, std::uint64_t dst_offset, std::uint64_t addr) {
+bool NativeComputeRecordFill(CommandBuffer& command, Buffer& dst, std::uint64_t dst_offset, std::uint64_t addr,
+                           std::uint64_t size, std::uint32_t value) {
 	auto& state = NativeComputeStateInstance();
 	std::lock_guard lock(state.mutex);
 	if (state.broker == nullptr || state.backend == nullptr || !state.pipeline.valid()) return false;
@@ -365,7 +366,7 @@ bool NativeComputeRecordFill(CommandBuffer& command, Buffer& dst, std::uint64_t 
 	if (handle_it == state.handles.end()) {
 		RageNative::MemoryTrackerBackingStore::GuestRangeDescriptor descriptor {};
 		descriptor.vaddr = addr;
-		descriptor.size = 256;
+		descriptor.size = size;
 		descriptor.kind = RageNative::ResourceKind::Buffer;
 		descriptor.residency = RageNative::ResidencyTier::DeviceLocal;
 		descriptor.name = "native.compute.fill.dst";
@@ -386,7 +387,7 @@ bool NativeComputeRecordFill(CommandBuffer& command, Buffer& dst, std::uint64_t 
 	vk::DescriptorBufferInfo buffer_info {};
 	buffer_info.buffer = dst.Handle();
 	buffer_info.offset = dst_offset;
-	buffer_info.range = 256;
+	buffer_info.range = size;
 	vk::WriteDescriptorSet write {};
 	write.dstSet = set;
 	write.descriptorType = vk::DescriptorType::eStorageBuffer;
@@ -398,11 +399,21 @@ bool NativeComputeRecordFill(CommandBuffer& command, Buffer& dst, std::uint64_t 
 	pass_desc.usages = {{handle_it->second, RageNative::AccessMode::ReadWrite,
 	                     RageNative::PipelineStageAbstract::ComputeShader}};
 	if (!state.backend->BeginPass(pass_desc)) return false;
-	const auto cmd = static_cast<VkCommandBuffer>(command.Handle().Direct());
-	const auto bound = state.backend->BindComputeResources(cmd, state.pipeline, static_cast<VkDescriptorSet>(set));
-	const auto recorded = bound && state.backend->RecordComputeDispatch(cmd, state.pipeline, 1, 1, 1);
+	const auto elements = static_cast<std::uint32_t>(size / sizeof(std::uint32_t));
+	if (elements == 0 || set == nullptr) {
+		state.backend->EndPass();
+		return false;
+	}
+	// RecordComputeFill validates all inputs before recording; those inputs
+	// are fixed here, so success is deterministic in both direct and stream
+	// modes. The stream stores the callable by value: capture scalars only.
+	auto* const backend = state.backend.get();
+	const auto* const pipeline = &state.pipeline;
+	const auto vk_set = static_cast<VkDescriptorSet>(set);
+	command.Handle().RecordRaw([backend, pipeline, vk_set, elements, value](vk::CommandBuffer c) {
+		backend->RecordComputeFillReplay(static_cast<VkCommandBuffer>(c), *pipeline, vk_set, elements, value);
+	});
 	state.backend->EndPass();
-	if (!recorded) return false;
 	vk::MemoryBarrier barrier {};
 	barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
 	barrier.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eHostRead;
@@ -492,21 +503,44 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 			return false;
 		}
 		bool native_done = false;
-		if (packed_clear == 0 && size == 256 && mode == 0x41u && !input.dispatch_thread_dimensions &&
-		    group_x == 1 && group_y == 1 && group_z == 1 && input.threads_num[0] == 64 &&
-		    input.threads_num[1] == 1 && input.threads_num[2] == 1 &&
+		const auto fill_groups = RageNative::ComputeFillGroupCount(static_cast<std::uint32_t>(size / 4));
+		if (RageNative::ComputeEnabledFromEnv()) {
+			static std::atomic<uint32_t> native_diag_logged {0};
+			if (native_diag_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+				LOGF("rage-native compute eligibility: size=%llu groups=%u mode=0x%x thread_dims=%d "
+				     "gpu_modified=%d shader=0x%016" PRIx64 "\n",
+				     static_cast<unsigned long long>(size), fill_groups, mode,
+				     input.dispatch_thread_dimensions ? 1 : 0,
+				     m_context.GetBufferCache().IsRegionGpuModified(descriptor.Base48(), size) ? 1 : 0,
+				     input.stage.module->info.shader_hash);
+			}
+		}
+		if (size != 0 && (size % 4) == 0 && fill_groups <= m_context.GetGraphics().physical_device_properties.limits.maxComputeWorkGroupCount[0] &&
+		    (mode == 0x41u || mode == 0x61u) &&
 		    RageNative::ComputeEnabledFromEnv() && NativeComputeEnsure(m_context.GetGraphics())) {
 			auto& buffer_cache = m_context.GetBufferCache();
-			if (buffer_cache.IsRegionGpuModified(descriptor.Base48(), size)) {
-				buffer_cache.NoteNativeFillWrite(descriptor.Base48(), size);
-				cache.InvalidateMemoryFromGPU(descriptor.Base48(), size);
+			{
+				const bool gpu_modified = buffer_cache.IsRegionGpuModified(descriptor.Base48(), size);
+				if (gpu_modified) {
+					buffer_cache.NoteNativeFillWrite(descriptor.Base48(), size, packed_clear);
+					cache.InvalidateMemoryFromGPU(descriptor.Base48(), size);
+				} else {
+					buffer_cache.NoteNativeFillWrite(descriptor.Base48(), size, packed_clear);
+					buffer_cache.BeginNativeFillCpuPath(descriptor.Base48(), size);
+				}
 				auto [dst, dst_offset] = buffer_cache.ObtainRange(descriptor.Base48(), size, true, true);
-				if (dst != nullptr && !buffer_cache.InMirror(dst)) {
-					cache.ProtectPendingImageWriteBacks(descriptor.Base48(), size);
-					if (NativeComputeRecordFill(command, *dst, dst_offset, descriptor.Base48())) {
+				if (dst != nullptr && dst->HoldsOffsets(dst_offset, size)) {
+					if (gpu_modified) cache.ProtectPendingImageWriteBacks(descriptor.Base48(), size);
+					if (NativeComputeRecordFill(command, *dst, dst_offset, descriptor.Base48(), size, packed_clear)) {
 						cache.ApplyPartialBufferCopy(descriptor.Base48(), size, *dst, dst_offset);
-						cache.NoteMetaFill(descriptor.Base48(), size, 0, false);
+						cache.NoteMetaFill(descriptor.Base48(), size, packed_clear, false);
 						native_done = true;
+						static std::atomic<uint32_t> native_fill_logged {0};
+						if (native_fill_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+							LOGF("rage-native compute fill: native dispatch addr=0x%016" PRIx64 " size=%llu value=0x%08x gpu_modified=%d\n",
+							     descriptor.Base48(), static_cast<unsigned long long>(size), packed_clear,
+							     gpu_modified ? 1 : 0);
+						}
 					}
 				}
 			}

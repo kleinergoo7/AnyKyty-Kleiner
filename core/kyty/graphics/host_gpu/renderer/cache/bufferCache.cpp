@@ -3134,9 +3134,17 @@ void BufferCache::DrainHostCopies() {
 	}
 }
 
-void BufferCache::NoteNativeFillWrite(uint64_t vaddr, uint64_t size) {
+void BufferCache::NoteNativeFillWrite(uint64_t vaddr, uint64_t size, uint32_t value) {
 	m_gpu_write_epochs.NoteWrite(vaddr, size);
-	(void)m_texture_cache.ClearMeta({vaddr, size});
+	if ((value & 0xfu) == 0) {
+		(void)m_texture_cache.ClearMeta({vaddr, size});
+	}
+}
+
+void BufferCache::BeginNativeFillCpuPath(uint64_t vaddr, uint64_t size) {
+	InvalidateMemory(vaddr, size);
+	m_texture_cache.InvalidateMemory(vaddr, size);
+	DrainHostCopies();
 }
 
 void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds) {
