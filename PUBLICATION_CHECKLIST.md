@@ -10,7 +10,7 @@ been performed on GitHub.
 - [ ] Owner has read `RELEASE_AUDIT_NOTES.md` and the independent review
       reports under `release-v0.1.0/reports/`.
 - [ ] `scripts/public-release/verify-public.sh` passes in
-      `$HOME/AnyKyty-Public`.
+      `$HOME/AnyKyty-Kleiner`.
 - [ ] `git fsck --full` is clean.
 - [ ] The public history contains only `release/v0.1.0` ancestry, with no
       `infra/import-residency` commit.
@@ -37,7 +37,7 @@ been performed on GitHub.
 
 ## Create the private remote
 
-- [ ] Create **`kleinergoo7/AnyKyty-Public` as a private repository**. Do not
+- [ ] Create **`kleinergoo7/AnyKyty-Kleiner` as a private repository**. Do not
       reuse or rename `kleinergoo7/AnyKyty` or
       the private development backup repository; both stay private and intact.
 - [ ] Add the new repository as a remote and push `main`.
