@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
+#include "prx/libSceAgcDriver/Submit/include/SubmitOrigin.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -14,7 +15,8 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
-int AgcDriver::SubmitMany(std::uint32_t* const* addresses, const std::uint32_t* sizes, std::uint32_t count, std::uint32_t queue) {
+int AgcDriver::SubmitMany(std::uint32_t* const* addresses, const std::uint32_t* sizes, std::uint32_t count, std::uint32_t queue,
+                          std::uint64_t caller_return) {
     if (count == 0) return 0;
     if (count > std::numeric_limits<std::uint32_t>::max() / sizeof(std::uint32_t*)) {
         throw std::runtime_error("AGC driver: multi-submit count overflow");
@@ -27,6 +29,7 @@ int AgcDriver::SubmitMany(std::uint32_t* const* addresses, const std::uint32_t* 
             throw std::runtime_error("AGC driver: null multi-submit command buffer");
         }
         const Packet packet{addresses[i], sizes[i], 0, {}};
+        AgcDriver::SubmitOrigin::Trace(packet.addr, packet.dw_num, caller_return);
         AgcDriver::Submit(&packet, queue);
     }
     return 0;
@@ -158,21 +161,23 @@ std::uint32_t APS5_VABI sceAgcDriverWaitUntilSafeForRendering(std::uint32_t** co
 }
 
 int APS5_VABI sceAgcDriverSubmitDcb(const Packet* packet) {
+    AgcDriver::SubmitOrigin::Trace(packet->addr, packet->dw_num, AGC_SUBMIT_GUEST_RA());
     AgcDriver::Submit(packet, 0);
     return 0;
 }
 
 int APS5_VABI sceAgcDriverSubmitMultiDcbs(std::uint32_t* const* dcbGpuAddrs, const std::uint32_t* dcbSizesInDwords, std::uint32_t count) {
-    return AgcDriver::SubmitMany(dcbGpuAddrs, dcbSizesInDwords, count, 0);
+    return AgcDriver::SubmitMany(dcbGpuAddrs, dcbSizesInDwords, count, 0, AGC_SUBMIT_GUEST_RA());
 }
 
 int APS5_VABI sceAgcDriverAgrSubmitDcb(const Packet* packet) {
+    AgcDriver::SubmitOrigin::Trace(packet->addr, packet->dw_num, AGC_SUBMIT_GUEST_RA());
     AgcDriver::Submit(packet, 0);
     return 0;
 }
 
 int APS5_VABI sceAgcDriverAgrSubmitMultiDcbs(std::uint32_t* const* dcbGpuAddrs, const std::uint32_t* dcbSizesInDwords, std::uint32_t count) {
-    return AgcDriver::SubmitMany(dcbGpuAddrs, dcbSizesInDwords, count, 0);
+    return AgcDriver::SubmitMany(dcbGpuAddrs, dcbSizesInDwords, count, 0, AGC_SUBMIT_GUEST_RA());
 }
 
 }

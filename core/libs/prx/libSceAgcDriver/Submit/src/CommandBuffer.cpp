@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Submit/include/CommandBuffer.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
+#include "prx/libSceAgcDriver/Submit/include/SubmitOrigin.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 
@@ -21,6 +22,7 @@ int APS5_VABI sceAgcDriverSubmitCommandBuffer(void* queue_context, const Packet*
     if (queue != 0 && (queue < 0x20 || queue >= AgcDriver::DriverDetail::UnmeasuredSubmissionQueueEnd)) {
         throw std::runtime_error(std::string(__func__) + ": unsupported queue");
     }
+    AgcDriver::SubmitOrigin::Trace(packet->addr, packet->dw_num, AGC_SUBMIT_GUEST_RA());
     AgcDriver::Submit(packet, queue);
     return 0;
 }
@@ -33,7 +35,7 @@ int APS5_VABI sceAgcDriverSubmitMultiCommandBuffers(void* queue_context, uint32_
     if (queue != 0 && (queue < 0x20 || queue >= AgcDriver::DriverDetail::UnmeasuredSubmissionQueueEnd)) {
         throw std::runtime_error(std::string(__func__) + ": unsupported queue");
     }
-    return AgcDriver::SubmitMany(command_buffers, sizes_in_dwords, count, queue);
+    return AgcDriver::SubmitMany(command_buffers, sizes_in_dwords, count, queue, AGC_SUBMIT_GUEST_RA());
 }
 
 }
