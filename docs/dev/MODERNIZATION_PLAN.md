@@ -758,6 +758,29 @@ larger slot is being added. No geometry/stretch changed.
 
 ### E1 upload-drain residual removed (checkpoint `5170372a6c`)
 
+### M5 mirror residency result (experimental checkpoint `e33566822a`)
+
+Mirror growth is demanded residency, not a leak: a 288 GiB reservation is
+admitted as 40 GiB and bound in 16 MiB windows on fault; no refusals/reclaim
+loops. The 4 GiB ceiling was ineffective because the three-frame/3 s age floor
+found almost no candidates (136 MiB unbound while the mirror grew 3.78 -> 5.28
+GiB). Tracker contention peaks at 60-101 s during the guest write-fault storm,
+not mirror occupancy.
+
+`KYTY_GUEST_MIRROR_EARLY=1` (off by default): 3 GiB start cap, relaxed age floor
+under pressure, host-visible spill tier. Results at equal frames:
+
+- eviction-only: **negative** (15 evictions/277 MiB, mirror still 5.89 GiB;
+  22.2 vs 27.6 FPS, 3.6x GPU wait, board 8.17 GiB, ring). Do not enable alone.
+- eviction+spill: **positive for residency** (same 25.3 FPS, p90 47.3 vs 51.6
+  ms, wait_copies 12.1 vs 16.3 s, mirror 2.99 vs 4.83 GiB, board 3.96 vs 6.05
+  GiB, no pressure/ring); cost callback +10 s and 13 late compile defects vs 1.
+
+Keep the flag off pending 180 s confirmation and host-tier pixel/progression;
+`kyty_shim_mirror_eviction` 82 checks and `mirror_admission table` 783,704 checks
+pass. M3 13-test rerun still pending.
+
+
 `BufferCache::FinishHostCopies()` had one caller, image-heap fill, and drained
 all guest->staging copies. `HostCopyQueue` now tracks destination ranges and
 `UploadMemory()` waits only for copies whose destination overlaps the mapped
