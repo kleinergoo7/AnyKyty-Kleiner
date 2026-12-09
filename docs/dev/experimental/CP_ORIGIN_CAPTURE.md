@@ -3,7 +3,7 @@
 **Status:** implemented, logging-only, env-gated. Branch
 `experimental/native-backend-backend` @ `5b39b8ac` (+ this change, uncommitted).
 **Design:** `DRAW_ORIGINS.md` §3–4 (host contract + integrator checklist),
-`DUMP_CAPTURE_DESIGN.md` §3.1/§3.2. This change is checklist item §4.3's
+`capture design (private research archive)` §3.1/§3.2. This change is checklist item §4.3's
 capture calls (the ring and host/guest recorders already existed:
 `KytyShim::Entry::RecordDrawOrigin/CaptureDrawOrigin` in
 `KytyShim/src/EntryGpu.cpp`, guest `TraceDraw` in `DrawTrace.hpp`).

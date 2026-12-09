@@ -210,14 +210,14 @@ fix; the missing stage is a frontend/platform scaler or display pass.
 |---|---|---|
 | A Checkpoint/docs | `docs/dev/*`, tags | Frozen checkpoint, corrected claims, this plan |
 | B AGC interception | `libSceAgcDriver/KytyShim` tap, shadow | Pass inventory, operation reconstruction |
-| C RAGE identification | guest-binary signatures/call sites | `INTERCEPTION_MAP.md` with confidence |
+| C RAGE identification | guest-binary signatures/call sites | interception map (private research archive) with confidence |
 | D Hang root cause | shared shader/sync/resource defects | Root cause or precise scope + reproducer |
 | E Shader/pipeline AOT | catalog, binaries, manifest | Zero-late-compile gate |
 | F Resource broker/templates | `native_backend/resourceBroker`, `commandCache` | Ownership, validated templates |
 | G Mesh/reductions | mesh fallback, resolution scaling | Bounded fallback, reversible tiers |
 | H Rust evaluation | isolated new components | Measured adopt/reject per component |
 | I Capture/replay/validation | `tools/native-backend`, capture harness | Pixel/perf comparison vs reference |
-| J Upstream research | existing `docs/dev/research/` | Architecture reuse, licensing |
+| J Upstream research | existing private research archive | Architecture reuse, licensing |
 
 Reuse existing research (`00`–`11`, M1/M2) and capture/replay
 infrastructure; do not repeat completed work. Shared interfaces require
@@ -285,8 +285,8 @@ All changes are new files; the frozen renderer is untouched.
 | Stream | Deliverable | Status |
 |---|---|---|
 | B AGC tap | `AGC_TAP_DESIGN.md`, `tools/native-backend/agc_pass_inventory.py` (tests pass) | Single tap at `Entry::SubmitDescriptor` (`EntryGpu.cpp:620`); no register shadow exists — reuse `submitScan` pattern |
-| C RAGE ID | `INTERCEPTION_MAP.md` | No genuine RAGE VA exists in evidence; Layer-1 is a promotion procedure (stable T0 signature ∧ stable caller PC ∧ strict replay). Phase-3 targets: direct compute, non-indirect indexed opaque draw, register/resolve tap |
-| D Hang cause | `HANG_ROOT_CAUSE.md` | Input38 hung op NOT identified (breadcrumbs were off); r8 rerun negative (no ring, CPU stall) ⇒ trigger is progression/timing-dependent. E1b (exact harness + breadcrumbs) required. Class R ≠ Class D5581 |
+| C RAGE ID | interception map (private research archive) | No genuine RAGE VA exists in evidence; Layer-1 is a promotion procedure (stable T0 signature ∧ stable caller PC ∧ strict replay). Phase-3 targets: direct compute, non-indirect indexed opaque draw, register/resolve tap |
+| D Hang cause | hang analysis (private research archive) | Input38 hung op NOT identified (breadcrumbs were off); r8 rerun negative (no ring, CPU stall) ⇒ trigger is progression/timing-dependent. E1b (exact harness + breadcrumbs) required. Class R ≠ Class D5581 |
 | E Shader AOT | `SHADER_CATALOG_DESIGN.md`, `shader_catalog.py` (18 tests) | Key mirrors manifest identities; device/compiler stamp = invalidation only |
 | F Broker | `core/kyty/graphics/native_backend/resourceBroker/*` (116 checks, ASan/UBSan clean) | **Facade** over backing store (C1 resolved); real MemoryTracker/VMA adapter + timeline mapping are the next integration step |
 | G Mesh/reductions | `MESH_AND_REDUCTIONS.md` | 5581 precondition: creation-time validation + single-producer stamping; tiers T0–T5 reversible, reference mode strict |
@@ -332,7 +332,7 @@ All changes are new files; the frozen renderer is untouched.
 
 Private dump `<private-dump-dir>/` (13 GiB, read in place, never in Git)
 is now a first-class research source alongside captures. Merged database:
-`docs/dev/experimental/DUMP_FUNCTION_DB.md`.
+dump function database (private research archive).
 
 Load-bearing results:
 
@@ -359,8 +359,8 @@ E1b outcome (2026-12-09): exact input38 harness + breadcrumbs diverged
 again — no ring; guest reached its own abort stub (`mov [0],imm` @ dump VA
 `0x8fd3a40`) at 238 s after late mesh compiles. Dump correlation is byte-verified at sampled
 VAs only — dump and ROM are not necessarily the same version (see
-`DUMP_FUNCTION_DB.md` caveat; per-VA byte verification required). Class R still unnamed; new Class G
-(guest fatal) recorded in `HANG_ROOT_CAUSE.md`. 13 new binaries merged
+`dump function database (private research archive)` caveat; per-VA byte verification required). Class R still unnamed; new Class G
+(guest fatal) recorded in hang analysis (private research archive). 13 new binaries merged
 into seed-base-8 (2,820).
 Composite PoC result (2026-12-09, PRX `48daddbd…`): native present arm
 enabled via `KYTY_NATIVE_BACKEND_COMPOSITE=1` in `Swapchain::RecordPresentCommands`

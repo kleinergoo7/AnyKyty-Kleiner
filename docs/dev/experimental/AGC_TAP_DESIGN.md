@@ -220,7 +220,7 @@ an unexplained delta fails the gate. Frame-window rollup then checks
    sequence + boundary evidence"; the first RAGE-level hook candidate is a
    signature whose marker/shadow-hash recurs in captures *and* whose guest
    call site (caller PC from T0, §2) is stable across runs — that is
-   stream C's `INTERCEPTION_MAP.md` to confirm, not this tap to assert.
+   stream C's interception map (private research archive) to confirm, not this tap to assert.
 3. **Stream mutation after submit.** Guest patches buffers post-submit
    (ahead-execution assumes it). T0 snapshots must be taken synchronously
    in `SubmitDescriptor` (the span is already validated there); any async
