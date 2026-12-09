@@ -895,6 +895,46 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin, const Re
 			if (!counted) {
 				attempt_no = NoteReclaimAttempt(address, size);
 				if (attempt_no == 0) {
+					// Two overlapping ranges can keep repacking the same shared window: each one moves it to
+					// sit next to a different neighbour, so neither layout is stable. Moving is not enough.
+					// Drop only this range's own scattered windows (after eviction) and place them fresh in a
+					// free run, leaving the shared neighbour where the other range anchored it. A window with
+					// GPU work is never dropped; in that case fall back to the old refusal.
+					std::vector<uint64_t> victims;
+					bool                  pinned = false;
+					for (uint32_t window = first; window <= last; ++window) {
+						const uint64_t relative = uint64_t {window} << bits;
+						if (m_windows->Offset(relative) == UINT64_MAX) continue;
+						if (m_windows->Pinned(relative)) {
+							pinned = true;
+							break;
+						}
+						victims.push_back(m_base + relative);
+					}
+					if (!pinned && !victims.empty()) {
+						::Log::WriteToConsoleAndLog(fmt::format(
+						    "[kyty-mirror] guest range {:#x}+{:#x}: already repacked {} times within {} s; dropping "
+						    "its {} scattered window(s) to place the range in a free run\n",
+						    address, size, MaxReclaimsPerRange, static_cast<double>(ReclaimWindowNs) / 1e9,
+						    victims.size()));
+						if (reclaimer(victims)) {
+							WaitIdle();
+							std::vector<uint32_t> dropped;
+							dropped.reserve(victims.size());
+							for (const auto victim: victims) {
+								m_windows->Free(victim - m_base);
+								dropped.push_back(static_cast<uint32_t>((victim - m_base) >> bits));
+							}
+							std::vector<MirrorWindowTable::Move> no_moves;
+							apply(no_moves, dropped);
+							moves.clear();
+							dropped.clear();
+							if (m_windows->Map(address - m_base, size, pin, &moves, &dropped, droppable, pin_tick)) {
+								apply(moves, dropped);
+								return true;
+							}
+						}
+					}
 					::Log::WriteToConsoleAndLog(fmt::format(
 					    "[kyty-mirror] guest range {:#x}+{:#x}: already repacked {} times within {} s; refusing the "
 					    "range instead of thrashing the mirror and exhausting memory\n",

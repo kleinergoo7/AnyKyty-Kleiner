@@ -1,5 +1,11 @@
 # Performance baseline — 2026-12-09
 
+> **Correction (2026-12-09).** Every FPS figure in this document is
+> **loading-screen, presentation or early-frame throughput**, not gameplay. The
+> reachable 3D scene renders at approximately **0.2 actual rendered FPS**;
+> player-controlled gameplay has not been demonstrated. Do not use the 15–30
+> FPS numbers as gameplay performance or as evidence of a gameplay improvement.
+
 Source checkpoint: `db2184e79d` (plan v3.0); tested PRX `0bf918b9…` (pre-seed).
 No code change in this measurement. Async off, unguarded, desktop stable.
 
@@ -42,6 +48,14 @@ This is the best currently reproducible benchmark using reachable scenes. It is
 path and shows that copy/readback waits, pipeline lookup/callback and remaining
 post-start compiles dominate this window, while raw GPU draw time is small.
 
+## Mirror checkpoint (input38, 2026-12-09)
+
+`gameplay/input-0x696e70757438` (seed-base-8, M5 early, 300 s target): no mirror
+refusals or repack-limit drops; loading/presentation 16.94 FPS overall / 23.65
+FPS after first present, p50 35.6 ms, p90 65.3 ms; six late pixel-only
+compiles; `amdgpu ring gfx timeout, soft recovered` and Vulkan device lost at
+~240 s. This is not gameplay. The reachable 3D scene remains ~0.2 actual FPS.
+
 ## Next benchmark
 
 Establish the gameplay benchmark once loading/start progression is reachable,
@@ -60,8 +74,8 @@ p50/p90/worst frame time, compile counts, memory and rendering correctness.
   correctness not checked
 - exit 124 (full 60 s), no ring/device-loss entry
 
-Interpretation: when not blocked, the reachable scene runs near 30 FPS
-(p50 ~33 ms); the average is dominated by one 39.5 s compile stall. The target
-3-5 FPS is therefore not the limiting factor in this early scene; eliminating
-compilation stalls and reaching gameplay are. This is still not a gameplay
-acceptance result.
+Interpretation: the ~30 FPS p50 cadence is **loading/presentation/early-frame
+throughput**, not 3D gameplay. The reachable 3D scene renders at approximately
+0.2 actual rendered FPS, so the 3–5 FPS gameplay target is not demonstrated by
+this window. Eliminating compilation stalls and reaching player-controlled 3D
+gameplay remain the gates. This is not a gameplay acceptance result.

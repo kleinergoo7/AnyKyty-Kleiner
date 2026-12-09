@@ -6,6 +6,16 @@
 **Implementation branch:** `modernization/m3-m4`  
 **Scope:** complete Phase 0–8 only. **Do not begin M5 or M6.**
 
+
+> **Performance claim correction (2026-12-09).** The 15–30 FPS figures in this
+> plan and in the performance baseline are **loading-screen, presentation and
+> early-frame throughput**. They are **not gameplay FPS**. The reachable 3D
+> scene renders at approximately **0.2 actual rendered FPS**, and
+> player-controlled gameplay has not been demonstrated. No section may present
+> loading-screen or presentation cadence as gameplay performance. Gameplay
+> acceptance is frames of player-controlled 3D scene per second, measured with
+> input evidence, screenshots and a frame profile.
+
 This is the authoritative roadmap for the modernization work. Update it after every
 implementation batch, including the progress checklist, checkpoint table and
 revision history.
@@ -29,6 +39,7 @@ revision history.
 | 2.2 | 2026-12-09 | Post-review execution: renderer-owned async GPU readback first, then count-image/sharder correctness and loading/FSR capture, pipeline reliability (`StartupJobsYieldToTheTitle`, warm-store RADV SIGSEGV), fresh unguarded 900 s M1, four-build/regression/review final gate. Preserve `aab62aaa24`; no M5/M6. |
 | 2.3 | 2026-12-09 | Safe checkpoint after post-review execution: renderer-owned GPU readback, runtime count-word proof and producer-range validation, loading diagnostics, startup-yield/SIGSEGV fixes, 907 s M1 with no device loss but blocked FPS from fresh-cache recipe loss; manifest/binary seed WIP preserved separately. No final four-build/review at this checkpoint; no M5/M6. |
 | 3.0 | 2026-12-09 | Performance/gameplay pivot: target 3-5 actual rendered FPS. Priority order is pipeline infrastructure (seed/recipe/binary/async/demand), gameplay progression (unknown PM4, 193 s loss), rendering correctness (count image, loading art), measured profiling, GPU optimization, reversible graphics reductions, profiling-driven M5 memory work, isolated M6 Rust prototypes, then four-build/regression/two-review final gate. Cold 666 s compilation evidence is preserved as valid cold-cache data; benchmark states are cold/warm/steady-state. |
+| 3.1 | 2026-12-09 | Performance-claim correction and mirror checkpoint: 15-30 FPS is loading/presentation/early-frame throughput, not gameplay; reachable 3D scene is ~0.2 actual FPS. Mirror repack livelock fixed (input38: no mirror refusal, ring at ~240 s). Original renderer frozen after this checkpoint; RAGE-native backend becomes primary. |
 
 | 1.3 | 2026-12-08 | Phase 5 inventory: Linux GCC and both Windows relinker components build; Windows PE static checks pass. Linux Clang must build in the Ubuntu noble rootfs (host Fedora clang lacks libc++ headers). M4a first batch reverted: upstream has no common ancestor and its diff removes local features; targeted model port required. |
 
@@ -711,6 +722,10 @@ No emulator, build, test or background job remains running. No M5/M6.
 
 ## 23. Master plan v3.0 — stable gameplay at 3-5 actual FPS (2026-12-09)
 
+> Historical FPS numbers in this section (including 21–30, 28.x and 15–25) are
+> loading/presentation/early-frame throughput. They are **not** 3D gameplay
+> FPS. The reachable 3D scene is approximately 0.2 actual rendered FPS.
+
 ### Measurement baseline (2026-12-09)
 
 ### Measured profiling outcome and active optimization
@@ -781,6 +796,20 @@ pipeline compilation.
 ### Ring fix confirmed; next blocker is a descriptor stage mismatch (2026-12-09)
 
 ### Mirror-window repack livelock (2026-12-09)
+
+### Mirror livelock fixed; ring returns at 240 s (input38, 2026-12-09)
+
+`gameplay/input-0x696e70757438` (seed-base-8, M5 early, 300 s target) ran to
+240 s with **zero mirror refusals or repack-limit drops**. Loading/presentation
+throughput was 16.94 FPS overall / 23.65 FPS after first present (p50 35.6 ms,
+p90 65.3 ms), with six late pixel-only graphics compiles. This is **not
+gameplay**: the reachable 3D scene remains ~0.2 actual rendered FPS. The run
+ended with `amdgpu ring gfx timeout, soft recovered` and a Vulkan device-lost
+error at ~240 s. The mirror fix is a verified resource-lifetime improvement, not
+a gameplay or performance acceptance. The ring is a separate shared GPU
+shader/synchronization/resource-lifetime defect and must not be assumed fixed by
+bypassing PM4.
+
 
 The 240 s diagnostic run (`gameplay/input-0x696e70757437`, seed-base-8) did not
 reach the descriptor mismatch: it aborted at ~85 s with
@@ -995,11 +1024,13 @@ Focused matrix:
 
 The 179/181/193 s ring timeout is **not seed-induced**: it occurs in a no-seed
 warm run and correlates with late-scene resource load/image-heap/mirror churn.
-Steady state is 21-30 FPS; overall is startup-dominated (first frame 48-65 s
-because the benchmark deletes `.shaders`). The next pipeline lever is preparing
-late generic modules whose guest shader code is only mapped on first use
-(`.use` ordering is lazy). Pipeline checkpoint `7476cba862`; CMake test
-registration remains in the working tree pending the other workstreams.
+The 21–30 FPS figures are loading/presentation/early-frame throughput, **not
+gameplay**; actual 3D scene rendering is approximately 0.2 FPS. Overall is
+startup-dominated (first frame 48-65 s because the benchmark deletes
+`.shaders`). The next pipeline lever is preparing late generic modules whose
+guest shader code is only mapped on first use (`.use` ordering is lazy).
+Pipeline checkpoint `7476cba862`; CMake test registration remains in the working
+tree pending the other workstreams.
 
 
 The 123 s 1920x1080 seeded abort was decoded: `0x0059b=0xc0032400`
@@ -1060,8 +1091,8 @@ sections. All other prior requirements remain in force.
 
 Demonstrate reproducible, correctly rendered, stable, player-controlled
 gameplay at **3-5 actual rendered FPS or higher** (baseline approximately
-0.3 FPS), or establish a genuine unavoidable barrier after exhausting reasonable
-alternatives.
+0.2 actual 3D FPS; loading/presentation cadence is not gameplay), or establish a
+genuine unavoidable barrier after exhausting reasonable alternatives.
 
 Acceptance requires:
 
