@@ -362,4 +362,15 @@ VAs only — dump and ROM are not necessarily the same version (see
 `DUMP_FUNCTION_DB.md` caveat; per-VA byte verification required). Class R still unnamed; new Class G
 (guest fatal) recorded in `HANG_ROOT_CAUSE.md`. 13 new binaries merged
 into seed-base-8 (2,820).
+Composite PoC result (2026-12-09, PRX `48daddbd…`): native present arm
+enabled via `KYTY_RAGE_NATIVE_COMPOSITE=1` in `Swapchain::RecordPresentCommands`
+(plain-blit arm only, frozen fallback on any failure). 120 s seeded input run:
+1,856 frames, no errors/ring; screenshot shows the compile-progress screen
+rendered through the native composite (fullscreen-triangle FS sampling the
+guest frame). Pixel gate on the static title band vs frozen-path capture:
+**SSIM 1.0000, max-diff 0 PASS** (`gameplay/input-0x636f6d7031/compare-title.md`).
+Full-frame diff differs only by compile-progress timing content. This is an
+architectural correctness proof for the present path, NOT gameplay and NOT a
+performance claim (loading/presentation throughput only). Next: Phase 3
+native compute + opaque draw passes.
 

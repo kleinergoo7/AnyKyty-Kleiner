@@ -5577,6 +5577,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 		// Mesh-as-compute pipelines are compute pipelines: their recorded push flag is
 		// authoritative, since the prepared program stage is still Mesh.
+		// Canary (D5581_FIX.md): creation-time ValidatePipelinePushStages should
+		// make this unreachable; keep the diagnostic as-is if it ever fires.
 		const bool mesh_as_compute = program.stage == ShaderType::Mesh && pipeline.mesh_record_push;
 		if (!mesh_as_compute && !(pipeline.push_stages & NativeShaderStage(program.stage))) {
 			EXIT("descriptor stage mismatch: stage=%d shader=0x%016" PRIx64 " push_stages=0x%x "

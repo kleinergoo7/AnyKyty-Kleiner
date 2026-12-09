@@ -480,6 +480,13 @@ bool PipelineLibraries::Link(PipelineCache::Pipeline& pipeline, const GraphicsPi
 	if (!Eligible(stages) || pipeline.pipeline_layout == nullptr) {
 		return false;
 	}
+	// Admission (D5581_FIX.md): linking cannot honour mesh-as-compute (no
+	// mesh_compute_pipeline/readback VS; the pre-rasterization part would
+	// embed the GLCompute mesh module as eMeshEXT). Defense in depth behind
+	// the Now/Fast/LinkReady rejections; clean false for callers.
+	if (MeshAsCompute(m_graphics, stages[0])) {
+		return false;
+	}
 	const bool cache_only = mode == LinkMode::CacheOnly;
 	if (cache_only && !m_graphics.pipeline_cache_lookup_enabled) return false;
 	const bool native  = pipeline.native_bindings;
@@ -577,6 +584,11 @@ bool PipelineLibraries::Link(PipelineCache::Pipeline& pipeline, const GraphicsPi
 
 bool PipelineLibraries::Linkable(const GraphicsPipelineKey& key, const Stages& stages) {
 	if (!Eligible(stages)) {
+		return false;
+	}
+	// Same mesh-as-compute admission as Link() (D5581_FIX.md): report unlinkable
+	// before creating library layouts/parts for a route that must reject it.
+	if (MeshAsCompute(m_graphics, stages[0])) {
 		return false;
 	}
 	const auto layouts = Layouts(stages, false);

@@ -6,6 +6,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/command_processor/cpOriginCapture.h"
 #include "graphics/guest_gpu/command_processor/fsrTrace.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -558,6 +559,7 @@ KYTY_CP_OP_PARSER(CpOpDispatchDirect) {
 	uint32_t thread_group_z = buffer[2];
 	uint32_t mode           = buffer[3];
 
+	CpOriginCapture::NoteCompute({buffer - 1, 5}, cmd_id, cp.GetShCtx().GetCs().cs_regs.data_addr);
 	cp.DispatchDirect(thread_group_x, thread_group_y, thread_group_z, mode, {buffer - 1, 5});
 
 	return KYTY_PM4_LEN(cmd_id) - 1;
@@ -569,12 +571,14 @@ KYTY_CP_OP_PARSER(CpOpDispatchIndirect) {
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0011600 && cmd_id != 0xc0021600);
 
 	if (cmd_id == 0xc0021600) {
+		CpOriginCapture::NoteCompute({buffer - 1, 4}, cmd_id, cp.GetShCtx().GetCs().cs_regs.data_addr);
 		cp.DispatchIndirect(buffer[0] | (static_cast<uint64_t>(buffer[1]) << 32u), buffer[2], {buffer - 1, 4});
 		return 3;
 	}
 
 	const auto base_addr = cp.GetDispatchIndirectArgsBaseAddress();
 	EXIT_NOT_IMPLEMENTED(base_addr == 0);
+	CpOriginCapture::NoteCompute({buffer - 1, 3}, cmd_id, cp.GetShCtx().GetCs().cs_regs.data_addr);
 	cp.DispatchIndirect(base_addr + buffer[0], buffer[1], {buffer - 1, 3});
 
 	return 2;
@@ -815,6 +819,7 @@ KYTY_CP_OP_PARSER(CpOpDrawIndex) {
 	EXIT_NOT_IMPLEMENTED(index_count > max_index_count);
 	EXIT_NOT_IMPLEMENTED((flags & ~0x20u) != 0);
 
+	CpOriginCapture::NoteDraw({buffer - 1, 6}, cmd_id);
 	cp.DrawIndex({.index_count = index_count, .index_addr = index_addr});
 
 	return 5;
@@ -835,6 +840,9 @@ KYTY_CP_OP_PARSER(CpOpDrawIndexMultiInst) {
 	EXIT_NOT_IMPLEMENTED(index_count > max_index_count);
 	EXIT_NOT_IMPLEMENTED((flags & ~0xa0u) != 0);
 
+	// Composite IndexMultiInstanced packet as built: 3-dword 0x79 preamble
+	// before the draw header, 3-dword trailer after (15 dwords total).
+	CpOriginCapture::NoteDraw({buffer - 4, 15}, cmd_id);
 	if (instance_count != 0) {
 		cp.DrawIndex({.index_count    = index_count,
 		              .index_addr     = index_addr,
@@ -878,6 +886,9 @@ KYTY_CP_OP_PARSER(CpOpDrawIndirect) {
 		}
 		count++;
 	}
+	// First packet only: the coalesced run below consumes any following
+	// back-to-back DrawIndirect packets in this one handler invocation.
+	CpOriginCapture::NoteDraw({buffer - 1, 5}, cmd_id);
 	if (indexed && cp.TakesDrawRuns()) {
 		constexpr uint32_t MaxRun = 64;
 		uint32_t           run    = count;
@@ -920,6 +931,10 @@ KYTY_CP_OP_PARSER(CpOpDrawIndirectMulti) {
 		count_addr = nullptr;
 	}
 
+	// Composite IndirectMulti packet as built: 3-dword 0x79 preamble before
+	// the draw header, 3-dword trailer after (16 dwords total). Inline PM4
+	// without the preamble presents a non-matching span and correctly misses.
+	CpOriginCapture::NoteDraw({buffer - 4, 16}, cmd_id);
 	cp.DrawIndirectMulti(data_offset, max_count_or_count, count_addr, stride_in_bytes,
 	                     registers, draw_initiator, indexed);
 
@@ -939,6 +954,7 @@ KYTY_CP_OP_PARSER(CpOpDrawIndexOffset) {
 	EXIT_NOT_IMPLEMENTED(index_count > max_index_size);
 	EXIT_NOT_IMPLEMENTED((flags & ~0x20u) != 0);
 
+	CpOriginCapture::NoteDraw({buffer - 1, 5}, cmd_id);
 	cp.DrawIndexOffset(index_offset, index_count);
 
 	return 4;
@@ -954,6 +970,7 @@ KYTY_CP_OP_PARSER(CpOpDrawIndexAuto) {
 
 	EXIT_NOT_IMPLEMENTED((flags & ~0x22u) != 0);
 
+	CpOriginCapture::NoteDraw({buffer - 1, 3}, cmd_id);
 	cp.DrawIndexAuto({.vertex_count = index_count});
 
 	return 2;
