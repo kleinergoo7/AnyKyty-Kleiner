@@ -2425,7 +2425,6 @@ static void LogLoadingDiagIfNeeded(const CommandBuffer& buffer, const DrawCallIn
 			uint64_t                                size    = 0;
 		};
 		static std::vector<PendingReadback> pending;
-		static std::atomic<uint32_t>        requested {0};
 		auto& capture = buffer.GetContext().GetCaptureReadback();
 		for (auto at = pending.begin(); at != pending.end();) {
 			if (!capture.Poll(at->ticket)) {
@@ -2448,24 +2447,32 @@ static void LogLoadingDiagIfNeeded(const CommandBuffer& buffer, const DrawCallIn
 			std::fflush(stderr);
 			at = pending.erase(at);
 		}
-		if (sample.rect_list && sample.target_address == 0x1058ac0000ull &&
-		    sample.target_size != 0 && requested.fetch_add(1) < 2) {
-			constexpr uint64_t chunk = 4ull << 20u;
-			uint32_t           index = 0;
-			for (uint64_t offset = 0; offset < sample.target_size; offset += chunk, ++index) {
-				const auto size = std::min(chunk, sample.target_size - offset);
-				auto       ticket =
-				    capture.Request(sample.target_address + offset, size);
-				if (!ticket) continue;
+		const bool capture_target =
+		    sample.target_address == 0x1058ac0000ull ||
+		    sample.target_address == 0x10564a0000ull ||
+		    sample.target_address == 0x1055c20000ull;
+		static std::atomic<uint32_t> requested_count {0};
+		static std::array<uint64_t, 8> requested_targets {};
+		bool already_requested = false;
+		for (uint32_t i = 0; i < requested_count.load(); ++i) {
+			already_requested |= requested_targets[i] == sample.target_address;
+		}
+		if (sample.rect_list && capture_target && sample.target_size != 0 &&
+		    sample.frame >= 300 && sample.frame < 420 && !already_requested &&
+		    requested_count.fetch_add(1) < requested_targets.size()) {
+			requested_targets[requested_count.load() - 1] = sample.target_address;
+			auto ticket = capture.Request(sample.target_address, sample.target_size);
+			if (ticket) {
 				char path[1024] {};
-				std::snprintf(path, sizeof(path), "%s/target-%012llx-%u.bin", readback_dir,
-				              static_cast<unsigned long long>(sample.target_address), index);
-				pending.push_back(PendingReadback {ticket, path, sample.target_address + offset,
-				                                   size});
+				std::snprintf(path, sizeof(path), "%s/target-%012llx-frame%u-full.bin",
+				              readback_dir,
+				              static_cast<unsigned long long>(sample.target_address), sample.frame);
+				pending.push_back(PendingReadback {
+				    ticket, path, sample.target_address, sample.target_size});
 				std::fprintf(stderr,
 				             "[loading-diag] readback request addr=0x%llx size=%llu path=%s\n",
-				             static_cast<unsigned long long>(sample.target_address + offset),
-				             static_cast<unsigned long long>(size), path);
+				             static_cast<unsigned long long>(sample.target_address),
+				             static_cast<unsigned long long>(sample.target_size), path);
 			}
 			std::fflush(stderr);
 		}

@@ -1369,6 +1369,7 @@ private:
 	void BuildManifestModule(uint32_t index, std::span<const uint32_t> code,
 	                         std::span<const uint32_t> back_code, const std::stop_token& stop, bool guest_traversal = false);
 	void FinishStartupIfIdle();
+	void QueueLateModulePreparation();
 	void CreateManifestPipeline(uint32_t index, const std::stop_token& stop);
 	void CreateManifestGraphicsPipeline(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
 	                                    bool from_assets, bool stored, const std::stop_token& stop, bool resumed = false,
@@ -1393,6 +1394,7 @@ private:
 	bool   DemandedComputeForTest(uint64_t module_id) const;
 	void   RemoveLargeComputeForTest(uint64_t module_id);
 	void   SetManifestWorkersForTest(uint32_t workers, uint32_t drivers, bool stopping);
+	bool   QueueLateCompute(const ShaderModule& module);
 	struct ManifestBacklog {
 		uint32_t modules         = 0;
 		uint32_t compute_modules = 0;

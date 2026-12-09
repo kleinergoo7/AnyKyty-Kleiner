@@ -760,6 +760,61 @@ larger slot is being added. No geometry/stretch changed.
 
 ### M5 mirror residency result (experimental checkpoint `e33566822a`)
 
+### Late-module preparation result (checkpoint `b3e5de348e`)
+
+### Gameplay benchmark correction (2026-12-09)
+
+### Large-compute foreground stall fixed (checkpoint `24f47fa475`)
+
+The black-screen overlay hash `0xa2c2ef49...` is a compute shader; with the
+learned binary seed it restores. The reproducible class was a new large compute
+shader `0x48c6e552...` (503,783 SPIR-V words, no recipe, authoritative binary
+absent): 4.871 s foreground `vkCreateComputePipelines` / `compute-sync`, black
+window. Fix: missing compute >50k words is queued on the manifest large-compute
+FIFO and the dispatch is skipped with an exact reason; the worker compiles in
+background and saves the binary for the next dispatch. Small compute keeps its
+short foreground path. Regression
+`LateLargeComputeIsQueuedNotCompiledForeground` passes.
+
+Seeded 240 s seed-base-7: 3,716 frames/229.58 s = 16.19 FPS overall, 23.08 FPS
+after first; **0 compute-sync, 0 translate, no compute compile**; non-black menu
+art screenshots; ring at ~229 s still separate. Seeded seed-base-6 without the
+new binary: 16.21 overall / 24.09 after first, 0 compute-sync, non-black menu
+art. Player-controlled gameplay is not yet demonstrated; menu art is reachable.
+
+
+The seeded 240 s run (`bench-0x67616d6533-e5b`, M5 early on) reports 14.99 FPS
+overall / 20.13 after first frame, 0 driver/foreground/startup/async compiles,
+no ring. But the screenshot is **black** with overlay
+`Compiling shaders (0 s) Waiting for shader 0xa2c2ef490b824ac3 (0 s) Cause:
+compute-sync, writes-buffers`. Therefore the FPS is not gameplay and is not an
+acceptance result. The compute shader wait is not counted by the driver-compile
+metrics; the late-module pass excludes compute stages. This is the current
+gameplay blocker. Evidence:
+`gameplay/black-screen-compute-sync-a2c2ef49.png`.
+
+
+Root cause: late modules were not missing code. `.code` had their hashes; 752
+exact stages were superseded by generic forms and their guest code was dropped,
+so late exact-specialization pipelines translated on the render thread; 503
+mesh records were filtered when native mesh was off although runtime runs them
+as compute. `.use` rank was not the cause.
+
+Fix: `Hold::Late` lets mesh modules enter startup accounting without blocking;
+retain superseded exact guest code; bounded post-start pass queues superseded
+exact graphics stages plus mesh-as-compute through existing manifest workers;
+compute stages excluded (binaries come from cache); priorities pipeline-
+referenced/mesh/`.use` rank/input size; cap 2,048, env-gated
+`KYTY_PIPELINE_LATE_PREPARE=0`; seed read-only.
+
+Measured: original seeded 240 s 109 late translations/39 late graphics compiles
+-> first pass 124/7 -> learned seed pass 1 1/1 -> pass 2 0/2 -> final learned
+seed **0 late translations, 0 late graphics compiles**, 16.23 FPS overall /
+24.81 after first frame, clean rendering, 2,952 modules prepared, idle at 46.2 s.
+The ring persists at ~164-181 s with zero late compiles and local 7.35/8.15 GiB;
+it is separate from pipeline compilation.
+
+
 Mirror growth is demanded residency, not a leak: a 288 GiB reservation is
 admitted as 40 GiB and bound in 16 MiB windows on fault; no refusals/reclaim
 loops. The 4 GiB ceiling was ineffective because the three-frame/3 s age floor

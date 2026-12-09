@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/manifestAdmission.h"
 #include "graphics/host_gpu/renderer/pipeline/manifestStartup.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineLate.h"
 
 #include <array>
 #include <chrono>
@@ -133,6 +134,23 @@ void ModuleScheduling() {
 	Check(*next(false, false) == 2, "a small worker can pass a large job");
 	jobs.erase(next(false, false));
 	Check(next(false, false) == jobs.end(), "only large workers can take the remaining jobs");
+}
+
+void LatePreparationSelection() {
+	const std::array candidates {
+	    LateModuleCandidate {.index = 1, .rank = 100, .code_words = 5000, .referenced_by_pipeline = true},
+	    LateModuleCandidate {.index = 2, .rank = 50, .code_words = 100, .mesh_as_compute = true},
+	    LateModuleCandidate {.index = 3, .rank = 0, .code_words = 10},
+	    LateModuleCandidate {.index = 4, .rank = 900, .code_words = 100, .referenced_by_pipeline = true},
+	};
+	Check(SelectLateModules(candidates, 10, 0) == std::vector<uint32_t> {1, 4, 2, 3},
+	      "late preparation takes referenced exact stages before mesh-as-compute and unreferenced manifest modules");
+	Check(SelectLateModules(candidates, 2, 0) == std::vector<uint32_t> {1, 4},
+	      "the module budget stops late preparation deterministically");
+	Check(SelectLateModules(candidates, 10, 1000) == std::vector<uint32_t> {4, 2, 3},
+	      "the word budget skips a candidate that does not fit but keeps preparing smaller ones");
+	Check(SelectLateModules(candidates, 0, 0).empty(), "a zero module budget prepares nothing");
+	Check(SelectLateModules({}, 10, 0).empty(), "an empty candidate list prepares nothing");
 }
 
 void VideoWait() {
@@ -1113,6 +1131,7 @@ int main() {
 	ManifestDiscovery();
 	BinarySeedSelection();
 	ModuleScheduling();
+	LatePreparationSelection();
 	VideoWait();
 	AdmissionSettings();
 	MemoryAdmission();

@@ -288,6 +288,10 @@ struct VulkanImage {
 	VmaAllocation                allocation = nullptr;
 	bool recyclable = false;
 	bool spilled    = false;
+	// Set by CreateImage when the native image was served from the recycled pool.
+	// The contents of a recycled image are not defined until the new owner writes
+	// or uploads them; the trace records this so stale content is attributable.
+	bool recycled   = false;
 };
 
 inline bool GraphicContext::ImageCountsAgainstLocalBudget(const VulkanImage& image) const {
