@@ -355,4 +355,10 @@ Load-bearing results:
 
 E1b (input38 harness + breadcrumbs, full 300 s) is the active experiment
 to name the Class-R hung operation; r8 diverged, so no assignment without it.
+E1b outcome (2026-12-09): exact input38 harness + breadcrumbs diverged
+again — no ring; guest reached its own abort stub (`mov [0],imm` @ dump VA
+`0x8fd3a40`) at 238 s after late mesh compiles. Dump correlation is valid
+(same build; ELF 0x4000 header shift). Class R still unnamed; new Class G
+(guest fatal) recorded in `HANG_ROOT_CAUSE.md`. 13 new binaries merged
+into seed-base-8 (2,820).
 
