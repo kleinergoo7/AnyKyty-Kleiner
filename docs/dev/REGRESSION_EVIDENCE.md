@@ -2,8 +2,7 @@
 
 Status: **partial final validation.** Linux native tests are real; Windows checks
 are compilation/static only and no Windows binary was executed. The final
-one-revision build pass is `aab62aaa24`; docs tip `8f382ec53e` plus the
-consistency fixes. Earlier revision sections are historical. M1 remains failed:
+one-revision build pass is `aab62aaa24`; docs tip `cee992bfdb`. Earlier revision sections are historical. M1 remains failed:
 the fresh unguarded, configuration-matched run timed out at 588 s with an
 amdgpu ring reset. See the final sections.
 
