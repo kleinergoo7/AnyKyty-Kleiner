@@ -176,3 +176,15 @@ Both attempts are recorded; neither is M1 acceptance.
   is disproven by audit and a regression test (`905ecf13e5`). The loading path
   still presents out-of-band and the FSR/front-end command buffer is
   uncaptured; this is the remaining graphics proof gap, not a stretch.
+
+## Fresh-cache unguarded M1 at `aab62aaa24` (2026-12-09)
+
+- Deployed 413-PRX Linux Clang runtime at `aab62aaa24`; relinker
+  `v0.2.2-win-rust-91-gaab62aaa24`; `libSceAgcDriver` `cb38261f…`.
+- 900 s async-off run at 1116x628 → 1920x1080 with an emptied `_PipelineCache`,
+  no `KYTY_GUARD_PIXEL_LOOPS`, distinct stamp `0x6d316672657368`.
+- Result: **failed** at 588 s with `amdgpu ring gfx timeout`, device wedged;
+  the kernel names the `kytyGpuRecord` thread. No guard marks (guard unset).
+  Evidence: `m1/fresh-0x6d316672657368/` (`result.txt`, `kernel.txt`).
+- The count image remains GPU-local and could not be sampled by host backing;
+  see `M4A_LOOP_SEMANTICS.md` and `shader-count/REPORT.md` §5.

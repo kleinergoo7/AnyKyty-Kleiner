@@ -155,3 +155,24 @@ the capture trigger (`APS5_FRAME_CAPTURE_RANGES`, `APS5_FRAME_CAPTURE_AT_PRESENT
 command and strict zero-vs-missing decoder are in
 `<data-disk>/anykyty-test/phase8-20261208/shader-count/`. No cap or semantic
 shortcut was added.
+
+## Capture attempt and residual (2026-12-09, `aab62aaa24`)
+
+The targeted capture was implemented and exercised end to end:
+
+- `APS5_FRAME_CAPTURE_RANGES`, `AFTER_MS`, `DURATION_MS`,
+  `MEMORY=snapshot`, `ONLY_RANGES=1`, periodic snapshots and a pure
+  `SAMPLE_MS` sampler (no submit interception, no render sink).
+- A 14-snapshot run from ~40 s to ~200 s at 10 s periods decoded every watched
+  range as zero in the host backing. The count image never exposed producer
+  bytes there.
+- The renderer readback (`SendCommandSync`) is illegal from the GPU/CP thread
+  (`HoldSubmissions` asserts) and faults from a helper thread. External
+  `/proc/<pid>/mem` reads are blocked by `kernel.yama.ptrace_scope=1`; the
+  container has no `CAP_SYS_PTRACE` to change it.
+
+The static bound remains: both 16-bit halves of the z=0 plane range are clamped
+to <=11 before the pack, so a correct word cannot reach 16,384. The exact
+invalid/stale source needs a GPU-thread staging-copy readback for watched
+images. That is the documented residual; no loop cap or fabricated data was
+introduced.

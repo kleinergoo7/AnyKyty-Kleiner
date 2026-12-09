@@ -25,6 +25,7 @@ revision history.
 | 1.9 | 2026-12-08 | M4b demand/recipe and persistent-binary/cache work landed; M4a guard diagnostics and bounded-loop ISA/count-producer analysis landed; M3 host 13/13 closed; guarded FSR window upscale landed and the VideoOut group hypothesis was ruled out; M1 remains blocked by the unguarded device loss/producer-capture gap; final four-build and review gate started. |
 | 1.10 | 2026-12-08 | Final one-revision build pass at `fe0dfcc96e1b`: Linux Clang, Linux GCC and win-gcc are full 413-PRX builds; win-llvm is a DLL/host build with 18 PRX (6 PE static incl. the rebuilt `kyty_gpu.prx`), not the 413 guest set. Regressions 34/34 and M3 13/13 (11 pass, 2 skips); M1 and the graphics FSR proof remain open. |
 | 2.0 | 2026-12-08 | Capture-first Phase 8 order: targeted/out-of-band capture and producer-consumer tracking first; then shader count-producer/cost/synchronization analysis; then M4b demand-handoff robustness; then graphics loading-path/FSR capture and source fix; then full Windows LLVM-MinGW guest-library build; then fresh-cache unguarded M1 and the final same-revision four-build/regression/review gate. M3 remains closed; M5/M6 out of scope. |
+| 2.1 | 2026-12-09 | Capture-first implementation at `aab62aaa24`: targeted ranges/out-of-band triggers/producer-consumer/front-end records, periodic and pure-sampler snapshots; M4b demand liveness+vanished-job test; per-frame FSR window lifecycle; four full 413-PRX builds at one revision (Linux Clang/GCC, win-gcc, win-llvm full guest). Fresh unguarded M1 still fails at 588 s with a ring timeout; count-image bytes remain GPU-local/uncaptured. |
 
 | 1.3 | 2026-12-08 | Phase 5 inventory: Linux GCC and both Windows relinker components build; Windows PE static checks pass. Linux Clang must build in the Ubuntu noble rootfs (host Fedora clang lacks libc++ headers). M4a first batch reverted: upstream has no common ancestor and its diff removes local features; targeted model port required. |
 
@@ -402,13 +403,13 @@ verified per-subsystem branch merged into it). Checkpoints:
 | `m2-acceptance` | Phase 1 capture/replay acceptance | Host gate complete (`b3377fe`, `5b08aede`; evidence `20abef1`, `M2_VALIDATION.md`); live title frame and live remap replay pending M4a |
 | `window-sizing` | Early Phase 7 independent sizing fixes | Code/unit verified (`76facb6`, `5b08aede`); runtime pending |
 | `abi-sysv` | Phase 4 ABI consolidation | Complete native/static (`ab746e0`, `5b08aede`; `scripts/ci/windows-abi-static.sh`) |
-| `capture-infra` | Phase 8 capture enablement | **Active next:** targeted guest ranges, out-of-band loading-path trigger, producer/consumer tracking, front-end command-buffer recording; reuse M2 |
-| `m4a-shader` | Phase 2 modern shader model and loop correctness | Partial: bounded 16-bit count loops; unguarded 203 s loss / guarded 603 s caps+stall; count-producer capture is the next gate |
+| `capture-infra` | Phase 8 capture enablement | Implemented: ranges, timer/present/submit triggers, producer/consumer and front-end records, durable periodic and pure-sampler snapshots (`aab62aaa24`). GPU-local images remain unreadable by host backing; residual documented |
+| `m4a-shader` | Phase 2 modern shader model and loop correctness | Static bound confirmed (producer clamps both halves to <=11); fresh unguarded M1 fails at 588 s; GPU-local count-image bytes remain unobserved |
 | `m3-validation` | Phase 3 independent validation | **Closed on host: 11 passed / 2 hardware skips / 0 failed**; both mirror tests pass |
-| `toolchains` | Phase 5 four-toolchain matrix | `fe0dfcc96e1b`: full 413-PRX Linux Clang/Linux GCC/win-gcc; win-llvm DLL/host 18-PRX/6-PE subset. **Full win-llvm guest-library build still required.** ThinLTO preserved; root PGO empty, Kyty subproject PGO applied/stale |
+| `toolchains` | Phase 5 four-toolchain matrix | `aab62aaa24`: **four full 413/413 PRX sets** (Linux Clang, Linux GCC, win-gcc, win-llvm full guest); 827 COFF static checks each, 0 failed. Outer ThinLTO/PGO preserved; Kyty subproject ThinLTO is OFF only because LLD cannot pre-link COFF with `lld -r` |
 | `m4b-precook` | Phase 6 precook/pipeline binaries | Demand/recipe/store isolation/persistent binaries landed; warm run restored 905 pipelines/0 manifest builds but hit a RADV SIGSEGV at ~200 s; **demand handoff/vanished-job liveness tests pending** |
 | `window-presentation` | Phase 7 loading/presentation fixes | Guarded FSR/VideoOut tests landed; **loading-path/FSR capture and source fix pending**; no stretch |
-| `final-validation` | Phase 8 builds/tests/runtime/reviews | Pending capture/shader/M4b/graphics/full-win-llvm and fresh unguarded M1; final reviews NEEDS WORK |
+| `final-validation` | Phase 8 builds/tests/runtime/reviews | Four 413-PRX builds at `aab62aaa24`, 32/32 regressions; fresh unguarded M1 **failed at 588 s** (ring timeout); count-image capture and graphics FSR proof remain blocked by GPU-local readback |
 
 Checkpoint rules:
 

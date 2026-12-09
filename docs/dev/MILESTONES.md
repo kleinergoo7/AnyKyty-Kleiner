@@ -125,3 +125,12 @@ provenance.
 - [Known issues](../KNOWN_ISSUES.md)
 - [GTA VI known issues](../../gta6/KNOWN_ISSUES.md)
 - [GTA VI verification](../../gta6/VERIFICATION.md)
+
+### Fresh-cache M1 rerun (2026-12-09, `aab62aaa24`)
+
+The 900 s async-off run with an emptied pipeline cache and unguarded shaders
+failed at 588 s with an amdgpu ring timeout (`kytyGpuRecord`), so M1 is still
+**failed**. Targeted capture now exists, but the count image is GPU-local: host
+backing reads zero, renderer readback is illegal on the GPU/CP thread and faults
+from a helper thread, and external `/proc` reads are blocked by Yama. The static
+producer clamp (<=11) still rules out a correct 16,384-iteration word.
