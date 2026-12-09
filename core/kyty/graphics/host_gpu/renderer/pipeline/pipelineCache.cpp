@@ -6078,14 +6078,21 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		NoteFloatModes(*m_last_graphics_pipeline, key, command.GetShaders());
 		return m_last_graphics_pipeline;
 	}
-	if (const auto found = m_graphics_pipelines.find(key); found != m_graphics_pipelines.end()) {
-		m_last_graphics_key      = key;
-		m_last_graphics_pipeline = &found->second;
-		if (!found->second.use_noted) {
-			NoteUse(found->second, stages);
+	if (auto found = m_graphics_pipelines.find(key); found != m_graphics_pipelines.end()) {
+		if (found->second.pipeline_layout == nullptr) {
+			// Poisoned empty entry (see GetComputePipeline D5581 fix): erase
+			// and fall through to recompile.
+			if (m_last_graphics_pipeline == &found->second) m_last_graphics_pipeline = nullptr;
+			m_graphics_pipelines.erase(found);
+		} else {
+			m_last_graphics_key      = key;
+			m_last_graphics_pipeline = &found->second;
+			if (!found->second.use_noted) {
+				NoteUse(found->second, stages);
+			}
+			NoteFloatModes(found->second, key, command.GetShaders());
+			return &found->second;
 		}
-		NoteFloatModes(found->second, key, command.GetShaders());
-		return &found->second;
 	}
 #if defined(ANYPS5_KYTY)
 	if (TakeReleasedGraphics(key)) {
@@ -6382,7 +6389,10 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 			stall.emplace(*this);
 #endif
 		}
-		if (!CompileGraphicsPipeline(pipeline, key, stages)) return nullptr;
+		if (!CompileGraphicsPipeline(pipeline, key, stages)) {
+			m_graphics_pipelines.erase(key);
+			return nullptr;
+		}
 #if defined(ANYPS5_KYTY)
 		const auto* route = PipelineRouteNote();
 		LogRuntimePipelineMiss("graphics", route == nullptr ? "sync" : route,
@@ -6793,11 +6803,18 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 	const auto& module = *input_info.stage.module;
 
 	const ShaderModule* const stages[] = {&module};
-	if (const auto found = m_compute_pipelines.find(module.id); found != m_compute_pipelines.end()) {
-		if (!found->second.use_noted) {
-			NoteUse(found->second, stages);
+	if (auto found = m_compute_pipelines.find(module.id); found != m_compute_pipelines.end()) {
+		if (found->second.pipeline_layout == nullptr) {
+			// Poisoned empty entry (default-inserted before a deferred/failed
+			// compile returned): erase and fall through to recompile instead
+			// of serving an empty pipeline to CommitBindings (D5581).
+			m_compute_pipelines.erase(found);
+		} else {
+			if (!found->second.use_noted) {
+				NoteUse(found->second, stages);
+			}
+			return &found->second;
 		}
-		return &found->second;
 	}
 #if defined(ANYPS5_KYTY)
 	std::atomic_ref<bool>(module.pipeline_requested).store(true, std::memory_order_relaxed);
@@ -6950,6 +6967,9 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 	if (QueueLateCompute(module)) {
 		Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, module.info.shader_hash);
 		complete_manifest(false);
+		// Do not leave the default-inserted empty pipeline in the map: the
+		// next lookup would hit it and bypass this deferral (D5581).
+		m_compute_pipelines.erase(module.id);
 		return nullptr;
 	}
 #endif
@@ -6988,6 +7008,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 		if (!compiled) {
 			Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, module.info.shader_hash);
 			complete_manifest(false);
+			m_compute_pipelines.erase(module.id);
 			return nullptr;
 		}
 		NoteDriverCacheWritten(compiled->driver_cache_written);

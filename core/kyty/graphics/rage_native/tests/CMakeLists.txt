@@ -48,3 +48,26 @@ add_test(NAME rage_native_adapter COMMAND rage_native_adapter_tests)
 set_tests_properties(rage_native_adapter PROPERTIES
     PASS_REGULAR_EXPRESSION "rage_native_adapter: ok"
     FAIL_REGULAR_EXPRESSION "FAILED")
+# Backend tests (composite + compute), GPU-free (fake dispatch injected).
+add_executable(rage_native_backend_tests
+    backendTest.cpp
+    ../backend/rageBackend.cpp
+    ../backend/vulkanBackend.cpp
+    ../resourceBroker/resourceBroker.cpp
+    ../resourceBroker/commandTemplate.cpp)
+target_include_directories(rage_native_backend_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../.." "${CMAKE_CURRENT_SOURCE_DIR}/../../../3rdparty/Vulkan-Headers/include")
+target_compile_definitions(rage_native_backend_tests PRIVATE RAGE_NATIVE_BACKEND_TEST_MAIN=1)
+target_compile_features(rage_native_backend_tests PRIVATE cxx_std_20)
+add_test(NAME rage_native_backend COMMAND rage_native_backend_tests)
+
+add_executable(rage_native_compute_backend_tests
+    computeBackendTest.cpp
+    ../backend/rageBackend.cpp
+    ../backend/vulkanBackend.cpp
+    ../resourceBroker/resourceBroker.cpp
+    ../resourceBroker/commandTemplate.cpp)
+target_include_directories(rage_native_compute_backend_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../.." "${CMAKE_CURRENT_SOURCE_DIR}/../../../3rdparty/Vulkan-Headers/include")
+target_compile_definitions(rage_native_compute_backend_tests PRIVATE RAGE_NATIVE_COMPUTE_BACKEND_TEST_MAIN=1)
+target_compile_features(rage_native_compute_backend_tests PRIVATE cxx_std_20)
+add_test(NAME rage_native_compute_backend COMMAND rage_native_compute_backend_tests)
+

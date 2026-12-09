@@ -1,4 +1,5 @@
 #include "graphics/rage_native/backend/compositeShaders.h"
+#include "graphics/rage_native/backend/computeShaders.h"
 #include "graphics/rage_native/backend/rageBackend.h"
 
 #include <cstdlib>
@@ -72,5 +73,35 @@ bool CompositeEnvValueEnabled(const char* value) noexcept {
 }
 
 bool CompositeEnabledFromEnv() noexcept { return CompositeEnvValueEnabled(std::getenv("KYTY_RAGE_NATIVE_COMPOSITE")); }
+
+TemplateKey MakeComputeTemplateKey(const ComputePipelineDesc& desc) {
+	TemplateKey key;
+	key.pass_signature_hash   = HashText(kFnvOffset, "rage_native/compute/v1");
+	const std::span<const uint32_t> spirv =
+	    desc.spirv.empty() ? std::span<const uint32_t>(kComputeFillSpirV, kComputeFillSpirVCount) : desc.spirv;
+	key.pipeline_state_hash   = HashWords(spirv);
+	key.pipeline_state_hash   = HashText(key.pipeline_state_hash, desc.entry);
+	// Binding schema already hashed here; the push-constant schema is
+	// included explicitly (fixed descriptor text plus the desc's
+	// stage/offset/size mixed in numerically) so any push-schema change
+	// changes binding_schema_hash and forces a layout rebuild.
+	key.binding_schema_hash = HashText(kFnvOffset, "compute:set0/binding0:storage_buffer:compute;push:compute:0:8");
+	key.binding_schema_hash = Mix(key.binding_schema_hash, static_cast<uint64_t>(desc.push_constant_stage));
+	key.binding_schema_hash = Mix(key.binding_schema_hash, static_cast<uint64_t>(desc.push_constant_offset));
+	key.binding_schema_hash =
+	    Mix(key.binding_schema_hash, static_cast<uint64_t>(desc.push_constant_size) * 1315423911ull);
+	key.descriptor_layout_tag = "rage_compute_v1/set0-binding0-storage-buffer+push8";
+	key.barrier_pattern_hash  = HashText(kFnvOffset, "compute:dispatch(compute_shader)");
+	key.queue_family          = desc.queue_family;
+	key.feature_set_tag       = desc.feature_set_tag;
+	key.feature_set_version   = desc.feature_set_version;
+	key.device_tag            = desc.device_tag;
+	key.driver_tag            = desc.driver_tag;
+	return key;
+}
+
+bool ComputeEnvValueEnabled(const char* value) noexcept { return CompositeEnvValueEnabled(value); }
+
+bool ComputeEnabledFromEnv() noexcept { return ComputeEnvValueEnabled(std::getenv("KYTY_RAGE_NATIVE_COMPUTE")); }
 
 } // namespace Libs::Graphics::RageNative

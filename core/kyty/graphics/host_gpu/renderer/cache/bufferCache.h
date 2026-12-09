@@ -204,6 +204,16 @@ public:
 	[[nodiscard]] std::pair<Buffer*, uint64_t> StreamUpload(const void* data, uint64_t size, uint64_t alignment);
 	[[nodiscard]] vk::DeviceAddress TableUpload(const void* data, uint64_t size);
 	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
+	// RAGE-native backend: the bookkeeping prefix of FillBuffer (GPU-write
+	// epoch + zero-value meta clear) for ranges filled by a native dispatch
+	// instead of FillBuffer itself. Caller must still do the device-side
+	// fill, partial-copy/meta-fill accounting, exactly as FillBuffer does.
+	void NoteNativeFillWrite(uint64_t vaddr, uint64_t size, uint32_t value);
+	// CPU-path prefix of FillBuffer (invalidations + host-copy drain) for
+	// ranges the native backend fills on-device instead of by host memset.
+	// Caller records the device fill and finishes with the GPU-path
+	// ApplyPartialBufferCopy + NoteMetaFill(value, false) accounting.
+	void BeginNativeFillCpuPath(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool ReplicateBuffer(uint64_t destination, uint64_t count, uint64_t source,
 	                                   uint64_t pattern);
 	void CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,

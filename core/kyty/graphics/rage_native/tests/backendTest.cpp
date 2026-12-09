@@ -207,8 +207,8 @@ int main() {
 	}
 
 	Check(backend.DrawIndirect(FakeCmd(), VK_NULL_HANDLE, 0, 1, 16).error == BackendError::NotImplemented &&
-	              backend.Dispatch(FakeCmd(), 1, 1, 1).error == BackendError::NotImplemented &&
-	              backend.DispatchIndirect(FakeCmd(), VK_NULL_HANDLE, 0).error == BackendError::NotImplemented &&
+	              backend.Dispatch(FakeCmd(), 1, 1, 1).error != BackendError::NotImplemented &&
+	              backend.DispatchIndirect(FakeCmd(), VK_NULL_HANDLE, 0).error != BackendError::NotImplemented &&
 	              backend.Resolve(FakeCmd(), VK_NULL_HANDLE, VK_NULL_HANDLE).error == BackendError::NotImplemented &&
 	              backend.Copy(FakeCmd(), VK_NULL_HANDLE, VK_NULL_HANDLE).error == BackendError::NotImplemented &&
 	              backend.Present(FakeCmd()).error == BackendError::NotImplemented,

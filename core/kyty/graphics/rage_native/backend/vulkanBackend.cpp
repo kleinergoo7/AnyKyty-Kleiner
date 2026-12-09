@@ -7,7 +7,7 @@ namespace Libs::Graphics::RageNative {
 namespace {
 
 BackendStatus NotImpl(const char* op) {
-	return BackendStatus::Failure(BackendError::NotImplemented, std::string(op) + ": not implemented in composite PoC skeleton");
+	return BackendStatus::Failure(BackendError::NotImplemented, std::string(op) + ": not implemented in rage-native PoC skeleton");
 }
 
 template <typename T>
@@ -23,8 +23,21 @@ std::span<const uint32_t> DefaultFragmentSpirV() noexcept {
 	return std::span<const uint32_t>(kCompositeFragmentSpirV, kCompositeFragmentSpirVCount);
 }
 
+std::span<const uint32_t> DefaultComputeSpirV() noexcept {
+	return std::span<const uint32_t>(kComputeFillSpirV, kComputeFillSpirVCount);
+}
+
 CompositePipelineResult FailPipe(BackendError error, std::string message, VkResult vk = VK_SUCCESS) {
 	CompositePipelineResult result;
+	result.ok        = false;
+	result.error     = error;
+	result.vk_result = vk;
+	result.message   = std::move(message);
+	return result;
+}
+
+ComputePipelineResult FailComputePipe(BackendError error, std::string message, VkResult vk = VK_SUCCESS) {
+	ComputePipelineResult result;
 	result.ok        = false;
 	result.error     = error;
 	result.vk_result = vk;
@@ -54,6 +67,9 @@ VulkanDispatch LoadVulkanDispatch(PFN_vkGetDeviceProcAddr get_proc, VkDevice dev
 	dispatch.cmd_pipeline_barrier          = Proc<PFN_vkCmdPipelineBarrier>(get_proc, device, "vkCmdPipelineBarrier");
 	dispatch.cmd_begin_rendering           = Proc<PFN_vkCmdBeginRendering>(get_proc, device, "vkCmdBeginRendering");
 	dispatch.cmd_end_rendering             = Proc<PFN_vkCmdEndRendering>(get_proc, device, "vkCmdEndRendering");
+	dispatch.create_compute_pipelines      = Proc<PFN_vkCreateComputePipelines>(get_proc, device, "vkCreateComputePipelines");
+	dispatch.cmd_dispatch                  = Proc<PFN_vkCmdDispatch>(get_proc, device, "vkCmdDispatch");
+	dispatch.cmd_dispatch_indirect         = Proc<PFN_vkCmdDispatchIndirect>(get_proc, device, "vkCmdDispatchIndirect");
 	return dispatch;
 }
 
@@ -64,6 +80,9 @@ VulkanBackend::~VulkanBackend() {
 	std::vector<CompositePipeline> owned = std::move(owned_pipelines_);
 	owned_pipelines_.clear();
 	for (CompositePipeline& pipeline : owned) DestroyCompositePipeline(pipeline);
+	std::vector<ComputePipeline> owned_compute = std::move(owned_compute_pipelines_);
+	owned_compute_pipelines_.clear();
+	for (ComputePipeline& pipeline : owned_compute) DestroyComputePipeline(pipeline);
 }
 
 BackendStatus VulkanBackend::RequireDispatch() const noexcept {
@@ -72,6 +91,16 @@ BackendStatus VulkanBackend::RequireDispatch() const noexcept {
 	}
 	if (!dispatch_.complete()) {
 		return BackendStatus::Failure(BackendError::MissingDispatch, "VulkanBackend: incomplete Vulkan dispatch");
+	}
+	return BackendStatus::Success();
+}
+
+BackendStatus VulkanBackend::RequireComputeDispatch() const noexcept {
+	if (device_ == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "VulkanBackend: null VkDevice");
+	}
+	if (!dispatch_.compute_complete()) {
+		return BackendStatus::Failure(BackendError::MissingDispatch, "VulkanBackend: incomplete Vulkan compute dispatch");
 	}
 	return BackendStatus::Success();
 }
@@ -112,8 +141,9 @@ BackendStatus VulkanBackend::BeginPass(const PassDesc& desc) {
 		}
 		tokens_.push_back(acquired.value);
 	}
-	pass_id_ = desc.id;
-	in_pass_ = true;
+	pass_id_                = desc.id;
+	bound_compute_pipeline_ = {};
+	in_pass_                = true;
 	return BackendStatus::Success();
 }
 
@@ -125,8 +155,9 @@ BackendStatus VulkanBackend::EndPass() {
 	}
 	tokens_.clear();
 	(void)broker_.ClearPassUsage(pass_id_);
-	last_sync_point_ = broker_.SignalTimeline();
-	in_pass_         = false;
+	last_sync_point_        = broker_.SignalTimeline();
+	bound_compute_pipeline_ = {};
+	in_pass_                = false;
 	pass_id_         = {};
 	if (!all_released) {
 		return BackendStatus::Failure(BackendError::BrokerFailure, "EndPass: a token release failed (already invalidated?)");
@@ -187,12 +218,163 @@ BackendStatus VulkanBackend::DrawIndirect(VkCommandBuffer, VkBuffer, VkDeviceSiz
 	return NotImpl("DrawIndirect");
 }
 
-BackendStatus VulkanBackend::Dispatch(VkCommandBuffer, uint32_t, uint32_t, uint32_t) {
-	return NotImpl("Dispatch");
+BackendStatus VulkanBackend::BindComputePipeline(VkCommandBuffer cmd, const ComputePipeline& pipeline) {
+	if (!in_pass_) return BackendStatus::Failure(BackendError::NotInPass, "BindComputePipeline: no active pass");
+	if (cmd == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "BindComputePipeline: null command buffer");
+	}
+	if (!pipeline.valid()) {
+		return BackendStatus::Failure(BackendError::PipelineInvalid, "BindComputePipeline: invalid pipeline");
+	}
+	const BackendStatus dispatch_status = RequireComputeDispatch();
+	if (!dispatch_status) return dispatch_status;
+	dispatch_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline);
+	bound_compute_pipeline_ = pipeline;
+	return BackendStatus::Success();
 }
 
-BackendStatus VulkanBackend::DispatchIndirect(VkCommandBuffer, VkBuffer, VkDeviceSize) {
-	return NotImpl("DispatchIndirect");
+BackendStatus VulkanBackend::BindComputeResources(VkCommandBuffer cmd, const ComputePipeline& pipeline,
+                                                  VkDescriptorSet set) {
+	if (!in_pass_) return BackendStatus::Failure(BackendError::NotInPass, "BindComputeResources: no active pass");
+	if (cmd == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "BindComputeResources: null command buffer");
+	}
+	if (!pipeline.valid()) {
+		return BackendStatus::Failure(BackendError::PipelineInvalid, "BindComputeResources: invalid pipeline");
+	}
+	if (set == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "BindComputeResources: null descriptor set");
+	}
+	const BackendStatus dispatch_status = RequireComputeDispatch();
+	if (!dispatch_status) return dispatch_status;
+	dispatch_.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout, 0, 1, &set, 0, nullptr);
+	return BackendStatus::Success();
+}
+
+BackendStatus VulkanBackend::Dispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z) {
+	if (!in_pass_) return BackendStatus::Failure(BackendError::NotInPass, "Dispatch: no active pass");
+	if (cmd == VK_NULL_HANDLE) return BackendStatus::Failure(BackendError::InvalidArgument, "Dispatch: null command buffer");
+	if (x == 0 || y == 0 || z == 0) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "Dispatch: group count must be nonzero");
+	}
+	if (!bound_compute_pipeline_.valid()) {
+		return BackendStatus::Failure(BackendError::PipelineInvalid,
+		                              "Dispatch: no compute pipeline bound (call BindComputePipeline first)");
+	}
+	const BackendStatus dispatch_status = RequireComputeDispatch();
+	if (!dispatch_status) return dispatch_status;
+	dispatch_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bound_compute_pipeline_.pipeline);
+	dispatch_.cmd_dispatch(cmd, x, y, z);
+	return BackendStatus::Success();
+}
+
+BackendStatus VulkanBackend::DispatchIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset) {
+	if (!in_pass_) return BackendStatus::Failure(BackendError::NotInPass, "DispatchIndirect: no active pass");
+	if (cmd == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "DispatchIndirect: null command buffer");
+	}
+	if (buffer == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "DispatchIndirect: null buffer");
+	}
+	if ((offset % 4) != 0) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "DispatchIndirect: offset must be 4-byte aligned");
+	}
+	if (!bound_compute_pipeline_.valid()) {
+		return BackendStatus::Failure(BackendError::PipelineInvalid,
+		                              "DispatchIndirect: no compute pipeline bound (call BindComputePipeline first)");
+	}
+	const BackendStatus dispatch_status = RequireComputeDispatch();
+	if (!dispatch_status) return dispatch_status;
+	dispatch_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bound_compute_pipeline_.pipeline);
+	dispatch_.cmd_dispatch_indirect(cmd, buffer, offset);
+	return BackendStatus::Success();
+}
+
+BackendStatus VulkanBackend::RecordComputeDispatch(VkCommandBuffer cmd, const ComputePipeline& pipeline, uint32_t x,
+                                                   uint32_t y, uint32_t z) {
+	if (!in_pass_) return BackendStatus::Failure(BackendError::NotInPass, "RecordComputeDispatch: no active pass");
+	if (cmd == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "RecordComputeDispatch: null command buffer");
+	}
+	if (!pipeline.valid()) {
+		return BackendStatus::Failure(BackendError::PipelineInvalid, "RecordComputeDispatch: invalid pipeline");
+	}
+	if (x == 0 || y == 0 || z == 0) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "RecordComputeDispatch: group count must be nonzero");
+	}
+	const BackendStatus dispatch_status = RequireComputeDispatch();
+	if (!dispatch_status) return dispatch_status;
+	dispatch_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline);
+	bound_compute_pipeline_ = pipeline;
+	dispatch_.cmd_dispatch(cmd, x, y, z);
+	return BackendStatus::Success();
+}
+
+BackendStatus VulkanBackend::RecordComputeDispatchIndirect(VkCommandBuffer cmd, const ComputePipeline& pipeline,
+                                                           VkBuffer buffer, VkDeviceSize offset) {
+	if (!in_pass_) {
+		return BackendStatus::Failure(BackendError::NotInPass, "RecordComputeDispatchIndirect: no active pass");
+	}
+	if (cmd == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "RecordComputeDispatchIndirect: null command buffer");
+	}
+	if (!pipeline.valid()) {
+		return BackendStatus::Failure(BackendError::PipelineInvalid, "RecordComputeDispatchIndirect: invalid pipeline");
+	}
+	if (buffer == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "RecordComputeDispatchIndirect: null buffer");
+	}
+	if ((offset % 4) != 0) {
+		return BackendStatus::Failure(BackendError::InvalidArgument,
+		                              "RecordComputeDispatchIndirect: offset must be 4-byte aligned");
+	}
+	const BackendStatus dispatch_status = RequireComputeDispatch();
+	if (!dispatch_status) return dispatch_status;
+	dispatch_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline);
+	bound_compute_pipeline_ = pipeline;
+	dispatch_.cmd_dispatch_indirect(cmd, buffer, offset);
+	return BackendStatus::Success();
+}
+
+BackendStatus VulkanBackend::RecordComputeFill(VkCommandBuffer cmd, const ComputePipeline& pipeline,
+                                               VkDescriptorSet set, uint32_t elements, uint32_t value) {
+	return RecordComputeFillImpl(cmd, pipeline, set, elements, value, true);
+}
+
+BackendStatus VulkanBackend::RecordComputeFillReplay(VkCommandBuffer cmd, const ComputePipeline& pipeline,
+                                                     VkDescriptorSet set, uint32_t elements, uint32_t value) {
+	return RecordComputeFillImpl(cmd, pipeline, set, elements, value, false);
+}
+
+BackendStatus VulkanBackend::RecordComputeFillImpl(VkCommandBuffer cmd, const ComputePipeline& pipeline, VkDescriptorSet set,
+                                                   uint32_t elements, uint32_t value, bool require_pass) {
+	if (require_pass && !in_pass_) return BackendStatus::Failure(BackendError::NotInPass, "RecordComputeFill: no active pass");
+	if (cmd == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "RecordComputeFill: null command buffer");
+	}
+	if (!pipeline.valid()) {
+		return BackendStatus::Failure(BackendError::PipelineInvalid, "RecordComputeFill: invalid pipeline");
+	}
+	if (set == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "RecordComputeFill: null descriptor set");
+	}
+	if (elements == 0) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "RecordComputeFill: element count must be nonzero");
+	}
+	const BackendStatus dispatch_status = RequireComputeDispatch();
+	if (!dispatch_status) return dispatch_status;
+	if (dispatch_.cmd_bind_descriptor_sets == nullptr || dispatch_.cmd_push_constants == nullptr) {
+		return BackendStatus::Failure(BackendError::MissingDispatch,
+		                              "RecordComputeFill: incomplete Vulkan compute dispatch (bind-resources/push-constants)");
+	}
+	dispatch_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline);
+	bound_compute_pipeline_ = pipeline;
+	dispatch_.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout, 0, 1, &set, 0, nullptr);
+	const ComputeFillPushConstants push{elements, value};
+	dispatch_.cmd_push_constants(cmd, pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+	                             static_cast<uint32_t>(sizeof(push)), &push);
+	dispatch_.cmd_dispatch(cmd, ComputeFillGroupCount(elements), 1, 1);
+	return BackendStatus::Success();
 }
 
 BackendStatus VulkanBackend::Barrier(VkCommandBuffer cmd, const ImageBarrierDesc& barrier) {
@@ -445,6 +627,118 @@ BackendStatus VulkanBackend::RecordCompositeDraw(VkCommandBuffer cmd, const Comp
 	                                     draw.target_layout_after, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 	                                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 	                                     VK_ACCESS_MEMORY_READ_BIT});
+}
+
+ComputePipelineResult VulkanBackend::CreateComputePipeline(const ComputePipelineDesc& desc) {
+	if (device_ == VK_NULL_HANDLE) {
+		return FailComputePipe(BackendError::InvalidArgument, "CreateComputePipeline: null VkDevice");
+	}
+	if (desc.entry == nullptr || desc.entry[0] == '\0') {
+		return FailComputePipe(BackendError::InvalidArgument, "CreateComputePipeline: empty shader entry point");
+	}
+	if (desc.push_constant_stage != VK_SHADER_STAGE_COMPUTE_BIT || desc.push_constant_offset != 0 ||
+	    desc.push_constant_size != kComputeFillPushConstantSize) {
+		return FailComputePipe(BackendError::InvalidArgument,
+		                       "CreateComputePipeline: push-constant schema must be one COMPUTE range at offset 0, 8 bytes");
+	}
+	const std::span<const uint32_t> spirv = desc.spirv.empty() ? DefaultComputeSpirV() : desc.spirv;
+	if (!SpirVWordsValid(spirv)) {
+		return FailComputePipe(BackendError::InvalidSpirV, "CreateComputePipeline: invalid SPIR-V (size/magic)");
+	}
+	if (!dispatch_.compute_complete()) {
+		return FailComputePipe(BackendError::MissingDispatch, "CreateComputePipeline: incomplete Vulkan compute dispatch");
+	}
+
+	ComputePipeline created;
+	created.template_key = MakeComputeTemplateKey(desc);
+
+	VkDescriptorSetLayoutBinding binding{};
+	binding.binding            = 0;
+	binding.descriptorType     = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	binding.descriptorCount    = 1;
+	binding.stageFlags         = VK_SHADER_STAGE_COMPUTE_BIT;
+	VkDescriptorSetLayoutCreateInfo set_info{};
+	set_info.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	set_info.bindingCount = 1;
+	set_info.pBindings    = &binding;
+	VkResult result = dispatch_.create_descriptor_set_layout(device_, &set_info, nullptr, &created.set_layout);
+	if (result != VK_SUCCESS) {
+		return FailComputePipe(BackendError::VulkanFailure, "CreateComputePipeline: vkCreateDescriptorSetLayout failed", result);
+	}
+
+	VkPushConstantRange push_range{};
+	push_range.stageFlags = desc.push_constant_stage;
+	push_range.offset     = desc.push_constant_offset;
+	push_range.size       = desc.push_constant_size;
+	VkPipelineLayoutCreateInfo layout_info{};
+	layout_info.sType                   = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	layout_info.setLayoutCount          = 1;
+	layout_info.pSetLayouts             = &created.set_layout;
+	layout_info.pushConstantRangeCount  = 1;
+	layout_info.pPushConstantRanges     = &push_range;
+	result = dispatch_.create_pipeline_layout(device_, &layout_info, nullptr, &created.layout);
+	if (result != VK_SUCCESS) {
+		DestroyComputePipeline(created);
+		return FailComputePipe(BackendError::VulkanFailure, "CreateComputePipeline: vkCreatePipelineLayout failed", result);
+	}
+
+	VkShaderModule module = VK_NULL_HANDLE;
+	VkShaderModuleCreateInfo module_info{};
+	module_info.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	module_info.codeSize = spirv.size() * sizeof(uint32_t);
+	module_info.pCode    = spirv.data();
+	result               = dispatch_.create_shader_module(device_, &module_info, nullptr, &module);
+	if (result != VK_SUCCESS) {
+		if (module != VK_NULL_HANDLE) dispatch_.destroy_shader_module(device_, module, nullptr);
+		DestroyComputePipeline(created);
+		return FailComputePipe(BackendError::VulkanFailure, "CreateComputePipeline: vkCreateShaderModule failed", result);
+	}
+
+	VkPipelineShaderStageCreateInfo stage{};
+	stage.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stage.stage  = VK_SHADER_STAGE_COMPUTE_BIT;
+	stage.module = module;
+	stage.pName  = desc.entry;
+	VkComputePipelineCreateInfo pipeline_info{};
+	pipeline_info.sType   = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+	pipeline_info.stage   = stage;
+	pipeline_info.layout  = created.layout;
+	result                = dispatch_.create_compute_pipelines(device_, desc.pipeline_cache, 1, &pipeline_info, nullptr,
+	                                                           &created.pipeline);
+
+	dispatch_.destroy_shader_module(device_, module, nullptr);
+	if (result != VK_SUCCESS) {
+		DestroyComputePipeline(created);
+		return FailComputePipe(BackendError::VulkanFailure, "CreateComputePipeline: vkCreateComputePipelines failed", result);
+	}
+
+	owned_compute_pipelines_.push_back(created);
+	ComputePipelineResult out;
+	out.ok    = true;
+	out.value = created;
+	return out;
+}
+
+void VulkanBackend::DestroyComputePipeline(ComputePipeline& pipeline) noexcept {
+	for (size_t i = 0; i < owned_compute_pipelines_.size(); ++i) {
+		if (owned_compute_pipelines_[i].pipeline == pipeline.pipeline && pipeline.pipeline != VK_NULL_HANDLE) {
+			owned_compute_pipelines_.erase(owned_compute_pipelines_.begin() + static_cast<std::ptrdiff_t>(i));
+			break;
+		}
+	}
+	if (bound_compute_pipeline_.pipeline == pipeline.pipeline && pipeline.pipeline != VK_NULL_HANDLE) {
+		bound_compute_pipeline_ = {};
+	}
+	if (device_ == VK_NULL_HANDLE || !dispatch_.compute_complete()) {
+		pipeline = {};
+		return;
+	}
+	if (pipeline.pipeline != VK_NULL_HANDLE) dispatch_.destroy_pipeline(device_, pipeline.pipeline, nullptr);
+	if (pipeline.layout != VK_NULL_HANDLE) dispatch_.destroy_pipeline_layout(device_, pipeline.layout, nullptr);
+	if (pipeline.set_layout != VK_NULL_HANDLE) {
+		dispatch_.destroy_descriptor_set_layout(device_, pipeline.set_layout, nullptr);
+	}
+	pipeline = {};
 }
 
 } // namespace Libs::Graphics::RageNative
