@@ -1652,10 +1652,10 @@ void PipelineCache::OpenManifest() {
 	const auto shared_path = folders.back() / (stem + ".shared.kpm");
 	auto       files       = FindManifestFiles(folders, title, stem);
 	const auto seed        = ManifestSeedPath();
-	AppendManifestSeed(files, seed, title, stem);
+	const auto seeded      = AppendManifestSeed(files, seed, title, stem);
 	if (!seed.empty()) {
-		ManifestLog("Pipeline manifest: seed {} ({})", Common::PathToString(seed),
-		            files.empty() ? "missing" : "found");
+		ManifestLog("Pipeline manifest: seed {} ({} accepted{})", Common::PathToString(seed), seeded,
+		            seeded == 0 ? "; only the current stem/title names are accepted" : "");
 	}
 	const auto compute_name = std::filesystem::path(stem + ".compute.kpm");
 
