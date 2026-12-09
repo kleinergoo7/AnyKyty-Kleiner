@@ -786,8 +786,10 @@ trigger.
 
 Critical flaw found: the producer-range validation added earlier lived inside
 the `KYTY_DIAG_COUNT_WORD`-gated diagnostic pass, so **normal gameplay never
-validated** and still rang. Fix: the pass now always validates count-image loops
-(traced 3D image), while observation marks/logging remain env-gated. This is the
+validated** and still rang. Fix: the pass now always validates count-shaped U32 loops (image or
+subgroup-max bound), while observation marks/logging remain env-gated. The first
+narrow `traced_image && dimension==3` condition missed PS 3506 because its bound
+is a subgroup-max reduction; it was broadened after a ring reproduced. This is the
 temporary safeguard; the stale/misread source remains to be fixed. A guarded
 run also exposed a separate guest-mirror window-table refusal (same window
 bouncing slots, repack 4x/2 s), in the M3/M5 desk, not the ring cause.
