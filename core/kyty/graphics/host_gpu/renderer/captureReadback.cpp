@@ -80,13 +80,15 @@ CaptureReadback::CaptureReadback(GraphicContext& graphics, CommandScheduler& sch
 	// Staging is allocated once, on the renderer's owning thread.  A frame-point
 	// hook therefore never allocates Vulkan memory or queues a host destroy while
 	// a submission is being assembled.
-	for (auto& slot: m_slots) {
+	for (uint32_t index = 0; index < m_slots.size(); ++index) {
+		auto&      slot = m_slots[index];
+		const auto bytes = index < SmallSlotCount ? SmallSlotBytes : LargeSlotBytes;
 		slot.buffer = std::make_unique<Buffer>(
 		    m_graphics, m_scheduler, MemoryUsage::Download, 0,
 		    vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eTransferSrc |
 		        vk::BufferUsageFlagBits::eStorageBuffer,
-		    MaxRequestBytes, MemoryTelemetry::Kind::Download);
-		m_staging_bytes += MaxRequestBytes;
+		    bytes, MemoryTelemetry::Kind::Download);
+		m_staging_bytes += bytes;
 	}
 	m_scheduler.SetFramePointHook(
 	    [](void* data, CommandBuffer& command, SubmitInfo& submit) {
@@ -421,38 +423,51 @@ void CaptureReadback::RecordFramePoint(CommandBuffer&, SubmitInfo& submit) {
 		if (m_queue.empty()) {
 			return;
 		}
-		size_t next_slot = 0;
-		auto   at        = m_queue.begin();
+		auto at = m_queue.begin();
 		while (at != m_queue.end() && work.size() < SlotCount) {
-			while (next_slot < m_slots.size() &&
-			       (m_slots[next_slot].reserved || m_slots[next_slot].signal != 0 ||
-			        m_slots[next_slot].active != nullptr)) {
-				++next_slot;
+			auto& ticket = *at;
+			// A recorder chunk can be smaller than the image it resolves to.
+			// Choose the slot from the full image footprint so the image is
+			// captured once and the chunk is sliced out by slot_offset.
+			uint64_t required = ticket->size;
+			if (const auto image_id =
+			        m_textures.FindImageFromRange(ticket->address, ticket->size, false);
+			    image_id) {
+				uint64_t image_address = 0;
+				uint64_t image_size    = 0;
+				if (m_textures.CaptureImageFootprint(image_id, image_address, image_size)) {
+					required = std::max(required, image_size);
+				}
 			}
-			if (next_slot >= m_slots.size()) {
+			size_t best  = InvalidSlot;
+			uint64_t best_bytes = UINT64_MAX;
+			for (size_t index = 0; index < m_slots.size(); ++index) {
+				auto& candidate = m_slots[index];
+				if (candidate.reserved || candidate.signal != 0 || candidate.active != nullptr ||
+				    candidate.buffer == nullptr || candidate.buffer->Size() < required) {
+					continue;
+				}
+				if (candidate.buffer->Size() < best_bytes) {
+					best       = index;
+					best_bytes = candidate.buffer->Size();
+				}
+			}
+			if (best == InvalidSlot) {
 				break;
 			}
-			auto&      ticket = *at;
-			auto&      slot   = m_slots[next_slot];
-			if (slot.buffer == nullptr || slot.buffer->Size() < ticket->size) {
-				ticket->status = Status::TooLarge;
-				ticket->detail = "capture request exceeds the preallocated staging slot";
-				at             = m_queue.erase(at);
-				continue;
-			}
+			auto&      slot   = m_slots[best];
 			slot.reserved         = true;
 			slot.active           = ticket;
 			slot.signal           = 0;
 			slot.captured_size    = 0;
 			slot.slot_offset      = 0;
-			ticket->slot          = next_slot;
+			ticket->slot          = best;
 			ticket->signal        = 0;
 			ticket->captured_size = 0;
 			ticket->slot_offset   = 0;
 			ticket->abandoned     = false;
-			work.push_back({ticket, next_slot});
+			work.push_back({ticket, best});
 			at = m_queue.erase(at);
-			++next_slot;
 		}
 	}
 	if (work.empty()) {

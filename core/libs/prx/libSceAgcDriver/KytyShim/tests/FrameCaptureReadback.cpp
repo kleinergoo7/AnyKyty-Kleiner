@@ -123,6 +123,31 @@ std::vector<uint8_t> ExpectedTiled(const ImageInfo& info) {
 	return expected;
 }
 
+std::vector<uint8_t> ExpectedTiled2D(const ImageInfo& info) {
+	const auto& block = info.tiling.block;
+	Require(block.family == TileBlockFamily::Standard4KB,
+	        "the loading image did not select the 4 KB 2-D tile family");
+	Require(info.mip_layout[0].pitch != 0, "the loading image has no tiled pitch");
+	const uint32_t blocks_per_row =
+	    (info.mip_layout[0].pitch + block.block_width - 1u) / block.block_width;
+	std::vector<uint8_t> expected(info.data.size, 0);
+	for (uint32_t y = 0; y < info.extent.height; ++y) {
+		for (uint32_t x = 0; x < info.extent.width; ++x) {
+			uint32_t inner = 0;
+			Require(TileGetBlockOffset(block, x % block.block_width, y % block.block_height, 0, inner),
+			        "TileGetBlockOffset failed for the loading image");
+			const uint64_t block_index =
+			    uint64_t {y / block.block_height} * blocks_per_row + x / block.block_width;
+			const uint64_t offset = block_index * block.block_size + inner;
+			Require(offset + sizeof(uint32_t) <= expected.size(),
+			        "tiled offset exceeds the loading image");
+			const auto value = Pattern(x, y, 0);
+			std::memcpy(expected.data() + offset, &value, sizeof(value));
+		}
+	}
+	return expected;
+}
+
 bool WaitForTicket(CaptureReadback& capture, const CaptureReadback::Ticket& ticket,
                    int timeout_ms) {
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -136,7 +161,7 @@ bool WaitForTicket(CaptureReadback& capture, const CaptureReadback::Ticket& tick
 }
 
 int Run(GraphicContext& graphics) {
-	constexpr uint64_t GuestBytes = 0x40000;
+	constexpr uint64_t GuestBytes = 0xB00000;
 	void*              guest      = nullptr;
 	Require(sceKernelMapFlexibleMemory(&guest, GuestBytes, 0x03, 0) == 0 && guest != nullptr,
 	        "could not map synthetic guest backing");
@@ -186,8 +211,38 @@ int Run(GraphicContext& graphics) {
 	auto& image = renderer.GetTextureCache().GetImage(image_id);
 	image.Upload(info.BufferCopies(), upload.Handle(), 0, upload.Size());
 
+	ImageInfo large_image {};
+	large_image.guest_format    = Prospero::BufferFormat::k8_8_8_8UNorm;
+	large_image.pixel_format    = vk::Format::eR8G8B8A8Unorm;
+	large_image.type            = Prospero::ImageType::kColor2D;
+	large_image.tile_mode       = Prospero::TileMode::kStandard4KB;
+	large_image.extent          = {1920, 1080, 1};
+	large_image.resources       = {1, 1};
+	large_image.bytes_per_block = 4;
+	large_image.samples         = 1;
+	large_image.pitch           = 2048;
+	large_image.UpdateSize();
+	const auto large_addr = base + 0x10000;
+	Require(large_image.data.size > (uint64_t {4} << 20u) &&
+	            large_image.data.size <= CaptureReadback::MaxRequestBytes,
+	        "synthetic loading image does not exercise the large bounded slot");
+	large_image.data = {large_addr, large_image.data.size};
+
+	const auto large_image_id =
+	    CaptureReadbackTextureCacheTestAccess::Create(renderer.GetTextureCache(), large_image);
+	Require(static_cast<bool>(large_image_id), "could not register the synthetic loading image");
+	const auto large_linear_size = large_image.LinearSize();
+	Buffer     large_upload(graphics, scheduler, MemoryUsage::Upload, 0,
+	                        vk::BufferUsageFlagBits::eTransferSrc, large_linear_size,
+	                        MemoryTelemetry::Kind::Upload);
+	FillLinear(large_image, large_upload);
+	auto& large_image_ref = renderer.GetTextureCache().GetImage(large_image_id);
+	large_image_ref.Upload(large_image.BufferCopies(), large_upload.Handle(), 0,
+	                       large_upload.Size());
+
 	constexpr uint64_t BufferBytes = 0x4000;
-	const auto         buffer_addr = Common::AlignUp(base + info.data.size + 0x1000, uint64_t {0x1000});
+	const auto         buffer_addr =
+	    Common::AlignUp(large_addr + large_image.data.size + 0x1000, uint64_t {0x1000});
 	Require(buffer_addr + BufferBytes <= base + GuestBytes,
 	        "synthetic buffer range does not fit the guest mapping");
 
@@ -212,13 +267,14 @@ int Run(GraphicContext& graphics) {
 	scheduler.Finish();
 
 	CaptureReadbackTextureCacheTestAccess::CommitGpuWrite(renderer.GetTextureCache(), image_id);
+	CaptureReadbackTextureCacheTestAccess::CommitGpuWrite(renderer.GetTextureCache(), large_image_id);
 
 	auto& capture = renderer.GetCaptureReadback();
-	Require(capture.StagingBytes() ==
-	            uint64_t {CaptureReadback::SlotCount} * CaptureReadback::MaxRequestBytes,
+	Require(capture.StagingBytes() == CaptureReadback::StagingPoolBytes,
 	        "capture staging is not the bounded preallocated pool");
 
 	auto image_ticket  = capture.Request(base, info.data.size);
+	auto large_ticket  = capture.Request(large_addr, large_image.data.size);
 	auto buffer_ticket = capture.Request(buffer_addr, BufferBytes);
 	Require(image_ticket != nullptr && buffer_ticket != nullptr, "capture request was not queued");
 
@@ -228,6 +284,7 @@ int Run(GraphicContext& graphics) {
 	scheduler.Finish();
 
 	Require(WaitForTicket(capture, image_ticket, 5000), "image capture did not complete");
+	Require(WaitForTicket(capture, large_ticket, 5000), "large image capture did not complete");
 	Require(WaitForTicket(capture, buffer_ticket, 5000), "buffer capture did not complete");
 
 	Require(image_ticket->status == CaptureReadback::Status::Ready,
@@ -237,6 +294,28 @@ int Run(GraphicContext& graphics) {
 	        "image capture returned the wrong byte count");
 	Require(std::memcmp(image_ticket->bytes.data(), expected.data(), expected.size()) == 0,
 	        "image capture did not return guest (4 KB 3-D tiled) layout bytes");
+
+	Require(large_ticket->status == CaptureReadback::Status::Ready,
+	        std::string("large image capture failed: ") + large_ticket->detail);
+	const auto large_expected = ExpectedTiled2D(large_image);
+	Require(large_ticket->bytes.size() == large_expected.size(),
+	        "large image capture returned the wrong byte count");
+	Require(std::memcmp(large_ticket->bytes.data(), large_expected.data(),
+	                    large_expected.size()) == 0,
+	        "large image capture did not return guest 4 KB 2-D tiled layout bytes");
+
+	// The frame recorder asks for 4 MiB chunks.  The slot decision must use the
+	// whole image footprint and the chunk must be sliced from the full copy.
+	constexpr uint64_t Chunk = uint64_t {4} << 20u;
+	auto large_chunk = capture.Request(large_addr, Chunk);
+	scheduler.Flush();
+	scheduler.Finish();
+	Require(WaitForTicket(capture, large_chunk, 5000), "large chunk capture did not complete");
+	Require(large_chunk->status == CaptureReadback::Status::Ready,
+	        std::string("large chunk capture failed: ") + large_chunk->detail);
+	Require(large_chunk->bytes.size() == Chunk, "large chunk capture returned the wrong size");
+	Require(std::memcmp(large_chunk->bytes.data(), large_expected.data(), Chunk) == 0,
+	        "large chunk capture did not return the first guest-layout slice");
 
 	Require(buffer_ticket->status == CaptureReadback::Status::Ready,
 	        std::string("buffer capture failed: ") + buffer_ticket->detail);
@@ -253,10 +332,14 @@ int Run(GraphicContext& graphics) {
 	Require(missing->status == CaptureReadback::Status::Missing,
 	        "unbacked range was not reported missing");
 
-	Require(capture.StagingBytes() <= CaptureReadback::SlotCount * CaptureReadback::MaxRequestBytes,
+	Require(capture.StagingBytes() <= CaptureReadback::StagingPoolBytes,
 	        "capture staging memory exceeded its bound");
 	CaptureReadbackBufferCacheTestAccess::DiscardGpuWrites(renderer.GetBufferCache(),
 	                                                       buffer_addr, BufferBytes);
+	std::printf("%s: loading footprint=0x%llx pool=0x%llx large_slot=0x%llx\n", Name,
+	            static_cast<unsigned long long>(large_image.data.size),
+	            static_cast<unsigned long long>(CaptureReadback::StagingPoolBytes),
+	            static_cast<unsigned long long>(CaptureReadback::LargeSlotBytes));
 	std::printf("%s: ok\n", Name);
 	return 0;
 }

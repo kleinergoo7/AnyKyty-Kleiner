@@ -5241,6 +5241,18 @@ void TextureCache::DownloadImage(Image& image, Buffer& destination, uint64_t des
 	}
 }
 
+bool TextureCache::CaptureImageFootprint(ImageId id, uint64_t& image_address, uint64_t& image_size) {
+	Common::ScopedLock lock {m_lock};
+	auto*             image = m_slot_images.try_get(id);
+	if (image == nullptr || !image->registered || image->info.data.address == 0 ||
+	    image->info.data.size == 0) {
+		return false;
+	}
+	image_address = image->info.data.address;
+	image_size    = image->info.data.size;
+	return true;
+}
+
 TextureCache::CaptureResult TextureCache::CaptureImageToGuestBuffer(
     ImageId id, Buffer& destination, uint64_t destination_offset, uint64_t destination_capacity,
     uint64_t& image_address, uint64_t& image_size, std::string& reason) {
