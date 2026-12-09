@@ -715,6 +715,20 @@ No emulator, build, test or background job remains running. No M5/M6.
 
 ### Measured profiling outcome and active optimization
 
+### Count-image source status
+
+Static analysis rules out producer and reduction errors: a live non-sentinel
+lane reads a real word with `high16=0xffff`; storage/sampled descriptors resolve
+to one Image/serial/VkImage; the storage-write -> shader-read barrier is
+emitted. Remaining runtime candidates: descriptor specialization to another
+base, recycled `VkImage` read before initialization, CPU invalidation
+re-uploading stale guest bytes over the GPU image, or missing producer
+execution. A new env-gated `KYTY_IMAGE_TRACE` (+ readback at consumer bind)
+records these cases, and a completed guest upload now clears `GpuModified` and
+re-syncs pages. Focused regression added. Runtime trace pending a clean build;
+the invalid-count safeguard remains in place until the trace proves otherwise.
+
+
 `profiling/2026-12-09-warm-baseline/REPORT.md` separates startup from steady
 state: first frame 39.317 s; after first present 2,734 frames/125.151 s =
 21.85 FPS, p50 34.5 ms, p90 50.3 ms. Startup is 4,724 preparation jobs / 293.5
