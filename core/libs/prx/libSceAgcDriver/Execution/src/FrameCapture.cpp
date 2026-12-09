@@ -790,8 +790,13 @@ void FrameCaptureWriter::WriteAlias(std::uint64_t address, std::uint64_t bytes, 
     writeChunk(chunk, {});
 }
 
-std::uint64_t FrameCaptureWriter::WriteSnapshot(std::uint64_t group, std::uint64_t address, std::span<const std::byte> bytes) {
-    std::vector<Run> runs;
+void FrameCaptureWriter::Flush() {
+    std::lock_guard lock(mutex);
+    calls.flush();
+    memory.flush();
+}
+
+std::uint64_t FrameCaptureWriter::WriteSnapshot(std::uint64_t group, std::uint64_t address, std::span<const std::byte> bytes) {    std::vector<Run> runs;
     for (std::size_t at = 0; at < bytes.size();) {
         const auto block = bytes.subspan(at, std::min(BlockBytes, bytes.size() - at));
         if (AllZero(block)) {

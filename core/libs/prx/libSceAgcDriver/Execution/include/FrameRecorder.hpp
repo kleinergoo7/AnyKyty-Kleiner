@@ -16,6 +16,11 @@
 namespace AgcDriver {
 
 bool ReadFrameCaptureMemory(std::uint64_t address, std::span<std::byte> destination);
+// Snapshot mode reads the host backing of a watched range. A renderer readback
+// (SendCommandSync) is illegal while the command-processor thread is live, so
+// this suppresses it; unwritten GPU bytes stay visibly unreadable rather than
+// aborting the capture.
+void SetFrameCaptureBackingOnly(bool enabled);
 bool IsFrameCaptureDriverMemory(std::uint64_t address, std::uint64_t bytes);
 std::vector<std::uint32_t> FrameCapturePendingEopTokens();
 void StartFrameCaptureSerials();
@@ -63,7 +68,9 @@ private:
     };
 
     FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, FrameCaptureTriggerConfig triggerConfig,
-                  std::vector<FrameCaptureRange> watchedRanges, std::uint64_t durationMs, RegisterCaptureMode registerMode);
+                  std::vector<FrameCaptureRange> watchedRanges, std::uint64_t durationMs, RegisterCaptureMode registerMode,
+                  bool snapshotMemory, bool onlyWatched, std::uint64_t snapshotIntervalMs,
+                  std::uint64_t sampleIntervalMs);
     FrameCall make(FrameCallKind kind) const;
     std::uint64_t write(FrameCall call);
     std::uint64_t record(FrameCall call, const std::function<void()>& accept = {});
@@ -99,6 +106,22 @@ private:
     const std::vector<FrameCaptureRange> watchedRanges;
     const std::uint64_t durationMs;
     const RegisterCaptureMode registerMode;
+    // Snapshot mode writes full range snapshots at the start and end and does
+    // not require a GPU-idle settle per submission. Use it for long targeted
+    // captures where the title never idles; the decoder still sees real bytes
+    // and marks any unreadable byte explicitly.
+    const bool snapshotMemory;
+    // Target-only mode stores just the watched ranges, not every guest
+    // allocation. Use it for long captures where a full guest snapshot would
+    // be hundreds of megabytes per snapshot.
+    const bool onlyWatched;
+    // Periodic durable snapshots while recording (0 disables).
+    const std::uint64_t snapshotIntervalMs;
+    std::uint64_t       nextSnapshotMs = 0;
+    // Out-of-band sampler: snapshots watched ranges on a timer without
+    // intercepting submits or installing a render sink.
+    const bool          samplerOnly;
+    const std::uint64_t sampleIntervalMs;
     const std::chrono::steady_clock::time_point origin;
     std::uint64_t frames;
     std::mutex mutex;

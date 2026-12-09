@@ -409,6 +409,9 @@ public:
                     std::uint32_t protection, std::uint32_t access, std::uint64_t group = 0);
     void WriteAlias(std::uint64_t address, std::uint64_t bytes, std::uint64_t target, std::uint32_t protection, std::uint32_t access);
     std::uint64_t WriteSnapshot(std::uint64_t group, std::uint64_t address, std::span<const std::byte> bytes);
+    // Push buffered calls/memory to disk so a later abnormal title exit does
+    // not discard an already-taken targeted snapshot.
+    void Flush();
     // Compatibility overload for callers that do not track snapshot groups.
     std::uint64_t WriteSnapshot(std::uint64_t address, std::span<const std::byte> bytes) {
         return WriteSnapshot(0, address, bytes);
