@@ -1,6 +1,8 @@
-// Regression for the E1 host-copy drain split: a callback that writes guest
-// memory only has to wait for copies whose *source* overlaps that range, while
-// Drain()/Finish() boundaries still wait for every queued guest copy.
+// Regression for the host-copy drain split: a callback that writes guest
+// memory only waits for copies whose *source* overlaps that range, and an
+// upload only waits for copies whose *destination* overlaps the host range it
+// is about to overwrite; Drain()/Finish() boundaries still wait for every
+// queued guest copy.
 
 #include "graphics/host_gpu/renderer/hostCopyQueue.h"
 
@@ -71,6 +73,22 @@ bool WaitReturnedWithin(std::binary_semaphore& release, HostCopyQueue& queue,
 	return returned;
 }
 
+bool WaitDestReturnedWithin(std::binary_semaphore& release, HostCopyQueue& queue,
+                            uint64_t begin, uint64_t end) {
+	std::atomic<bool> done {false};
+	std::thread       waiter([&] {
+        queue.WaitForDestinations(begin, end);
+        done.store(true, std::memory_order_release);
+    });
+	std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	const bool returned = done.load(std::memory_order_acquire);
+	if (!returned) {
+		release.release();
+	}
+	waiter.join();
+	return returned;
+}
+
 bool DrainReturnedWithin(std::binary_semaphore& release, HostCopyQueue& queue) {
 	std::atomic<bool> done {false};
 	std::thread       waiter([&] {
@@ -89,6 +107,30 @@ bool DrainReturnedWithin(std::binary_semaphore& release, HostCopyQueue& queue) {
 } // namespace
 
 extern "C" int RunKytyHostCopyDrainOrderTest() {
+	{
+		// The staging/stream destination of a queued copy is protected too:
+		// reusing a disjoint range is free, reusing the copied range waits.
+		BlockedCopy copies;
+		copies.WaitEntered();
+		const auto destination = reinterpret_cast<uint64_t>(copies.destination.data());
+		CHECK(WaitDestReturnedWithin(copies.release, copies.queue, destination + copies.destination.size(),
+		                             destination + copies.destination.size() + 64));
+		CHECK(copies.queue.Completed() == 0);
+
+		std::atomic<bool> destination_waited {false};
+		std::thread       destination_waiter([&] {
+            copies.queue.WaitForDestinations(destination + 16, destination + 48);
+            destination_waited.store(true, std::memory_order_release);
+        });
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		CHECK(!destination_waited.load(std::memory_order_acquire));
+		copies.Release();
+		destination_waiter.join();
+		CHECK(destination_waited.load(std::memory_order_acquire));
+		CHECK(copies.queue.Completed() == 2);
+		CHECK(std::memcmp(copies.destination.data(), copies.guest.data(), copies.guest.size()) == 0);
+	}
+
 	{
 		BlockedCopy copies;
 		copies.WaitEntered();

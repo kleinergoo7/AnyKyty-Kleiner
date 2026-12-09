@@ -53,12 +53,42 @@ namespace {
 constexpr uint64_t MiB           = 1024 * 1024;
 constexpr uint64_t GdsBufferSize = 64 * 1024;
 
+// Escape hatch for the upload-side drain split. `legacy` restores the global
+// FinishHostCopies drain and disables the scoped staging-range wait.
+bool LegacyUploadDrain() {
+	static const bool legacy = [] {
+		const char* value = std::getenv("KYTY_HOST_COPY_UPLOAD_DRAIN");
+		return value != nullptr &&
+		       (*value == '1' || std::strcmp(value, "legacy") == 0 || std::strcmp(value, "on") == 0);
+	}();
+	return legacy;
+}
+
+// E5: the historical 4 GiB ceiling was only checked after the mirror had already crossed it, and
+// the normal three-frame age floor often had no candidate while a scene streamed a fresh working
+// set. The early policy starts the same ceiling sooner (3 GiB unless KYTY_GUEST_MIRROR_MAX_MIB
+// overrides it) and lets the pacer relax its age floor under pressure. Off by default so a
+// same-binary A/B can compare it with the unchanged residency policy.
+bool GuestMirrorEarlyEviction() {
+	static const bool enabled = [] {
+		const char*            value = std::getenv("KYTY_GUEST_MIRROR_EARLY");
+		const std::string_view text {value == nullptr ? "" : value};
+		if (text.empty()) return false;
+		if (text != "0" && text != "1") {
+			::Log::WriteToConsoleAndLog("guest mirror: ignoring KYTY_GUEST_MIRROR_EARLY (expected 0 or 1)\n");
+			return false;
+		}
+		return text == "1";
+	}();
+	return enabled;
+}
+
 // Resident mirror pages are a cache of guest memory. The local target alone lets spilled
 // (host-visible/GTT) chunks grow without bound because it only samples the device-local heap;
 // this limit is on local + spilled blocks together. 0 disables the limit.
 uint64_t GuestMirrorLimitBytes() {
 	static const uint64_t limit = [] {
-		constexpr uint64_t fallback = 4096 * MiB;
+		const uint64_t     fallback = (GuestMirrorEarlyEviction() ? 3072 : 4096) * MiB;
 		const char*        value    = std::getenv("KYTY_GUEST_MIRROR_MAX_MIB");
 		if (value == nullptr || value[0] == '\0') return fallback;
 		char*      end       = nullptr;
@@ -102,6 +132,19 @@ std::pair<Buffer*, uint64_t> UploadMemory(GraphicContext& graphics, CommandSched
 		}
 	}
 	if (mapped != nullptr) {
+		// A queued host copy may still be filling this range of the staging or
+		// stream ring. Wait for exactly that range before overwriting it; the
+		// rest of the copy queue can keep running.
+		if (!LegacyUploadDrain()) {
+			if (auto* copies = scheduler.HostCopies();
+			    copies != nullptr && GuestGpu::IsGpuThread()) {
+				const auto ring = staging.Mapped();
+				if (!ring.empty() && mapped >= ring.data() && mapped < ring.data() + ring.size()) {
+					copies->WaitForDestinations(reinterpret_cast<uint64_t>(mapped),
+					                            reinterpret_cast<uint64_t>(mapped) + size);
+				}
+			}
+		}
 		write(mapped, offset);
 		staging.Commit();
 		if (flushed) scheduler.PopPendingOperations();
@@ -706,6 +749,12 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	} else {
 		::Log::WriteToConsoleAndLog("[kyty-mirror] resident bound limit disabled by KYTY_GUEST_MIRROR_MAX_MIB=0\n");
 	}
+	if (GuestMirrorEarlyEviction()) {
+		::Log::WriteToConsoleAndLog(
+		    "[kyty-mirror] early eviction (KYTY_GUEST_MIRROR_EARLY=1): under pressure a block unused since the previous "
+		    "age pass is evictable; the current frame stays protected\n");
+	}
+	m_mirror_pacer.Relax(GuestMirrorEarlyEviction());
 	if (!m_guest_mirror->Available()) {
 		EXIT("[kyty-mirror] %s; AnyKyty keeps the guest memory the GPU reads in a sparse mirror buffer and cannot run "
 		     "on this GPU\n",
@@ -2215,7 +2264,12 @@ void BufferCache::CacheFaultedMemory(uint64_t vaddr, uint64_t size) {
 
 void BufferCache::FinishHostCopies() {
 	KYTY_FRAME_STAGE(Upload);
-	DrainHostCopies();
+	// The upload caller's own staging range is protected by the scoped
+	// WaitForDestinations in UploadMemory; a global drain here also waits for
+	// unrelated guest reads that the new upload does not touch.
+	if (LegacyUploadDrain()) {
+		DrainHostCopies();
+	}
 	if (auto* copies = m_scheduler.HostCopies(); copies != nullptr && m_protect_jobs != 0) {
 		copies->WaitFor(m_protect_jobs);
 		m_protect_jobs = 0;
