@@ -1409,6 +1409,10 @@ GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
 	if (can_spill) {
 		const auto sample = m_graphics.GetLocalMemoryUsage();
 		local = m_admission.Local({sample.usage, sample.target, sample.taken}, requirements.size, static_cast<int64_t>(Now()));
+		const auto limit = m_bound_limit.load(std::memory_order_relaxed);
+		if (local && MirrorEviction::SpillAtLimit(m_bound_blocks.load(std::memory_order_relaxed) << m_block_bits, limit)) {
+			local = false;
+		}
 	}
 	if ((!can_spill || !local) && !m_spill_slots.empty()) return take(m_spill_slots);
 	VmaAllocationCreateInfo allocation {};

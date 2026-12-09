@@ -502,6 +502,10 @@ void CheckMirrorLimit() {
 	Check(MirrorEviction::MirrorOver(4 * GiB, 4 * GiB) == 0, "a mirror at its limit is left alone");
 	Check(MirrorEviction::MirrorOver(3 * GiB, 4 * GiB) == 0, "a mirror below its limit is left alone");
 	Check(MirrorEviction::MirrorOver(8 * GiB, 0) == 0, "a zero limit disables the bound");
+	Check(!MirrorEviction::SpillAtLimit(3 * GiB, 4 * GiB), "a chunk stays device-local below the resident limit");
+	Check(MirrorEviction::SpillAtLimit(4 * GiB, 4 * GiB), "a chunk spills to host memory at the resident limit");
+	Check(MirrorEviction::SpillAtLimit(5 * GiB, 4 * GiB), "a chunk spills above the resident limit");
+	Check(!MirrorEviction::SpillAtLimit(8 * GiB, 0), "a zero limit never forces host spill");
 
 	MirrorEviction::Pacer pacer;
 	for (int fold = 0; fold < 3; fold++) pacer.Fold(pacer.StampAt(1 + fold * Ms));
@@ -516,6 +520,73 @@ void CheckMirrorLimit() {
 	const auto pass = [](uint64_t) { return uint64_t {0}; };
 	(void)pacer.Run(10 * Second, sample, pick, pass);
 	Check(picked && seen == 4 * GiB, "the pacer treats a mirror bound limit like device-memory pressure");
+}
+
+void CheckEarlyPressureRelaxation() {
+	constexpr uint64_t GiB = 1024 * MiB;
+	MirrorEviction::Pacer pacer;
+	UsageBitmap           used(64);
+	const auto            fold = [&](int64_t ns) {
+        const auto stamp = pacer.StampAt(ns);
+        used.Fold(stamp);
+        pacer.Fold(stamp);
+	};
+	fold(1 * Second);
+	used.Mark(0);
+	fold(2 * Second); // block 0 was last used at this pass
+	used.Mark(1);
+	fold(3 * Second); // block 1 was last used at the previous pass
+	used.Mark(2);     // block 2 is used in the current frame
+
+	const auto bound = [](uint64_t word) { return word == 0 ? uint64_t {0b111} : uint64_t {0}; };
+	const auto none  = [](uint64_t) { return uint64_t {0}; };
+	uint64_t   cutoffs[4] {};
+	uint64_t   overs[4] {};
+	const auto measure = [&](bool relaxed, MirrorEviction::Memory memory, int64_t now, uint64_t& cutoff,
+	                         uint64_t& over) {
+		pacer.Relax(relaxed);
+		over        = 0;
+		bool picked = false;
+		const auto pick = [&](uint64_t requested, uint32_t older_than) {
+			picked = true;
+			over   = requested;
+			cutoff = older_than;
+			return requested;
+		};
+		const auto pass   = [](uint64_t) { return uint64_t {1}; };
+		const auto sample = [&] { return memory; };
+		(void)pacer.Run(now, sample, pick, pass);
+		return picked;
+	};
+	const auto normal_at = [&](int64_t now) { return pacer.Cutoff(pacer.StampAt(now)); };
+	Check(measure(false, {.mirror_bound = 8 * GiB, .mirror_limit = 4 * GiB}, 10 * Second, cutoffs[0], overs[0]) &&
+	          overs[0] != 0,
+	      "mirror pressure reaches the picker");
+	Check(cutoffs[0] == normal_at(10 * Second), "without the early policy pressure keeps the three-frame floor");
+
+	Check(measure(true, {.mirror_bound = 8 * GiB, .mirror_limit = 4 * GiB}, 11 * Second, cutoffs[1], overs[1]) &&
+	          overs[1] != 0,
+	      "mirror pressure reaches the picker with the early policy");
+	Check(cutoffs[1] == pacer.Recent() && cutoffs[1] > cutoffs[0],
+	      "the early policy under mirror pressure evicts down to the previous age pass");
+
+	Check(measure(true, {.usage = 1 * GiB, .target = 4 * GiB, .spilled = 1}, 12 * Second, cutoffs[2], overs[2]) &&
+	          overs[2] == 0,
+	      "a pass without pressure still picks host chunks with the normal floor");
+	Check(cutoffs[2] == normal_at(12 * Second), "the early policy changes nothing without pressure");
+
+	Check(measure(true, {.usage = 12 * GiB, .target = 10 * GiB, .mirror_bound = 1 * GiB, .mirror_limit = 4 * GiB},
+	              13 * Second, cutoffs[3], overs[3]) &&
+	          overs[3] != 0,
+	      "device-memory pressure reaches the picker with the early policy");
+	Check(cutoffs[3] == pacer.Recent(), "the early policy also relaxes the floor under device-memory pressure");
+
+	std::vector<MirrorEviction::Candidate> candidates;
+	MirrorEviction::Collect(1, bound, none, none, used, cutoffs[0], candidates);
+	Check(candidates.empty(), "the three-frame floor keeps a block used two passes ago");
+	MirrorEviction::Collect(1, bound, none, none, used, cutoffs[1], candidates);
+	Check(candidates.size() == 1 && candidates[0].block == 0,
+	      "the relaxed floor frees the block unused since the previous pass and keeps the pending one");
 }
 
 void CheckReclaimCadence() {
@@ -568,6 +639,7 @@ int main() {
 	CheckLocate();
 	CheckPick();
 	CheckMirrorLimit();
+	CheckEarlyPressureRelaxation();
 	CheckReclaimCadence();
 	CheckAdmission();
 	CheckExploration();
