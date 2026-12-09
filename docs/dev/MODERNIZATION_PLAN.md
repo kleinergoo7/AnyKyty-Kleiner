@@ -764,6 +764,25 @@ larger slot is being added. No geometry/stretch changed.
 
 ### Gameplay benchmark correction (2026-12-09)
 
+### Large-compute foreground stall fixed (checkpoint `24f47fa475`)
+
+The black-screen overlay hash `0xa2c2ef49...` is a compute shader; with the
+learned binary seed it restores. The reproducible class was a new large compute
+shader `0x48c6e552...` (503,783 SPIR-V words, no recipe, authoritative binary
+absent): 4.871 s foreground `vkCreateComputePipelines` / `compute-sync`, black
+window. Fix: missing compute >50k words is queued on the manifest large-compute
+FIFO and the dispatch is skipped with an exact reason; the worker compiles in
+background and saves the binary for the next dispatch. Small compute keeps its
+short foreground path. Regression
+`LateLargeComputeIsQueuedNotCompiledForeground` passes.
+
+Seeded 240 s seed-base-7: 3,716 frames/229.58 s = 16.19 FPS overall, 23.08 FPS
+after first; **0 compute-sync, 0 translate, no compute compile**; non-black menu
+art screenshots; ring at ~229 s still separate. Seeded seed-base-6 without the
+new binary: 16.21 overall / 24.09 after first, 0 compute-sync, non-black menu
+art. Player-controlled gameplay is not yet demonstrated; menu art is reachable.
+
+
 The seeded 240 s run (`bench-0x67616d6533-e5b`, M5 early on) reports 14.99 FPS
 overall / 20.13 after first frame, 0 driver/foreground/startup/async compiles,
 no ring. But the screenshot is **black** with overlay
