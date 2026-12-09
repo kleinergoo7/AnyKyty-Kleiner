@@ -272,6 +272,7 @@ suites, or performance). Record each decision in
 
 | Rev | Date | Change |
 |---|---|---|
+| 1.2 | 2026-12-09 | Dump streams K1–K5 integrated: AGC PLT/call-site map (84 stubs, 2,403 sites), RAGE-string negatives, heap pointer-table candidates, targeted-capture design; T0 tap validated (443 submits/60 s). |
 | 1.1 | 2026-12-09 | Streams B–J integrated: facade broker (116 checks), AGC tap design at SubmitDescriptor, RAGE promotion procedure, hang classified R≠D5581 (E1b required), measured Rust verdicts, validation protocol. Phase 0 complete; 0.5/1 in progress. |
 | 1.0 | 2026-12-09 | Initial RAGE-native master plan. Original renderer frozen at `559b861423`; FPS claims corrected (loading throughput ≠ ~0.2 actual 3D FPS); targets G1 3–5, G2 10, G3 30+ actual FPS; resource ownership before native execution; composite = architecture test without mandatory 2× performance threshold. |
 
@@ -326,3 +327,32 @@ All changes are new files; the frozen renderer is untouched.
    parent build behind the existing test structure.
 5. **Phase 2 composite PoC** (validation protocol §6), then **Phase 3**
    gameplay passes (protocol §7) in C’s target order.
+
+## 12. Guest-memory dump integration (2026-12-09, streams K1–K5)
+
+Private dump `<data-disk>/ps5_dump_gta/` (13 GiB, read in place, never in Git)
+is now a first-class research source alongside captures. Merged database:
+`docs/dev/experimental/DUMP_FUNCTION_DB.md`.
+
+Load-bearing results:
+
+- **AGC boundary is concrete:** 84 PLT stubs @`0x9368D50`, GOT
+  @`0xA7EB460`, 2,403 direct call sites; top targets keep VA ids (exact NID
+  names unrecoverable from this dump). Caller VAs of top stubs are the
+  promotion candidates for engine submit builders.
+- **No `grc*`/Tempest/SwapChain strings exist** in the executable; only two
+  genuine `Rage.*` tokens. Interception premises on those strings are
+  retired. PSR/Scaleform/Agc::Toolkit vocabulary is present instead.
+- **Heap:** vtable-shaped pointer-table candidates identified (medium
+  confidence); sampled heap contains no AGC code pointers and no seed
+  shader bytecode (bounded negative).
+- **Targeted capture is the path forward**, not bigger dumps: T0 tap is
+  live and validated (443 submits/60 s, honest `caller_pc` provenance via
+  the submit-origin ring); correlator joins tap ↔ dump index ↔ PM4
+  inventory ↔ breadcrumbs/M2 with labelled provenance. Guest-builder
+  origin recording (libSceAgc builders + draw-origin trace) is the next
+  instrumentation step, then promoted RAGE points per stream C.
+
+E1b (input38 harness + breadcrumbs, full 300 s) is the active experiment
+to name the Class-R hung operation; r8 diverged, so no assignment without it.
+
