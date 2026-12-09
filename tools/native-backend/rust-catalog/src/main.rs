@@ -1,11 +1,11 @@
-use rage_catalog::catalog::{parse_catalog_text, Catalog, CatalogEntry};
+use rage_catalog::catalog::{parse_catalog_text, Catalog, CatalogEntry, DigestMode};
 use rage_catalog::gates::{evaluate_all_gates, parse_events, schedule_aot, GateEvent};
 use rage_catalog::json::{canon, parse, Value};
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::time::Instant;
 
-const USAGE: &str = "usage:\n  rage-catalog check <input.jsonl>\n  rage-catalog normalize <input.jsonl> <output.jsonl|->\n  rage-catalog keys <input.jsonl>\n  rage-catalog schedule <input.jsonl> [--max-modules N] [--max-code-words N]\n  rage-catalog gate <input.jsonl> [--events <events.jsonl>] [--covered pass-a,pass-b]\n  rage-catalog parity <vectors.json>\ninput may be raw entry JSONL or checksummed catalog JSONL (auto-detected)";
+const USAGE: &str = "usage:\n  rage-catalog check <input.jsonl> [--digest xxh3|sha256]\n  rage-catalog normalize <input.jsonl> <output.jsonl|-> [--digest xxh3|sha256]\n  rage-catalog keys <input.jsonl> [--digest xxh3|sha256]\n  rage-catalog schedule <input.jsonl> [--max-modules N] [--max-code-words N] [--digest xxh3|sha256]\n  rage-catalog gate <input.jsonl> [--events <events.jsonl>] [--covered pass-a,pass-b] [--digest xxh3|sha256]\n  rage-catalog parity <vectors.json>\ninput may be raw entry JSONL or checksummed catalog JSONL (auto-detected)\ndigest mode: xxh3 (default, C++-mirrored XXH3-64) or sha256 (legacy); --digest re-keys the loaded catalog, checksummed input otherwise keeps its stored mode";
 
 fn read_file(path: &str) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {}", path, e))
@@ -38,9 +38,22 @@ fn load_catalog(path: &str) -> Result<Catalog, String> {
     parse_catalog_text(&text)
 }
 
+fn load_catalog_with_digest(args: &[String], pos: usize) -> Result<Catalog, String> {
+    let mut cat = load_catalog(&args[pos])?;
+    if let Some(text) = arg_value(args, "--digest") {
+        let mode = DigestMode::parse(&text)?;
+        cat.set_digest_mode(mode)?;
+    }
+    Ok(cat)
+}
+
 fn entry_summary(entry: &CatalogEntry) -> Value {
+    entry_summary_with(entry, DigestMode::Xxh3)
+}
+
+fn entry_summary_with(entry: &CatalogEntry, mode: DigestMode) -> Value {
     Value::Object(vec![
-        ("catalog_key".into(), Value::Str(entry.catalog_key())),
+        ("catalog_key".into(), Value::Str(entry.catalog_key_with(mode))),
         ("guest_hash".into(), Value::Str(entry.guest_hash.clone())),
         ("stage".into(), Value::Str(entry.stage.clone())),
     ])
@@ -108,28 +121,28 @@ fn run() -> Result<i32, String> {
     let started = Instant::now();
     match args[0].as_str() {
         "check" => {
-            if args.len() != 2 {
+            if args.len() < 2 {
                 return Err(USAGE.to_string());
             }
-            let cat = load_catalog(&args[1])?;
+            let cat = load_catalog_with_digest(&args, 1)?;
             println!("ok: {} entries", cat.len());
             Ok(0)
         }
         "normalize" => {
-            if args.len() != 3 {
+            if args.len() < 3 {
                 return Err(USAGE.to_string());
             }
-            let cat = load_catalog(&args[1])?;
+            let cat = load_catalog_with_digest(&args, 1)?;
             write_file(&args[2], &cat.dumps())?;
             Ok(0)
         }
         "keys" => {
-            if args.len() != 2 {
+            if args.len() < 2 {
                 return Err(USAGE.to_string());
             }
-            let cat = load_catalog(&args[1])?;
+            let cat = load_catalog_with_digest(&args, 1)?;
             for entry in cat.entries() {
-                println!("{}", canon(&entry_summary(entry)));
+                println!("{}", canon(&entry_summary_with(entry, cat.digest_mode())));
             }
             Ok(0)
         }
@@ -145,17 +158,18 @@ fn run() -> Result<i32, String> {
                 Some(v) => v.parse().map_err(|_| "--max-code-words must be an integer".to_string())?,
                 None => 0,
             };
-            let cat = load_catalog(&args[1])?;
+            let cat = load_catalog_with_digest(&args, 1)?;
+            let mode = cat.digest_mode();
             let owned: Vec<CatalogEntry> = cat.entries().into_iter().cloned().collect();
             let (graphics, large) = schedule_aot(&owned, max_modules, max_code_words);
             let report = Value::Object(vec![
                 (
                     "graphics_queue".into(),
-                    Value::Array(graphics.iter().map(entry_summary).collect()),
+                    Value::Array(graphics.iter().map(|e| entry_summary_with(e, mode)).collect()),
                 ),
                 (
                     "large_compute_fifo".into(),
-                    Value::Array(large.iter().map(entry_summary).collect()),
+                    Value::Array(large.iter().map(|e| entry_summary_with(e, mode)).collect()),
                 ),
             ]);
             println!("{}", canon(&report));
@@ -165,7 +179,7 @@ fn run() -> Result<i32, String> {
             if args.len() < 2 {
                 return Err(USAGE.to_string());
             }
-            let cat = load_catalog(&args[1])?;
+            let cat = load_catalog_with_digest(&args, 1)?;
             let events: Option<Vec<GateEvent>> = match arg_value(&args, "--events") {
                 Some(path) => Some(parse_events(&read_file(&path)?)?),
                 None => None,

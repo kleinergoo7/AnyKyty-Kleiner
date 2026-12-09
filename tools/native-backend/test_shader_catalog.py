@@ -3,7 +3,8 @@
 import unittest
 
 from shader_catalog import (LARGE_SPIRV_WORDS, Catalog, CatalogEntry,
-                            classify_invalidation, evaluate_gate, schedule_aot)
+                            classify_invalidation, evaluate_gate, schedule_aot,
+                            xxh3_hex)
 
 BASE = dict(scope_title="GAME00000_01.002.001", stage="ps",
             guest_hash="00400240e33f3b05", variant="sb=-,-,-,-,st:16383",
@@ -20,7 +21,27 @@ def entry(**kw):
 class KeyTests(unittest.TestCase):
     def test_key_stable_and_field_order_independent(self):
         self.assertEqual(entry().catalog_key(), entry().catalog_key())
-        self.assertEqual(len(entry().catalog_key()), 64)
+        self.assertEqual(len(entry().catalog_key()), 16)  # xxh3-64 hex
+        self.assertEqual(len(entry().catalog_key("sha256")), 64)
+
+    def test_xxh3_known_vectors(self):
+        # From the in-tree 3rdparty/xxHash v0.8.3 XXH3_64bits.
+        self.assertEqual(xxh3_hex(b""), "2d06800538d394c2")
+        self.assertEqual(xxh3_hex(b"abc"), "78af5f94892f3950")
+        self.assertEqual(xxh3_hex(b"hello world"), "d447b1ea40e6988b")
+        pat = bytes(((i * 31 + 7) & 0xFF) for i in range(1024))
+        self.assertEqual(xxh3_hex(pat), "23bc880ebf0d29c6")
+
+    def test_sha256_compat_and_stamp_scope(self):
+        # Legacy sha256 keys (pre-XXH3 vectors.json entry, PPSA scope).
+        e = entry(scope_title="GAME00000_01.002.001")
+        self.assertEqual(e.module_key("sha256"),
+                         "6920654795ca1b34fb1c6f7ca4dd28570fa4012260c4cbea00d527d055a03be6")
+        # In xxh3 mode usability stamps move only the catalog key.
+        other = entry(device_digest="dev-b")
+        self.assertEqual(e.module_key(), entry(scope_title="GAME00000_01.002.001",
+                                               device_digest="dev-b").module_key())
+        self.assertNotEqual(e.catalog_key(), other.catalog_key())
 
     def test_variant_changes_module_and_catalog_key(self):
         other = entry(variant="sb=st:1")

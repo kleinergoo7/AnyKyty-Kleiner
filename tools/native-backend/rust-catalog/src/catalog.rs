@@ -1,6 +1,49 @@
 use crate::json::{canon, parse, py_repr, Value};
 use crate::sha256::{digest_hex, sha256_hex};
+use crate::xxh3::{xxh3_digest_hex, xxh3_hex};
 use std::collections::BTreeMap;
+
+/// Digest mode for catalog keys. `Xxh3` (default) mirrors the C++
+/// `ManifestModuleIdentity`/`ManifestPipelineIdentity` XXH3-64
+/// serialization (see `module_identity_bytes`); `Sha256` is the legacy
+/// Python-prototype mode kept for compatibility.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DigestMode {
+    #[default]
+    Xxh3,
+    Sha256,
+}
+
+impl DigestMode {
+    pub fn parse(text: &str) -> Result<DigestMode, String> {
+        match text {
+            "xxh3" => Ok(DigestMode::Xxh3),
+            "sha256" => Ok(DigestMode::Sha256),
+            other => Err(format!("unknown digest mode '{}' (expected xxh3|sha256)", other)),
+        }
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DigestMode::Xxh3 => "xxh3",
+            DigestMode::Sha256 => "sha256",
+        }
+    }
+    /// Key length in hex chars (16 for xxh3, 64 for sha256); used to infer
+    /// the mode of a stored checksummed catalog.
+    pub fn hex_len(&self) -> usize {
+        match self {
+            DigestMode::Xxh3 => 16,
+            DigestMode::Sha256 => 64,
+        }
+    }
+    pub fn from_key_len(len: usize) -> Option<DigestMode> {
+        match len {
+            16 => Some(DigestMode::Xxh3),
+            64 => Some(DigestMode::Sha256),
+            _ => None,
+        }
+    }
+}
 
 pub const FORMAT_VERSION: i64 = 1;
 pub const DOMAIN: &[u8] = b"kyty-native-backend-shader-catalog-v1\x00";
@@ -231,51 +274,180 @@ impl CatalogEntry {
         ])
     }
 
+    /// ShaderType ordinal (graphics/shader/shader.h:29-38). The catalog
+    /// `gs` stage is the GCN local shader (`ShaderType::Local` = 5).
+    pub fn stage_code(&self) -> u8 {
+        match self.stage.as_str() {
+            "vs" => 1,
+            "ps" => 2,
+            "cs" => 3,
+            "ms" => 4,
+            "gs" => 5,
+            "hs" => 6,
+            "ts" => 7,
+            _ => 0,
+        }
+    }
+
+    fn stage_slot(&self) -> Option<usize> {
+        match self.stage.as_str() {
+            "vs" => Some(0),
+            "hs" => Some(1),
+            "gs" => Some(2),
+            "ps" => Some(3),
+            _ => None,
+        }
+    }
+
+    fn parse_hex64(text: &str) -> u64 {
+        if text.is_empty() {
+            0
+        } else {
+            u64::from_str_radix(text, 16).unwrap_or(0)
+        }
+    }
+
+    /// Byte layout mirroring C++ `ManifestModuleIdentity`
+    /// (pipelineManifestFormat.cpp:1191, `IR::Writer`/`Io`
+    /// recompiler/ir/Serialize.h): u8 stage, u64 code_hash, u64 back_hash,
+    /// u32 user_data_count, u32 push_data_cursor, ResourceSpecialization
+    /// (Io vector = u32 count + elements; catalog carries none, so three
+    /// zero counts), optional u8 modes (omitted: catalog has no
+    /// runtime_* flags), raw static_state bytes (catalog `variant` blob),
+    /// optional linked function-code digest (omitted: no catalog field).
+    /// All integers little-endian (host `Writer::Raw` of the value).
+    pub fn module_identity_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.push(self.stage_code());
+        b.extend_from_slice(&Self::parse_hex64(&self.guest_hash).to_le_bytes());
+        b.extend_from_slice(&Self::parse_hex64(&self.guest_back_hash).to_le_bytes());
+        b.extend_from_slice(&(self.user_data_count as u32).to_le_bytes());
+        b.extend_from_slice(&(self.push_data_cursor as u32).to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(self.variant.as_bytes());
+        b
+    }
+
+    /// Byte layout mirroring C++ `ManifestPipelineIdentity` (:1230):
+    /// array<u32,4> stages, bool plain_pixel (u8), raw
+    /// `GraphicsPipelineKey` bytes with stage_ids zeroed (catalog
+    /// `pipeline` blob stands in for the struct), optional raw `prlib`
+    /// (5 bytes) iff pre_rasterization_library. Catalog adaptation:
+    /// stages are manifest module indices in C++; here the entry's own
+    /// graphics slot (vs/hs/gs/ps = 0/1/2/3) is 0 and the rest are
+    /// `NoStage` (u32::MAX).
+    pub fn pipeline_identity_bytes(&self) -> Vec<u8> {
+        let mut stages = [u32::MAX; 4];
+        if let Some(slot) = self.stage_slot() {
+            stages[slot] = 0;
+        }
+        let mut b = Vec::new();
+        for s in stages {
+            b.extend_from_slice(&s.to_le_bytes());
+        }
+        b.push(self.plain_pixel as u8);
+        b.extend_from_slice(self.pipeline.as_bytes());
+        if self.pre_rasterization_library {
+            b.extend_from_slice(b"prlib");
+        }
+        b
+    }
+
     pub fn module_key(&self) -> String {
-        let obj = Value::Object(vec![
-            ("scope".into(), Value::Str(self.scope_title.clone())),
-            ("stage".into(), Value::Str(self.stage.clone())),
-            ("guest".into(), Value::Str(self.guest_hash.clone())),
-            ("back".into(), Value::Str(self.guest_back_hash.clone())),
-            ("ud".into(), Value::Int(self.user_data_count)),
-            ("cursor".into(), Value::Int(self.push_data_cursor)),
-            ("variant".into(), Value::Str(self.variant.clone())),
-            ("float".into(), Value::Str(self.float_modes.clone())),
-            ("device".into(), Value::Str(self.device_digest.clone())),
-            ("stamp".into(), Value::Str(self.compiler_stamp.clone())),
-        ]);
-        digest_hex(&[canon(&obj).as_bytes()])
+        self.module_key_with(DigestMode::Xxh3)
+    }
+
+    pub fn module_key_with(&self, mode: DigestMode) -> String {
+        match mode {
+            DigestMode::Xxh3 => xxh3_hex(&self.module_identity_bytes()),
+            DigestMode::Sha256 => {
+                let obj = Value::Object(vec![
+                    ("scope".into(), Value::Str(self.scope_title.clone())),
+                    ("stage".into(), Value::Str(self.stage.clone())),
+                    ("guest".into(), Value::Str(self.guest_hash.clone())),
+                    ("back".into(), Value::Str(self.guest_back_hash.clone())),
+                    ("ud".into(), Value::Int(self.user_data_count)),
+                    ("cursor".into(), Value::Int(self.push_data_cursor)),
+                    ("variant".into(), Value::Str(self.variant.clone())),
+                    ("float".into(), Value::Str(self.float_modes.clone())),
+                    ("device".into(), Value::Str(self.device_digest.clone())),
+                    ("stamp".into(), Value::Str(self.compiler_stamp.clone())),
+                ]);
+                digest_hex(&[canon(&obj).as_bytes()])
+            }
+        }
     }
 
     pub fn pipeline_key(&self) -> String {
-        let mods = if self.pipeline.is_empty() {
-            vec![Value::Str(self.module_key())]
-        } else {
-            Vec::new()
-        };
-        let obj = Value::Object(vec![
-            ("scope".into(), Value::Str(self.scope_title.clone())),
-            ("pipeline".into(), Value::Str(self.pipeline.clone())),
-            ("plain".into(), Value::Bool(self.plain_pixel)),
-            (
-                "prlib".into(),
-                Value::Bool(self.pre_rasterization_library),
-            ),
-            ("float".into(), Value::Str(self.float_modes.clone())),
-            ("device".into(), Value::Str(self.device_digest.clone())),
-            ("stamp".into(), Value::Str(self.compiler_stamp.clone())),
-            ("mods".into(), Value::Array(mods)),
-        ]);
-        digest_hex(&[canon(&obj).as_bytes()])
+        self.pipeline_key_with(DigestMode::Xxh3)
+    }
+
+    pub fn pipeline_key_with(&self, mode: DigestMode) -> String {
+        match mode {
+            DigestMode::Xxh3 => xxh3_hex(&self.pipeline_identity_bytes()),
+            DigestMode::Sha256 => {
+                let mods = if self.pipeline.is_empty() {
+                    // legacy quirk: sha256 pipeline_key embeds the sha256 module key
+                    let obj_m = Value::Object(vec![
+                        ("scope".into(), Value::Str(self.scope_title.clone())),
+                        ("stage".into(), Value::Str(self.stage.clone())),
+                        ("guest".into(), Value::Str(self.guest_hash.clone())),
+                        ("back".into(), Value::Str(self.guest_back_hash.clone())),
+                        ("ud".into(), Value::Int(self.user_data_count)),
+                        ("cursor".into(), Value::Int(self.push_data_cursor)),
+                        ("variant".into(), Value::Str(self.variant.clone())),
+                        ("float".into(), Value::Str(self.float_modes.clone())),
+                        ("device".into(), Value::Str(self.device_digest.clone())),
+                        ("stamp".into(), Value::Str(self.compiler_stamp.clone())),
+                    ]);
+                    vec![Value::Str(digest_hex(&[canon(&obj_m).as_bytes()]))]
+                } else {
+                    Vec::new()
+                };
+                let obj = Value::Object(vec![
+                    ("scope".into(), Value::Str(self.scope_title.clone())),
+                    ("pipeline".into(), Value::Str(self.pipeline.clone())),
+                    ("plain".into(), Value::Bool(self.plain_pixel)),
+                    ("prlib".into(), Value::Bool(self.pre_rasterization_library)),
+                    ("float".into(), Value::Str(self.float_modes.clone())),
+                    ("device".into(), Value::Str(self.device_digest.clone())),
+                    ("stamp".into(), Value::Str(self.compiler_stamp.clone())),
+                    ("mods".into(), Value::Array(mods)),
+                ]);
+                digest_hex(&[canon(&obj).as_bytes()])
+            }
+        }
     }
 
     pub fn catalog_key(&self) -> String {
-        let obj = Value::Object(vec![
-            ("m".into(), Value::Str(self.module_key())),
-            ("p".into(), Value::Str(self.pipeline_key())),
-            ("stage".into(), Value::Str(self.stage.clone())),
-        ]);
-        digest_hex(&[canon(&obj).as_bytes()])
+        self.catalog_key_with(DigestMode::Xxh3)
+    }
+
+    pub fn catalog_key_with(&self, mode: DigestMode) -> String {
+        match mode {
+            // Catalog-level key (no C++ counterpart): folds the usability
+            // stamps the C++ identities exclude (scope, float modes,
+            // device digest, compiler stamp) over the identity keys.
+            DigestMode::Xxh3 => xxh3_digest_hex(&[
+                self.scope_title.as_bytes(),
+                self.float_modes.as_bytes(),
+                self.device_digest.as_bytes(),
+                self.compiler_stamp.as_bytes(),
+                self.module_key_with(DigestMode::Xxh3).as_bytes(),
+                self.pipeline_key_with(DigestMode::Xxh3).as_bytes(),
+                self.stage.as_bytes(),
+            ]),
+            DigestMode::Sha256 => {
+                let obj = Value::Object(vec![
+                    ("m".into(), Value::Str(self.module_key_with(DigestMode::Sha256))),
+                    ("p".into(), Value::Str(self.pipeline_key_with(DigestMode::Sha256))),
+                    ("stage".into(), Value::Str(self.stage.clone())),
+                ]);
+                digest_hex(&[canon(&obj).as_bytes()])
+            }
+        }
     }
 
     pub fn is_large_compute(&self) -> bool {
@@ -317,9 +489,19 @@ impl CatalogEntry {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Catalog {
     by_key: BTreeMap<String, CatalogEntry>,
+    digest_mode: DigestMode,
+}
+
+impl Default for Catalog {
+    fn default() -> Catalog {
+        Catalog {
+            by_key: BTreeMap::new(),
+            digest_mode: DigestMode::Xxh3,
+        }
+    }
 }
 
 impl Catalog {
@@ -327,12 +509,37 @@ impl Catalog {
         Catalog::default()
     }
 
+    pub fn with_digest_mode(mode: DigestMode) -> Catalog {
+        Catalog {
+            by_key: BTreeMap::new(),
+            digest_mode: mode,
+        }
+    }
+
+    pub fn digest_mode(&self) -> DigestMode {
+        self.digest_mode
+    }
+
+    /// Re-key the catalog under another digest mode (conflict-checked).
+    pub fn set_digest_mode(&mut self, mode: DigestMode) -> Result<(), String> {
+        if mode == self.digest_mode {
+            return Ok(());
+        }
+        let entries: Vec<CatalogEntry> = self.by_key.values().cloned().collect();
+        let mut rebuilt = Catalog::with_digest_mode(mode);
+        for entry in entries {
+            rebuilt.add(entry)?;
+        }
+        *self = rebuilt;
+        Ok(())
+    }
+
     pub fn add(&mut self, entry: CatalogEntry) -> Result<String, String> {
         let errs = entry.validate();
         if !errs.is_empty() {
             return Err(errs.join("; "));
         }
-        let key = entry.catalog_key();
+        let key = entry.catalog_key_with(self.digest_mode);
         if let Some(prev) = self.by_key.get(&key) {
             if *prev != entry {
                 return Err(format!(
@@ -354,7 +561,7 @@ impl Catalog {
     }
 
     pub fn lookup(&self, entry: &CatalogEntry) -> Option<&CatalogEntry> {
-        self.by_key.get(&entry.catalog_key())
+        self.by_key.get(&entry.catalog_key_with(self.digest_mode))
     }
 
     pub fn covered(&self, entry: &CatalogEntry) -> bool {
@@ -418,7 +625,21 @@ impl Catalog {
         if head.get("count").and_then(|v| v.as_i64()) != Some((lines.len() - 1) as i64) {
             return Err("catalog count mismatch".to_string());
         }
-        let mut cat = Catalog::new();
+        // Digest mode inferred from stored key length (header unchanged).
+        let mode = if lines.len() > 1 {
+            let first = parse(lines[1]).map_err(|e| format!("line 2: {}", e))?;
+            let key_len = match first.get("catalog_key") {
+                Some(Value::Str(s)) => s.len(),
+                _ => 0,
+            };
+            match DigestMode::from_key_len(key_len) {
+                Some(m) => m,
+                None => return Err("catalog key mismatch (field tampering)".to_string()),
+            }
+        } else {
+            DigestMode::Xxh3
+        };
+        let mut cat = Catalog::with_digest_mode(mode);
         for (index, line) in lines.iter().enumerate().skip(1) {
             let mut row = parse(line).map_err(|e| format!("line {}: {}", index + 1, e))?;
             let stored_key = match row.get("catalog_key") {
@@ -430,7 +651,7 @@ impl Catalog {
             }
             let entry = CatalogEntry::from_value(&row)
                 .map_err(|e| format!("line {}: {}", index + 1, e))?;
-            if entry.catalog_key() != stored_key {
+            if entry.catalog_key_with(mode) != stored_key {
                 return Err("catalog key mismatch (field tampering)".to_string());
             }
             cat.add(entry).map_err(|e| format!("line {}: {}", index + 1, e))?;
@@ -492,7 +713,7 @@ mod tests {
     #[test]
     fn key_relationships() {
         let entry = base();
-        assert_eq!(entry.catalog_key().len(), 64);
+        assert_eq!(entry.catalog_key().len(), 16);
         let mut variant = entry.clone();
         variant.variant = "sb=st:1".to_string();
         assert_ne!(entry.module_key(), variant.module_key());
@@ -504,6 +725,44 @@ mod tests {
         let mut back = entry.clone();
         back.guest_back_hash = "00a1ceea7ec0b871".to_string();
         assert_ne!(entry.module_key(), back.module_key());
+    }
+
+    #[test]
+    fn xxh3_usability_stamps_change_catalog_key_only() {
+        // Scope/device/stamp/float have no C++ identity counterpart: in
+        // xxh3 mode they must not change module/pipeline keys.
+        let entry = base();
+        for mutate in [
+            (|e: &mut CatalogEntry| e.scope_title = "OTHER_01.002.001".into()) as fn(&mut CatalogEntry),
+            (|e: &mut CatalogEntry| e.device_digest = "dev-b".into()) as fn(&mut CatalogEntry),
+            (|e: &mut CatalogEntry| e.compiler_stamp = "stamp-b".into()) as fn(&mut CatalogEntry),
+            (|e: &mut CatalogEntry| e.float_modes = "c0.0.0".into()) as fn(&mut CatalogEntry),
+        ] {
+            let mut other = entry.clone();
+            mutate(&mut other);
+            assert_eq!(entry.module_key(), other.module_key());
+            assert_eq!(entry.pipeline_key(), other.pipeline_key());
+            assert_ne!(entry.catalog_key(), other.catalog_key());
+        }
+    }
+
+    #[test]
+    fn sha256_compat_vectors() {
+        // Legacy values from the pre-XXH3 vectors.json entry 0.
+        let value = parse("{\"scope_title\":\"GAME00000_01.002.001\",\"stage\":\"ps\",\"guest_hash\":\"00400240e33f3b05\",\"variant\":\"sb=-,-,-,-,st:16383\",\"pipeline\":\"cc=1 c0=R8G8B8A8Unorm m0=f\",\"float_modes\":\"c0.0.1\",\"device_digest\":\"dev-a\",\"compiler_stamp\":\"stamp-a\",\"spirv_words\":1200,\"code_words\":900,\"source\":\"manifest\",\"referenced_by_pipeline\":true,\"use_rank\":3}").unwrap();
+        let entry = CatalogEntry::from_value(&value).unwrap();
+        assert_eq!(
+            entry.module_key_with(DigestMode::Sha256),
+            "6920654795ca1b34fb1c6f7ca4dd28570fa4012260c4cbea00d527d055a03be6"
+        );
+        assert_eq!(
+            entry.pipeline_key_with(DigestMode::Sha256),
+            "adcf1b86cfd9e2cfdf4e6bef04273a422fca1323fdad7a504f082bd9c63e9c6f"
+        );
+        assert_eq!(
+            entry.catalog_key_with(DigestMode::Sha256),
+            "bb9291af3ac123c456d022f409bb05fd7aa7f861ccd82fb4d70839d83fd45bdb"
+        );
     }
 
     #[test]

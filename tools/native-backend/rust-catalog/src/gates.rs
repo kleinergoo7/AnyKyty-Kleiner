@@ -13,6 +13,9 @@ pub fn classify_invalidation(old: &CatalogEntry, new: &CatalogEntry) -> Vec<Stri
     if old.compiler_stamp != new.compiler_stamp {
         why.push("compiler: recompiler/profile/subgroup stamp change".to_string());
     }
+    if old.float_modes != new.float_modes {
+        why.push("float: float-mode change".to_string());
+    }
     if old.module_key() != new.module_key() {
         why.push("module: guest/variant identity change".to_string());
     }

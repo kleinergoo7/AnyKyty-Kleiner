@@ -170,7 +170,7 @@ fn binary_normalize_check_keys_and_gate_exit_codes() {
     let keys_text = String::from_utf8_lossy(&keys.stdout);
     for line in keys_text.lines() {
         let parsed = parse(line).unwrap();
-        assert_eq!(parsed.get("catalog_key").unwrap().as_str().unwrap().len(), 64);
+        assert_eq!(parsed.get("catalog_key").unwrap().as_str().unwrap().len(), 16);
     }
     assert_eq!(keys_text.lines().count(), 2);
 
