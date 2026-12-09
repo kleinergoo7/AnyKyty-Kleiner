@@ -32,6 +32,7 @@ const char* PipelineWorkSourceName() {
 	switch (t_work_source) {
 		case PipelineWorkSource::Startup: return "startup";
 		case PipelineWorkSource::Promoted: return "promoted";
+		case PipelineWorkSource::Async: return "async";
 		case PipelineWorkSource::Title: break;
 	}
 	return "title";

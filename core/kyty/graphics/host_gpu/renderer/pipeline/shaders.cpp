@@ -249,6 +249,8 @@ struct DriverCompileTotals {
 
 constexpr std::array<std::string_view, 4> DriverCompileKinds {"compute", "graphics", "graphics_library", "graphics_link"};
 std::array<DriverCompileTotals, DriverCompileKinds.size()> g_driver_compile_totals;
+// title, startup, promoted, async
+std::array<uint64_t, 4> g_driver_compile_sources {};
 std::mutex g_driver_compile_mutex;
 thread_local std::optional<DriverClock::duration> t_driver_call_duration;
 
@@ -262,12 +264,15 @@ auto TimeDriverCall(auto&& create, DriverClock::duration& elapsed) {
 
 void LogDriverCompile(const char* kind, std::string_view file, std::string_view binary, std::string_view cache,
                       DriverClock::duration elapsed, vk::Result result, bool saved) {
-	const auto slot = std::ranges::find(DriverCompileKinds, std::string_view(kind)) - DriverCompileKinds.begin();
+	const auto slot   = std::ranges::find(DriverCompileKinds, std::string_view(kind)) - DriverCompileKinds.begin();
+	const auto source = std::string_view(PipelineWorkSourceName());
+	const auto source_slot = source == "startup" ? 1u : source == "promoted" ? 2u : source == "async" ? 3u : 0u;
 	{
 		std::scoped_lock lock(g_driver_compile_mutex);
 		auto& totals = g_driver_compile_totals[slot];
 		++totals.calls;
 		totals.elapsed += elapsed;
+		++g_driver_compile_sources[source_slot];
 	}
 	if (Common::FrameProfile::On()) [[unlikely]] {
 		Common::FrameProfile::Count(Common::FrameProfile::Counter::Compiles);
@@ -276,9 +281,9 @@ void LogDriverCompile(const char* kind, std::string_view file, std::string_view 
 		Common::FrameProfile::Count(Common::FrameProfile::Counter::CompileWords, t_driver_creation.words);
 	}
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "[kyty-pipeline-compile] kind={} {} words={} file={} binary={} cache={} ms={:.1f} result={} saved={} module={:016x}\n", kind,
+	    "[kyty-pipeline-compile] kind={} {} words={} file={} binary={} cache={} ms={:.1f} result={} saved={} source={} module={:016x}\n", kind,
 	    DriverCreationName(), t_driver_creation.words, file, binary, cache,
-	    std::chrono::duration<double, std::milli>(elapsed).count(), vk::to_string(result), saved ? 1 : 0, t_driver_creation.module));
+	    std::chrono::duration<double, std::milli>(elapsed).count(), vk::to_string(result), saved ? 1 : 0, source, t_driver_creation.module));
 }
 
 void LogBinaryRefused(const char* kind, std::string_view file, const std::filesystem::path& path, const BinaryLookup& lookup) {
@@ -605,9 +610,23 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	}
 	const auto path = BinaryCachePath(graphics.compute_pipeline_binary_directory /
 	                                  fmt::format("{:016x}-{:016x}.bin", header.device.Hash(), header.pipeline.Hash()));
+	// A fresh cache can read binaries recorded by an earlier session without
+	// writing into that session's directory; new captures still go to `path`.
+	auto restore_path = path;
+	if (cache_mode != ComputePipelineCacheMode::KnownMiss) {
+		static const std::filesystem::path seed_directory = [] {
+			const char* value = std::getenv("KYTY_PIPELINE_BINARY_SEED_DIR");
+			return value != nullptr && *value != '\0' ? Common::PathFromUtf8(value) : std::filesystem::path {};
+		}();
+		std::error_code error;
+		if (!seed_directory.empty() && !std::filesystem::is_regular_file(path, error)) {
+			const auto candidate = BinaryCachePath(seed_directory / path.filename());
+			if (std::filesystem::is_regular_file(candidate, error)) restore_path = candidate;
+		}
+	}
 	if (cache_mode == ComputePipelineCacheMode::Probe) {
 		mode = "probe";
-		return PipelineBinaryOnDisk(path, header, allow_empty) ? std::optional(vk::Result::eSuccess) : std::nullopt;
+		return PipelineBinaryOnDisk(restore_path, header, allow_empty) ? std::optional(vk::Result::eSuccess) : std::nullopt;
 	}
 	std::optional<BinaryCaptureGate<256>::CaptureLease> capture_lease;
 	uint64_t                                            generation       = 0;
@@ -626,7 +645,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	const bool            retry_published = waited_published ||
 	                                        (same_lookup && last.pending_known_miss && last.generation != generation);
 	if (cache_mode != ComputePipelineCacheMode::KnownMiss || retry_published) {
-		const auto restored = RestorePipelineBinary(device, path, header, info, pipeline, lookup, allow_empty);
+		const auto restored = RestorePipelineBinary(device, restore_path, header, info, pipeline, lookup, allow_empty);
 		if (PipelineCompileAuditEnabled()) {
 			std::string key;
 			for (uint32_t i = 0; i < header.pipeline.size; i++) {
@@ -722,6 +741,18 @@ void LogDriverCompileSummary(std::string_view scope) {
 		    "[kyty-pipeline-compile-summary] scope={} kind={} calls={} driver_ms={:.1f} driver_ms_per_compile={:.1f}\n",
 		    scope, DriverCompileKinds[i], calls, ms, calls != 0 ? ms / static_cast<double>(calls) : 0.0));
 	}
+}
+
+DriverCompileCounts GetDriverCompileCounts() {
+	std::scoped_lock lock(g_driver_compile_mutex);
+	return {.compute          = g_driver_compile_totals[0].calls,
+	        .graphics         = g_driver_compile_totals[1].calls,
+	        .graphics_library = g_driver_compile_totals[2].calls,
+	        .graphics_link    = g_driver_compile_totals[3].calls,
+	        .title            = g_driver_compile_sources[0],
+	        .startup          = g_driver_compile_sources[1],
+	        .promoted         = g_driver_compile_sources[2],
+	        .async            = g_driver_compile_sources[3]};
 }
 
 bool PipelineBinariesUsable(const GraphicContext& graphics) {
@@ -1623,9 +1654,15 @@ static MeshFallbackSetup PrepareMeshFallback(GraphicContext& graphics, PipelineC
                                              vk::PipelineCache                          driver_cache) {
 	using namespace Libs::Graphics::MeshFallback;
 	MeshFallbackSetup setup {};
+	// A released/spilled module only has a stored SPIR-V blob, so its raw
+	// ShaderModule::module handle is null. The graphics state acquires the
+	// handles it builds with; the mesh-as-compute fallback must do the same.
+	if (stages[0] == nullptr) return setup;
+	const ShaderModuleUse mesh_use(graphics.device, *stages[0]);
+	if (!mesh_use.Get()) return setup;
 	vk::PipelineShaderStageCreateInfo comp_stage {};
 	comp_stage.stage  = vk::ShaderStageFlagBits::eCompute;
-	comp_stage.module = stages[0]->module;
+	comp_stage.module = mesh_use.Get();
 	comp_stage.pName  = "main";
 	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo comp_subgroup {};
 	if (graphics.compute_subgroup_size_control_enabled &&

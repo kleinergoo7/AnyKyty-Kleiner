@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/pipeline/binaryCaptureGate.h"
 #include "graphics/host_gpu/renderer/pipeline/manifestStartup.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/window.h"
 
@@ -600,10 +601,18 @@ int Run(GraphicContext& graphics) {
 			      "pipeline_binary_internal_cache_disabled does not match physical device properties");
 
 			PipelineCache::Pipeline pipeline;
+			const auto              compiles_before = GetDriverCompileCounts().compute;
+			const auto              title_before    = GetDriverCompileCounts().Foreground();
 			const auto              compile_started = std::chrono::steady_clock::now();
 			Check(Create(graphics, pipeline, big, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
 			      "the large pipeline was not created");
 			const auto compile_ms = Milliseconds(std::chrono::steady_clock::now() - compile_started);
+			const auto compiles_after = GetDriverCompileCounts().compute;
+			const auto title_after    = GetDriverCompileCounts().Foreground();
+			Check(compiles_after > compiles_before,
+			      "the driver compile counter did not record the compiled compute pipeline");
+			Check(title_after > title_before,
+			      "a foreground driver compile was not classified as a blocking title compile");
 			Check(dispatcher.Run(pipeline, 3u) == Expected(3u, BigSteps), "the captured pipeline computes a wrong value");
 			Destroy(graphics, pipeline);
 			const auto files = ListFiles(directory);
@@ -621,6 +630,10 @@ int Run(GraphicContext& graphics) {
 			const auto restore_started = std::chrono::steady_clock::now();
 			Check(Restore(graphics, pipeline, big), "the large pipeline was not restored from its binary");
 			const auto restore_ms = Milliseconds(std::chrono::steady_clock::now() - restore_started);
+			Check(GetDriverCompileCounts().compute == compiles_after,
+			      "a pipeline restored from its binary incremented the driver compile counter");
+			Check(GetDriverCompileCounts().Foreground() == title_after,
+			      "a pipeline restored from its binary was counted as a foreground compile");
 			Check(dispatcher.Run(pipeline, 11u) == Expected(11u, BigSteps),
 			      "the restored pipeline computes a wrong value");
 			Destroy(graphics, pipeline);

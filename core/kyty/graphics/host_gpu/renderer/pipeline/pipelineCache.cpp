@@ -4937,6 +4937,7 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 	const ActiveGuard active_guard {*this};
 	KYTY_PROFILER_THREAD("Thread_PipelineRehydrate");
 	for (;;) {
+		SetPipelineWorkSource(PipelineWorkSource::Async);
 		AsyncPipelineJob job;
 		{
 			std::unique_lock lock(m_async_mutex);
@@ -5005,6 +5006,7 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 	const ActiveGuard active_guard {*this};
 	KYTY_PROFILER_THREAD("Thread_PipelineAsync");
 	for (;;) {
+		SetPipelineWorkSource(PipelineWorkSource::Async);
 		AsyncPipelineJob job;
 		{
 			std::unique_lock lock(m_async_mutex);

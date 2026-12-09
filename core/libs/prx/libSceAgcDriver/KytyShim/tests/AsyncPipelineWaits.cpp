@@ -1866,6 +1866,47 @@ void SaveDriverCache(PipelineCache& cache, GraphicContext& graphics) {
 	std::filesystem::remove_all(root);
 }
 
+void SpilledMeshFallbackUsesTheStoredModule(GraphicContext& graphics) {
+	if (graphics.mesh_shader_enabled) {
+		std::printf("%s: skipped the mesh-as-compute fallback, the device has native mesh shaders\n", Name);
+		return;
+	}
+	const auto spill = SpirvSpill::Open(std::filesystem::temp_directory_path());
+#if defined(__linux__)
+	Require(spill != nullptr, "the precook could not open its spill file");
+#else
+	if (spill == nullptr) {
+		std::printf("%s: skipped the mesh fallback spill, it needs O_TMPFILE\n", Name);
+		return;
+	}
+#endif
+	const WholePipelines whole(graphics);
+	NoImageHeap          heap;
+	GraphicsModules      draw(graphics);
+	const auto           code = SizedComputeShader(900);
+	ShaderModule         mesh;
+	mesh.info.stage       = ShaderType::Mesh;
+	mesh.info.shader_hash = 0xa620010u;
+	mesh.spirv_words      = static_cast<uint32_t>(code.size());
+	mesh.id               = 0xa620010u;
+	mesh.stored           = spill->Keep(code, false);
+	Require(mesh.stored != nullptr && mesh.module == nullptr, "the mesh shader module was not spilled");
+	draw.stages[0] = &mesh;
+	draw.stages[3] = &draw.pixel;
+	draw.key.stage_ids = {mesh.id, 0, 0, draw.pixel.id};
+
+	PipelineCache cache(graphics, &heap, {}, true, 1, 1);
+	PipelineCache::Pipeline pipeline;
+	pipeline.native_bindings = true;
+	// Before the lifetime fix the mesh-as-compute fallback passed the null raw
+	// ShaderModule::module handle to vkCreateComputePipelines and RADV dereferenced
+	// the missing module identifier. The call must return, not crash.
+	(void)Access::CompileGraphics(cache, pipeline, draw.key, draw.stages);
+	Check(mesh.stored->Users() == 0, "the spilled mesh module stayed in the driver after the fallback");
+	if (pipeline.pipeline || pipeline.pipeline_layout) draw.Destroy(pipeline);
+	std::printf("%s: a spilled mesh shader reached the mesh-as-compute fallback without a null driver module\n", Name);
+}
+
 void RebuildGraphicsApplicationCache(GraphicContext& graphics) {
 	if (!graphics.pipeline_cache_lookup_enabled) return;
 	const WholePipelines  whole(graphics);
@@ -2182,6 +2223,7 @@ int Run(GraphicContext& graphics, bool demand_only = false) {
 	FirstUseSkipsTheQueue(graphics);
 	PrecookReleasesSavedPipelines(graphics);
 	SpilledModulesComeBack(graphics);
+	SpilledMeshFallbackUsesTheStoredModule(graphics);
 	RebuildGraphicsApplicationCache(graphics);
 	{
 		NoImageHeap   heap;

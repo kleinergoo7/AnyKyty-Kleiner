@@ -442,10 +442,24 @@ struct PipelineCache::ManifestState {
 	std::unordered_set<uint64_t>                                     demanded_compute;
 	uint32_t                                                         driver_waiting = 0;
 	// One token per draw/dispatch that actually waited for a manifest job.
-	// A manifest worker that is about to translate or compile a module may use
-	// one token to bypass the normal reserve, so the demand cannot deadlock
-	// behind speculative background work.
+	// A manifest worker that is about to translate a module may use one token
+	// to bypass the normal reserve, so the demand cannot deadlock behind
+	// speculative background work. A driver compilation is never admitted by
+	// this path: the job's promotion takes the slot kept for the title.
 	uint32_t                                                         demand_tokens = 0;
+
+	template <class Promotion, class Key>
+	void BeginPromotion(Promotion& promotion, const Key& key) {
+		// A stale wanted entry must not leave its demand token behind.
+		if (promotion.Begin(key) && demand_tokens != 0) --demand_tokens;
+	}
+
+	template <class Promotion, class Key>
+	void EndPromotion(Promotion& promotion, const Key& key) {
+		// The token is only consumed by the translation path; retire it when the
+		// dispatch that asked for this promotion is served or abandoned.
+		if (promotion.End(key) && demand_tokens != 0) --demand_tokens;
+	}
 
 	struct DeferredCompile {
 		std::function<void(const std::stop_token&)> run;
@@ -598,9 +612,15 @@ struct PipelineCache::ManifestState {
 		if (admission.Running() == 0 && finished.driver == 0 && finished.light == 0) return;
 		const auto& sample = admission.LastSample();
 		const auto  gib    = [](uint64_t bytes) { return static_cast<double>(bytes) / static_cast<double>(ManifestAdmission::GiB); };
+#if defined(ANYPS5_KYTY)
+		const auto driver_compiles = GetDriverCompileCounts().Total();
+#else
+		const uint64_t driver_compiles = 0;
+#endif
 		ManifestLog("Pipeline manifest: concurrency {} of {} (CPU cap {}, {:.1f} of {} CPUs busy elsewhere), {:.1f} GiB available "
 		            "of {:.1f}, reserve {:.1f}, committed {:.1f}, in use by compilations {:.1f}, {:.1f} KiB per SPIR-V word{}{}; "
-		            "last minute: {} driver compilations, {} translations, {} modules, {} pipelines",
+		            "last minute: {} driver compilations, {} translations, {} modules, {} pipelines; "
+		            "since start: {} driver compilations",
 		            admission.Running(), admission.Limit(), admission.CpuCap(), admission.OtherBusyCpus(), sample.cpus,
 		            gib(sample.available), gib(sample.total), gib(admission.Reserve()), gib(admission.Committed()),
 		            gib(admission.Usage()), admission.BytesPerWord() / 1024.0, memory_blocked ? ", waiting for memory" : "",
@@ -611,7 +631,8 @@ struct PipelineCache::ManifestState {
 		                                                  ManifestAdmission::PromotedDriverJobs,
 		                                              ManifestAdmission::PlayingDriverWordsLimit())
 		                                : std::string {},
-		            finished.driver, finished.light, built - modules, created - previous);
+		            finished.driver, finished.light, built - modules, created - previous,
+		            driver_compiles);
 	}
 
 	enum class Source { Manifest, Runtime, AwaitedRuntime, Speculative, Optimization };
@@ -648,23 +669,33 @@ struct PipelineCache::ManifestState {
 				admission.Withdraw(caller);
 				unpark();
 			}
-			bool demand = awaited || urgent;
-			if (!demand && source == Source::Manifest &&
+			bool demand = awaited;
+			// Tokens are for light manifest work (translation). A driver
+			// compilation must not jump the background limit on a token: the
+			// demanded job's promotion uses the slot kept for the title.
+			if (!urgent && !demand && source == Source::Manifest && !driver &&
 			    (demand_tokens != 0 || admission.ForegroundWaiting() != 0)) {
 				demand       = true;
 				token_demand = demand_tokens != 0;
 			}
-			if (deferred != nullptr && !demand && (admission.Playing() || (driver && HasPendingLookups()))) {
+			if (deferred != nullptr && !urgent && !demand && (admission.Playing() || (driver && HasPendingLookups()))) {
 				*deferred = true;
 				leave();
 				return {};
 			}
 			const auto now = std::chrono::steady_clock::now();
 			SampleAdmission(now);
-			const auto ticket = source == Source::Optimization ? admission.AdmitOptimization(now, words)
-			                    : demand      ? admission.AdmitDemand(now, words, driver, caller, since)
-			                    : foreground  ? admission.AdmitForeground(now, words, driver, caller, since)
-			                                  : admission.Admit(now, words, driver, caller, since);
+			const auto admit_class =
+			    ManifestAdmitClassFor(source == Source::Optimization, urgent, demand, foreground);
+			const auto ticket = admit_class == ManifestAdmitClass::Optimization
+			                        ? admission.AdmitOptimization(now, words)
+			                    : admit_class == ManifestAdmitClass::Promoted
+			                        ? admission.AdmitPromoted(now, words, driver, caller, since)
+			                    : admit_class == ManifestAdmitClass::Demand
+			                        ? admission.AdmitDemand(now, words, driver, caller, since)
+			                    : admit_class == ManifestAdmitClass::Foreground
+			                        ? admission.AdmitForeground(now, words, driver, caller, since)
+			                        : admission.Admit(now, words, driver, caller, since);
 			if (ticket) {
 				if (token_demand && demand_tokens != 0) --demand_tokens;
 				leave();
@@ -1303,6 +1334,11 @@ std::filesystem::path ManifestAssetFolder() {
 	return {};
 }
 
+std::filesystem::path ManifestSeedPath() {
+	const char* value = std::getenv("KYTY_PIPELINE_MANIFEST_SEED");
+	return value != nullptr && *value != '\0' ? Common::PathFromUtf8(value) : std::filesystem::path {};
+}
+
 }
 
 bool PipelineCache::HasStartupPipelineData() {
@@ -1317,7 +1353,9 @@ bool PipelineCache::HasStartupPipelineData() {
 	std::vector<std::filesystem::path> folders;
 	if (!assets.empty()) folders.push_back(assets);
 	folders.push_back(PipelineCacheDirectory());
-	return !FindManifestFiles(folders, title, stem).empty();
+	auto files = FindManifestFiles(folders, title, stem);
+	AppendManifestSeed(files, ManifestSeedPath(), title, stem);
+	return !files.empty();
 }
 
 void PipelineCache::StartManifestWorkers() {
@@ -1482,7 +1520,7 @@ void PipelineCache::AbandonDemandedCompute(uint64_t module_id) {
 			++state.startup_done;
 			if (state.startup_wait) state.startup_wait->last_progress = std::chrono::steady_clock::now();
 		}
-		state.compute_promotion.End(module_id);
+		state.EndPromotion(state.compute_promotion, module_id);
 		state.available.notify_all();
 	}
 }
@@ -1496,7 +1534,7 @@ std::optional<bool> PipelineCache::TakeQueuedManifestCompute(uint64_t module_id)
 	    [module_id](const ManifestState::DeferredCompile& job) { return job.compute_module_id == module_id; });
 	if (!stolen) return std::nullopt;
 	state.demanded_compute.erase(module_id);
-	state.compute_promotion.End(module_id);
+	state.EndPromotion(state.compute_promotion, module_id);
 	++state.running;
 	return stolen->counted;
 }
@@ -1612,7 +1650,13 @@ void PipelineCache::OpenManifest() {
 	if (!assets.empty()) folders.push_back(assets);
 	folders.push_back(PipelineCacheDirectory());
 	const auto shared_path = folders.back() / (stem + ".shared.kpm");
-	const auto files = FindManifestFiles(folders, title, stem);
+	auto       files       = FindManifestFiles(folders, title, stem);
+	const auto seed        = ManifestSeedPath();
+	AppendManifestSeed(files, seed, title, stem);
+	if (!seed.empty()) {
+		ManifestLog("Pipeline manifest: seed {} ({})", Common::PathToString(seed),
+		            files.empty() ? "missing" : "found");
+	}
 	const auto compute_name = std::filesystem::path(stem + ".compute.kpm");
 
 	auto& all   = state.recorded;
@@ -5169,7 +5213,7 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 			return;
 		}
 		m_async_pending_graphics.insert(key);
-		state.graphics_promotion.Begin(key);
+		state.BeginPromotion(state.graphics_promotion, key);
 	}
 	const auto start = std::chrono::steady_clock::now();
 	Pipeline   pipeline;
@@ -5218,7 +5262,7 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 	}
 	{
 		std::scoped_lock lock(state.mutex);
-		state.graphics_promotion.End(key);
+		state.EndPromotion(state.graphics_promotion, key);
 	}
 	const bool created = ran && pipeline.pipeline != nullptr && pipeline.pipeline_layout != nullptr;
 	if (created || on_disk) {
@@ -5333,7 +5377,7 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 		}
 		m_async_pending_compute.insert(module.id);
 		std::scoped_lock manifest_lock(state.mutex);
-		state.compute_promotion.Begin(module.id);
+		state.BeginPromotion(state.compute_promotion, module.id);
 		// A draw may have asked for this large job while it was still in the
 		// large-compute FIFO, before it had a promotion entry.
 		if (state.demanded_compute.erase(module.id) != 0) state.compute_promotion.Ask(module.id);
@@ -5397,7 +5441,7 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 	}
 	{
 		std::scoped_lock lock(state.mutex);
-		state.compute_promotion.End(module.id);
+		state.EndPromotion(state.compute_promotion, module.id);
 		state.demanded_compute.erase(module.id);
 	}
 	const bool created = ran && pipeline.pipeline != nullptr && pipeline.pipeline_layout != nullptr;
@@ -5578,6 +5622,16 @@ void PipelineCache::ManifestProgress(bool force) {
 	            state.pipelines_failed, state.compute_failed, state.dropped.load(std::memory_order_relaxed));
 #if defined(ANYPS5_KYTY)
 	LogDriverCompileSummary("manifest");
+	const auto compiles = GetDriverCompileCounts();
+	ManifestLog("[kyty-pipeline-metrics] manifest_cached_modules={} manifest_cached_pipelines={} "
+	            "manifest_built_modules={} manifest_built_pipelines={} manifest_released_pipelines={} "
+	            "driver_compile_calls={} driver_compute_calls={} driver_graphics_calls={} "
+	            "foreground_compile_calls={} startup_compile_calls={} promoted_compile_calls={} "
+	            "async_compile_calls={}; cached/restored records are not driver compilations",
+	            state.found, state.pipelines_known, state.built, state.pipelines,
+	            MemoryTelemetry::released_pipelines.load(std::memory_order_relaxed), compiles.Total(), compiles.compute,
+	            compiles.graphics + compiles.graphics_library + compiles.graphics_link, compiles.Foreground(),
+	            compiles.startup, compiles.promoted, compiles.async);
 	ManifestLog("Pipeline manifest: {} pipelines found in the cache and released until their first use; the pipelines "
 	            "of the {} shaders of the last session's first minute stay created",
 	            MemoryTelemetry::released_pipelines.load(std::memory_order_relaxed), m_use_order != nullptr ? m_use_order->startup : 0u);
