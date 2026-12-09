@@ -65,6 +65,13 @@ struct MirrorEviction {
 		return limit != 0 && bound > limit ? bound - limit : 0;
 	}
 
+	// Residency gate for a new chunk: once the resident bound has reached the limit, prefer a
+	// host-visible chunk instead of adding another device-local one. Eviction still runs; this
+	// only stops the device tier from growing past the cap while the eviction pass catches up.
+	[[nodiscard]] static constexpr bool SpillAtLimit(uint64_t bound, uint64_t limit) noexcept {
+		return limit != 0 && bound >= limit;
+	}
+
 	template <typename Bound, typename Device, typename Host>
 	static void Collect(uint64_t words, Bound&& bound, Device&& device, Host&& host, const UsageBitmap& used, uint32_t older_than,
 	                    std::vector<Candidate>& out) {
@@ -267,6 +274,13 @@ struct MirrorEviction {
 
 	class Pacer {
 	public:
+		// Under memory pressure an ordinary "unused for three frames" cutoff can find no candidate at
+		// all: a scene that streams a new working set touches almost every resident block within the
+		// young window. Relaxing the cutoff to the previous age fold keeps the current frame protected
+		// (UsageBitmap pending bits) but lets a block that was not used since the last pass go.
+		void Relax(bool relaxed) noexcept { m_relaxed = relaxed; }
+		[[nodiscard]] bool Relaxed() const noexcept { return m_relaxed; }
+
 		[[nodiscard]] uint32_t StampAt(int64_t now_ns) noexcept {
 			if (m_epoch == 0) m_epoch = now_ns;
 			return Stamp(now_ns - m_epoch);
@@ -301,7 +315,8 @@ struct MirrorEviction {
 			const auto   over   = std::max(local, mirror);
 			m_pressured         = over != 0;
 			if (over == 0 && memory.spilled == 0) return 0;
-			const auto cutoff = Cutoff(StampAt(now_ns));
+			const auto stamp  = StampAt(now_ns);
+			const auto cutoff = m_relaxed && over != 0 ? std::max(Cutoff(stamp), Recent()) : Cutoff(stamp);
 			if (cutoff == 0) return 0;
 			return evict(pick(over, cutoff));
 		}
@@ -313,6 +328,7 @@ struct MirrorEviction {
 		int64_t                          m_check     = INT64_MIN / 2;
 		uint64_t                         m_fresh     = 0;
 		bool                             m_pressured = false;
+		bool                             m_relaxed   = false;
 	};
 };
 

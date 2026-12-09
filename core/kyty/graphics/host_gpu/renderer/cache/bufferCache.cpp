@@ -750,9 +750,11 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		::Log::WriteToConsoleAndLog("[kyty-mirror] resident bound limit disabled by KYTY_GUEST_MIRROR_MAX_MIB=0\n");
 	}
 	if (GuestMirrorEarlyEviction()) {
+		m_guest_mirror->SetBoundLimit(GuestMirrorLimitBytes());
 		::Log::WriteToConsoleAndLog(
 		    "[kyty-mirror] early eviction (KYTY_GUEST_MIRROR_EARLY=1): under pressure a block unused since the previous "
-		    "age pass is evictable; the current frame stays protected\n");
+		    "age pass is evictable, and new chunks spill to host memory at the resident limit; the current frame stays "
+		    "protected\n");
 	}
 	m_mirror_pacer.Relax(GuestMirrorEarlyEviction());
 	if (!m_guest_mirror->Available()) {

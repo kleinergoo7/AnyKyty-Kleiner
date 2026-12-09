@@ -301,6 +301,9 @@ public:
 	                                const std::function<bool(uint64_t)>& eligible) const;
 	static void            LimitBlocksForTest(uint64_t blocks) noexcept { s_test_block_limit.store(blocks, std::memory_order_relaxed); }
 
+	// Residency tier: after this many resident bytes a new chunk prefers host-visible memory
+	// while eviction drains the device tier. 0 keeps the allocator's local-target policy only.
+	void               SetBoundLimit(uint64_t bytes) noexcept { m_bound_limit.store(bytes, std::memory_order_relaxed); }
 	void               NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh = nullptr, uint64_t pin_tick = 0);
 	void               Own(uint64_t vaddr, uint64_t size, Runs* fresh = nullptr);
 	void               Use(uint64_t vaddr, uint64_t size) noexcept;
@@ -498,6 +501,7 @@ private:
 	inline static std::atomic<uint64_t> s_test_block_limit {0};
 
 	std::atomic<uint64_t> m_bound_blocks {0};
+	std::atomic<uint64_t> m_bound_limit {0};
 	std::atomic<uint64_t> m_chunk_count {0};
 	std::atomic<uint64_t> m_spilled_chunks {0};
 	std::atomic<uint64_t> m_settles {0};
