@@ -695,6 +695,47 @@ std::uint64_t CaptureSubmitOrigin(const Packet& descriptor) {
     return origin.caller_return;
 }
 
+// Draw-origin ring (H-C3 contract, DRAW_ORIGINS.md §3): guest DcbDraw
+// builders record (packet,count 3..16,guest caller) via TraceDraw; capture
+// at CP draw resolution requires exact address+count+words match else 0.
+struct DrawOrigin {
+    std::uint64_t packet = 0;
+    std::uint64_t caller_return = 0;
+    std::array<std::uint32_t, 16> words {};
+    std::uint32_t count = 0;
+};
+inline constexpr std::size_t DrawOriginSlots = 65536;
+inline std::array<DrawOrigin, DrawOriginSlots> draw_origins;
+inline std::mutex draw_origin_mutex;
+
+inline std::size_t DrawOriginSlot(std::uint64_t packet) {
+    return static_cast<std::size_t>(((packet >> 2) * 0x9e3779b97f4a7c15ull) >> 48) & (DrawOriginSlots - 1);
+}
+
+void RecordDrawOrigin(const std::uint32_t* packet, std::uint32_t count, std::uint64_t caller_return) {
+    if (packet == nullptr || count < 3 || count > 16) return;
+    const auto address = reinterpret_cast<std::uint64_t>(packet);
+    std::lock_guard lock(draw_origin_mutex);
+    auto& origin = draw_origins[DrawOriginSlot(address)];
+    origin.packet = address;
+    origin.caller_return = caller_return;
+    origin.count = count;
+    origin.words.fill(0);
+    std::copy_n(packet, count, origin.words.begin());
+}
+
+std::uint64_t CaptureDrawOrigin(std::span<const std::uint32_t> packet) {
+    if (packet.empty() || packet.size() > 16) return 0;
+    const auto address = reinterpret_cast<std::uint64_t>(packet.data());
+    std::lock_guard lock(draw_origin_mutex);
+    const auto& origin = draw_origins[DrawOriginSlot(address)];
+    if (origin.packet != address || origin.count != packet.size()) return 0;
+    for (std::uint32_t i = 0; i < origin.count; ++i) {
+        if (origin.words[i] != packet[i]) return 0;
+    }
+    return origin.caller_return;
+}
+
 namespace {
 
 void TapSubmit(const Packet& descriptor, std::uint32_t queue, const void* host_ra) {
@@ -979,6 +1020,12 @@ extern "C" void AgcDriverRecordComputePacketOrigin_nid_no_patch(const std::uint3
 extern "C" void AgcDriverRecordSubmitOrigin_nid_no_patch(const std::uint32_t* packet, std::uint32_t count,
                                                          std::uint64_t callerReturn) {
     KytyShim::Entry::RecordSubmitOrigin(packet, count, callerReturn);
+}
+
+// H-C3 draw origin (guest DcbDraw TraceDraw; capture at CP draw resolution).
+extern "C" void AgcDriverRecordDrawOrigin_nid_no_patch(const std::uint32_t* packet, std::uint32_t count,
+                                                       std::uint64_t callerReturn) {
+    KytyShim::Entry::RecordDrawOrigin(packet, count, callerReturn);
 }
 
 extern "C" void AgcDriverNoteCommandSegment_nid_no_patch(std::uint64_t address, std::size_t bytes) {

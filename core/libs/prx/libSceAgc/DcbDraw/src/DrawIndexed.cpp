@@ -2,6 +2,7 @@
 #include "prx/libSceAgc/DcbDraw/include/DrawIndexed.hpp"
 
 #include "prx/libSceAgc/Command/include/Packet.hpp"
+#include "prx/libSceAgc/Command/include/DrawTrace.hpp"
 #include <cstdint>
 #include <cstddef>
 #include "SceTypes.hpp"
@@ -12,7 +13,9 @@ extern "C" {
 std::uint32_t* APS5_VABI sceAgcDcbDrawIndex(CommandBuffer* buf, std::uint32_t indexCount, const volatile void* indexAddress, std::uint64_t modifier) {
     const auto address = reinterpret_cast<std::uintptr_t>(indexAddress);
     Agc::Command::CheckAddress(address, 1, __func__);
-    return Agc::Command::Emit(buf, 0x27u, {indexCount, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), indexCount, Agc::Command::DrawInitiator(modifier, true)}, __func__);
+    auto* packet = Agc::Command::Emit(buf, 0x27u, {indexCount, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), indexCount, Agc::Command::DrawInitiator(modifier, true)}, __func__);
+    Agc::Command::TraceDraw(packet, 6, __builtin_extract_return_addr(__builtin_return_address(0)));
+    return packet;
 }
 
 std::uint32_t APS5_VABI sceAgcDcbDrawIndexGetSize() {
@@ -20,7 +23,9 @@ std::uint32_t APS5_VABI sceAgcDcbDrawIndexGetSize() {
 }
 
 std::uint32_t* APS5_VABI sceAgcDcbDrawIndexAuto(CommandBuffer* buf, std::uint32_t indexCount, std::uint64_t modifier) {
-    return Agc::Command::Emit(buf, 0x2du, {indexCount, Agc::Command::DrawInitiator(modifier, false)}, __func__);
+    auto* packet = Agc::Command::Emit(buf, 0x2du, {indexCount, Agc::Command::DrawInitiator(modifier, false)}, __func__);
+    Agc::Command::TraceDraw(packet, 3, __builtin_extract_return_addr(__builtin_return_address(0)));
+    return packet;
 }
 
 std::uint32_t APS5_VABI sceAgcDcbDrawIndexAutoGetSize() {
@@ -28,7 +33,9 @@ std::uint32_t APS5_VABI sceAgcDcbDrawIndexAutoGetSize() {
 }
 
 std::uint32_t* APS5_VABI sceAgcDcbDrawIndexOffset(CommandBuffer* buf, std::uint32_t indexOffset, std::uint32_t indexCount, std::uint64_t modifier) {
-    return Agc::Command::Emit(buf, 0x35u, {indexCount == 0 ? 1u : indexCount, indexOffset, indexCount, Agc::Command::DrawInitiator(modifier, true)}, __func__);
+    auto* packet = Agc::Command::Emit(buf, 0x35u, {indexCount == 0 ? 1u : indexCount, indexOffset, indexCount, Agc::Command::DrawInitiator(modifier, true)}, __func__);
+    Agc::Command::TraceDraw(packet, 5, __builtin_extract_return_addr(__builtin_return_address(0)));
+    return packet;
 }
 
 uint32_t APS5_VABI sceAgcDcbDrawIndexOffsetGetSize(void) {
@@ -37,7 +44,9 @@ uint32_t APS5_VABI sceAgcDcbDrawIndexOffsetGetSize(void) {
 
 uint32_t* APS5_VABI sceAgcDcbDrawIndexIndirect(CommandBuffer* buf, uint32_t data_offset_in_bytes, uint64_t modifier) {
     const auto offsets = Agc::Command::DrawPatchOffsets(modifier);
-    return Agc::Command::Emit(buf, 0x25u, {data_offset_in_bytes, static_cast<std::uint32_t>(offsets), static_cast<std::uint32_t>(offsets >> 32u), Agc::Command::DrawInitiator(modifier, true)}, __func__);
+    auto* packet = Agc::Command::Emit(buf, 0x25u, {data_offset_in_bytes, static_cast<std::uint32_t>(offsets), static_cast<std::uint32_t>(offsets >> 32u), Agc::Command::DrawInitiator(modifier, true)}, __func__);
+    Agc::Command::TraceDraw(packet, 5, __builtin_extract_return_addr(__builtin_return_address(0)));
+    return packet;
 }
 
 std::uint32_t APS5_VABI sceAgcDcbDrawIndexIndirectGetSize() {
@@ -69,6 +78,7 @@ uint32_t* APS5_VABI sceAgcDcbDrawIndexIndirectMulti(CommandBuffer* buf, uint32_t
     packet[13] = Agc::Command::Header(0x79u, 3, 4);
     packet[14] = 0x342u;
     packet[15] = 0xc6000000u;
+    Agc::Command::TraceDraw(packet, 16, __builtin_extract_return_addr(__builtin_return_address(0)));
     return packet;
 }
 
@@ -95,6 +105,7 @@ uint32_t* APS5_VABI sceAgcDcbDrawIndexMultiInstanced(CommandBuffer* buf, uint32_
     packet[12] = Agc::Command::Header(0x79u, 3, 4);
     packet[13] = 0x342u;
     packet[14] = 0xc6000000u;
+    Agc::Command::TraceDraw(packet, 15, __builtin_extract_return_addr(__builtin_return_address(0)));
     return packet;
 }
 
