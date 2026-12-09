@@ -382,3 +382,12 @@ title’s real fills (0xC000–4 MiB, incl. non-zero value) via stream-safe
 replay recording; skipped operations back to 0. Still loading-scene
 throughput only — not gameplay FPS.
 
+
+## Publication (2026-12-09)
+
+Repository published as `kleinergoo7/AnyKyty-Kleiner` (public). KI-21 resolved
+by excising SPIRV-Tools from shipped binaries (test builds only, gated by
+`KYTY_TESTS_IN_PRX`); KI-22 documented in the completed dependency table
+(`THIRD_PARTY_NOTICES.md`). History scrubbed of commercial-title evidence and
+personal paths; detailed RE research retained in private storage (not in
+this repository). Backend development resumes at Phase 3b (native opaque draw).
