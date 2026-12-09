@@ -719,6 +719,24 @@ No emulator, build, test or background job remains running. No M5/M6.
 
 ### Loading-art source status
 
+### Loading-art pixel proof (2026-12-09)
+
+Direct 0x870000 readback of display `0x1055c20000` and composition
+`0x10564a0000` at frames 301/300, decoded as Gen5 render-target
+`k8_8_8_8UNorm`/tile 27/2D:
+
+- full 1920x1080 nonblack fraction 0.24395 (518,400/2,073,600)
+- top-left 960x540 nonblack 1.0; top-right/bottom-left/bottom-right 0.0
+
+The guest texture itself contains the loading art only in the top-left
+960x540; the rest is black. Later composition/display draws are full 1920x1080
+1:1 with a full source descriptor and FSR disabled. There is no emulator
+geometry defect and no later full-surface upscale in the captured stream. The
+missing stage is a platform/frontend scaling or display pass the title expects
+or never issues in this state. No stretch was added; this remains a
+correctness/visual residual separate from gameplay FPS.
+
+
 The frame-2 loading path is decoded: two rect-list draws plus a 4-heap
 composition, target 1920x1080, viewport/scissor full, rect 0,0..1920,1080,
 source texture descriptor 1920x1080, FSR disabled, `rect_skip=no`. No 960x540
