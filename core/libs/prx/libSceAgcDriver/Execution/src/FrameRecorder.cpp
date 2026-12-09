@@ -1335,7 +1335,11 @@ void FrameRecorder::snapshotRanges(std::uint64_t group) {
         for (std::uint64_t offset = 0; offset < range.bytes;) {
             checkDisk();
             bytes.resize(static_cast<std::size_t>(std::min<std::uint64_t>(FrameCaptureWriter::ChunkBytes, range.bytes - offset)));
-            if (!ReadFrameCaptureMemory(range.address + offset, bytes)) {
+            std::size_t captured = 0;
+            const bool ok = snapshotMemory
+                                ? ReadFrameCaptureMemoryGpu(range.address + offset, bytes, &captured)
+                                : ReadFrameCaptureMemory(range.address + offset, bytes);
+            if (!ok || (snapshotMemory && captured == 0)) {
                 if (!hostCapture.load(std::memory_order_acquire)) throw UnsupportedRange(range.address + offset);
                 const auto pages = (bytes.size() + PageBytes - 1) / PageBytes;
                 for (std::size_t skipped = 0; skipped < pages; ++skipped) range.hashes.push_back(~std::uint64_t{0});
@@ -1343,10 +1347,17 @@ void FrameRecorder::snapshotRanges(std::uint64_t group) {
                 offset += bytes.size();
                 continue;
             }
-            writer->WriteSnapshot(group, range.address + offset, bytes);
-            for (std::size_t inChunk = 0; inChunk < bytes.size(); inChunk += PageBytes) {
-                const auto data = std::span<const std::byte>(bytes).subspan(inChunk, std::min(PageBytes, bytes.size() - inChunk));
+            const auto stored = snapshotMemory ? std::min<std::size_t>(captured, bytes.size()) : bytes.size();
+            writer->WriteSnapshot(group, range.address + offset, std::span<const std::byte>(bytes.data(), stored));
+            for (std::size_t inChunk = 0; inChunk < stored; inChunk += PageBytes) {
+                const auto data = std::span<const std::byte>(bytes.data() + inChunk, std::min(PageBytes, stored - inChunk));
                 range.hashes.push_back(Hash(data));
+            }
+            if (snapshotMemory && stored < bytes.size()) {
+                const auto missing = bytes.size() - stored;
+                const auto pages = (missing + PageBytes - 1) / PageBytes;
+                for (std::size_t skipped = 0; skipped < pages; ++skipped) range.hashes.push_back(~std::uint64_t{0});
+                unreadableBytes += missing;
             }
             offset += bytes.size();
         }

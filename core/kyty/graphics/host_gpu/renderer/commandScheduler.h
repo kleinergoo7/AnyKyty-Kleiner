@@ -123,6 +123,16 @@ public:
 		m_submit_hook_data = userdata;
 	}
 
+	// Renderer-owned capture hook.  Called on the recording/GPU thread after
+	// the regular submit hook and while the command buffer is still open, so a
+	// capture adds its transfers to the submission that is already being built
+	// and never starts a nested submission.  At most one service owns it.
+	using FramePointHook = void (*)(void* userdata, CommandBuffer& command, SubmitInfo& submit);
+	void SetFramePointHook(FramePointHook hook, void* userdata) noexcept {
+		m_frame_point_hook      = hook;
+		m_frame_point_hook_data = userdata;
+	}
+
 private:
 	friend struct VramBudgetTestAccess;
 	void QueueOperation(Common::UniqueFunction<void>&& operation);
@@ -242,6 +252,8 @@ private:
 	std::unique_ptr<HostCopyQueue> m_host_copies;
 	SubmitHook                     m_submit_hook      = nullptr;
 	void*                          m_submit_hook_data = nullptr;
+	FramePointHook                 m_frame_point_hook      = nullptr;
+	void*                          m_frame_point_hook_data = nullptr;
 	FrameGpuTimer*                 m_frame_timer      = nullptr;
 #if defined(ANYPS5_KYTY)
 	Common::AnnotatedMutex      m_flip_mutex;

@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
@@ -151,6 +152,21 @@ public:
 	void                        RefreshImages(std::span<const ImageId> ids);
 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
 	                                               bool ensure_valid = true);
+
+	enum class CaptureResult : uint8_t { Ok, Missing, Unsupported, TooLarge };
+	// Renderer frame-point support: copy an image into destination in guest
+	// layout (tiled when the guest image is tiled, including 3D slices, array
+	// layers and mip levels).  The destination must be host-visible and large
+	// enough for the whole image footprint; the caller reports TooLarge rather
+	// than returning a truncated image.  Image layout is restored to its read
+	// layout after the copy.
+	[[nodiscard]] CaptureResult CaptureImageToGuestBuffer(ImageId id, Buffer& destination,
+	                                                      uint64_t destination_offset,
+	                                                      uint64_t destination_capacity,
+	                                                      uint64_t& image_address,
+	                                                      uint64_t& image_size,
+	                                                      std::string& reason);
+
 	[[nodiscard]] vk::ImageView FindTexture(
 	    ImageId id, const ImageDesc& desc,
 	    std::source_location caller = std::source_location::current());
@@ -873,6 +889,7 @@ private:
 	[[nodiscard]] uint64_t      ImageEpochInRegionUnlocked(uint64_t address, uint64_t size) const;
 
 	friend struct TextureCacheTestAccess;
+	friend struct CaptureReadbackTextureCacheTestAccess;
 	friend struct VramBudgetTestAccess;
 	friend class BufferCache;
 	friend class RenderExecutor;

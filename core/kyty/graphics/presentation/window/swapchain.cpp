@@ -13,6 +13,7 @@
 #include "gpu_blit_shaders/gpu_cmaa2_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/guest_gpu/loadingDiag.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "prx/libSceAgcDriver/Execution/include/UpscaleMode.hpp"
 #include "graphics/host_gpu/renderer/render.h"
@@ -1941,6 +1942,31 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 		frame->fsr_window = vk::Rect2D {
 		    {static_cast<int32_t>(window.left), static_cast<int32_t>(window.top)},
 		    {window.Width(), window.Height()}};
+	}
+	if (Libs::Graphics::LoadingDiag::Enabled()) {
+		static std::atomic<uint32_t> loading_present_log_count {0};
+		if (loading_present_log_count.fetch_add(1) < 128) {
+			Libs::Graphics::LoadingDiag::PresentSample sample;
+			sample.display = Libs::Graphics::LoadingDiag::OutputExtent(
+			    std::getenv("APS5_OUTPUT_RESOLUTION"),
+			    {Config::GetScreenWidth(), Config::GetScreenHeight()});
+			sample.source  = {info.extent.width, info.extent.height};
+			sample.prepared = {frame->image.extent.width, frame->image.extent.height};
+			sample.converted = frame_format != info.pixel_format;
+			sample.source_flags = frame->source_flags;
+			if (frame->fsr_window.has_value()) {
+				const auto& rect = *frame->fsr_window;
+				sample.fsr_window = {rect.offset.x, rect.offset.y,
+				                     rect.offset.x + static_cast<int32_t>(rect.extent.width),
+				                     rect.offset.y + static_cast<int32_t>(rect.extent.height)};
+				sample.fsr_window_valid = true;
+			}
+			const auto analysis = Libs::Graphics::LoadingDiag::AnalyzePresent(sample);
+			if (analysis.candidate) {
+				const auto line = Libs::Graphics::LoadingDiag::FormatPresent(sample, analysis);
+				LOGF("%s\n", line.c_str());
+			}
+		}
 	}
 	if (headset) {
 		frame->Transit(buffer.Handle(), vk::ImageLayout::eTransferSrcOptimal,

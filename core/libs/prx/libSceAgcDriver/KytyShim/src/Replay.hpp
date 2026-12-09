@@ -33,4 +33,14 @@ bool Replaying();
 
 }
 
+namespace AgcDriver {
+
+// GPU capture readback lifetime gate.  The frame recorder's sampler thread is
+// detached; these make a read that races renderer shutdown return false instead
+// of touching a destroyed RenderContext.
+void StartFrameCaptureGpu();
+void StopFrameCaptureGpu();
+
+}
+
 #endif

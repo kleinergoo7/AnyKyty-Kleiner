@@ -14,8 +14,15 @@ namespace Libs::Graphics::ShaderRecompiler::IR {
 // the same 16-dword mark entry the count uses.
 inline constexpr uint32_t LoopGuardStageDword = BufferCache::HACK_MARK_ORACLE_WAVES + 1u;
 inline constexpr uint32_t LoopGuardLimitDword = BufferCache::HACK_MARK_ORACLE_WAVES + 2u;
-static_assert(LoopGuardLimitDword < BufferCache::HACK_MARK_DWORDS,
-              "the loop-guard stage and limit dwords must fit the mark entry");
+// KYTY_DIAG_COUNT_WORD uses the two remaining free dwords of the same entry:
+// the packed start/bound pair (high16 = bound, low16 = start) is published with
+// an atomic max, and ~start is published with an atomic max (so its high bits
+// also serve as the "diagnostic present" flag). They do not overlap the loop
+// guard's stage/limit or any ray-tracing counter.
+inline constexpr uint32_t LoopGuardWordDword  = BufferCache::HACK_MARK_ORACLE_WAVES + 3u;
+inline constexpr uint32_t LoopGuardStartDword = BufferCache::HACK_MARK_ORACLE_WAVES + 4u;
+static_assert(LoopGuardStartDword < BufferCache::HACK_MARK_DWORDS,
+              "the loop-guard stage, limit, and count-word dwords must fit the mark entry");
 
 [[nodiscard]] constexpr const char* LoopGuardStageText(ShaderType stage) {
 	switch (stage) {

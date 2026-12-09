@@ -15,6 +15,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/BarrierUniformity.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
+#include "graphics/shader/recompiler/ir/passes/CountWordDiagnostic.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "graphics/shader/recompiler/ir/passes/LoopGuard.h"
 #include "graphics/shader/recompiler/ir/passes/RayQueryOracle.h"
@@ -676,6 +677,23 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	if (IR::LowerRelativeVgprs(ir) != 0) {
 		IR::RemoveIdentities(ir);
 		IR::EliminateDeadCode(ir.blocks);
+	}
+
+	if (ir.stage == ShaderType::Pixel) {
+		const bool requested = IR::CountWordDiagnosticsRequested();
+		const auto count_word = IR::InstrumentCountWordDiagnostics(ir, requested);
+		if (requested) {
+			LOGF("ShaderRecompiler %s count word diagnostic: hash=0x%016" PRIx64 " requested sites=%u\n",
+			     stage, ir.shader_hash, count_word.sites);
+			for (const auto& site: count_word.details) {
+				LOGF("ShaderRecompiler %s count word diagnostic: hash=0x%016" PRIx64
+				     " block=%u comparison_block=%u bound_pc=0x%x source_pc=0x%x resource=%u descriptor=%u "
+				     "first_use_pc=0x%x dimension=%u format=%u image=%d validated=%d\n",
+				     stage, ir.shader_hash, site.block, site.comparison_block, site.bound_pc, site.source_pc,
+				     site.resource, site.descriptor_index, site.first_use_pc, site.dimension, site.format,
+				     site.traced_image ? 1 : 0, site.validated ? 1 : 0);
+			}
+		}
 	}
 
 	std::vector<IR::Block*> bounded_walks;

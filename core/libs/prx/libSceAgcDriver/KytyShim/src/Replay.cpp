@@ -34,6 +34,7 @@
 #include <deque>
 #include <exception>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <span>
 #include <stdexcept>
@@ -268,6 +269,116 @@ bool ReadFrameCaptureMemory(std::uint64_t address, std::span<std::byte> destinat
     const iovec remote{const_cast<void*>(source), destination.size()};
     return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(destination.size());
 #endif
+}
+
+namespace {
+
+// The sampler runs while the title may be between submissions for seconds.  A
+// synchronous 10 s wait here held the frame-recorder mutex, stalled the flip
+// path and left timed-out requests queued in the renderer.  Keep the ticket
+// instead: the next sample polls it without blocking the recorder, and the
+// renderer records it at the next frame point.
+struct PendingGpuRead {
+    Libs::Graphics::CaptureReadback::Ticket ticket;
+    std::chrono::steady_clock::time_point    deadline;
+};
+
+std::mutex                                                    g_pendingGpuMutex;
+std::map<std::pair<std::uint64_t, std::size_t>, PendingGpuRead> g_pendingGpu;
+std::atomic<bool>                                             g_gpuReadbackAvailable {false};
+std::atomic<std::uint32_t>                                    g_gpuReadbackInflight {0};
+
+constexpr std::size_t MaxPendingGpuReads = 32;
+constexpr auto        PendingGpuReadLifetime = std::chrono::seconds(30);
+constexpr auto        FirstPollGrace = std::chrono::milliseconds(50);
+
+bool CopyGpuTicket(const Libs::Graphics::CaptureReadback::Ticket& ticket,
+                   std::span<std::byte> destination, std::size_t* captured) {
+    if (!ticket || !ticket->Succeeded() || ticket->bytes.empty()) return false;
+    const auto size = std::min<std::size_t>(destination.size(), ticket->bytes.size());
+    std::memcpy(destination.data(), ticket->bytes.data(), size);
+    if (captured != nullptr) *captured = size;
+    return size != 0;
+}
+
+}
+
+void StartFrameCaptureGpu() {
+    std::lock_guard lock(g_pendingGpuMutex);
+    g_pendingGpu.clear();
+    g_gpuReadbackAvailable.store(true, std::memory_order_release);
+}
+
+void StopFrameCaptureGpu() {
+    g_gpuReadbackAvailable.store(false, std::memory_order_release);
+    while (g_gpuReadbackInflight.load(std::memory_order_acquire) != 0) {
+        std::this_thread::yield();
+    }
+    std::lock_guard lock(g_pendingGpuMutex);
+    g_pendingGpu.clear();
+}
+
+bool ReadFrameCaptureMemoryGpu(std::uint64_t address, std::span<std::byte> destination,
+                               std::size_t* captured) {
+    if (captured != nullptr) *captured = 0;
+    if (destination.empty()) return true;
+    if (!g_gpuReadbackAvailable.load(std::memory_order_acquire)) return false;
+    g_gpuReadbackInflight.fetch_add(1, std::memory_order_acq_rel);
+    struct InflightGuard {
+        ~InflightGuard() { g_gpuReadbackInflight.fetch_sub(1, std::memory_order_acq_rel); }
+    } inflight;
+    if (!KytyShim::Entry::GpuStarted()) {
+        std::lock_guard lock(g_pendingGpuMutex);
+        g_pendingGpu.clear();
+        return false;
+    }
+    try {
+        auto& renderer = KytyShim::Entry::Renderer();
+        auto& capture  = renderer.GetCaptureReadback();
+        const auto key = std::make_pair(address, destination.size());
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard lock(g_pendingGpuMutex);
+            auto            found = g_pendingGpu.find(key);
+            if (found != g_pendingGpu.end()) {
+                if (now > found->second.deadline) {
+                    capture.Cancel(found->second.ticket);
+                    g_pendingGpu.erase(found);
+                } else if (!capture.Poll(found->second.ticket)) {
+                    return false;
+                } else {
+                    const auto ticket = std::move(found->second.ticket);
+                    g_pendingGpu.erase(found);
+                    return CopyGpuTicket(ticket, destination, captured);
+                }
+            }
+            while (g_pendingGpu.size() >= MaxPendingGpuReads) {
+                auto oldest = g_pendingGpu.begin();
+                for (auto at = g_pendingGpu.begin(); at != g_pendingGpu.end(); ++at) {
+                    if (at->second.deadline < oldest->second.deadline) oldest = at;
+                }
+                capture.Cancel(oldest->second.ticket);
+                g_pendingGpu.erase(oldest);
+            }
+        }
+
+        auto ticket = capture.Request(address, destination.size());
+        if (!ticket) return false;
+        const auto grace = std::chrono::steady_clock::now() + FirstPollGrace;
+        while (!capture.Poll(ticket) && std::chrono::steady_clock::now() < grace) {
+            std::this_thread::sleep_for(std::chrono::microseconds(500));
+        }
+        if (ticket->Done()) {
+            return CopyGpuTicket(ticket, destination, captured);
+        }
+        {
+            std::lock_guard lock(g_pendingGpuMutex);
+            g_pendingGpu.emplace(key, PendingGpuRead{std::move(ticket), now + PendingGpuReadLifetime});
+        }
+        return false;
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 #endif
 

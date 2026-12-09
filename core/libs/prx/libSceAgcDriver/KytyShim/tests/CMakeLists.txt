@@ -554,6 +554,18 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                 PASS_REGULAR_EXPRESSION "KYTY_TRACKER_TRACE requires an instrumented build[^~]*kyty_shim_tracker_trace_off_warning: ok"
                 FAIL_REGULAR_EXPRESSION "skipped|terminate called|FAILED")
     endif()
+    target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/FrameCaptureReadback.cpp)
+    add_test_executable(kyty_shim_frame_capture_readback_tests
+            ${CMAKE_CURRENT_SOURCE_DIR}/FrameCaptureReadbackMain.cpp)
+    configure_host_test_executable(kyty_shim_frame_capture_readback_tests)
+    if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_link_libraries(kyty_shim_frame_capture_readback_tests PRIVATE stdc++ gcc_eh)
+    endif()
+    target_link_libraries(kyty_shim_frame_capture_readback_tests PRIVATE libSceAgcDriver libkernel libc)
+    add_test(NAME kyty_shim_frame_capture_readback COMMAND kyty_shim_frame_capture_readback_tests)
+    set_tests_properties(kyty_shim_frame_capture_readback PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0"
+            PASS_REGULAR_EXPRESSION "kyty_shim_frame_capture_readback: ok" FAIL_REGULAR_EXPRESSION "FAILED")
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/BufferCachePages.cpp)
     add_test_executable(kyty_shim_buffer_cache_pages_tests ${CMAKE_CURRENT_SOURCE_DIR}/BufferCachePagesMain.cpp)
     configure_host_test_executable(kyty_shim_buffer_cache_pages_tests)
@@ -1145,7 +1157,7 @@ if(NOT ANYPS5_KYTY_DLL)
 endif()
 
 if(NOT ANYPS5_KYTY_DLL)
-    add_test_executable(kyty_shim_recompiler_robustness_tests ${CMAKE_CURRENT_SOURCE_DIR}/RecompilerRobustness.cpp ${CMAKE_CURRENT_SOURCE_DIR}/FixedLoopTail.cpp ${CMAKE_CURRENT_SOURCE_DIR}/LoopGuardBarriers.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+    add_test_executable(kyty_shim_recompiler_robustness_tests ${CMAKE_CURRENT_SOURCE_DIR}/RecompilerRobustness.cpp ${CMAKE_CURRENT_SOURCE_DIR}/FixedLoopTail.cpp ${CMAKE_CURRENT_SOURCE_DIR}/LoopGuardBarriers.cpp ${CMAKE_CURRENT_SOURCE_DIR}/CountWordDiagnosticTests.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
     target_include_directories(kyty_shim_recompiler_robustness_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../fuzz)
     target_include_directories(kyty_shim_recompiler_robustness_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
     configure_host_test_executable(kyty_shim_recompiler_robustness_tests)

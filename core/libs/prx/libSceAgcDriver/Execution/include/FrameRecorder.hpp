@@ -16,6 +16,11 @@
 namespace AgcDriver {
 
 bool ReadFrameCaptureMemory(std::uint64_t address, std::span<std::byte> destination);
+// Renderer-owned GPU-thread copy/poll path used by snapshot/sampler captures.
+// Returns true when at least part of the range was captured; `captured` is the
+// real byte count (a watched range may extend past an image footprint).
+bool ReadFrameCaptureMemoryGpu(std::uint64_t address, std::span<std::byte> destination,
+                               std::size_t* captured);
 // Snapshot mode reads the host backing of a watched range. A renderer readback
 // (SendCommandSync) is illegal while the command-processor thread is live, so
 // this suppresses it; unwritten GPU bytes stay visibly unreadable rather than

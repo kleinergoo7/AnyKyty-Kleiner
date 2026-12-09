@@ -175,6 +175,12 @@ public:
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainReach(uint64_t vaddr, uint64_t size, GuestRange reach, bool is_written,
 	                                                       bool is_texel_buffer, std::span<const GuestRange> writes);
 	bool PrepareDeviceAddressRead(uint64_t vaddr, uint64_t size);
+	// Non-blocking capture source for a guest range.  Returns null when the range
+	// is not resident in the mirror (unbound block, missing segment, or a range
+	// that spans segments), so capture reports it missing instead of reading
+	// undefined sparse-buffer memory.
+	[[nodiscard]] std::pair<Buffer*, uint64_t> CaptureBufferRange(uint64_t vaddr,
+	                                                              uint64_t size) const noexcept;
 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
 		switch (usage) {
 			case MemoryUsage::Upload: return m_staging_buffer;
@@ -365,6 +371,7 @@ public:
 private:
 	void MaterializePendingLabels(uint64_t address, uint64_t bytes);
 	friend struct BufferCacheTestAccess;
+	friend struct CaptureReadbackBufferCacheTestAccess;
 	friend struct UploadBatchFlushTestAccess;
 	friend struct MirrorWindowsTestAccess;
 	friend struct VramBudgetTestAccess;

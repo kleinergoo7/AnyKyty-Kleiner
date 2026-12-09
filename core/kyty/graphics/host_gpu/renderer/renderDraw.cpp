@@ -22,6 +22,7 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/guest_gpu/loadingDiag.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -84,6 +85,8 @@ namespace Libs::Graphics {
 static std::atomic<uint32_t> g_draw_state_log_count   = 0;
 static std::atomic<uint32_t> g_draw_input_log_count   = 0;
 static std::atomic<uint32_t> g_mrt_state_log_count    = 0;
+static std::atomic<uint32_t> g_loading_diag_log_count = 0;
+static std::atomic<uint32_t> g_loading_diag_raw_log_count = 0;
 
 static std::atomic<uint32_t> g_framebuffer_skip_log_count = 0;
 
@@ -2096,9 +2099,227 @@ static void LogStageTextures(const char* stage_name, const ShaderStageRuntime& s
 	}
 }
 
+// Raw, pre-prepare diagnostic.  It runs at the entry of DrawIndex/DrawAuto,
+// before any thin/table path, render-target resolution, or
+// PrepareDrawRenderState can refuse the draw.  It only needs the register
+// snapshot and user config, so it cannot be lost to a missing color target or
+// a failed pipeline prepare.
+static void LogLoadingDiagRawIfNeeded(const CommandBuffer& buffer, const DrawCallInfo& draw) {
+	if (!Libs::Graphics::LoadingDiag::Enabled()) {
+		return;
+	}
+	const auto& ctx   = buffer.GetRegisters();
+	const auto& ucfg  = buffer.GetUserConfig();
+	const auto& vp    = ctx.GetScreenViewport();
+	const auto& vp0   = vp.viewports[0];
+	const auto& rt    = ctx.GetRenderTarget(0);
+	const auto  target = Libs::Graphics::LoadingDiag::Extent {rt.attrib2.width + 1u,
+	                                                          rt.attrib2.height + 1u};
+
+	Libs::Graphics::LoadingDiag::Sample sample;
+	sample.draw_name      = draw.Name();
+	sample.frame          = buffer.GetContext().GetGpu().GetFrameNum();
+	sample.target         = target;
+	sample.target_attrib2 = target;
+	sample.target_address = rt.base.addr;
+	sample.window  = {Config::GetScreenWidth(), Config::GetScreenHeight()};
+	sample.display = Libs::Graphics::LoadingDiag::OutputExtent(
+	    std::getenv("APS5_OUTPUT_RESOLUTION"), sample.window);
+	sample.viewport = Libs::Graphics::LoadingDiag::ViewportRect(
+	    vp0.xscale, vp0.xoffset, vp0.yscale, vp0.yoffset);
+	const auto sc = calc_final_scissor(vp, ctx.GetScanModeControl(),
+	                                   vk::Extent2D {target.width, target.height}, 0);
+	sample.scissor = {sc.left, sc.top, sc.right, sc.bottom};
+	sample.viewport_scissor = {vp0.viewport_scissor_left, vp0.viewport_scissor_top,
+	                           vp0.viewport_scissor_right, vp0.viewport_scissor_bottom};
+	sample.index_count    = draw.index_count;
+	sample.instance_count = draw.instance_count;
+	sample.indexed        = draw.indexed;
+	sample.prim_type      = static_cast<uint32_t>(ucfg.GetPrimType());
+	sample.rect_list      = Prospero::IsRectList(ucfg.GetPrimType());
+
+	// Raw root/vertex constants, available before shader translation.  They
+	// are useful when a rect-list draw covers only part of a full viewport.
+	const auto& shaders = buffer.GetShaders();
+	const uint32_t* user_values = shaders.GetPs().ps_user_sgpr.value;
+	bool            any_user    = false;
+	for (uint32_t i = 0; i < sample.user_data.size(); ++i) any_user |= user_values[i] != 0;
+	if (!any_user) {
+		user_values = shaders.GetVs().gs_user_sgpr.value;
+		for (uint32_t i = 0; i < sample.user_data.size(); ++i) any_user |= user_values[i] != 0;
+	}
+	if (!any_user) {
+		user_values = shaders.GetVs().hs_user_sgpr.value;
+		for (uint32_t i = 0; i < sample.user_data.size(); ++i) any_user |= user_values[i] != 0;
+	}
+	if (any_user) {
+		sample.user_data_count = static_cast<uint32_t>(sample.user_data.size());
+		std::copy_n(user_values, sample.user_data.size(), sample.user_data.begin());
+	}
+
+	const auto& fsr = ctx.GetFsr();
+	sample.fsr.enabled      = fsr.Enabled();
+	sample.fsr.revision     = fsr.WindowRevision();
+	sample.fsr.recursion[0] = fsr.recursions[0];
+	sample.fsr.recursion[1] = fsr.recursions[1];
+	sample.fsr.window_left  = fsr.window_left;
+	sample.fsr.window_right = fsr.window_right;
+	sample.fsr.control_points_x = fsr.control_points_x;
+	sample.fsr.control_points_y = fsr.control_points_y;
+	sample.fsr.alpha_x          = fsr.alpha_x;
+	sample.fsr.alpha_y          = fsr.alpha_y;
+	const auto window = fsr.Window(sample.target.width, sample.target.height);
+	sample.fsr.window = {static_cast<int32_t>(window.left), static_cast<int32_t>(window.top),
+	                     static_cast<int32_t>(window.right), static_cast<int32_t>(window.bottom)};
+	sample.fsr.window_valid = window.Valid();
+
+	const auto analysis = Libs::Graphics::LoadingDiag::Analyze(sample);
+	// Log every distinct raw draw state.  The loading draw can be refused
+	// before the post-prepare hook and can have a full target/viewport/scissor
+	// with the quarter-screen encoded only in its vertex/rect constants, so a
+	// candidate filter here would lose the one line we need.
+	static thread_local std::array<uint64_t, 256> recent_hashes {};
+	static thread_local uint32_t                  next_hash = 0;
+	// Re-log a state once per ~10 s (300 frames at 30 fps) so a later loading
+	// frame is not hidden by an identical state logged during startup.
+	const auto hash = Libs::Graphics::LoadingDiag::StateHash(sample) ^
+	                  (static_cast<uint64_t>(sample.frame / 300u) * 0x9e3779b97f4a7c15ull);
+	for (const auto value: recent_hashes) {
+		if (value == hash) {
+			return;
+		}
+	}
+	recent_hashes[next_hash++ % recent_hashes.size()] = hash;
+	if (g_loading_diag_raw_log_count.fetch_add(1) >= 4096) {
+		return;
+	}
+	const auto line = Libs::Graphics::LoadingDiag::Format(sample, analysis, true);
+	std::fprintf(stderr, "%s\n", line.c_str());
+	std::fflush(stderr);
+}
+
+// Enriched, post-prepare diagnostic.  It is off unless KYTY_DIAG_LOADING is
+// set and never changes the draw state.  It adds the resolved texture extents
+// and user-data words that are only available after PrepareDrawRenderState.
+static void LogLoadingDiagIfNeeded(const CommandBuffer& buffer, const DrawCallInfo& draw,
+                                   const DrawRenderState& state, const DrawTargets& targets) {
+	if (!Libs::Graphics::LoadingDiag::Enabled()) {
+		return;
+	}
+	if (targets.color_count == 0) {
+		return;
+	}
+	const auto& color = targets.colors[0];
+	if (!color.image_id) {
+		return;
+	}
+
+	const auto& ctx   = buffer.GetRegisters();
+	const auto& ucfg  = buffer.GetUserConfig();
+	const auto& vp    = ctx.GetScreenViewport();
+	const auto& vp0   = vp.viewports[0];
+	const auto  extent = color.Extent();
+	const auto  sc    = calc_final_scissor(
+	    vp, ctx.GetScanModeControl(), vk::Extent2D {extent.width, extent.height}, 0);
+
+	Libs::Graphics::LoadingDiag::Sample sample;
+	sample.draw_name = draw.Name();
+	sample.frame     = buffer.GetContext().GetGpu().GetFrameNum();
+	sample.target    = {extent.width, extent.height};
+	const auto& attrib2 = ctx.GetRenderTarget(0).attrib2;
+	sample.target_attrib2 = {attrib2.width + 1u, attrib2.height + 1u};
+	sample.target_address = color.desc.info.data.address;
+	sample.target_size    = color.desc.info.data.size;
+	sample.window  = {Config::GetScreenWidth(), Config::GetScreenHeight()};
+	sample.display = Libs::Graphics::LoadingDiag::OutputExtent(
+	    std::getenv("APS5_OUTPUT_RESOLUTION"), sample.window);
+
+	sample.viewport = Libs::Graphics::LoadingDiag::ViewportRect(
+	    vp0.xscale, vp0.xoffset, vp0.yscale, vp0.yoffset);
+	sample.scissor = {sc.left, sc.top, sc.right, sc.bottom};
+	sample.viewport_scissor = {vp0.viewport_scissor_left, vp0.viewport_scissor_top,
+	                           vp0.viewport_scissor_right, vp0.viewport_scissor_bottom};
+
+	sample.index_count    = draw.index_count;
+	sample.instance_count = draw.instance_count;
+	sample.indexed        = draw.indexed;
+	sample.prim_type      = static_cast<uint32_t>(ucfg.GetPrimType());
+	sample.rect_list      = Prospero::IsRectList(ucfg.GetPrimType());
+
+	if (state.ps_active && state.ps_input_info.stage) {
+		const auto& program  = state.ps_input_info.stage.module->info;
+		const auto& snapshot = *state.ps_input_info.stage.resources;
+		sample.user_data_count =
+		    static_cast<uint32_t>(std::min(snapshot.user_data.size(), sample.user_data.size()));
+		std::copy_n(snapshot.user_data.begin(), sample.user_data_count, sample.user_data.begin());
+		for (uint32_t i = 0; i < program.info.images.size() && i < sample.textures.size(); ++i) {
+			const auto& image = program.info.images[i];
+			if (image.heap || image.table != ShaderRecompiler::IR::ImageResource::NoImageTable ||
+			    i >= snapshot.images.size() || snapshot.images[i].dword_count < 8u) {
+				continue;
+			}
+			const auto descriptor =
+			    DecodeNativeDescriptor<ShaderTextureResource>(snapshot.images[i]);
+			auto& texture      = sample.textures[sample.texture_count++];
+			texture.address    = descriptor.Base40();
+			texture.extent     = {static_cast<uint32_t>(descriptor.Width5()) + 1u,
+			                      static_cast<uint32_t>(descriptor.Height5()) + 1u};
+			texture.format     = static_cast<uint32_t>(descriptor.Format());
+			texture.tile_mode  = static_cast<uint32_t>(descriptor.TileMode());
+			texture.valid      = true;
+		}
+	}
+
+	const auto& vertex_info = state.vertex_info[0];
+	sample.vertex_buffer_count = static_cast<uint32_t>(vertex_info.buffers_num);
+	if (vertex_info.buffers_num > 0) {
+		const auto& vb          = vertex_info.buffers[0];
+		sample.vertex0_address  = vb.addr;
+		sample.vertex0_stride   = vb.stride;
+		sample.vertex0_records  = vb.num_records;
+	}
+
+	const auto& fsr = ctx.GetFsr();
+	sample.fsr.enabled      = fsr.Enabled();
+	sample.fsr.revision     = fsr.WindowRevision();
+	sample.fsr.recursion[0] = fsr.recursions[0];
+	sample.fsr.recursion[1] = fsr.recursions[1];
+	sample.fsr.window_left  = fsr.window_left;
+	sample.fsr.window_right = fsr.window_right;
+	sample.fsr.control_points_x = fsr.control_points_x;
+	sample.fsr.control_points_y = fsr.control_points_y;
+	sample.fsr.alpha_x          = fsr.alpha_x;
+	sample.fsr.alpha_y          = fsr.alpha_y;
+	const auto window = fsr.Window(sample.target.width, sample.target.height);
+	sample.fsr.window = {static_cast<int32_t>(window.left), static_cast<int32_t>(window.top),
+	                     static_cast<int32_t>(window.right), static_cast<int32_t>(window.bottom)};
+	sample.fsr.window_valid = window.Valid();
+
+	const auto analysis = Libs::Graphics::LoadingDiag::Analyze(sample);
+	if (!analysis.candidate) {
+		return;
+	}
+	static thread_local std::array<uint64_t, 64> recent_hashes {};
+	static thread_local uint32_t                 next_hash = 0;
+	const auto                                  hash      = Libs::Graphics::LoadingDiag::StateHash(sample);
+	for (const auto value: recent_hashes) {
+		if (value == hash) {
+			return;
+		}
+	}
+	recent_hashes[next_hash++ % recent_hashes.size()] = hash;
+	if (g_loading_diag_log_count.fetch_add(1) >= 512) {
+		return;
+	}
+	const auto line = Libs::Graphics::LoadingDiag::Format(sample, analysis);
+	std::fprintf(stderr, "%s\n", line.c_str());
+	std::fflush(stderr);
+}
+
 static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo& draw,
                                  const DrawRenderState& state, const DrawTargets& targets,
                                  uint32_t index_type_and_size, const void* index_addr) {
+	LogLoadingDiagIfNeeded(buffer, draw, state, targets);
 	if (!graphics_debug_dump_enabled()) {
 		return;
 	}
@@ -3379,6 +3600,7 @@ struct TableNormalDraw {
 
 bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args) {
 	KYTY_PROFILER_FUNCTION();
+	LogLoadingDiagRawIfNeeded(buffer, DrawCallInfo {true, args.index_count, args.instance_count});
 	const TableNormalDraw table_normal {*this, args.indirect, true, TableCount::TableSampleStart()};
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
@@ -3445,7 +3667,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	    args.indirect.address == 0 ||
 	    (args.indirect.count != 0 && ucfg.GetPrimType() != Prospero::PrimitiveType::kQuadListLegacy);
 	vk::PrimitiveTopology unused_topology {};
-	if (thin_indirect_ok && index_source.guest_element_size != 1 && !graphics_debug_dump_enabled() &&
+	if (thin_indirect_ok && index_source.guest_element_size != 1 && !graphics_debug_dump_enabled() && !Libs::Graphics::LoadingDiag::Enabled() &&
 	    !buffer.GetRegisters().GetRenderControl().copy_depth_to_color && GetDrawTopology(ucfg, unused_topology) &&
 	    TryThinDraw(buffer, draw, index_source, args.offset_source, args.base_vertex, primitive_restart_enable,
 	                args.indirect)) {
@@ -3465,7 +3687,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	}
 
 	if (thin_indirect_ok && index_source.guest_element_size != 1 && shaders_resolved &&
-	    m_draw_resource_key != 0 && !graphics_debug_dump_enabled() &&
+	    m_draw_resource_key != 0 && !graphics_debug_dump_enabled() && !Libs::Graphics::LoadingDiag::Enabled() &&
 	    !buffer.GetRegisters().GetRenderControl().copy_depth_to_color &&
 	    TryThinResolvedDraw(buffer, draw, state, index_source, args.offset_source, args.base_vertex,
 	                        primitive_restart_enable, args.indirect)) {
@@ -3505,6 +3727,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 
 bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	KYTY_PROFILER_FUNCTION();
+	LogLoadingDiagRawIfNeeded(buffer, DrawCallInfo {false, args.vertex_count, args.instance_count});
 	const TableNormalDraw table_normal {*this, args.indirect, false, TableCount::TableSampleStart()};
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
@@ -3557,7 +3780,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	    args.indirect.address == 0 ||
 	    (args.indirect.count != 0 && ucfg.GetPrimType() != Prospero::PrimitiveType::kQuadListLegacy);
 	vk::PrimitiveTopology unused_topology {};
-	if (thin_indirect_ok && !graphics_debug_dump_enabled() &&
+	if (thin_indirect_ok && !graphics_debug_dump_enabled() && !Libs::Graphics::LoadingDiag::Enabled() &&
 	    !buffer.GetRegisters().GetRenderControl().copy_depth_to_color && GetDrawTopology(ucfg, unused_topology) &&
 	    TryThinDraw(buffer, draw, {}, args.offset_source, static_cast<int32_t>(args.first_vertex), false,
 	                args.indirect)) {
@@ -3577,7 +3800,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 		return true;
 	}
 	if (thin_indirect_ok && shaders_resolved && m_draw_resource_key != 0 &&
-	    !graphics_debug_dump_enabled() && !buffer.GetRegisters().GetRenderControl().copy_depth_to_color &&
+	    !graphics_debug_dump_enabled() && !Libs::Graphics::LoadingDiag::Enabled() && !buffer.GetRegisters().GetRenderControl().copy_depth_to_color &&
 	    TryThinResolvedDraw(buffer, draw, state, {}, args.offset_source, static_cast<int32_t>(args.first_vertex),
 	                        false, args.indirect)) {
 		ResetBindings();
@@ -3588,6 +3811,10 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 		return true;
 	}
 
+	// Log the enriched state before the rect-list skip: the loading draw is a
+	// rect-list candidate and the skip path otherwise never reaches the
+	// post-prepare diagnostic.
+	LogDrawStateIfNeeded(buffer, draw, state, *m_draw_targets, 0, nullptr);
 	const bool rect_list = Prospero::IsRectList(ucfg.GetPrimType());
 	if (rect_list && state.vertex_info[0].buffers_num == 0 &&
 	    state.vertex_info[0].stage.module->info.param_export_mask == 0 &&

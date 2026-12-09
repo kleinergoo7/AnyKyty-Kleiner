@@ -190,3 +190,17 @@ Both attempts are recorded; neither is M1 acceptance.
   Evidence: `m1/fresh-0x6d316672657368/` (`session.log` shows exit 65 at 588 s, `kernel.txt`; `result.txt` records only the wrapper rc).
 - The count image remains GPU-local and could not be sampled by host backing;
   see `M4A_LOOP_SEMANTICS.md` and `shader-count/REPORT.md` §5.
+
+## Validated count-loop M1 rerun (2026-12-09, `0bf918b9`)
+
+The producer-range validation removed the 16,384/65,536 count-loop path. A fresh
+configuration-matched, unguarded 900 s run then completed **907 s with no ring
+reset and no device loss** (`m1/fresh-0x6d316672657377/`, 30 screenshots). The
+screenshots are valid 1920x1080 nonblack images.
+
+However, this is **not a rendering/FPS pass**: the log records
+`[kyty-gpl] stalls 1038 total 666.151 s`, repeated
+`compute-sync ... unknown-program:code-store-empty`, and the last ~300 s at
+~0 frames. `driver_compile_calls=1039`, so this is blocking runtime pipeline
+compilation/precook coverage, not a device loss. The remaining M1 acceptance
+blocker is continuous rendered FPS, not the old ring timeout.

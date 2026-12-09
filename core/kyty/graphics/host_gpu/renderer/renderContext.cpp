@@ -15,6 +15,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/frontend/decode/RecordReach.h"
+#include "graphics/shader/recompiler/ir/passes/CountWordDiagnostic.h"
 #include "graphics/shader/shaderBindings.h"
 #include "kernel/memory.h"
 #include "libs/errno.h"
@@ -68,6 +69,7 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
       m_sampler_cache(graphics),
       m_buffer_cache(graphics, m_command_scheduler, m_page_manager, m_texture_cache, this),
       m_texture_cache(graphics, m_command_scheduler, m_page_manager, m_buffer_cache),
+      m_capture_readback(graphics, m_command_scheduler, m_buffer_cache, m_texture_cache),
       m_image_heap(*this), m_pipeline_cache(graphics, &m_image_heap, shader_store) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 #if defined(ANYPS5_KYTY_TRACKER_TRACE)
@@ -1744,6 +1746,13 @@ void RenderContext::RunGarbageCollector() {
 		m_fault_process_pending = false;
 		m_hack_marks_pending    = true;
 		m_buffer_cache.ProcessFaultBuffer();
+	}
+	// KYTY_DIAG_COUNT_WORD publishes its count-word mark before the loop runs.
+	// A normal-path pixel draw does not arm the hack-mark drain (only a thin
+	// draw or a compute dispatch does), so arm it here whenever the diagnostic
+	// is enabled. This reads and clears the mark independently of a guard hit.
+	if (ShaderRecompiler::IR::CountWordDiagnosticsRequested()) {
+		m_hack_marks_pending = true;
 	}
 	if (m_hack_marks_pending && m_buffer_cache.ProcessHackMarks()) {
 		m_hack_marks_pending = false;

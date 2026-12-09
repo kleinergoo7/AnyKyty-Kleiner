@@ -3641,6 +3641,49 @@ void EmitLoopGuardMark(ValueEmitContext& ctx, const IR::Inst& inst) {
 	});
 }
 
+// Publishes the guest start/bound pair of a count-shaped loop into the shader's
+// hack-mark entry. This observes the values only: the loop condition and every
+// operand reach the rest of the shader unchanged. Off unless the pass ran with
+// KYTY_DIAG_COUNT_WORD set.
+void EmitCountWordMark(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto& state = ctx.state;
+	if (state.fault_buffer_variable == 0 || (ctx.other_half != nullptr && ctx.half != 0)) return;
+	const auto u32      = TypeU32(state);
+	const auto bound    = ctx.Arg(inst, 0);
+	const auto start    = ctx.Arg(inst, 1);
+	const auto low      = Binary(state, spv::OpBitwiseAnd, u32, start, ConstantU32(state, 0xffffu));
+	const auto packed   = Binary(state, spv::OpBitwiseOr, u32,
+	                             Binary(state, spv::OpShiftLeftLogical, u32, bound, ConstantU32(state, 16u)), low);
+	// ~low has its high 16 bits set, so a nonzero dword also means "observed".
+	const auto not_start = Unary(state, spv::OpNot, u32, low);
+
+	const auto hash      = state.program.shader_hash;
+	const auto first     = BufferCache::HACK_MARKS_OFFSET / sizeof(uint32_t) +
+	                       uint64_t {BufferCache::HackMarkEntry(hash)} * BufferCache::HACK_MARK_DWORDS;
+	const auto low_hash  = static_cast<uint32_t>(hash);
+	const auto high_hash = static_cast<uint32_t>(hash >> 32u);
+	const auto pointer_type = TypeStorageBufferElementPointer(state);
+	const auto scope        = ConstantU32(state, spv::ScopeDevice);
+	const auto relaxed      = ConstantU32(state, spv::MemorySemanticsMaskNone);
+	const auto atom = [&](uint32_t dword, uint32_t value, spv::Op opcode) {
+		const auto pointer = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain, pointer_type, pointer, state.fault_buffer_variable,
+		                          ConstantU32(state, 0),
+		                          ConstantU32(state, static_cast<uint32_t>(first + dword)));
+		state.builder.AddFunction(opcode, u32, state.builder.AllocateId(), pointer, scope, relaxed, value);
+	};
+	// Same hash layout as the loop guard's mark, so the host attributes the
+	// entry even when the diagnostic observes a loop that does not fire a guard.
+	atom(0, ConstantU32(state, low_hash), spv::OpAtomicOr);
+	atom(1, ConstantU32(state, high_hash), spv::OpAtomicOr);
+	atom(2, ConstantU32(state, ~low_hash), spv::OpAtomicOr);
+	atom(3, ConstantU32(state, ~high_hash), spv::OpAtomicOr);
+	atom(IR::LoopGuardStageDword, ConstantU32(state, static_cast<uint32_t>(state.program.stage)),
+	     spv::OpAtomicOr);
+	atom(IR::LoopGuardWordDword, packed, spv::OpAtomicUMax);
+	atom(IR::LoopGuardStartDword, not_start, spv::OpAtomicUMax);
+}
+
 uint32_t RayStatsEnabled(EmitterState& state) {
 	const auto pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer,
