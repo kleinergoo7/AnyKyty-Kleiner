@@ -27,6 +27,7 @@ revision history.
 | 2.0 | 2026-12-08 | Capture-first Phase 8 order: targeted/out-of-band capture and producer-consumer tracking first; then shader count-producer/cost/synchronization analysis; then M4b demand-handoff robustness; then graphics loading-path/FSR capture and source fix; then full Windows LLVM-MinGW guest-library build; then fresh-cache unguarded M1 and the final same-revision four-build/regression/review gate. M3 remains closed; M5/M6 out of scope. |
 | 2.1 | 2026-12-09 | Capture-first implementation at `aab62aaa24`: targeted ranges/out-of-band triggers/producer-consumer/front-end records, periodic and pure-sampler snapshots; M4b demand liveness+vanished-job test; per-frame FSR window lifecycle; four full 413-PRX builds at one revision (Linux Clang/GCC, win-gcc, win-llvm full guest). Fresh unguarded M1 still fails at 588 s with a ring timeout; count-image bytes remain GPU-local/uncaptured. |
 | 2.2 | 2026-12-09 | Post-review execution: renderer-owned async GPU readback first, then count-image/sharder correctness and loading/FSR capture, pipeline reliability (`StartupJobsYieldToTheTitle`, warm-store RADV SIGSEGV), fresh unguarded 900 s M1, four-build/regression/review final gate. Preserve `aab62aaa24`; no M5/M6. |
+| 2.3 | 2026-12-09 | Safe checkpoint after post-review execution: renderer-owned GPU readback, runtime count-word proof and producer-range validation, loading diagnostics, startup-yield/SIGSEGV fixes, 907 s M1 with no device loss but blocked FPS from fresh-cache recipe loss; manifest/binary seed WIP preserved separately. No final four-build/review at this checkpoint; no M5/M6. |
 
 | 1.3 | 2026-12-08 | Phase 5 inventory: Linux GCC and both Windows relinker components build; Windows PE static checks pass. Linux Clang must build in the Ubuntu noble rootfs (host Fedora clang lacks libc++ headers). M4a first batch reverted: upstream has no common ancestor and its diff removes local features; targeted model port required. |
 
@@ -410,7 +411,7 @@ verified per-subsystem branch merged into it). Checkpoints:
 | `toolchains` | Phase 5 four-toolchain matrix | `aab62aaa24`: **four full 413/413 PRX sets** (Linux Clang, Linux GCC, win-gcc, win-llvm full guest); 827 COFF static checks each, 0 failed. Outer ThinLTO/PGO preserved; Kyty subproject ThinLTO is OFF only because LLD cannot pre-link COFF with `lld -r` |
 | `m4b-precook` | Phase 6 precook/pipeline binaries | Demand/recipe/store isolation/persistent binaries landed; warm run restored 905 pipelines/0 manifest builds but hit a RADV SIGSEGV at ~200 s; **demand handoff/vanished-job liveness tests pending** |
 | `window-presentation` | Phase 7 loading/presentation fixes | Guarded FSR/VideoOut tests landed; **loading-path/FSR capture and source fix pending**; no stretch |
-| `final-validation` | Phase 8 builds/tests/runtime/reviews | Four 413-PRX builds at `aab62aaa24`, 32/32 regressions; fresh unguarded M1 **failed at 588 s** (ring timeout); count-image capture and graphics FSR proof remain blocked by GPU-local readback |
+| `final-validation` | Phase 8 builds/tests/runtime/reviews | Safe checkpoint `d31b2fc9ee`: readback/count/loading verified, M1 907 s no device loss but 666 s foreground compile stalls (fresh-cache recipe loss); loading-art source and final four-build/reviews pending |
 
 Checkpoint rules:
 
@@ -651,3 +652,54 @@ static preparation in parallel; captures and fixes after readback; M1 after
 fixes; four-build/review last. Disjoint file ownership; builds/runtime serialized
 with the persistent lock; evidence under
 `<data-disk>/anykyty-test/phase8-20261208/`. No M5/M6.
+
+
+## 22. Safe checkpoint — 2026-12-09
+
+Repository state:
+
+- Docs/checkpoint commits: `581f01932d` (verified readback/count/loading),
+  `d31b2fc9ee` (pipeline startup/SIGSEGV fixes + WIP manifest/binary seed),
+  docs tip after this section.
+- Tested Linux PRX: `0bf918b9…`, built from the pre-seed tree; it does not
+  contain the WIP manifest/binary seed.
+- Working tree: clean except the documented `3rdparty/jxrlib` and
+  `3rdparty/tracy` submodule dirt.
+- WIP preserved: `<data-disk>/anykyty-test/phase8-20261208/unfinished/ws4-compute-sync/`
+  (full diff, untracked archive, pipeline sources, REPORT-compute-sync.md, logs).
+
+Completed and verified:
+
+- Renderer-owned asynchronous staging readback (image/buffer, tiled 3D,
+  subresources, partial footprints, bounded pool, no `HoldSubmissions`).
+- Count-loop root cause: stale/misread `0xffff0000` (`high16=65535`) passes the
+  guest's `0xffffffff`-only sentinel check. Producer-range validation
+  (`bound/start <= 11`) skips invalid data; valid loops unchanged. Diagnostic
+  run: raw INVALID logged, zero 65,535 guard hits.
+- Fresh 900 s M1: 907 s, no ring reset/device loss, 30 valid screenshots.
+- Startup-yield admission and warm-store mesh-fallback SIGSEGV fixes; pipeline
+  tests green; driver-compile counters separate foreground from manifest/async.
+- 9/9 targeted tests; loading raw diagnostics prove full-size target/viewport
+  and FSR disabled.
+
+Outstanding blockers / dependencies:
+
+1. **M1 rendering/FPS acceptance is not met.** The 907 s run spent 666 s in
+   `compute-sync` foreground compilation and reached ~0 FPS at the end. WS4
+   found the harness cause: `final/run_m1_fresh.sh` deletes `.kpm`/`.code`, so
+   the run was not configuration-matched. The manifest/binary seed is a WIP
+   mitigation; the full 900 s both-seed run was terminated at the safe
+   checkpoint, so it is short-run verified only. The next M1 must preserve
+   configuration-matched recipes/code (clear only translated shader/driver
+   caches, or seed them) and rerun 900 s.
+2. **Loading-art source unresolved.** Live draw states are full-size
+   1920x1080, viewport/scissor full, FSR disabled; the quarter-screen is not a
+   half target/viewport. The skipped rect-list draw's enriched texture/rect
+   state is still uncaptured.
+3. **Warm-store SIGSEGV** has a verified source fix and negative-control test,
+   but a full warm-store title run was not completed.
+4. **Final one-revision four-build gate, Linux regressions, offline Windows
+   static checks and both independent reviews are pending** for the final
+   committed source.
+
+No emulator, build, test or background job remains running. No M5/M6.
