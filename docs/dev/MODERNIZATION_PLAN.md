@@ -762,6 +762,19 @@ larger slot is being added. No geometry/stretch changed.
 
 ### Late-module preparation result (checkpoint `b3e5de348e`)
 
+### Gameplay benchmark correction (2026-12-09)
+
+The seeded 240 s run (`bench-0x67616d6533-e5b`, M5 early on) reports 14.99 FPS
+overall / 20.13 after first frame, 0 driver/foreground/startup/async compiles,
+no ring. But the screenshot is **black** with overlay
+`Compiling shaders (0 s) Waiting for shader 0xa2c2ef490b824ac3 (0 s) Cause:
+compute-sync, writes-buffers`. Therefore the FPS is not gameplay and is not an
+acceptance result. The compute shader wait is not counted by the driver-compile
+metrics; the late-module pass excludes compute stages. This is the current
+gameplay blocker. Evidence:
+`gameplay/black-screen-compute-sync-a2c2ef49.png`.
+
+
 Root cause: late modules were not missing code. `.code` had their hashes; 752
 exact stages were superseded by generic forms and their guest code was dropped,
 so late exact-specialization pipelines translated on the render thread; 503
