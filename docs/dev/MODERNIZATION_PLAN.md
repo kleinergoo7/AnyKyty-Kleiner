@@ -745,8 +745,10 @@ larger slot is being added. No geometry/stretch changed.
   cap/eviction/residency A/B is active.
 - Pipeline late-module preparation for the 90-109 late translations/33-39 driver
   pipelines is active.
-- Readback subresource/downscale for the 0x870000 loading target is active; then
-  loading pixel proof decides guest-texture vs later composition.
+- Readback subresource/downscale is complete and checkpointed (`4bd560b140`):
+  7x4 MiB + 9 MiB slot, footprint-aware chunk slicing, tiled 1920x1080 test
+  passes. Loading pixel capture is now running to decide guest-texture vs
+  later composition.
 - Count-source runtime trace is pending a build without the readback/pipeline
   late WIP; the invalid-count safeguard remains.
 
