@@ -3,9 +3,9 @@
 #include <codegen/CodegenException.hpp>
 #include <algorithm>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <iterator>
-#include <utility>
 
 namespace Relinker::UnusedNidFilter {
 
@@ -19,10 +19,9 @@ struct Instruction {
 struct Region {
     VirtualAddress Begin;
     VirtualAddress End;
-    std::vector<VirtualAddress> Edges;
-    std::vector<VirtualAddress> Imports;
+    std::set<VirtualAddress> Edges;
+    std::set<VirtualAddress> Imports;
     std::vector<VirtualAddress> Instructions;
-    std::size_t InstructionCount = 0;
     std::size_t IndirectTransfers = 0;
     bool UnknownSegmentAccess = false;
 };
@@ -34,11 +33,7 @@ bool endsFlow(Codegen::ControlFlowKind kind) {
 
 class Analyzer {
 public:
-    Analyzer(const StrictReachabilityInput& input, bool collectInstructionAddresses)
-        : input(input), collectInstructionAddresses(collectInstructionAddresses) {
-        importSlots.assign(input.ImportSlots.begin(), input.ImportSlots.end());
-        pointers.assign(input.Pointers.begin(), input.Pointers.end());
-    }
+    explicit Analyzer(const StrictReachabilityInput& input) : input(input) {}
 
     StrictReachabilityResult Run() {
         if (input.Text.empty() || input.Text.size() > std::numeric_limits<VirtualAddress>::max() - input.TextVaddr)
@@ -46,8 +41,7 @@ public:
         if (input.Entries.empty()) throw RelinkerException("Strict filter: no entry points");
         buildRegions();
         buildEdges();
-        addressTaken.reserve(pointers.size() + input.Entries.size());
-        for (const auto& [slot, target] : pointers) addAddressTaken(target);
+        for (const auto& [slot, target] : input.Pointers) addAddressTaken(target);
         collectDataPointers();
         collectRelativeTables();
         std::sort(addressTaken.begin(), addressTaken.end());
@@ -55,14 +49,10 @@ public:
         std::deque<VirtualAddress> pending;
         std::set<VirtualAddress> live;
         const auto enqueue = [&](VirtualAddress target) {
-            if (hasImport(target)) result.ImportSlots.insert(target);
+            if (input.ImportSlots.contains(target)) result.ImportSlots.insert(target);
             if (!isCode(target)) return;
-            const auto index = ownerIndex(target);
-            if (live[index] == 0u) {
-                live[index] = 1u;
-                ++liveCount;
-                pending.push_back(index);
-            }
+            const auto begin = owner(target).Begin;
+            if (live.insert(begin).second) pending.push_back(begin);
         };
         for (const auto entry : input.Entries) {
             if (!isCode(entry)) throw RelinkerException("Strict filter: entry point lies outside code", entry);
@@ -71,12 +61,10 @@ public:
         for (const auto root : addressTaken) enqueue(root);
         bool unknownSegmentAccess = false;
         while (!pending.empty()) {
-            const auto index = pending.back();
-            pending.pop_back();
-            const auto& region = regions[index];
-            result.InstructionCount += region.InstructionCount;
-            if (collectInstructionAddresses)
-                result.Instructions.insert(region.Instructions.begin(), region.Instructions.end());
+            const auto begin = pending.front();
+            pending.pop_front();
+            const auto& region = regions.at(begin);
+            result.Instructions.insert(region.Instructions.begin(), region.Instructions.end());
             result.ImportSlots.insert(region.Imports.begin(), region.Imports.end());
             unknownSegmentAccess |= region.UnknownSegmentAccess;
             result.IndirectTransfers += region.IndirectTransfers;
@@ -91,7 +79,6 @@ public:
 
 private:
     const StrictReachabilityInput& input;
-    bool collectInstructionAddresses;
     Codegen::X64InstructionDecoder decoder;
     std::map<VirtualAddress, Region> regions;
     std::vector<VirtualAddress> addressTaken;
@@ -138,17 +125,16 @@ private:
             const auto instruction = decode(address, end);
             address += instruction.Info.Length;
             if (endsFlow(instruction.Info.FlowKind)) {
-                regions.push_back(Region{regionBegin, address, {}, {}, {}});
+                regions.emplace(regionBegin, Region{regionBegin, address, {}, {}, {}});
                 regionBegin = address;
             }
         }
-        if (regionBegin != end) regions.push_back(Region{regionBegin, end, {}, {}, {}});
+        if (regionBegin != end) regions.emplace(regionBegin, Region{regionBegin, end, {}, {}, {}});
     }
 
     void buildRegions() {
         auto functions = input.Functions;
         std::sort(functions.begin(), functions.end(), [](const auto& left, const auto& right) { return left.Begin < right.Begin; });
-        regions.reserve(functions.size() * 2u + 16u);
         auto previousEnd = input.TextVaddr;
         const auto textEnd = input.TextVaddr + input.Text.size();
         for (const auto& function : functions) {
@@ -156,8 +142,8 @@ private:
                 throw RelinkerException("Strict filter: invalid or overlapping function range", function.Begin);
             addGap(previousEnd, function.Begin);
             Region region{function.Begin, function.End, {}, {}, {}};
-            region.Edges = function.ExtraTargets;
-            regions.push_back(std::move(region));
+            region.Edges.insert(function.ExtraTargets.begin(), function.ExtraTargets.end());
+            regions.emplace(function.Begin, std::move(region));
             previousEnd = function.End;
         }
         addGap(previousEnd, textEnd);
@@ -185,7 +171,7 @@ private:
                         throw RelinkerException("Strict filter: direct branch leaves code", address);
                     const auto target = next + static_cast<VirtualAddress>(info.BranchDisp);
                     if (!isCode(target)) throw RelinkerException("Strict filter: direct branch leaves code", address);
-                    region.Edges.push_back(target);
+                    region.Edges.insert(target);
                 }
                 if (info.HasRipRelativeDisp) {
                     std::int32_t displacement = 0;
@@ -230,8 +216,6 @@ private:
     }
 
     void collectRelativeTables() {
-        std::sort(tableBases.begin(), tableBases.end());
-        tableBases.erase(std::unique(tableBases.begin(), tableBases.end()), tableBases.end());
         for (const auto base : tableBases) {
             for (auto slot = base; input.ImportSlots.contains(slot) || input.Pointers.contains(slot); slot += sizeof(std::uint64_t)) addAddressTaken(slot);
             for (const auto target : ReadRelativeTableTargets(input.Data, base, input.TextVaddr, input.Text.size())) addAddressTaken(target);
@@ -242,29 +226,7 @@ private:
 }
 
 StrictReachabilityResult AnalyzeStrictReachability(const StrictReachabilityInput& input) {
-    return AnalyzeStrictReachability(input, true);
-}
-
-StrictReachabilityResult AnalyzeStrictReachability(const StrictReachabilityInput& input, bool collectInstructionAddresses) {
-    return Analyzer(input, collectInstructionAddresses).Run();
-}
-
-std::vector<VirtualAddress> ReadRelativeTableTargets(const std::vector<StrictDataRegion>& data, VirtualAddress base, VirtualAddress textVaddr, std::size_t textSize) {
-    std::vector<VirtualAddress> targets;
-    if (textSize == 0 || textSize > std::numeric_limits<VirtualAddress>::max() - textVaddr) {
-        throw RelinkerException("Strict filter: invalid text range");
-    }
-    for (const auto& region : data) {
-        if (base < region.Address || base - region.Address >= region.Bytes.size()) continue;
-        for (auto offset = static_cast<std::size_t>(base - region.Address); offset + 4 <= region.Bytes.size(); offset += 4) {
-            std::int32_t displacement;
-            std::memcpy(&displacement, region.Bytes.data() + offset, sizeof(displacement));
-            const auto target = base + static_cast<std::uint64_t>(static_cast<std::int64_t>(displacement));
-            if (target < textVaddr || target - textVaddr >= textSize) break;
-            targets.push_back(target);
-        }
-    }
-    return targets;
+    return Analyzer(input).Run();
 }
 
 std::vector<VirtualAddress> ReadRelativeTableTargets(const std::vector<StrictDataRegion>& data, VirtualAddress base, VirtualAddress textVaddr, std::size_t textSize) {

@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <string>
 #include "SceTypes.hpp"
-#include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceUserService/UserService.hpp"
 #include <algorithm>

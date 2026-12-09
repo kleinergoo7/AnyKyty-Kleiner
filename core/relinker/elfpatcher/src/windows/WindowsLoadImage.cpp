@@ -2,7 +2,6 @@
 #include <io/BufferUtils.hpp>
 #include <algorithm>
 #include <limits>
-#include <type_traits>
 
 namespace Elfpatcher::Windows {
 
@@ -156,10 +155,7 @@ void WindowsLoadImage::RequireWritable(const std::uint64_t address, const std::u
     }
 }
 
-namespace {
-
-template <typename BlockVec>
-std::vector<PeSection> extractSections(const std::vector<std::uint32_t>& pageFlags, BlockVec& blocks, const bool consume) {
+std::vector<PeSection> WindowsLoadImage::BuildSections() const {
     std::vector<PeSection> sections;
     auto block = blocks.begin();
     for (std::size_t first = 0; first < pageFlags.size();) {
@@ -181,18 +177,6 @@ std::vector<PeSection> extractSections(const std::vector<std::uint32_t>& pageFla
         sections.push_back(std::move(section));
         first = last;
     }
-    return sections;
-}
-}
-
-std::vector<PeSection> WindowsLoadImage::BuildSections() const {
-    return extractSections(pageFlags, blocks, false);
-}
-
-std::vector<PeSection> WindowsLoadImage::TakeSections() {
-    auto sections = extractSections(pageFlags, blocks, true);
-    blocks.clear();
-    blocks.shrink_to_fit();
     return sections;
 }
 }

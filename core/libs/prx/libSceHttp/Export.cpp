@@ -7,7 +7,6 @@
 #include <windows.h>
 #endif
 #include "SceTypes.hpp"
-#include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceHttp/src/Cookies.hpp"
 #include "prx/libSceHttp/src/GuestAccess.hpp"

@@ -3,6 +3,7 @@
 #include <codegen/CodegenException.hpp>
 #include <algorithm>
 #include <unordered_map>
+#include <queue>
 #include <cstring>
 #include <limits>
 

@@ -65,11 +65,6 @@ class CallSiteResolver : public ICallSiteResolver {
 public:
     std::vector<FileByteOffset> ResolveCallSites(const std::vector<std::uint8_t>& textSection, FileByteOffset textSectionVAddr, VirtualAddress targetGotOrPltAddress, ByteCount targetGotOrPltSize, const std::vector<CodeRange>& unwindRanges) override;
 private:
-    static void validateTargetRange(VirtualAddress targetAddress, ByteCount targetSize);
-    static void validateTextRange(const std::vector<std::uint8_t>& textSection, FileByteOffset textSectionVAddr);
-    void ensureIndex(const std::vector<std::uint8_t>& textSection, FileByteOffset textSectionVAddr, const std::vector<CodeRange>& unwindRanges);
-    std::vector<FileByteOffset> lookupTargetRange(FileByteOffset textSectionVAddr, VirtualAddress targetAddress, ByteCount targetSize) const;
-
     const std::vector<std::uint8_t>* _cachedTextPtr = nullptr;
     std::vector<std::pair<VirtualAddress, FileByteOffset>> _cachedTargetToInstr;
     FileByteOffset _cachedTextVAddr = 0;
@@ -107,37 +102,6 @@ std::vector<FileByteOffset> CallSiteResolver::ResolveCallSites(const std::vector
         _cachedUnwindRanges = unwindRanges;
     }
 
-void CallSiteResolver::validateTextRange(const std::vector<std::uint8_t>& textSection, const FileByteOffset textSectionVAddr) {
-    if (textSection.size() > std::numeric_limits<FileByteOffset>::max() - textSectionVAddr)
-        throw RelinkerException("Text section range exceeds the address space");
-}
-
-void CallSiteResolver::ensureIndex(const std::vector<std::uint8_t>& textSection, const FileByteOffset textSectionVAddr, const std::vector<CodeRange>& unwindRanges) {
-    if (_cachedTextPtr == &textSection && _cachedTextVAddr == textSectionVAddr && _cachedUnwindRanges == unwindRanges)
-        return;
-
-    auto scanner = Codegen::MakeInstructionScanner({}, unwindRanges);
-    _cachedTextPtr = nullptr;
-    _cachedTargetToInstr.clear();
-    _cachedTargetToInstr.reserve(std::min<std::size_t>(textSection.size() / 64, 65536));
-    scanner->VisitCodeSection(textSection, 0, textSection.size(), [&](const Codegen::InstructionMatch& m) {
-        const auto operand = relativeOperand(textSection, m);
-        if (!operand || operand->DisplacementOffset + 4 > textSection.size()) return;
-        std::int32_t disp = readDisp32(textSection, operand->DisplacementOffset);
-        VirtualAddress instrEnd = textSectionVAddr + m.Offset + static_cast<VirtualAddress>(m.Length);
-        if (disp < 0 && instrEnd < static_cast<VirtualAddress>(-static_cast<std::int64_t>(disp))) return;
-        if (disp > 0 && static_cast<VirtualAddress>(disp) > std::numeric_limits<VirtualAddress>::max() - instrEnd) return;
-        VirtualAddress target = instrEnd + static_cast<VirtualAddress>(static_cast<std::int64_t>(disp));
-        if (operand->AddressSize32) target = static_cast<std::uint32_t>(target);
-        _cachedTargetToInstr.emplace_back(target, m.Offset);
-    });
-    std::sort(_cachedTargetToInstr.begin(), _cachedTargetToInstr.end());
-    _cachedUnwindRanges = unwindRanges;
-    _cachedTextVAddr = textSectionVAddr;
-    _cachedTextPtr = &textSection;
-}
-
-std::vector<FileByteOffset> CallSiteResolver::lookupTargetRange(const FileByteOffset textSectionVAddr, const VirtualAddress targetAddress, const ByteCount targetSize) const {
     std::vector<FileByteOffset> sites;
     const auto findTarget = [&](VirtualAddress target) {
         return std::lower_bound(_cachedTargetToInstr.begin(), _cachedTargetToInstr.end(),
@@ -148,29 +112,6 @@ std::vector<FileByteOffset> CallSiteResolver::lookupTargetRange(const FileByteOf
     for (auto it = lower; it != upper; ++it)
         sites.push_back(textSectionVAddr + it->second);
     return sites;
-}
-
-std::vector<FileByteOffset> CallSiteResolver::ResolveCallSites(const std::vector<std::uint8_t>& textSection, const FileByteOffset textSectionVAddr, const VirtualAddress targetGotOrPltAddress, const ByteCount targetGotOrPltSize, const std::vector<CodeRange>& unwindRanges) {
-    validateTargetRange(targetGotOrPltAddress, targetGotOrPltSize);
-    validateTextRange(textSection, textSectionVAddr);
-    if (textSection.empty()) return {};
-    ensureIndex(textSection, textSectionVAddr, unwindRanges);
-    return lookupTargetRange(textSectionVAddr, targetGotOrPltAddress, targetGotOrPltSize);
-}
-
-std::vector<std::vector<FileByteOffset>> CallSiteResolver::ResolveCallSitesBatch(const std::vector<std::uint8_t>& textSection, const FileByteOffset textSectionVAddr, const std::vector<CallSiteTargetRange>& targets, const std::vector<CodeRange>& unwindRanges) {
-    if (targets.empty()) return {};
-    std::vector<std::vector<FileByteOffset>> results;
-    results.reserve(targets.size());
-    const auto& first = targets.front();
-    results.push_back(ResolveCallSites(textSection, textSectionVAddr, first.Address, first.Size, unwindRanges));
-    for (std::size_t i = 1; i < targets.size(); ++i) {
-        const auto& target = targets[i];
-        validateTargetRange(target.Address, target.Size);
-        results.push_back(textSection.empty() ? std::vector<FileByteOffset>{} :
-            lookupTargetRange(textSectionVAddr, target.Address, target.Size));
-    }
-    return results;
 }
 
 std::shared_ptr<ICallSiteResolver> MakeCallSiteResolver() { return std::make_shared<CallSiteResolver>(); }
