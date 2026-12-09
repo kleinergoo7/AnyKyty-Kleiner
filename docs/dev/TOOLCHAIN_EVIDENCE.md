@@ -1,4 +1,4 @@
-# Four-toolchain evidence — 2026-12-08
+# Four-toolchain evidence — 2026-12-09
 
 Status: **all four supported builds have a complete pass: Linux Clang, Linux
 GCC, Windows LLVM-MinGW, and Windows GCC (non-LTO).** Windows artifacts were not
@@ -6,21 +6,22 @@ executed; no Wine/Proton/Winelib/VM was used. Relinker-only builds are not
 counted as full passes. Separate debug-symbol packaging is still pending; the
 Windows GCC build is a portability build, not the shipped Windows artifact.
 
-The final one-revision pass is `fe0dfcc96e1b`: Linux Clang, Linux GCC and
-win-gcc are full 413-PRX builds; win-llvm is a DLL/host build with 18 PRX.
-Sections below that describe `1b0b6e9`, `ef21edba` or `407ff7a97b` are
-historical. The final table at the end is authoritative. The root `ANYPS5_PGO` is empty. The Kyty GPU subproject still applies its
+The final one-revision pass is `aab62aaa24` (2026-12-09): Linux Clang, Linux
+GCC, win-gcc and win-llvm full guest each produce 413 patched / 413 unpatched
+PRX. Sections below that describe `fe0dfcc96e1b`, `1b0b6e9`, `ef21edba` or
+`407ff7a97b` are historical. The final table at the end is authoritative. The
+root `ANYPS5_PGO` is empty. The Kyty GPU subproject still applies its
 `ANYPS5_KYTY_PGO` profile in Linux GCC, win-llvm and win-gcc (`-fprofile-use`
 is present); win-llvm's DLL-PGO switch is OFF but the nested static Kyty GPU
-build still uses the profile. This evidence claims ThinLTO plus the recorded
-Kyty subproject PGO, not a fresh root PGO run.
+build still uses the profile. This evidence claims outer ThinLTO plus the
+recorded Kyty subproject PGO, not a fresh root PGO run.
 
 | Build | Revision | LTO/PGO |
 |---|---|---|
-| Linux Clang | `fe0dfcc96e1b` | ThinLTO on; root and Kyty PGO profiles empty |
-| Linux GCC | `fe0dfcc96e1b` | GCC LTO on; Kyty GPU PGO profile applied (`-fprofile-use`) |
-| win-llvm | `fe0dfcc96e1b` | ThinLTO on; Kyty GPU PGO profile applied; DLL PGO OFF |
-| win-gcc | `fe0dfcc96e1b` | non-LTO; Kyty GPU Clang subproject, stale PGO profile applied |
+| Linux Clang | `aab62aaa24` | ThinLTO on; root and Kyty PGO profiles empty |
+| Linux GCC | `aab62aaa24` | GCC LTO on; Kyty GPU PGO profile applied (`-fprofile-use`) |
+| win-llvm full guest | `aab62aaa24` | outer ThinLTO on; Kyty subproject ThinLTO OFF (lld-COFF limitation); Kyty PGO applied; DLL PGO OFF |
+| win-gcc | `aab62aaa24` | non-LTO; Kyty GPU Clang subproject, stale PGO profile applied |
 
 The `-dirty` strings in some revision headers come from the documented
 `3rdparty/jxrlib`/`tracy` build patches, not the runtime sources.
@@ -80,7 +81,7 @@ The `-dirty` strings in some revision headers come from the documented
 - Commands: `scripts/ci/matrix.sh build win-llvm`; explicit
   `libSceAgcDriver`/`libSceVideoOut` targets (they are `EXCLUDE_FROM_ALL`).
 - Full default build completed; final incremental at the revision above.
-- `scripts/ci/matrix.sh static win-llvm`: final 6 PE artifacts checked for COFF (earlier 22-PE sets are historical)
+- `scripts/ci/matrix.sh static win-llvm`: historical host/DLL scope (6 PE / earlier 22-PE); the final `aab62aaa24` full-guest tree passes 827 COFF checks / 0 failures
   headers, imports, exports and unwind metadata. No execution.
 - Logs: `/tmp/opencode/win-llvm-final4.log`,
   `/tmp/opencode/win-llvm-static-final4.log`.
@@ -112,7 +113,7 @@ manifest.
   Both production LLVM toolchains keep ThinLTO; the recorded build caches have an empty PGO profile, so no PGO application is claimed here.
 - Result: full default target exit 0; 413 patched/413 unpatched PRX, 2763 test
   executables, `relinker.exe`, `libkyty_gpu.a`.
-- Static check: 415 artifacts checked (relinker, ABI executable, all unpatched
+- Historical static check: 415 artifacts checked (relinker, ABI executable, all unpatched
   PRX) with `llvm-readobj`/`llvm-objdump`, 0 failures. No execution.
 - Key hashes (patched `core/libs/libs`):
   relinker `496be057…`, libkernel `0e4786e2…`, libc `36d47c17…`,
@@ -130,7 +131,7 @@ imports/exports, unwind metadata and SysV register capture. It never executes a
 Windows binary. It probes the DWARF unwind model and adds
 `-fno-asynchronous-unwind-tables` only when the compiler selects it.
 
-Historical final revision `1b0b6e9` (superseded by `fe0dfcc96e1b`):
+Historical final revision `1b0b6e9` (superseded by `aab62aaa24`):
 
 | Compiler | Flags | Executable SHA-256 |
 |---|---|---|
@@ -151,19 +152,31 @@ the source revision and build-info are recorded with them.
   design.
 
 
-## Final one-revision builds — `fe0dfcc96e1b`
+## Final one-revision builds — `aab62aaa24` (2026-12-09)
 
-All four build trees were incrementally rebuilt from `fe0dfcc96e1b`:
+All four configurations were incrementally rebuilt from the same revision
+`aab62aaa24`; each produces the full 413 patched / 413 unpatched guest PRX set.
 
 | Build | Artifacts | Key hashes |
 |---|---|---|
-| Linux Clang | full 413 PRX, 2770 test binaries | relinker `1af2e574…`, libSceAgcDriver `72bb764d…`, libkernel `4a562fee…`, libc `71734987…`, libSceVideoOut `e0af040a…` |
-| Linux GCC | full 413 PRX, 2770 test binaries | relinker `07f8a1ad…`, libSceAgcDriver `56e4609e…`, libkernel `2bc09bb3…`, libc `49276712…`, libSceVideoOut `42a923ee…` |
-| win-llvm | DLL/host build with 18 PRX (6 PE static incl. `kyty_gpu.prx`); **not** the 413 guest PRX set | relinker `445c389a…`, `kyty_gpu.prx` `682efaf6…`, libkyty_gpu.a `aa1fbcde…`, tests libkernel `b89898c5…`, tests libc `a20e6139…` |
-| win-gcc non-LTO | full 413 PRX, 2763 tests; 415 targeted static pass | relinker `496be057…`, libSceAgcDriver `da88883b…`, libkernel `0e4786e2…`, libc `36d47c17…`, libSceVideoOut `01f20ba6…` |
+| Linux Clang | 413/413 PRX | relinker `21d0270e…`, libSceAgcDriver `cb38261f…`, libkernel `2ebaa510…`, libc `ccc0ab63…`, libSceVideoOut `1883fd7b…` |
+| Linux GCC | 413/413 PRX | relinker `d82ca7bc…`, libSceAgcDriver `2efe2e00…`, libkernel `c5ab9948…`, libc `b0871f2d…`, libSceVideoOut `a25f83f7…` |
+| win-gcc non-LTO | 413/413 PRX | relinker `32f531f8…`, libSceAgcDriver `d3ab32c8…`, libkernel `e922ca5f…`, libc `c371b352…`, libSceVideoOut `9601bcd2…` |
+| win-llvm full guest | 413/413 PRX (LLVM-MinGW, `ANYPS5_KYTY_DLL=OFF`) | relinker `ef248d22…`, libSceAgcDriver `a5ead158…`, libkernel `505a7aed…`, libc `c103000d…`, libSceVideoOut `eccaf80e…` |
 
-The win-llvm tree is a DLL/host configuration and does not produce the 413
-guest PRX set; treat the four-build gate as **three full guest builds plus the
-win-llvm host/DLL build**, not four identical guest sets. The LLVM PGO profiles
-are empty in these caches; no PGO application is claimed. Windows binaries were
-not executed.
+Static checks (COFF, offline only): win-gcc **827 checked / 0 failed** and
+win-llvm-full **827 checked / 0 failed** (413 patched + 413 unpatched +
+relinker). Linux Clang/Linux GCC builds completed with exit 0.
+
+ThinLTO/PGO: Linux Clang and win-llvm-full keep outer LLVM ThinLTO
+(`win-llvm-full/build.ninja`: 3,749 `-flto=thin`, 510 ThinLTO link steps,
+2,998 bitcode objects). The nested Kyty subproject uses
+`ANYPS5_KYTY_THIN_LTO=OFF` on LLVM-MinGW because that option pre-links with
+`lld -r`, which LLD cannot do for COFF objects; it remains a hard toolchain
+limitation, not a disabled ThinLTO for the guest libraries. Linux GCC applies
+GCC LTO. The root `ANYPS5_PGO` is empty; the Kyty GPU subproject still applies
+its recorded profile (Linux GCC/win-gcc/win-llvm static Kyty build), and the
+win-llvm DLL-PGO switch is OFF. Windows binaries were not executed.
+
+Historical final table at `fe0dfcc96e1b` (three full guest builds plus a
+win-llvm host/DLL 18-PRX subset) is superseded by this section.

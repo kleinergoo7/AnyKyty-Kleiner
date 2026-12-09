@@ -2,10 +2,13 @@
 
 Status: **partial final validation.** Linux native tests are real; Windows checks
 are compilation/static only and no Windows binary was executed. The final
-one-revision build pass is `fe0dfcc96e1b`; docs tip `1e43979d6b` plus the
-continuation fixes. Earlier revision sections are historical. M1 remains failed:
-the latest unguarded new-PRX run device-lost at 203 s; the guarded run lasted
-603 s but stalled. See the final sections.
+one-revision build pass is `aab62aaa24`; docs tip `cee992bfdb`. Earlier revision sections are historical. M1 remains failed:
+the fresh unguarded, configuration-matched run timed out at 588 s with an
+amdgpu ring reset. See the final sections.
+
+Sections below dated 2026-12-08 (`fe0dfcc96e1b`, 480 s, 9/2/2, 415/22 PE,
+win-llvm 18-PRX) are **historical**; the final `aab62aaa24` sections are at the
+end.
 
 ## M1 unit gate — 29/29
 
@@ -228,7 +231,7 @@ and record the post-fix M3 log. A re-review is still required.
   targeted range/out-of-band capture is the remaining evidence step.
 
 
-## Final regressions at `fe0dfcc96e1b`
+## Historical regressions at `fe0dfcc96e1b`
 
 - Combined regression set (M1 29 + PM4/FSR/VideoOut/presentation): **34/34 passed**.
 - Host M3 explicit 13-test set: **11 passed / 2 hardware skips / 0 failed**
@@ -239,3 +242,17 @@ and record the post-fix M3 log. A re-review is still required.
   subset, not the 413 guest set.
 - M1 runtime remains failed: unguarded new PRX device-lost at 203 s; guarded
   run 603 s no loss but stalls; producer capture gap remains.
+
+
+## Final regressions at `aab62aaa24` (2026-12-09)
+
+- Linux Clang combined set: **32/32 passed** (`final/regression-aab62.log`).
+- M3 explicit host set: **11 passed / 2 hardware skips / 0 failed**
+  (`final/m3-13-final.log`, unchanged).
+- Presentation/PM4/VideoOut/capture/M4b targeted set: **9/9 passed**
+  (`integration/capture-regression.log`); `kyty_shim_pipeline_demand_handoff`
+  passes all four scenarios.
+- `kyty_shim_async_pipeline_waits` still fails only the pre-existing
+  `StartupJobsYieldToTheTitle` checks; the same check also fails with the M4b
+  diff reverted. The `fe0dfcc` baseline run timed out before the same mode could
+  be compared directly. It is not part of the 32-test gate.

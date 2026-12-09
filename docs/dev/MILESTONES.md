@@ -25,10 +25,10 @@ still outstanding. Do not collapse those states into "done".
 
 | Milestone | Status | Branch / refs | Evidence | Dependency / blocker | Next gate |
 |---|---|---|---|---|---|
-| **M1** — APR, shader correctness, synchronization | **Implemented; unit-verified; runtime acceptance failed** | `m1-correctness` from `pristine` @ `c3527df7f6`; commits `bd2fbb8e58`, `c0828d3a7f`, `75bba53518`; tag `m1-checkpoint-7724b45f6a`; `origin/m1-correctness` | `gta6/evidence/2026-12-07/m1/`; [M1 report](research/M1-2026-12-07.md); [runtime deployment](RUNTIME_DEPLOYMENT.md) | The async-off 15-minute attempt failed at 480 s with an amdgpu ring timeout after `0d33b277`; M4a is the dependency | A 15-minute async-off run with no ring reset/device loss, or a recorded scope decision that accepts the loop as M4a work |
+| **M1** — APR, shader correctness, synchronization | **Implemented; unit-verified; runtime acceptance failed** | `m1-correctness` from `pristine` @ `c3527df7f6`; commits `bd2fbb8e58`, `c0828d3a7f`, `75bba53518`; tag `m1-checkpoint-7724b45f6a`; `origin/m1-correctness` | `gta6/evidence/2026-12-07/m1/`; [M1 report](research/M1-2026-12-07.md); [runtime deployment](RUNTIME_DEPLOYMENT.md) | The fresh unguarded 900 s attempt failed at 588 s with an amdgpu ring timeout (`kytyGpuRecord`); earlier 480 s/`0d33` observations are historical. M4a is the dependency | A 15-minute async-off run with no ring reset/device loss, or a recorded scope decision that accepts the loop as M4a work |
 | **M2** — capture/replay and differential testing | **Implemented; host/unit-verified; live frame capture incomplete** | `modernization/m3-m4`; original `m2-capture-replay` from M1 checkpoint `7724b45f6a`; v4 capture/remap fixes `b3377fea9c`, `5b08aedef1`; pushed as `origin/modernization/m3-m4` | M2 report `research/M2-2026-12-07.md`; [2026-12-08 acceptance evidence](M2_VALIDATION.md); [regression evidence](REGRESSION_EVIDENCE.md); [runtime deployment](RUNTIME_DEPLOYMENT.md) | A complete live frame is blocked by the same warm-up loops; live remap replay is outstanding | Golden-frame/back-end replay on a complete live capture: deterministic same-device replay, mutation fails, twin passes |
 | **M3** — Polaris validation and hardware workarounds | **Host 11/13 passed, 2 hardware skips, 0 failed** | None | Proposal §7; [baseline run](M3_VALIDATION.md); [host run](M3_HOST_VALIDATION.md); [toolchain evidence](TOOLCHAIN_EVIDENCE.md) | M1 runtime gate and the M2 replay safety net | Per-item A/B plans for DCC, sparse/PRT, wave/EXEC, pipeline/GPL and fp16; remaining skips are hardware-gated |
-| **M4** — modern shader model (M4a) and precook/pipeline binaries (M4b) | **M4b pipeline infrastructure landed; M4a diagnostics/ISA analysis landed; M1 residual is a producer-capture/cost question** | `m4a-donor-port` (`ab6e13b`, merge `9e03a0e`) | Proposal §3/§5; [donor port](M4A_DONOR_PORT.md); [loop investigation](M4A_LOOP_SEMANTICS.md) | The 3D count image/producer ranges are outside the existing capture and the loading path presents out-of-band; a targeted capture is needed. Arbitrary caps remain forbidden. | Targeted out-of-band/range capture of the count producer, then M1 rerun |
+| **M4** — modern shader model (M4a) and precook/pipeline binaries (M4b) | **M4b pipeline infrastructure landed; M4a diagnostics/ISA analysis landed; M1 residual is a GPU-local count-image readback gap (invalid/stale read, not legitimate cost)** | `m4a-donor-port` (`ab6e13b`, merge `9e03a0e`) | Proposal §3/§5; [donor port](M4A_DONOR_PORT.md); [loop investigation](M4A_LOOP_SEMANTICS.md) | Targeted capture/sampler now exists, but the count image is GPU-local: host backing reads zero and renderer readback is unsafe. A GPU-thread staging readback is required. Arbitrary caps remain forbidden. | GPU-thread staging readback of the count image, then M1 rerun |
 | **M5** — memory policy and tiering | **Out of scope for the current phase; not started** | None | Proposal §3 (M5) and §8 | M1–M4 stability and a working replay/differential harness | Deferred: no OOM/refusal abort and a stable 30-minute run |
 | **M6** — optional Rust evaluation | **Out of scope for the current phase; not started** | None | Proposal §3 (M6) and §9 | M1–M5 stable and interfaces frozen; no production Rust before that | Deferred: evaluation only, behind a batched C ABI |
 
@@ -90,8 +90,9 @@ harness catches a mutated expectation while passing a hand-written twin.
   evidence; reported lichii or upstream RDNA results do not transfer by
   assumption.
 - **M4** is partly started. **M4b** demand promotion, recipe serving, store
-  isolation and persistent pipeline binaries landed; a warm run restores 905
-  pipelines with 0 compiles. **M4a** guard diagnostics and the ISA/count-producer
+  isolation and persistent pipeline binaries landed; a warm run restored 905 pipelines and 0 manifest
+  builds, but it ended with a RADV driver-thread SIGSEGV at ~200 s (manifest-only
+  zero-compile claim). **M4a** guard diagnostics and the ISA/count-producer
   analysis landed: the known loops are bounded 16-bit guest counts, not a
   runaway mask. The unguarded new PRX still device-loses; the guarded run lasts
   603 s but stalls, and the producer bytes are outside the existing capture.
@@ -125,3 +126,12 @@ provenance.
 - [Known issues](../KNOWN_ISSUES.md)
 - [GTA VI known issues](../../gta6/KNOWN_ISSUES.md)
 - [GTA VI verification](../../gta6/VERIFICATION.md)
+
+### Fresh-cache M1 rerun (2026-12-09, `aab62aaa24`)
+
+The 900 s async-off run with an emptied pipeline cache and unguarded shaders
+failed at 588 s with an amdgpu ring timeout (`kytyGpuRecord`), so M1 is still
+**failed**. Targeted capture now exists, but the count image is GPU-local: host
+backing reads zero, renderer readback through `GuestGpu::HoldSubmissions` is illegal on the
+GPU/CP thread and faults from a helper thread, and external `/proc` reads are blocked by Yama. The static
+producer clamp (<=11) still rules out a correct 16,384-iteration word.

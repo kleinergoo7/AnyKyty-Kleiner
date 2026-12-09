@@ -1,8 +1,8 @@
 # Windows GCC non-LTO full build — 2026-12-08
 
-Status: **full guest build completed at source `fe0dfcc96e1b`; 413 patched/413
-unpatched PRX, 2763 top-level test executables, 415 targeted static checks pass.
-Compilation/static only; no Windows binary was executed.**
+Status: **full guest build completed at source `aab62aaa24`; 413 patched/413
+unpatched PRX, 827 COFF static checks pass (no failures). Compilation/static
+only; no Windows binary was executed.**
 
 ## Decision
 
@@ -46,7 +46,7 @@ cmake -S . -B <data-disk>/anykyty-builds/win-gcc-full-nolto -G Ninja \
 cmake --build <data-disk>/anykyty-builds/win-gcc-full-nolto --parallel 16
 ```
 
-Result: the final one-revision full default target completed (`fe0dfcc96e1b`).
+Result: the final one-revision full default target completed (`aab62aaa24`).
 The archived log `<data-disk>/anykyty-test/phase8-20261208/final/win-gcc.log` ends
 after the last link step, and an appended `ninja -n` check exits 0; the earlier
 `...-build-complete.log`/`build4.log` citations are historical. The hashes below
@@ -72,15 +72,15 @@ FFmpeg build; this is a reproducibility gap, not a GCC compile failure.
   produced.
 - Key SHA-256:
   - `core/relinker/relinker.exe`
-    `496be057cf3c2f3194722f61341aaf5fa5f8cffab0b365ec7aacc929290ccaa4`
+    `32f531f8469c1b454f1d4a0a44c625f4ada53dee38c419adcb84ea0f9bd0cb52`
   - `core/libs/libs/libkernel.prx`
-    `0e4786e2c4e04ac45ca32ca968f5ddbc247b94fd9b5083ce36083398278fad88`
+    `e922ca5f26efcb4bc1036723657833fd005fbd94c6dbc34d5bd576c91e5516af`
   - `core/libs/libs/libc.prx`
-    `36d47c17494a0e0c62f78f88f864689608e9f4f158b70fe5872e746eed6118d7`
+    `c371b3524127811bab2aca49102bf0af27f488cf361aa4132c65367d27f3ec4a`
   - `core/libs/libs/libSceAgcDriver.prx`
-    `da88883b01d5baf884fc74d3e0b55ca3e583f4fec3c6f32155a68b907fedf735`
+    `d3ab32c87ac3336df7c1ec73d1e6dd1aeb4aef1242db690c9fa887aae6da4b64`
   - `core/libs/libs/libSceVideoOut.prx`
-    `01f20ba6bb22c373b1fb1a5c9c5f70d351e3bfbe1f9b91c84fa34d638f2c8fcb`
+    `9601bcd23fdc3c310117eb17e4d473d856b22c88b2172aeb957a1d4f5d7255a3`
   - `tests/guest_sysv_variadic_abi_tests.exe`
     `8eb2e0e4ade7209252c1d757df786471a0906d7036aceb0aa56843b3297686d8`
 
@@ -88,10 +88,10 @@ FFmpeg build; this is a reproducibility gap, not a GCC compile failure.
 
 - Parallel `llvm-readobj --file-headers --coff-imports --coff-exports --unwind`
   and `llvm-objdump -p` over the relinker, ABI executable and 413 unpatched
-  PRX files: **415 checked, 0 failures**. `scripts/ci/matrix.sh static win-gcc` now
+  Historical targeted scope: **415 checked, 0 failures** at `fe0dfcc96e1b`. The final `aab62aaa24` scope is **827 checked / 0 failures** (413 patched + 413 unpatched + relinker). `scripts/ci/matrix.sh static win-gcc` now
   scans all `.exe`/`.dll`/`.prx` artifacts; its final run checked **3,991
   artifacts with rc 0** (`/tmp/opencode/matrix-static-final.log`). That is a
-  superset of the targeted 415 check (413 unpatched PRX + relinker + ABI), which
+  superset of the historical 415 check (413 unpatched PRX + relinker + ABI), which
   was also rerun manually with 0 failures. The recorded manual run is in the
   build-tree evidence logs.
 - ABI executable: COFF x86-64, console subsystem, 85 `.pdata`/`.xdata` entries,
