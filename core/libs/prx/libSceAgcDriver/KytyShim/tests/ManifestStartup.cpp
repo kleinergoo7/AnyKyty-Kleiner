@@ -67,18 +67,55 @@ void ManifestDiscovery() {
 	const auto seed_other   = seed_dir / "fixture_2.kpm";
 	write(seed_primary);
 	write(seed_other);
-	auto seeded = FindManifestFiles(folders, "fixture", "fixture_1");
-	AppendManifestSeed(seeded, seed_dir, "fixture", "fixture_1");
-	Check(seeded.size() == 7 && seeded[5] == seed_primary && seeded[6] == seed_other,
-	      "a seed directory adds the stem and the other title manifests after the cache entries");
-	AppendManifestSeed(seeded, seed_dir, "fixture", "fixture_1");
-	Check(seeded.size() == 7, "a manifest seed is added only once");
-	auto one = std::vector<fs::path> {primary};
-	AppendManifestSeed(one, primary, "fixture", "fixture_1");
-	Check(one.size() == 1, "a seed file already present is not duplicated");
-	AppendManifestSeed(one, seed_primary, "fixture", "fixture_1");
-	Check(one.size() == 2 && one[1] == seed_primary, "a seed file is accepted directly");
+	Check(ManifestSeedNameAllowed(seed_primary, "fixture", "fixture_1"), "the current stem seed name is accepted");
+	Check(ManifestSeedNameAllowed(seed_dir / "fixture_1.shared.kpm", "fixture", "fixture_1"),
+	      "the current shared seed name is accepted");
+	Check(!ManifestSeedNameAllowed(seed_other, "fixture", "fixture_1"),
+	      "another title version's seed name is rejected");
+	Check(!ManifestSeedNameAllowed(seed_dir / "other.kpm", "fixture", "fixture_1"), "an unrelated seed name is rejected");
 
+	auto seeded = FindManifestFiles(folders, "fixture", "fixture_1");
+	Check(AppendManifestSeed(seeded, seed_dir, "fixture", "fixture_1") == 1,
+	      "a seed directory appends only the current stem");
+	Check(seeded.size() == 6 && seeded[4] == versioned_compute && seeded[5] == seed_primary,
+	      "the current seed follows the normal cache entries and the other version is not mixed in");
+	Check(AppendManifestSeed(seeded, seed_dir, "fixture", "fixture_1") == 0,
+	      "a manifest seed is added only once");
+	auto one = std::vector<fs::path> {primary};
+	Check(AppendManifestSeed(one, primary, "fixture", "fixture_1") == 0,
+	      "a seed file already present is not duplicated");
+	Check(AppendManifestSeed(one, seed_other, "fixture", "fixture_1") == 0,
+	      "an explicit seed file for another version is rejected");
+	Check(AppendManifestSeed(one, seed_primary, "fixture", "fixture_1") == 1 && one.size() == 2 &&
+	          one[1] == seed_primary,
+	      "a seed file for the current version is accepted directly");
+
+	fs::remove_all(root);
+}
+
+void BinarySeedSelection() {
+	namespace fs = std::filesystem;
+	const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+	const auto root  = fs::temp_directory_path() / ("kyty_binary_seed_" + std::to_string(stamp));
+	Check(fs::create_directory(root), "new binary seed fixture directory");
+	const auto normal    = root / "device-pipeline.bin";
+	const auto seed_dir  = root / "seed";
+	const auto candidate = seed_dir / normal.filename();
+	Check(fs::create_directory(seed_dir), "binary seed fixture subdirectory");
+	{
+		std::ofstream file(normal);
+		file << "normal";
+	}
+	Check(SelectBinarySeedPath(normal, candidate) == normal, "a normal binary wins over a seed candidate");
+	fs::remove(normal);
+	Check(SelectBinarySeedPath(normal, candidate) == normal, "a missing normal file is not replaced by a missing seed");
+	{
+		std::ofstream file(candidate);
+		file << "seed";
+	}
+	Check(SelectBinarySeedPath(normal, candidate) == candidate, "a missing normal file selects the seed");
+	Check(SelectBinarySeedPath(candidate, candidate) == candidate, "a candidate equal to the normal path is not special");
+	Check(SelectBinarySeedPath(normal, {}) == normal, "an empty seed directory keeps the normal path");
 	fs::remove_all(root);
 }
 
@@ -1074,6 +1111,7 @@ void GenericProjectionsCoverMixedPairs() {
 
 int main() {
 	ManifestDiscovery();
+	BinarySeedSelection();
 	ModuleScheduling();
 	VideoWait();
 	AdmissionSettings();

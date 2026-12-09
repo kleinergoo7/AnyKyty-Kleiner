@@ -23,6 +23,7 @@
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/execHelpers.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
+#include "graphics/host_gpu/renderer/image/imageTrace.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/lodStats.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
@@ -3057,6 +3058,28 @@ void RenderExecutor::BindImage(ImageId id, bool storage) {
 		return;
 	}
 	auto& image = m_context.GetTextureCache().GetImage(id);
+	if (ImageTrace::EnabledFor(image.info.data.address, image.info.data.size)) {
+		const auto hash = Common::HackNotice::CurrentShaderSlot();
+		const auto binding_state =
+		    fmt::format("target={} bound={} force_general={} shader_write={}",
+		                image.binding.is_target ? 1 : 0, image.binding.is_bound ? 1 : 0,
+		                image.binding.force_general ? 1 : 0, image.binding.shader_write ? 1 : 0);
+		const auto first_state =
+		    fmt::format("layout={} access=0x{:x} stage=0x{:x}",
+		                static_cast<uint32_t>(image.backing.state.layout),
+		                static_cast<uint64_t>(image.backing.state.access_mask),
+		                static_cast<uint64_t>(image.backing.state.pl_stage));
+		const auto last_writer =
+		    fmt::format("0x{:016x}/{}", image.trace_last_writer_hash,
+		                image.trace_last_writer_stage);
+		ImageTrace::NoteBind(image, storage, hash, 0, binding_state.c_str(), first_state.c_str(),
+		                     last_writer.c_str());
+		if (storage) {
+			ImageTrace::NoteWriter(image, hash, 0, "storage-bind");
+		} else {
+			ImageTrace::MaybeRequestReadback(image, m_context.GetCaptureReadback(), hash, 0);
+		}
+	}
 	if (image.binding.is_bound) {
 		image.binding.force_general |= image.binding.shader_write != storage;
 	}
@@ -5731,6 +5754,24 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 			const ImageSubresourceRange range {view.base_level, view.level_count, view.base_layer,
 			                                   view.layer_count};
 			const bool storage = binding.desc.type == TextureCache::BindingType::Storage;
+			if (ImageTrace::EnabledFor(binding.desc.info.data.address, binding.desc.info.data.size) ||
+			    ImageTrace::EnabledFor(image.info.data.address, image.info.data.size)) {
+				ImageTrace::NoteImageResolved(
+				    "transit", binding.desc.info.data.address, binding.desc.info.data.size,
+				    binding.image_id.index, image.serial, false,
+				    static_cast<uint32_t>(binding.desc.type), 0,
+				    fmt::format("resolved_guest=0x{:016x}+0x{:x} extent={}x{}x{} format={} "
+				                "view_type={} view_format={} view_mip={}+{} view_layer={}+{} "
+				                "storage={} layout={}",
+				                image.info.data.address, image.info.data.size, image.info.extent.width,
+				                image.info.extent.height, image.info.extent.depth,
+				                static_cast<int>(image.info.pixel_format),
+				                static_cast<uint32_t>(view.type), static_cast<int32_t>(view.format),
+				                view.base_level, view.level_count, view.base_layer, view.layer_count,
+				                storage ? 1 : 0,
+				                static_cast<uint32_t>(image.backing.state.layout))
+				        .c_str());
+			}
 			if (image.binding.is_target) {
 				const auto layout = image.binding.attachment_layout;
 				EXIT_IF(layout == vk::ImageLayout::eUndefined);

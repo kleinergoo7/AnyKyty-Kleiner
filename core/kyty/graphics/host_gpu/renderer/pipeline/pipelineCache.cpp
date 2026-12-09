@@ -3046,6 +3046,13 @@ bool PipelineCache::InitializeDriverCache() {
 			    PipelineCacheDirectory() / (PipelineCacheTitleStem(title_id) + ".compute-v1");
 			PipelineCacheLog("Vulkan pipeline binaries: {}",
 			                 Common::PathToString(m_graphics.compute_pipeline_binary_directory));
+			if (const char* seed = std::getenv("KYTY_PIPELINE_BINARY_SEED_DIR"); seed != nullptr && *seed != '\0') {
+				std::error_code error;
+				const auto      directory = Common::PathFromUtf8(seed);
+				PipelineCacheLog("[kyty-pipeline-seed] binary seed {} ({})", Common::PathToString(directory),
+				                 std::filesystem::is_directory(directory, error) ? "read-only source"
+				                                                                 : "missing; no seed binaries");
+			}
 		}
 		if (!PipelineBinariesUsable(m_graphics)) {
 			m_driver_cache_path = DriverCachePath(title_id, DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(), SplitDescriptorSets(m_graphics)));

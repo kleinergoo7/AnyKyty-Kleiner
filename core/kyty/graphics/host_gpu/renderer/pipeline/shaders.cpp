@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineSeed.h"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #include "graphics/shader/meshFallback.h"
 #if defined(ANYPS5_KYTY)
@@ -206,6 +207,7 @@ std::atomic<uint64_t>             g_compute_binary_files {0};
 struct BinaryLookup {
 	const char* reason = "absent";
 	vk::Result  result = vk::Result::eSuccess;
+	bool        seed   = false;
 };
 
 struct LastBinaryLookup {
@@ -234,10 +236,9 @@ std::string DriverCreationName() {
 }
 
 std::string BinaryLookupText(const BinaryLookup& lookup) {
-	if (lookup.result == vk::Result::eSuccess) {
-		return lookup.reason;
-	}
-	return fmt::format("{}:{}", lookup.reason, vk::to_string(lookup.result));
+	const auto reason = lookup.seed ? fmt::format("seed:{}", lookup.reason) : std::string(lookup.reason);
+	if (lookup.result == vk::Result::eSuccess) return reason;
+	return fmt::format("{}:{}", reason, vk::to_string(lookup.result));
 }
 
 using DriverClock = std::chrono::steady_clock;
@@ -366,8 +367,9 @@ struct ComputeBinaryHandles {
 template <class CreateInfo>
 std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::filesystem::path& path,
                                                 const ComputeBinaryHeader& expected, CreateInfo info,
-                                                vk::Pipeline& pipeline, BinaryLookup& lookup, bool allow_empty) {
-	lookup = {};
+                                                vk::Pipeline& pipeline, BinaryLookup& lookup, bool allow_empty,
+                                                bool from_seed = false) {
+	lookup = {.seed = from_seed};
 	std::ifstream file(path, std::ios::binary | std::ios::ate);
 	if (!file) {
 		return std::nullopt;
@@ -387,10 +389,24 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 	ComputeBinaryHeader header;
 	std::memcpy(&header, bytes.data(), sizeof(header));
 	lookup.reason = "header";
-	if (header.magic != ComputeBinaryMagic || !header.device.Valid() || !header.pipeline.Valid() ||
-	    header.device != expected.device || header.pipeline != expected.pipeline ||
-	    (header.count == 0 && !allow_empty) ||
-	    header.count > MaxComputeBinaryCount) {
+	if (header.magic != ComputeBinaryMagic) {
+		lookup.reason = "magic";
+		return std::nullopt;
+	}
+	if (!header.device.Valid() || !header.pipeline.Valid()) {
+		lookup.reason = "key-invalid";
+		return std::nullopt;
+	}
+	if (header.device != expected.device) {
+		lookup.reason = "device";
+		return std::nullopt;
+	}
+	if (header.pipeline != expected.pipeline) {
+		lookup.reason = "pipeline";
+		return std::nullopt;
+	}
+	if ((header.count == 0 && !allow_empty) || header.count > MaxComputeBinaryCount) {
+		lookup.reason = "count";
 		return std::nullopt;
 	}
 	const auto instantiate = [&]() -> std::optional<vk::Result> {
@@ -612,16 +628,18 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	                                  fmt::format("{:016x}-{:016x}.bin", header.device.Hash(), header.pipeline.Hash()));
 	// A fresh cache can read binaries recorded by an earlier session without
 	// writing into that session's directory; new captures still go to `path`.
+	// The normal cache is authoritative: an existing normal file (even one the
+	// driver later refuses) is never replaced by a seed, and a seed is only
+	// consulted while the normal file is absent. Header device/pipeline keys,
+	// record keys and checksums are validated by RestorePipelineBinary.
 	auto restore_path = path;
 	if (cache_mode != ComputePipelineCacheMode::KnownMiss) {
 		static const std::filesystem::path seed_directory = [] {
 			const char* value = std::getenv("KYTY_PIPELINE_BINARY_SEED_DIR");
 			return value != nullptr && *value != '\0' ? Common::PathFromUtf8(value) : std::filesystem::path {};
 		}();
-		std::error_code error;
-		if (!seed_directory.empty() && !std::filesystem::is_regular_file(path, error)) {
-			const auto candidate = BinaryCachePath(seed_directory / path.filename());
-			if (std::filesystem::is_regular_file(candidate, error)) restore_path = candidate;
+		if (!seed_directory.empty()) {
+			restore_path = SelectBinarySeedPath(path, BinaryCachePath(seed_directory / path.filename()));
 		}
 	}
 	if (cache_mode == ComputePipelineCacheMode::Probe) {
@@ -645,7 +663,8 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	const bool            retry_published = waited_published ||
 	                                        (same_lookup && last.pending_known_miss && last.generation != generation);
 	if (cache_mode != ComputePipelineCacheMode::KnownMiss || retry_published) {
-		const auto restored = RestorePipelineBinary(device, restore_path, header, info, pipeline, lookup, allow_empty);
+		const auto restored =
+		    RestorePipelineBinary(device, restore_path, header, info, pipeline, lookup, allow_empty, restore_path != path);
 		if (PipelineCompileAuditEnabled()) {
 			std::string key;
 			for (uint32_t i = 0; i < header.pipeline.size; i++) {

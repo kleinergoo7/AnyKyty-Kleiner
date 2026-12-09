@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include "graphics/host_gpu/renderer/pipeline/pipelineSeed.h"
+
 namespace Libs::Graphics {
 
 inline std::vector<std::filesystem::path> FindManifestFiles(std::span<const std::filesystem::path> folders,
@@ -56,30 +58,28 @@ inline std::vector<std::filesystem::path> FindManifestFiles(std::span<const std:
 
 // A fresh run (a reset cache or a new profile) can still start from a manifest
 // written by an earlier session. The seed is read like any other manifest; it
-// is not the recording destination. A directory seed accepts the stem file
-// plus any <title>_*.kpm in it.
-inline void AppendManifestSeed(std::vector<std::filesystem::path>& files, const std::filesystem::path& seed,
-                               const std::string& title, const std::string& stem) {
+// is not the recording destination, and normal cache entries are appended
+// first so they win on duplicate identities. Only the current title/version
+// names are accepted; recipes from another APP_VER are not mixed in.
+// Returns the number of seed entries appended.
+inline std::size_t AppendManifestSeed(std::vector<std::filesystem::path>& files, const std::filesystem::path& seed,
+                                      const std::string& title, const std::string& stem) {
 	const auto append = [&](const std::filesystem::path& path) {
 		std::error_code error;
-		if (std::filesystem::is_regular_file(path, error) && std::ranges::find(files, path) == files.end()) {
+		if (ManifestSeedNameAllowed(path, title, stem) && std::filesystem::is_regular_file(path, error) &&
+		    std::ranges::find(files, path) == files.end()) {
 			files.push_back(path);
+			return size_t {1};
 		}
+		return size_t {0};
 	};
-	if (seed.empty()) return;
+	if (seed.empty()) return 0;
 	std::error_code error;
-	if (std::filesystem::is_regular_file(seed, error)) {
-		append(seed);
-		return;
-	}
-	if (!std::filesystem::is_directory(seed, error)) return;
-	append(seed / (stem + ".kpm"));
-	append(seed / (title + ".kpm"));
-	const auto prefix = std::filesystem::path(title + "_");
-	for (const auto& entry: std::filesystem::directory_iterator(seed, error)) {
-		const auto path = entry.path();
-		if (path.extension() == ".kpm" && path.filename().native().starts_with(prefix.native())) append(path);
-	}
+	if (std::filesystem::is_regular_file(seed, error)) return append(seed);
+	if (!std::filesystem::is_directory(seed, error)) return 0;
+	return append(seed / (stem + ".kpm")) + append(seed / (title + ".kpm")) +
+	       append(seed / (stem + ".shared.kpm")) + append(seed / (stem + ".compute.kpm")) +
+	       append(seed / (stem + ".graphics.kpm"));
 }
 
 inline auto NextManifestModule(std::deque<uint32_t>& jobs, std::span<const uint32_t> ranks,

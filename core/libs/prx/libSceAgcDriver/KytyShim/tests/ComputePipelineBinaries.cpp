@@ -368,6 +368,104 @@ void RefusedFile(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderM
 	Destroy(graphics, pipeline);
 }
 
+void SeedCompileCase(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderModule& module,
+                     const fs::path& normal, const fs::path& seed, const std::vector<char>& bytes,
+                     const std::string& what, uint32_t expected_seed) {
+	WriteFile(seed, bytes);
+	std::error_code error;
+	fs::remove(normal, error);
+	const auto compiles_before = GetDriverCompileCounts().compute;
+	PipelineCache::Pipeline pipeline;
+	Check(!Restore(graphics, pipeline, module), "a " + what + " seed was restored");
+	Check(!pipeline.pipeline, "a refused " + what + " seed left a pipeline behind");
+	Destroy(graphics, pipeline);
+	Check(Create(graphics, pipeline, module, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
+	      "the pipeline was not compiled after a " + what + " seed");
+	Check(GetDriverCompileCounts().compute > compiles_before,
+	      "a " + what + " seed did not count its fallback driver compile");
+	Check(dispatcher.Run(pipeline, expected_seed) == Expected(expected_seed, BigSteps),
+	      "the pipeline compiled after a " + what + " seed computes a wrong value");
+	Destroy(graphics, pipeline);
+}
+
+int RunSeed(GraphicContext& graphics, const fs::path& seed_directory) {
+	const auto normal_directory = fs::temp_directory_path() /
+	                              ("kyty-compute-binaries-seed-normal-" +
+	                               std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+	std::error_code error;
+	fs::remove_all(normal_directory, error);
+	graphics.compute_pipeline_binary_directory = normal_directory;
+	const auto code = ChainShader(BigSteps);
+	ShaderModule module;
+	MakeModule(graphics, module, code, 0x5200);
+	Dispatcher dispatcher(graphics);
+	PipelineCache::Pipeline pipeline;
+	Check(Create(graphics, pipeline, module, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
+	      "the seed fixture pipeline was not created");
+	Check(dispatcher.Run(pipeline, 37u) == Expected(37u, BigSteps), "the seed fixture pipeline computes a wrong value");
+	Destroy(graphics, pipeline);
+	const auto files = ListFiles(normal_directory);
+	Require(files.binaries == 1, "the seed fixture did not write exactly one binary");
+	const auto normal = files.last;
+	const auto valid  = ReadFile(normal);
+	Require(valid.size() > HeaderSize, "the seed fixture binary is too small");
+	const auto seed = seed_directory / normal.filename();
+
+	// Normal cache wins: a valid normal file restores even when the seed copy is corrupt.
+	WriteFile(seed, valid);
+	auto corrupt_seed = valid;
+	corrupt_seed.back() = static_cast<char>(corrupt_seed.back() ^ 0x5a);
+	WriteFile(seed, corrupt_seed);
+	const auto compiles_before = GetDriverCompileCounts().compute;
+	Check(Restore(graphics, pipeline, module), "a valid normal binary did not win over a corrupt seed");
+	Check(GetDriverCompileCounts().compute == compiles_before, "a normal restore counted a driver compile");
+	Destroy(graphics, pipeline);
+	Check(ReadFile(seed) == corrupt_seed, "a normal restore modified the seed");
+
+	// A missing normal file is served from a valid seed, read-only.
+	fs::remove(normal, error);
+	WriteFile(seed, valid);
+	const auto before_seed_restore = fs::last_write_time(seed);
+	Check(Restore(graphics, pipeline, module), "a valid seed did not restore a missing normal binary");
+	Check(GetDriverCompileCounts().compute == compiles_before, "a seed restore counted a driver compile");
+	Check(fs::last_write_time(seed) == before_seed_restore, "a seed restore modified the seed file");
+	Destroy(graphics, pipeline);
+
+	// Device mismatch is refused, then the foreground compiles instead.
+	auto bad_device = valid;
+	bad_device[12] = static_cast<char>(bad_device[12] ^ 0x01);
+	SeedCompileCase(graphics, dispatcher, module, normal, seed, bad_device, "foreign-device", 41u);
+	// Pipeline key mismatch is refused.
+	auto bad_pipeline = valid;
+	bad_pipeline[48] = static_cast<char>(bad_pipeline[48] ^ 0x01);
+	SeedCompileCase(graphics, dispatcher, module, normal, seed, bad_pipeline, "foreign-pipeline", 43u);
+	// Corrupt payload checksum is refused.
+	auto bad_checksum = valid;
+	bad_checksum.back() = static_cast<char>(bad_checksum.back() ^ 0x5a);
+	SeedCompileCase(graphics, dispatcher, module, normal, seed, bad_checksum, "checksum", 47u);
+	// Corrupt normal file is authoritative: the seed is not used as a fallback.
+	WriteFile(normal, bad_checksum);
+	WriteFile(seed, valid);
+	const auto corrupt_normal_before = GetDriverCompileCounts().compute;
+	Check(!Restore(graphics, pipeline, module), "a corrupt normal binary was replaced by a seed");
+	Check(!pipeline.pipeline, "a corrupt normal binary left a pipeline behind");
+	Destroy(graphics, pipeline);
+	Check(Create(graphics, pipeline, module, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
+	      "the pipeline was not compiled after a corrupt normal binary");
+	Check(GetDriverCompileCounts().compute > corrupt_normal_before,
+	      "a corrupt normal binary did not count its fallback driver compile");
+	Check(dispatcher.Run(pipeline, 53u) == Expected(53u, BigSteps),
+	      "the pipeline compiled after a corrupt normal binary computes a wrong value");
+	Destroy(graphics, pipeline);
+	Check(ReadFile(seed) == valid, "a corrupt normal compile modified the seed");
+
+	fs::remove_all(normal_directory, error);
+	fs::remove_all(seed_directory, error);
+	graphics.device.destroyShaderModule(module.module, nullptr);
+	if (g_failures == 0) std::printf("%s: ok (binary seed contracts)\n", Name);
+	return g_failures != 0 ? 1 : 0;
+}
+
 int RunFallbackOnly(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderModule& big, const fs::path& directory) {
 	PipelineCache::Pipeline pipeline;
 	Check(!Restore(graphics, pipeline, big), "a lookup without binaries or a Vulkan pipeline cache succeeded");
@@ -833,6 +931,59 @@ struct Device {
 	}
 };
 
+}
+
+extern "C" int RunKytyComputePipelineBinariesSeedTest() {
+	const auto seed_directory =
+	    fs::temp_directory_path() /
+	    ("kyty-compute-binaries-seed-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+	std::error_code error;
+	fs::remove_all(seed_directory, error);
+	fs::create_directories(seed_directory, error);
+	if (error) {
+		std::fprintf(stderr, "FAILED: %s: could not create the binary seed directory\n", Name);
+		return 1;
+	}
+#if defined(_WIN32)
+	const auto set = _putenv_s("KYTY_PIPELINE_BINARY_SEED_DIR", seed_directory.string().c_str());
+	if (set != 0) {
+		std::fprintf(stderr, "FAILED: %s: could not set the binary seed directory\n", Name);
+		return 1;
+	}
+#else
+	if (setenv("KYTY_PIPELINE_BINARY_SEED_DIR", seed_directory.c_str(), 1) != 0) {
+		std::fprintf(stderr, "FAILED: %s: could not set the binary seed directory\n", Name);
+		return 1;
+	}
+#endif
+	try {
+		const Common::SoftExitScope soft_exit;
+		KytyShim::StartRuntime();
+		std::string error_text;
+		{
+			Device device;
+			bool   created = false;
+			try {
+				created = CreateHeadlessVulkan(device.graphics, nullptr, error_text);
+			} catch (const Common::SoftExitError& stop) {
+				error_text = stop.what();
+			}
+			if (created) return RunSeed(device.graphics, seed_directory);
+		}
+		KytyShimTests::TestVulkanDevice plain;
+		if (const auto* unavailable = plain.Initialize()) {
+			const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr;
+			std::fprintf(stderr, "%s: %s, no usable Vulkan device (%s; %s)\n", Name, required ? "FAILED" : "skipped",
+			             error_text.c_str(), unavailable);
+			return required ? 1 : 77;
+		}
+		std::fprintf(stderr, "%s: the emulator's device is unavailable (%s), testing the seed on a plain device\n",
+		             Name, error_text.c_str());
+		return RunSeed(plain.graphics, seed_directory);
+	} catch (const std::exception& error) {
+		std::fprintf(stderr, "FAILED: %s: %s\n", Name, error.what());
+		return 1;
+	}
 }
 
 extern "C" int RunKytyComputePipelineBinariesTest() {
