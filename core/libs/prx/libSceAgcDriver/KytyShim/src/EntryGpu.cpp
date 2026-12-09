@@ -617,6 +617,116 @@ void CheckGuestRange(const void* pointer, std::size_t bytes, std::size_t alignme
 
 namespace {
 
+// ---------------------------------------------------------------------------
+// T0 AGC tap (experimental RAGE-native backend, Phase 1 discovery).
+// Records one JSONL line per submission at SubmitDescriptor, after
+// CheckGuestRange and before the FrameRecorder branch, mirroring the
+// recorder precedent exactly: observe, then accept/submit unchanged.
+// Enabled only when KYTY_AGC_TAP=<path> is set; KYTY_AGC_TAP_WORDS=1 adds
+// the full dword stream (hex) for the offline inventory walker
+// (tools/rage-native/agc_pass_inventory.py). When disabled this is a single
+// cached getenv check. The tap sees the pre-EOP-split guest stream; use
+// submitScan counts as the primary comparator (AGC_TAP_DESIGN.md §4).
+struct AgcTap {
+    std::FILE* file = nullptr;
+    bool       words = false;
+    bool       tried = false;
+    std::mutex mutex;
+    std::atomic<std::uint64_t> serial {0};
+
+    void Init() {
+        if (tried) return;
+        tried = true;
+        const char* path = std::getenv("KYTY_AGC_TAP");
+        if (path == nullptr || *path == '\0') return;
+        file = std::fopen(path, "a");
+        if (const char* w = std::getenv("KYTY_AGC_TAP_WORDS"); w != nullptr && std::string_view(w) == "1") words = true;
+    }
+};
+
+AgcTap& Tap() {
+    static AgcTap tap;
+    return tap;
+}
+
+} // namespace
+
+// Guest-PC origin ring, mirroring ComputeDispatchTrace: guest-side builders
+// (our HLE libSceAgc runs as guest code, so its return address is a guest VA)
+// record the origin of a command-buffer span; T0 captures it only on an exact
+// address+count+head-words match. Mismatch => origin dropped (0), never guessed.
+struct SubmitOrigin {
+    std::uint64_t packet = 0;
+    std::uint64_t caller_return = 0;
+    std::array<std::uint32_t, 8> head {};
+    std::uint32_t head_count = 0;
+    std::uint32_t count = 0;
+};
+inline constexpr std::size_t SubmitOriginSlots = 65536;
+inline std::array<SubmitOrigin, SubmitOriginSlots> submit_origins;
+inline std::mutex submit_origin_mutex;
+
+inline std::size_t SubmitOriginSlot(std::uint64_t packet) {
+    return static_cast<std::size_t>(((packet >> 2) * 0x9e3779b97f4a7c15ull) >> 48) & (SubmitOriginSlots - 1);
+}
+
+void RecordSubmitOrigin(const std::uint32_t* packet, std::uint32_t count, std::uint64_t caller_return) {
+    if (packet == nullptr || count == 0) return;
+    const auto address = reinterpret_cast<std::uint64_t>(packet);
+    std::lock_guard lock(submit_origin_mutex);
+    auto& origin = submit_origins[SubmitOriginSlot(address)];
+    origin.packet = address;
+    origin.caller_return = caller_return;
+    origin.count = count;
+    origin.head_count = (std::min)(count, std::uint32_t{8});
+    origin.head.fill(0);
+    std::copy_n(packet, origin.head_count, origin.head.begin());
+}
+
+std::uint64_t CaptureSubmitOrigin(const Packet& descriptor) {
+    if (descriptor.addr == nullptr || descriptor.dw_num == 0) return 0;
+    const auto address = reinterpret_cast<std::uint64_t>(descriptor.addr);
+    std::lock_guard lock(submit_origin_mutex);
+    const auto& origin = submit_origins[SubmitOriginSlot(address)];
+    if (origin.packet != address || origin.count != descriptor.dw_num) return 0;
+    for (std::uint32_t i = 0; i < origin.head_count; ++i) {
+        if (origin.head[i] != descriptor.addr[i]) return 0;
+    }
+    return origin.caller_return;
+}
+
+namespace {
+
+void TapSubmit(const Packet& descriptor, std::uint32_t queue, const void* host_ra) {
+    auto& tap = Tap();
+    tap.Init();
+    if (tap.file == nullptr) return;
+    const auto serial = tap.serial.fetch_add(1, std::memory_order_relaxed) + 1;
+    const auto guest_pc = CaptureSubmitOrigin(descriptor);
+    std::lock_guard lock(tap.mutex);
+    // host_ra is a host-shim PC (ASLR; matches no guest dump segment) and is
+    // recorded only under its own honest name. caller_pc is the guest PC from
+    // the origin ring (0 = no builder origin recorded/matched).
+    std::fprintf(tap.file,
+                 "{\"serial\":%llu,\"queue\":%u,\"addr\":%llu,\"dw\":%u,\"caller_pc\":%llu,"
+                 "\"caller_pc_source\":\"%s\",\"host_ra\":%llu",
+                 static_cast<unsigned long long>(serial), queue,
+                 static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(descriptor.addr)),
+                 descriptor.dw_num,
+                 static_cast<unsigned long long>(guest_pc),
+                 guest_pc != 0 ? "builder_trace" : "unavailable",
+                 static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(host_ra)));
+    if (tap.words && descriptor.addr != nullptr) {
+        std::fputs(",\"words\":\"", tap.file);
+        for (std::uint32_t i = 0; i < descriptor.dw_num; ++i) {
+            std::fprintf(tap.file, "%08x%s", descriptor.addr[i], i + 1 < descriptor.dw_num ? " " : "");
+        }
+        std::fputc('"', tap.file);
+    }
+    std::fputs("}\n", tap.file);
+    if (tap.words) std::fflush(tap.file);
+}
+
 void SubmitDescriptor(const Packet& descriptor, std::uint32_t queue) {
     if (descriptor.flags != 0) throw std::runtime_error("nonzero submission flags are not implemented");
     if (queue != 0 && (queue < ComputeQueueBase || queue >= ComputeQueueBase + ComputeQueueCount)) {
@@ -627,6 +737,8 @@ void SubmitDescriptor(const Packet& descriptor, std::uint32_t queue) {
     if (descriptor.dw_num == 0) return;
     if (descriptor.addr == nullptr) throw std::runtime_error("null command buffer");
     CheckGuestRange(descriptor.addr, std::size_t{descriptor.dw_num} * sizeof(std::uint32_t), alignof(std::uint32_t));
+    // T0 tap: synchronous snapshot while the guest buffer is validated/live.
+    TapSubmit(descriptor, queue, __builtin_return_address(0));
     const auto commands = std::span<const std::uint32_t>(descriptor.addr, descriptor.dw_num);
 #if !defined(ANYPS5_KYTY_DLL)
     if (auto* recorder = AgcDriver::FrameRecorder::Active()) {
@@ -860,6 +972,13 @@ extern "C" void AgcDriverPrepareCommandWrite_nid_no_patch(std::uint64_t address,
 extern "C" void AgcDriverRecordComputePacketOrigin_nid_no_patch(const std::uint32_t* packet, std::uint32_t count,
                                                                 std::uint64_t callerReturn) {
     Libs::Graphics::ComputeDispatchTrace::Record(packet, count, callerReturn);
+}
+
+// T0 guest-PC origin: guest builders record submit-span origins here; the
+// KYTY_AGC_TAP tap captures them at SubmitDescriptor on exact word match.
+extern "C" void AgcDriverRecordSubmitOrigin_nid_no_patch(const std::uint32_t* packet, std::uint32_t count,
+                                                         std::uint64_t callerReturn) {
+    KytyShim::Entry::RecordSubmitOrigin(packet, count, callerReturn);
 }
 
 extern "C" void AgcDriverNoteCommandSegment_nid_no_patch(std::uint64_t address, std::size_t bytes) {
