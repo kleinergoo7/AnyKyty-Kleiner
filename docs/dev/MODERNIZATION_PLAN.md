@@ -717,6 +717,19 @@ No emulator, build, test or background job remains running. No M5/M6.
 
 ### Count-image source status
 
+### Loading-art source status
+
+The frame-2 loading path is decoded: two rect-list draws plus a 4-heap
+composition, target 1920x1080, viewport/scissor full, rect 0,0..1920,1080,
+source texture descriptor 1920x1080, FSR disabled, `rect_skip=no`. No 960x540
+target/viewport/scissor/texture descriptor appears. The quarter-screen is
+therefore either already inside the 1920x1080 guest frontend texture or added by
+a later composition/display pass; it is not a half target, rect expansion bug,
+or small-texture stretch. Pixel proof is blocked only by CaptureReadback's
+4 MiB slot (`0x870000` target too large); a subresource/downscale or bounded
+larger slot is being added. No geometry/stretch changed.
+
+
 ### Gameplay/PM4 status
 
 ### Pipeline seed matrix and ring classification
