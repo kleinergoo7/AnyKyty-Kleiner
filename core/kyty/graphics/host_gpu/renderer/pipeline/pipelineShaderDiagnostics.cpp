@@ -8,6 +8,16 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 
+#if defined(__unix__) || defined(__APPLE__)
+#define KYTY_SPIRV_VAL_EXTERNAL 1
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char** environ;
+#endif
+
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -105,45 +115,203 @@ void DumpShader(std::span<const uint32_t> words, const std::string& name) {
 	file.Write(words.data(), words.size_bytes());
 }
 
+// Offline SPIR-V validation without linking SPIRV-Tools (Apache-2.0) into
+// shipped binaries (KI-21 excision): when shader validation is enabled, the
+// module is written to a temporary file and validated by an external
+// `spirv-val` executable if one is available at runtime. Resolution order:
+// $ANYKYTY_SPIRV_VAL (path, or bare name searched on $PATH), then `spirv-val`
+// on $PATH. The executable is launched with posix_spawn and a fixed argv --
+// never through a shell -- so no part of the input can inject commands. If
+// no executable is found, validation is skipped and reported once in the log;
+// it is never silently reported as having passed (the void API has no return
+// channel, logging is the honesty mechanism). A validation failure reported
+// by spirv-val remains fatal (EXIT), as the pre-excision linked validator
+// was. See docs/dev/experimental/LICENSING_HARDENING.md. (The POSIX headers
+// for the external runner are included at the top of this file, outside the
+// namespace.)
+namespace {
+
+#if defined(KYTY_SPIRV_VAL_EXTERNAL)
+bool IsExecutableFile(const std::filesystem::path& path) {
+	std::error_code ec;
+	return std::filesystem::is_regular_file(path, ec) && ::access(path.c_str(), X_OK) == 0;
+}
+
+std::optional<std::filesystem::path> FindOnPath(const std::string& name) {
+	const char* path_env = std::getenv("PATH");
+	if (path_env == nullptr) return std::nullopt;
+	const std::string path_list(path_env);
+	size_t            begin = 0;
+	while (begin <= path_list.size()) {
+		const size_t      end = path_list.find(':', begin);
+		const std::string dir = path_list.substr(begin, (end == std::string::npos ? path_list.size() : end) - begin);
+		const auto        candidate = std::filesystem::path(dir.empty() ? "." : dir) / name;
+		if (IsExecutableFile(candidate)) return candidate;
+		if (end == std::string::npos) break;
+		begin = end + 1;
+	}
+	return std::nullopt;
+}
+
+struct SpirvValResolution {
+	std::filesystem::path path;        // empty when unavailable
+	bool                  env_invalid = false;
+	std::string           env_value;   // set when env_invalid
+};
+
+SpirvValResolution ResolveSpirvVal() {
+	SpirvValResolution resolution;
+	if (const char* env = std::getenv("ANYKYTY_SPIRV_VAL"); env != nullptr && env[0] != '\0') {
+		resolution.env_value = env;
+		const std::filesystem::path candidate(env);
+		if (candidate.has_parent_path()) {
+			if (IsExecutableFile(candidate)) resolution.path = candidate;
+		} else if (auto found = FindOnPath(candidate.string())) {
+			resolution.path = *found;
+		}
+		if (resolution.path.empty()) resolution.env_invalid = true;
+		return resolution;
+	}
+	if (auto found = FindOnPath("spirv-val")) resolution.path = *found;
+	return resolution;
+}
+
+// Resolved once (magic-static): the environment is not re-read afterwards.
+const SpirvValResolution& GetSpirvValResolution() {
+	static const SpirvValResolution resolution = ResolveSpirvVal();
+	return resolution;
+}
+
+void ReportSpirvValUnavailableOnce(const SpirvValResolution& resolution) {
+	static std::atomic_flag reported;
+	if (reported.test_and_set(std::memory_order_relaxed)) return;
+	if (resolution.env_invalid) {
+		LOGF("SPIR-V validation unavailable (ANYKYTY_SPIRV_VAL='%s' is not an executable spirv-val; "
+		     "set ANYKYTY_SPIRV_VAL to a spirv-val executable or put spirv-val on PATH)\n",
+		     resolution.env_value.c_str());
+	} else {
+		LOGF("SPIR-V validation unavailable (spirv-val not found; set ANYKYTY_SPIRV_VAL)\n");
+	}
+}
+
+void ReportSpirvValLaunchFailureOnce(const std::string& detail) {
+	static std::atomic_flag reported;
+	if (reported.test_and_set(std::memory_order_relaxed)) return;
+	LOGF("SPIR-V validation unavailable (failed to run external spirv-val: %s)\n", detail.c_str());
+}
+#endif // defined(KYTY_SPIRV_VAL_EXTERNAL)
+
+} // namespace
+
 void ValidateShaderSpirv(const char* stage, uint64_t shader_hash,
                          const std::vector<uint32_t>& spirv, bool maintenance8_enabled) {
-	// SPIRV-Tools (Apache-2.0) is not linked into shipped binaries (KI-21);
-	// validation is unavailable in this build. Debug validation remains
-	// available in test/tool builds that link SPIRV-Tools explicitly.
-	static std::atomic_flag validation_unavailable_reported;
-	if (!validation_unavailable_reported.test_and_set(std::memory_order_relaxed)) {
-		LOGF("ShaderRecompiler SPIR-V validation unavailable in this build (SPIRV-Tools not linked)\n");
-	}
-	return;
-#if 0 // pre-excision implementation retained for reference
 	if (!Config::ShaderValidationEnabled()) {
 		return;
 	}
-	spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
-	std::string          messages;
-	tools.SetMessageConsumer([&messages](spv_message_level_t, const char*,
-	                                     const spv_position_t& position, const char* message) {
-		messages += fmt::format("{}: {} ({}) {}\n", static_cast<int>(position.line),
-		                        static_cast<int>(position.column), static_cast<int>(position.index),
-		                        message);
-	});
-	spvtools::ValidatorOptions validator_options;
-	validator_options.SetUniformBufferStandardLayout(true);
-	validator_options.SetAllowOffsetTextureOperand(maintenance8_enabled);
-	if (tools.Validate(spirv.data(), spirv.size(), validator_options)) {
+#if !defined(KYTY_SPIRV_VAL_EXTERNAL)
+	static std::atomic_flag unsupported_reported;
+	if (!unsupported_reported.test_and_set(std::memory_order_relaxed)) {
+		LOGF("SPIR-V validation unavailable (external spirv-val execution unsupported on this "
+		     "platform; set ANYKYTY_SPIRV_VAL on a POSIX platform)\n");
+	}
+	return;
+#else
+	const auto& resolution = GetSpirvValResolution();
+	if (resolution.path.empty()) {
+		ReportSpirvValUnavailableOnce(resolution);
 		return;
 	}
-	spvtools::SpirvTools disassembler(SPV_ENV_VULKAN_1_2);
-	std::string          text;
-	disassembler.Disassemble(spirv, &text,
-	                         static_cast<uint32_t>(SPV_BINARY_TO_TEXT_OPTION_NO_HEADER) |
-	                             static_cast<uint32_t>(SPV_BINARY_TO_TEXT_OPTION_FRIENDLY_NAMES) |
-	                             static_cast<uint32_t>(SPV_BINARY_TO_TEXT_OPTION_COMMENT) |
-	                             static_cast<uint32_t>(SPV_BINARY_TO_TEXT_OPTION_INDENT) |
-	                             static_cast<uint32_t>(SPV_BINARY_TO_TEXT_OPTION_COLOR));
-	LOGF("%s\n", text.c_str());
-	EXIT("ShaderRecompiler %s SPIR-V validation failed hash=0x%016" PRIx64 ":\n%s", stage,
-	     shader_hash, messages.c_str());
+
+	// Write the module under the emulator's shader log folder; the file name
+	// is generated here (hash + pid + counter), never derived from input.
+	const auto temp_dir = Config::GetShaderLogFolder() / "spirv-val-tmp";
+	std::error_code ec;
+	std::filesystem::create_directories(temp_dir, ec);
+	if (ec) {
+		ReportSpirvValLaunchFailureOnce(fmt::format("cannot create temp dir {}: {}",
+		                                            Common::PathToString(temp_dir), ec.message()));
+		return;
+	}
+	static std::atomic<uint64_t> temp_counter;
+	const auto temp_name = fmt::format("validate_{:016x}_{}_{}.spv", shader_hash,
+	                                   static_cast<long long>(::getpid()), temp_counter.fetch_add(1));
+	const auto temp_path = temp_dir / temp_name;
+	{
+		Common::File file(temp_path);
+		if (file.IsInvalid()) {
+			ReportSpirvValLaunchFailureOnce(
+			    fmt::format("cannot create temp file {}", Common::PathToString(temp_path)));
+			return;
+		}
+		file.Write(spirv.data(), spirv.size() * sizeof(uint32_t));
+		file.Close();
+	}
+	const auto remove_temp = [&temp_path] {
+		std::error_code ignored;
+		std::filesystem::remove(temp_path, ignored);
+	};
+
+	// Fixed argv mirroring the pre-excision validator options
+	// (SPV_ENV_VULKAN_1_3, uniform-buffer standard layout, optional
+	// offset texture operand). All strings outlive the spawn call.
+	const std::string exe      = resolution.path.string();
+	const std::string input    = temp_path.string();
+	const bool        allow_offset = maintenance8_enabled;
+	std::vector<const char*> argv;
+	argv.push_back(exe.c_str());
+	argv.push_back("--target-env");
+	argv.push_back("vulkan1.3");
+	argv.push_back("--uniform-buffer-standard-layout");
+	if (allow_offset) argv.push_back("--allow-offset-texture-operand");
+	argv.push_back(input.c_str());
+	argv.push_back(nullptr);
+
+	int pipe_fds[2];
+	if (::pipe2(pipe_fds, O_CLOEXEC) != 0) {
+		remove_temp();
+		ReportSpirvValLaunchFailureOnce(std::strerror(errno));
+		return;
+	}
+	posix_spawn_file_actions_t actions;
+	posix_spawn_file_actions_init(&actions);
+	posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+	posix_spawn_file_actions_adddup2(&actions, pipe_fds[1], STDOUT_FILENO);
+	posix_spawn_file_actions_adddup2(&actions, pipe_fds[1], STDERR_FILENO);
+	posix_spawn_file_actions_addclose(&actions, pipe_fds[0]);
+	posix_spawn_file_actions_addclose(&actions, pipe_fds[1]);
+
+	pid_t pid = -1;
+	const int spawn_rc = ::posix_spawn(&pid, exe.c_str(), &actions, nullptr,
+	                                   const_cast<char* const*>(argv.data()), environ);
+	posix_spawn_file_actions_destroy(&actions);
+	char buffer[4096];
+	std::string output;
+	if (spawn_rc == 0) {
+		::close(pipe_fds[1]);
+		ssize_t count;
+		while ((count = ::read(pipe_fds[0], buffer, sizeof(buffer))) > 0) {
+			if (output.size() < 65536) output.append(buffer, static_cast<size_t>(count));
+		}
+		::close(pipe_fds[0]);
+		int status = 0;
+		while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+		}
+		remove_temp();
+		if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+			return;
+		}
+		if (output.size() > 8192) output.resize(8192);
+		const std::string how = WIFEXITED(status)
+		                            ? fmt::format("spirv-val exited with code {}", WEXITSTATUS(status))
+		                            : fmt::format("spirv-val terminated by signal {}", WTERMSIG(status));
+		EXIT("ShaderRecompiler %s SPIR-V validation failed (%s) hash=0x%016" PRIx64 ":\n%s",
+		     stage, how.c_str(), shader_hash, output.c_str());
+	}
+	::close(pipe_fds[0]);
+	::close(pipe_fds[1]);
+	remove_temp();
+	ReportSpirvValLaunchFailureOnce(std::strerror(spawn_rc));
+	return;
 #endif
 }
 

@@ -666,11 +666,15 @@ bool Canonicalize(std::vector<uint32_t>& words) {
 	if (words.size() < 5) return false;
 	Module module(words);
 	if (!TryFastParse(module)) {
+		// Honest once-only reporting: the fast parser is the only parser in
+		// shipped binaries (KI-21); this module is skipped and later
+		// failures are not reported again. `module.failure` is never set by
+		// the fast parser, so do not print it as if it described the cause.
 		static std::atomic_flag reported;
 		if (!reported.test_and_set(std::memory_order_relaxed)) {
 			LOGF("ShaderRecompiler cannot canonicalize SPIR-V (fast parser only, SPIRV-Tools "
-			     "fallback not linked), later parse failures are not reported: %s\n",
-			     module.failure.c_str());
+			     "fallback not linked into shipped binaries): canonicalization skipped for "
+			     "this module, later failures not reported\n");
 		}
 		return false;
 	}
