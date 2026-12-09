@@ -711,6 +711,21 @@ No emulator, build, test or background job remains running. No M5/M6.
 
 ## 23. Master plan v3.0 — stable gameplay at 3-5 actual FPS (2026-12-09)
 
+### Measurement baseline (2026-12-09)
+
+- Cold: `m1/fresh-0x6d316672657377/`, 907 s, no device loss, 666 s of
+  foreground compilation, ~0 FPS end. Valid cold-cache evidence.
+- Warm reachable scene: `bench/warm-0x62656e636831/`, 2,735 frames/172.5 s =
+  15.86 FPS over loading/early rendering, p50 34.5 ms, max 39.3 s, ring timeout
+  at 179 s, 1 compute + 70 graphics post-start compiles. Not gameplay
+  acceptance; `frame-profile.py` marks rendering failed.
+- Dominant in the warm window: execute wait_copies 44.4 s, wait_gpu 95.6 s,
+  readback 19.7 s, pipeline_lookup 15.7 s, callback 21.3 s; GPU copy 452 ms vs
+  draw 87.6 ms.
+- Harness contract: cold (`run_m1_fresh.sh`), warm (`run_bench_warm.sh`),
+  steady-state gameplay once reachable.
+
+
 This section supersedes the out-of-scope statements for M5/M6 in earlier
 sections. All other prior requirements remain in force.
 
