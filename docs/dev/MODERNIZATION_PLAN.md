@@ -734,6 +734,27 @@ larger slot is being added. No geometry/stretch changed.
 
 ### Pipeline seed matrix and ring classification
 
+### E1 host-copy drain result (verified checkpoint `d87c663f8d`)
+
+Same-binary A/B, 120 s warm, after first present:
+
+| | baseline | E1 new | legacy control |
+|---|---:|---:|---:|
+| frames/span | 2,734/125.1 s | 2,259/80.1 s | 1,782/62.7 s |
+| FPS | 21.85 | 28.21 | 28.41 |
+| p50/p90 | 34.51/50.26 ms | 33.44/42.96 ms | 33.32/36.94 ms |
+| callback wait | 23,920 ms | 5 ms | 6,634 ms |
+| total wait_copies | 44,176 ms | 11,914 ms | 11,172 ms |
+
+Equal first-1,782 frames: E1 29.09 FPS vs legacy 28.41; callback 5 ms vs
+6,634 ms. Correctness: both no failures, 0 skipped/null/defects, no device loss.
+The callback drain is gone; remaining 11.9 s is the upload-side
+`BufferCache::FinishHostCopies` drain (next residual), and late p50 drifts to
+40.4 ms under mirror pressure. E1 regression `kyty_shim_host_copy_drain` passes.
+Checkpoint `d87c663f8d` includes E1, PM4, count/loading diagnostics; readback
+subresource and pipeline late-module work remain WIP.
+
+
 Verified contracts: manifest seed current-title/version only, normal cache wins,
 read-only; binary seed consulted only when normal is absent, magic/device/
 pipeline/count/checksum validated, corrupt normal stays authoritative, no
