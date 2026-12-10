@@ -672,10 +672,57 @@ def joined(values, limit, unit=" ms"):
     return ", ".join(f"{key} {value}{unit}" for key, value in list(values.items())[:limit])
 
 
-def report(summary, drawer, run):
+def _epoch_arg(value):
+    try:
+        result = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {value!r}") from None
+    if not math.isfinite(result) or result < 0:
+        raise argparse.ArgumentTypeError(f"epoch must be finite and >= 0: {value!r}")
+    return result
+
+
+def stale_evidence(path, fresh_after):
+    """Return freshness info if the evidence files predate fresh_after.
+
+    Only the input evidence files count (frames.jsonl and its rotated
+    .1.jsonl predecessor): this tool's own outputs (summary.json,
+    flame.svg, report.md) and the directory mtime move whenever the tool
+    runs, so counting them would mask a stale replay. Returns None when
+    fresh_after is not given or the evidence is fresh.
+    """
+    if fresh_after is None:
+        return None
+    files = [path]
+    older = path.with_name(path.stem + ".1.jsonl")
+    if older.exists():
+        files.append(older)
+    try:
+        newest = max(item.stat().st_mtime for item in files)
+    except OSError:
+        return None
+    if newest >= fresh_after:
+        return None
+    return {
+        "fresh_after": fresh_after,
+        "newest_evidence_mtime": newest,
+        "evidence_files": [str(item) for item in files],
+        "message": (f"STALE: FrameProfile evidence newest file mtime {newest:.3f} "
+                    f"predates --fresh-after {fresh_after:.3f} "
+                    f"({', '.join(str(item) for item in files)}); "
+                    "verdict: stale — not this run's evidence"),
+    }
+
+
+def report(summary, drawer, run, stale=None):
     out = []
+    if stale is not None:
+        out.append(stale["message"])
     status = summary["rendering"]["status"]
-    if status == "failed":
+    if status == "stale":
+        out.append("rendering: stale — not this run's evidence (evidence predates "
+                   "--fresh-after; do not attribute this FPS/rendering verdict to the current run)")
+    elif status == "failed":
         events = summary["events"]
         defects = f", {events['defects']} compute compiles after startup" if events["defects"] else ""
         if events["graphics_defects"]:
@@ -775,6 +822,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Summarize a KYTY_FRAME_PROFILE run")
     parser.add_argument("run", type=Path, help="the KYTY_FRAME_PROFILE directory, or its frames.jsonl")
     parser.add_argument("--check", action="store_true", help="only validate the schema of every line")
+    parser.add_argument("--fresh-after", type=_epoch_arg, metavar="EPOCH", default=None,
+                        help="if the newest evidence file (frames.jsonl / frames.1.jsonl) is older "
+                             "than EPOCH seconds since the epoch, print a STALE warning and replace "
+                             "the rendering verdict with 'stale — not this run's evidence' (exit "
+                             "code unchanged). Use the current run's start time to catch stale replays.")
     args = parser.parse_args(argv)
     path = args.run / "frames.jsonl" if args.run.is_dir() else args.run
     run = path.parent
@@ -783,13 +835,24 @@ def main(argv=None):
     except (OSError, SchemaError) as error:
         print(f"frame-profile: {path}: {error}", file=sys.stderr)
         return 1
+    stale = stale_evidence(path, args.fresh_after)
     if args.check:
+        if stale is not None:
+            print(stale["message"])
         print(f"frame-profile: {path}: {len(lines)} lines valid")
         return 0
     summary = summarize(meta, lines)
+    if stale is not None:
+        summary["rendering"] = {
+            "status": "stale",
+            "failure_frames": summary["rendering"]["failure_frames"],
+            "observed_status": summary["rendering"]["status"],
+        }
+        summary["stale"] = {key: stale[key] for key in
+                            ("fresh_after", "newest_evidence_mtime", "evidence_files")}
     (run / "summary.json").write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8")
     drawer = flame(folded(lines), run / "flame.svg", flame_header(run.name, summary))
-    text = report(summary, drawer, run)
+    text = report(summary, drawer, run, stale)
     (run / "report.md").write_text("```\n" + "\n".join(text) + "\n```\n", encoding="utf-8")
     print("\n".join(text))
     return 0

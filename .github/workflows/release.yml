@@ -128,7 +128,58 @@ jobs:
             fi
             artifacts+=("$artifact")
           done
-          ./scripts/ci/check-shipped-spirv.sh "${artifacts[@]}"
+          # Scoped link-line audit (CI-WIRE4): ninja -t commands for the
+          # libSceAgcDriver target only -- never a whole build.ninja, which
+          # would false-positive on unrelated test targets (guard header).
+          # This leg configures with -G Ninja ($CONFIGURE above), so ninja
+          # is on PATH here; set -e plus the guard's empty-file exit 2 make
+          # a missing/empty scoped file fail loudly instead of skipping.
+          ninja -C build -t commands libSceAgcDriver > scoped-libSceAgcDriver-commands.txt
+          test -s scoped-libSceAgcDriver-commands.txt
+          ./scripts/ci/check-shipped-spirv.sh --link-txt scoped-libSceAgcDriver-commands.txt "${artifacts[@]}"
+      - name: Audit shipped binaries for SPIRV-Tools (KI-21) (Windows)
+        if: matrix.platform == 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Intent guard: a shipped configure must never enable the test-only
+          # SPIRV-Tools linkage (the symbol audit below catches the result
+          # regardless of intent; see docs/dev/experimental/LICENSING_HARDENING.md).
+          for cache in build/CMakeCache.txt build/core/kyty/CMakeCache.txt; do
+            if [ -f "$cache" ] && grep -Eq '^KYTY_TESTS_IN_PRX(:[^=]*)?=(ON|TRUE|YES|1)' "$cache"; then
+              echo "::error::KYTY_TESTS_IN_PRX is enabled in $cache; SPIRV-Tools (Apache-2.0) test linkage must never ship (KI-21)"
+              exit 1
+            fi
+          done
+          artifacts=()
+          for artifact in \
+            build/core/libs/libs/libSceAgcDriver.prx \
+            build/core/libs/libs/unpatched/libSceAgcDriver.prx \
+            build/core/kyty/libkyty_gpu.a \
+            build/core/relinker/relinker.exe; do
+            if [ ! -f "$artifact" ]; then
+              echo "::error::expected shipped artifact missing: $artifact"
+              exit 1
+            fi
+            artifacts+=("$artifact")
+          done
+          # kyty_gpu.prx exists only in the ANYPS5_KYTY_DLL (llvm-mingw) layout;
+          # the gcc configure above produces libkyty_gpu.a instead. Audit it
+          # whenever present so a DLL-layout build cannot ship it unaudited.
+          if [ -f build/core/libs/libs/kyty_gpu.prx ]; then
+            artifacts+=("build/core/libs/libs/kyty_gpu.prx")
+          fi
+          # Scoped link-line audit (CI-WIRE4): ninja -t commands for the
+          # libSceAgcDriver target only -- never a whole build.ninja, which
+          # would false-positive on unrelated test targets (guard header).
+          # This leg configures with -G Ninja ($CONFIGURE above) with the
+          # WinLibs mingw64/bin on PATH, so ninja is available in this bash
+          # step (manual-windows.yml runs the same invocation with this
+          # toolchain); set -e plus the guard's empty-file exit 2 make a
+          # missing/empty scoped file fail loudly instead of skipping.
+          ninja -C build -t commands libSceAgcDriver > scoped-libSceAgcDriver-commands.txt
+          test -s scoped-libSceAgcDriver-commands.txt
+          ./scripts/ci/check-shipped-spirv.sh --link-txt scoped-libSceAgcDriver-commands.txt "${artifacts[@]}"
 
       - name: Package release files
         run: python tools/package_release.py --platform "${{ matrix.platform }}" --build build --output dist --version "$RELEASE_TAG"
@@ -188,6 +239,61 @@ jobs:
           pattern: release-*
           merge-multiple: true
           path: dist
+      - name: Re-audit release artifacts for SPIRV-Tools (KI-21)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # W6: do not trust the build jobs. Re-audit the binaries that
+          # actually ship -- extracted here from the downloaded prx-*
+          # archives (patched + unpatched, linux + windows, zip + tar.gz;
+          # see the upload steps above: dist/* uploaded with
+          # if-no-files-found: error) plus the loose
+          # relinker-<tag>[.exe] files in dist/ -- before anything is
+          # published. Discovery is find-based and layout-agnostic:
+          # every *.prx / libkyty_gpu.a / relinker* in the extracted
+          # tree is audited, no internal paths assumed. Each archive is
+          # extracted to its own subdirectory so patched and unpatched
+          # variants (same filenames) cannot overwrite each other
+          # before the audit.
+          # Inspector assumption (fail-closed): ubuntu-latest is
+          # expected to provide GNU binutils (nm/objdump/strings, incl.
+          # PE parsing for the windows artifacts) or the LLVM
+          # equivalents. No apt install is added here: if the
+          # inspectors are missing or cannot parse a shipped ELF/PE,
+          # check-shipped-spirv.sh exits 2 loudly and this step (and
+          # the release) fails instead of publishing unaudited
+          # binaries.
+          audit_dir="$(mktemp -d)"
+          trap 'rm -rf "$audit_dir"' EXIT
+          shopt -s nullglob
+          archives=(dist/prx-*.zip dist/prx-*.tar.gz)
+          if ((${#archives[@]} == 0)); then
+            echo "::error::no prx-*.zip/prx-*.tar.gz release archives found in dist/ to re-audit"
+            exit 1
+          fi
+          for archive in "${archives[@]}"; do
+            dest="$audit_dir/$(basename "$archive")"
+            mkdir -p "$dest"
+            case "$archive" in
+              *.zip) unzip -q "$archive" -d "$dest" ;;
+              *.tar.gz) tar xzf "$archive" -C "$dest" ;;
+            esac
+          done
+          artifacts=()
+          while IFS= read -r -d '' artifact; do
+            artifacts+=("$artifact")
+          done < <(find "$audit_dir" dist -type f \( -name '*.prx' -o -name 'libkyty_gpu.a' -o -name 'relinker*' \) -print0 | LC_ALL=C sort -z)
+          if ((${#artifacts[@]} == 0)); then
+            echo "::error::no auditable shipped binaries (*.prx/libkyty_gpu.a/relinker*) found in downloaded dist/ artifacts"
+            exit 1
+          fi
+          echo "Re-auditing ${#artifacts[@]} shipped binary artifact(s) from dist/"
+          spirv_rc=0
+          ./scripts/ci/check-shipped-spirv.sh "${artifacts[@]}" || spirv_rc=$?
+          if ((spirv_rc != 0)); then
+            echo "::error::SPIRV-Tools re-audit FAILED (guard exit $spirv_rc) for downloaded release artifacts; refusing to publish"
+            exit "$spirv_rc"
+          fi
       - name: Check release files and collect documentation
         shell: bash
         run: |

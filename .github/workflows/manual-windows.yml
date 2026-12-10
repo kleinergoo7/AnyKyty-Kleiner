@@ -170,6 +170,51 @@ jobs:
           set -euo pipefail
           cmake --build build --target kyty_gpu libs relinker --parallel "$BUILD_JOBS" 2>&1 | tee build.log
 
+      - name: Audit shipped binaries for SPIRV-Tools (KI-21)
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Intent guard: a shipped configure must never enable the test-only
+          # SPIRV-Tools linkage (the symbol audit below catches the result
+          # regardless of intent; see docs/dev/experimental/LICENSING_HARDENING.md).
+          for cache in build/CMakeCache.txt build/core/kyty/CMakeCache.txt; do
+            if [ -f "$cache" ] && grep -Eq '^KYTY_TESTS_IN_PRX(:[^=]*)?=(ON|TRUE|YES|1)' "$cache"; then
+              echo "::error::KYTY_TESTS_IN_PRX is enabled in $cache; SPIRV-Tools (Apache-2.0) test linkage must never ship (KI-21)"
+              exit 1
+            fi
+          done
+          artifacts=()
+          for artifact in \
+            build/core/libs/libs/libSceAgcDriver.prx \
+            build/core/libs/libs/unpatched/libSceAgcDriver.prx \
+            build/core/kyty/libkyty_gpu.a \
+            build/core/relinker/relinker.exe; do
+            if [ ! -f "$artifact" ]; then
+              echo "::error::expected shipped artifact missing: $artifact"
+              exit 1
+            fi
+            artifacts+=("$artifact")
+          done
+          # kyty_gpu.prx exists only in the ANYPS5_KYTY_DLL (llvm-mingw) layout;
+          # the gcc configure above produces libkyty_gpu.a instead. Audit it
+          # whenever present so a DLL-layout build cannot ship it unaudited.
+          if [ -f build/core/libs/libs/kyty_gpu.prx ]; then
+            artifacts+=("build/core/libs/libs/kyty_gpu.prx")
+          fi
+          # Scoped link-line audit (CI-WIRE4/6): ninja -t commands for the
+          # libSceAgcDriver target only -- never a whole build.ninja, which
+          # would false-positive on unrelated test targets (guard header).
+          # Generated here rather than reusing the earlier agc-commands.log
+          # step, so this !dry_run audit is self-contained. This workflow
+          # puts WinLibs mingw64/bin on PATH and configures with -G Ninja
+          # into build/, so ninja is available in this bash step; set -e
+          # plus the guard's empty-file exit 2 make a missing/empty scoped
+          # file fail loudly instead of skipping.
+          ninja -C build -t commands libSceAgcDriver > scoped-libSceAgcDriver-commands.txt
+          test -s scoped-libSceAgcDriver-commands.txt
+          ./scripts/ci/check-shipped-spirv.sh --link-txt scoped-libSceAgcDriver-commands.txt "${artifacts[@]}"
+
       - name: Configure and check pkgstream
 
         run: |

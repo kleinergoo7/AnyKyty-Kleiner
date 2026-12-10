@@ -240,6 +240,30 @@ jobs:
           targets+=("${tests[@]}")
           set -o pipefail
           cmake --build build --target "${targets[@]}" --parallel "$(nproc)" 2>&1 | tee "$RUNNER_TEMP/build.log"
+      - name: Audit shipped binaries for SPIRV-Tools (KI-21)
+        run: |
+          set -euo pipefail
+          # Intent guard: a shipped configure must never enable the test-only
+          # SPIRV-Tools linkage (the symbol audit below catches the result
+          # regardless of intent; see docs/dev/experimental/LICENSING_HARDENING.md).
+          for cache in build/CMakeCache.txt build/core/kyty/CMakeCache.txt; do
+            if [ -f "$cache" ] && grep -Eq '^KYTY_TESTS_IN_PRX(:[^=]*)?=(ON|TRUE|YES|1)' "$cache"; then
+              echo "::error::KYTY_TESTS_IN_PRX is enabled in $cache; SPIRV-Tools (Apache-2.0) test linkage must never ship (KI-21)"
+              exit 1
+            fi
+          done
+          artifacts=()
+          for artifact in \
+            build/core/libs/libs/libSceAgcDriver.prx \
+            build/core/libs/libs/unpatched/libSceAgcDriver.prx \
+            build/core/kyty/libkyty_gpu.a; do
+            if [ ! -f "$artifact" ]; then
+              echo "::error::expected shipped artifact missing: $artifact"
+              exit 1
+            fi
+            artifacts+=("$artifact")
+          done
+          ./scripts/ci/check-shipped-spirv.sh "${artifacts[@]}"
       - name: Report the Kyty functions that lost their PGO counts
         if: always()
         run: |
@@ -510,6 +534,39 @@ jobs:
           mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_clock_pause_tests|guest_semaphore(_handoff)?_tests|guest_kernel_sync_contention_tests|guest_event_flag_clear_all_queue_tests):' | tr -d ':' | sort -u)
           echo "Shim test targets: ${tests[*]}"
           cmake --build build --target kyty_gpu libs relinker kyty_rt_probe kyty_variant_bench agc_frame_replay agc_frame_replay_inspection_tests "${tests[@]}" --parallel "$NUMBER_OF_PROCESSORS"
+      - name: Audit shipped binaries for SPIRV-Tools (KI-21)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # WinLibs mingw64/bin (put first on the path above) provides the nm,
+          # objdump and strings the audit requires.
+          # Intent guard: a shipped configure must never enable the test-only
+          # SPIRV-Tools linkage (the symbol audit below catches the result
+          # regardless of intent; see docs/dev/experimental/LICENSING_HARDENING.md).
+          for cache in build/CMakeCache.txt build/core/kyty/CMakeCache.txt; do
+            if [ -f "$cache" ] && grep -Eq '^KYTY_TESTS_IN_PRX(:[^=]*)?=(ON|TRUE|YES|1)' "$cache"; then
+              echo "::error::KYTY_TESTS_IN_PRX is enabled in $cache; SPIRV-Tools (Apache-2.0) test linkage must never ship (KI-21)"
+              exit 1
+            fi
+          done
+          artifacts=()
+          for artifact in \
+            build/core/libs/libs/libSceAgcDriver.prx \
+            build/core/libs/libs/unpatched/libSceAgcDriver.prx \
+            build/core/kyty/libkyty_gpu.a; do
+            if [ ! -f "$artifact" ]; then
+              echo "::error::expected shipped artifact missing: $artifact"
+              exit 1
+            fi
+            artifacts+=("$artifact")
+          done
+          # kyty_gpu.prx exists only in the ANYPS5_KYTY_DLL (llvm-mingw) layout;
+          # the gcc configure above produces libkyty_gpu.a instead. Audit it
+          # whenever present so a DLL-layout build cannot ship it unaudited.
+          if [ -f build/core/libs/libs/kyty_gpu.prx ]; then
+            artifacts+=("build/core/libs/libs/kyty_gpu.prx")
+          fi
+          ./scripts/ci/check-shipped-spirv.sh "${artifacts[@]}"
       - name: Check the GCC emulated TLS imports of the modules
         run: |
           python3 tools/tests/test_check_emutls_imports.py

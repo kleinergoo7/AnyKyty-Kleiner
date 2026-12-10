@@ -157,7 +157,7 @@ jobs:
           fi
 
       - name: Audit shipped binaries for SPIRV-Tools (KI-21)
-        if: inputs.mode == 'full' && !inputs.dry_run
+        if: ${{ !inputs.dry_run }}
         run: |
           set -euo pipefail
           # Intent guard: a shipped configure must never enable the test-only
@@ -169,18 +169,43 @@ jobs:
               exit 1
             fi
           done
-          artifacts=()
-          for artifact in \
-            build/core/libs/libs/libSceAgcDriver.prx \
-            build/core/libs/libs/unpatched/libSceAgcDriver.prx \
-            build/core/kyty/libkyty_gpu.a; do
+          if [ "${{ inputs.mode }}" = "full" ]; then
+            artifacts=()
+            for artifact in \
+              build/core/libs/libs/libSceAgcDriver.prx \
+              build/core/libs/libs/unpatched/libSceAgcDriver.prx \
+              build/core/kyty/libkyty_gpu.a \
+              build/core/relinker/relinker; do
+              if [ ! -f "$artifact" ]; then
+                echo "::error::expected shipped artifact missing: $artifact"
+                exit 1
+              fi
+              artifacts+=("$artifact")
+            done
+            # Scoped link-line audit (CI-WIRE4): ninja -t commands for the
+            # libSceAgcDriver target only -- never a whole build.ninja, which
+            # would false-positive on unrelated test targets (guard header).
+            # This workflow installs ninja-build and configures with
+            # -G Ninja into build/, so ninja is on PATH here; set -e plus
+            # the guard's empty-file exit 2 make a missing/empty scoped
+            # file fail loudly instead of skipping.
+            ninja -C build -t commands libSceAgcDriver > scoped-libSceAgcDriver-commands.txt
+            test -s scoped-libSceAgcDriver-commands.txt
+            ./scripts/ci/check-shipped-spirv.sh --link-txt scoped-libSceAgcDriver-commands.txt "${artifacts[@]}"
+          else
+            # Relinker mode ships only build/core/relinker/relinker (the
+            # tar in Package compiled builds). Its target links only
+            # relinker_core, no kyty_gpu (core/relinker/CMakeLists.txt:
+            # target_link_libraries(relinker PRIVATE relinker_core); the
+            # ANYPS5_RELINKER_ONLY configure returns before kyty), so the
+            # binary audit suffices; no scoped link-txt.
+            artifact=build/core/relinker/relinker
             if [ ! -f "$artifact" ]; then
               echo "::error::expected shipped artifact missing: $artifact"
               exit 1
             fi
-            artifacts+=("$artifact")
-          done
-          ./scripts/ci/check-shipped-spirv.sh "${artifacts[@]}"
+            ./scripts/ci/check-shipped-spirv.sh "$artifact"
+          fi
 
       - name: Configure and check pkgstream
         if: inputs.mode == 'full'
@@ -206,6 +231,37 @@ jobs:
       - name: Build shared launcher helper
         if: inputs.mode == 'full' && inputs.upload_artifact && !inputs.dry_run
         run: ./scripts/ci/build-rust-linux.sh
+
+      - name: Audit pkgstream and Rust helper for SPIRV-Tools (KI-21)
+        if: inputs.mode == 'full' && !inputs.dry_run
+        run: |
+          set -euo pipefail
+          artifacts=()
+          # libpkgstream.so is built above (full && !dry_run) and shipped
+          # by package_release --bundle as libs/libpkgstream.so. Both this
+          # and the helper are plain ELF binaries; the binary audit
+          # suffices (pkgstream links only dl/pthread, no kyty_gpu).
+          artifact=build/pkgstream/libpkgstream.so
+          if [ ! -f "$artifact" ]; then
+            echo "::error::expected shipped artifact missing: $artifact"
+            exit 1
+          fi
+          artifacts+=("$artifact")
+          # Rust helper build-rust/anykyty-tool is built only for upload
+          # runs (full && upload_artifact && !dry_run) and hard-required
+          # by package_release --bundle on Linux; require it then, else
+          # audit it only if present.
+          if [ "${{ inputs.upload_artifact }}" = "true" ]; then
+            artifact=build-rust/anykyty-tool
+            if [ ! -f "$artifact" ]; then
+              echo "::error::expected shipped artifact missing: $artifact"
+              exit 1
+            fi
+            artifacts+=("$artifact")
+          elif [ -f build-rust/anykyty-tool ]; then
+            artifacts+=("build-rust/anykyty-tool")
+          fi
+          ./scripts/ci/check-shipped-spirv.sh "${artifacts[@]}"
 
       - name: Package compiled builds
         if: ${{ inputs.upload_artifact && !inputs.dry_run }}

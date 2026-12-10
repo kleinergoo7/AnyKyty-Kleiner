@@ -42,6 +42,21 @@ for required in libpkgstream.dll libc++.dll libunwind.dll libwinpthread-1.dll li
     exit 2
   fi
 done
+# KI-21 shipped-binary guard: fail packaging (loudly) if SPIRV-Tools
+# leaked into the PE binaries that are about to ship. Requires a
+# binutils/LLVM-capable nm/objdump/strings on PATH (e.g. the WinLibs
+# mingw64 bin directory); a missing tool aborts with exit 2.
+for required in libSceAgcDriver.prx; do
+  if [ ! -s "$NATIVE_DIR/libs/$required" ]; then
+    echo "libs/$required is missing or empty in $NATIVE_DIR" >&2
+    exit 1
+  fi
+done
+guard_artifacts=("$NATIVE_DIR/relinker.exe" "$NATIVE_DIR/libs/libSceAgcDriver.prx")
+if [ -f "$NATIVE_DIR/libs/kyty_gpu.prx" ]; then
+  guard_artifacts+=("$NATIVE_DIR/libs/kyty_gpu.prx")
+fi
+"$ROOT_DIR/scripts/ci/check-shipped-spirv.sh" "${guard_artifacts[@]}"
 OUT_DIR="$ROOT_DIR/build-rust"
 OUT_DIR="$OUT_DIR" "$ROOT_DIR/scripts/ci/build-rust-windows.sh"
 STAGE="$OUTPUT/AnyKyty-$VERSION-windows-x86_64"

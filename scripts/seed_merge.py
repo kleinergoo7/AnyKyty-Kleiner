@@ -9,6 +9,7 @@ Usage:
     seed_merge.py BASE_SEED OUT_SEED SOURCE1 [SOURCE2...] [--dry-run]
                   [--skip-incomplete-sources]
                   [--file-conflict-policy refuse|first-wins|majority-wins]
+                  [--fresh-after EPOCH]
 
 Exit codes (distinct, script-friendly):
     0  success (with --skip-incomplete-sources: success, skipped sources
@@ -23,11 +24,33 @@ Exit codes (distinct, script-friendly):
        failed atomic rename; a partial temp dir is removed)
     5  usage error (bad command line)
 
-Atomicity: the output is built in a sibling temp dir ``OUT_SEED.tmp.<pid>``
-on the same filesystem, every file is fsynced, the temp dir is fsynced,
-then ``os.rename`` atomically publishes it. OUT_SEED must not exist.
+Atomicity: the output is built in an exclusively-created sibling temp dir
+``OUT_SEED.tmp.<random>`` (tempfile.mkdtemp) on the same filesystem, every
+file is fsynced and hash-verified against the validated source bytes, the
+temp dir is fsynced, then ``os.rename`` atomically publishes it. OUT_SEED
+must not exist (checked with lexists, and re-checked just before rename);
+there is no ``.old`` rotation — an existing output is always refused,
+never overwritten or backed over. If only the parent-dir fsync after a
+successful rename fails, the output stays published and a warning is
+printed (exit 0) rather than falsely reporting a failed publish.
+Before creating a new temp dir, a best-effort sweep removes orphaned
+sibling ``OUT_SEED.tmp.*`` dirs older than 24h left by crashed/killed
+merges (see ``sweep_stale_tmp_dirs``); sweep failures never abort a merge.
 Inputs are only ever read, never modified. See
 docs/dev/experimental/SEED_MERGE.md for the full design.
+
+Freshness: ``--fresh-after EPOCH`` (seconds, float) refuses — as a
+validation failure (exit 3), or a loud skip with
+``--skip-incomplete-sources`` — any *source* whose newest run-generated
+file (``.kpm``/``.use``/compute-v1/linked-v1) predates EPOCH. This catches
+stale-replay contamination (a previous run's PipelineCache.run copied in
+as this run's evidence). The base seed is exempt (it legitimately
+predates any run). The identity files ``.bin``/``.code``/``.renderer.bin``
+are excluded from the freshness set because a harness may legitimately
+pre-seed them with preserved timestamps. Duplicate/aliased input seeds
+(base also passed as a source, the same source twice, symlink/bind
+aliases) are refused with exit 4 rather than silently double-counting
+the majority-wins vote.
 """
 
 from __future__ import annotations
@@ -35,11 +58,15 @@ from __future__ import annotations
 import argparse
 import ctypes
 import hashlib
+import math
 import os
 import re
 import shutil
+import stat
 import struct
 import sys
+import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -414,6 +441,7 @@ def pipeline_refs(line: str) -> list[str]:
 class UseData:
     entries: int  # non-marker, non-header lines == total count used for max pick
     size: int
+    sha256: str = ""  # of the raw bytes read at validation time
 
 
 def parse_use(path: Path, label: str) -> UseData:
@@ -436,7 +464,7 @@ def parse_use(path: Path, label: str) -> UseData:
         if not HEX16_RE.match(line):
             raise ValidationFailure(f"{label}: .use line {lineno}: malformed entry {line[:40]!r}")
         entries += 1
-    return UseData(entries=entries, size=len(raw))
+    return UseData(entries=entries, size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
 
 
 # --- per-source load ------------------------------------------------------------------
@@ -452,11 +480,33 @@ class LoadedSeed:
     bin_sha256: str
     renderer_sha256: str
     code_sha256: str
+    use_sha256: str = ""
 
 
-def load_seed(root: Path, label: str) -> LoadedSeed:
+def newest_run_generated_mtime(seeds: SeedFiles) -> float:
+    """Newest mtime among run-generated seed outputs (.kpm/.use and the
+    compute-v1/linked-v1 union files). The identity files
+    (.bin/.code/.renderer.bin) are deliberately excluded: a harness may
+    pre-seed them with preserved timestamps, which must not read as stale.
+    """
+    candidates: list[Path] = [p for p in (seeds.kpm, seeds.use) if p is not None]
+    for d in (seeds.compute_dir, seeds.linked_dir):
+        if d is not None:
+            candidates.extend(p for p in d.iterdir() if p.is_file())
+    return max((p.stat().st_mtime for p in candidates), default=0.0)
+
+
+def load_seed(root: Path, label: str, fresh_after: float | None = None) -> LoadedSeed:
     seeds = discover_seed(root, label)
     assert seeds.kpm and seeds.use and seeds.code and seeds.bin and seeds.renderer_bin
+    if fresh_after is not None:
+        newest = newest_run_generated_mtime(seeds)
+        if newest < fresh_after:
+            raise ValidationFailure(
+                f"{label}: stale source — newest run-generated file mtime "
+                f"{newest:.3f} predates --fresh-after {fresh_after:.3f} "
+                f"(possible stale replay / copied evidence); refusing to merge"
+            )
     fp = read_fingerprint(seeds, label)
     kpm = parse_kpm(seeds.kpm, label)
     use = parse_use(seeds.use, label)
@@ -486,6 +536,7 @@ def load_seed(root: Path, label: str) -> LoadedSeed:
         bin_sha256=sha256_stream(seeds.bin),
         renderer_sha256=sha256_stream(seeds.renderer_bin),
         code_sha256=sha256_stream(seeds.code),
+        use_sha256=use.sha256,
     )
 
 
@@ -504,6 +555,7 @@ class DirUnion:
     """Plan for one file-union dir: name -> source path to copy from."""
 
     plan: dict[str, Path] = field(default_factory=dict)
+    plan_sha256: dict[str, str] = field(default_factory=dict)  # validated sha256 of plan[name]
     added_per_source: dict[str, int] = field(default_factory=dict)
     identical_per_source: dict[str, int] = field(default_factory=dict)
     dropped_per_source: dict[str, int] = field(default_factory=dict)
@@ -580,7 +632,14 @@ def plan_dir_union(
     policy: str,  # refuse | first-wins | majority-wins
 ) -> DirUnion:
     union = DirUnion()
-    dirname_of = lambda s: (s.seeds.compute_dir or s.seeds.linked_dir)
+    # NB: derived from stem/title, not from loaded[0]'s optional dirs —
+    # the old ``compute_dir or linked_dir`` form crashed (.name on None)
+    # when the base lacked the dir, and named the wrong dir otherwise.
+    dirname = (
+        loaded[0].seeds.stem + ".compute-v1"
+        if which == "compute"
+        else loaded[0].seeds.title + ".linked-v1"
+    )
     name_re = COMPUTE_NAME_RE if which == "compute" else LINKED_NAME_RE
     # name -> sha256 -> {"path", "count", "first_idx", "labels"}
     variants: dict[str, dict[str, dict]] = {}
@@ -610,8 +669,9 @@ def plan_dir_union(
         intro_idx = min(v["first_idx"] for v in by_sha.values())
         union.added_per_source[loaded[intro_idx].label] += 1
         if len(by_sha) == 1:
-            v = next(iter(by_sha.values()))
+            sha, v = next(iter(by_sha.items()))
             union.plan[name] = v["path"]
+            union.plan_sha256[name] = sha
             for lab in v["labels"][1:]:
                 union.identical_per_source[lab] += 1
             continue
@@ -621,7 +681,7 @@ def plan_dir_union(
             for h, v in sorted(by_sha.items(), key=lambda kv: kv[1]["first_idx"])
         ]
         if policy == "refuse":
-            all_conflicts.append(FileConflict(dirname_of(loaded[0]).name, name, summary, ""))
+            all_conflicts.append(FileConflict(dirname, name, summary, ""))
             continue
         if policy == "first-wins":
             chosen_sha = min(by_sha, key=lambda h: by_sha[h]["first_idx"])
@@ -629,6 +689,7 @@ def plan_dir_union(
             chosen_sha = max(by_sha, key=lambda h: (by_sha[h]["count"], -by_sha[h]["first_idx"]))
         chosen = by_sha[chosen_sha]
         union.plan[name] = chosen["path"]
+        union.plan_sha256[name] = chosen_sha
         for h, v in by_sha.items():
             for lab in v["labels"]:
                 if h == chosen_sha:
@@ -637,7 +698,7 @@ def plan_dir_union(
                 else:
                     union.dropped_per_source[lab] += 1
         all_conflicts.append(
-            FileConflict(dirname_of(loaded[0]).name, name, summary, chosen["labels"][0])
+            FileConflict(dirname, name, summary, chosen["labels"][0])
         )
     if all_conflicts and policy == "refuse":
         detail = "\n  ".join(
@@ -663,11 +724,104 @@ def fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def copy_file_fsync(src: Path, dst: Path) -> None:
+# A crashed/killed merge cannot clean up its mkdtemp dir (unique names mean
+# nothing else removes it). 24h is far longer than any real merge, so a
+# concurrent merge's still-active tmp dir is never old enough to be swept.
+STALE_TMP_MAX_AGE_SECONDS = 24 * 3600
+
+
+def sweep_stale_tmp_dirs(
+    out_root: Path,
+    out_parent: Path,
+    tmp_prefix: str,
+    exclude: tuple[Path, ...] = (),
+) -> None:
+    """Best-effort removal of orphaned sibling tmp dirs from dead merges.
+
+    ``tmp_prefix`` is the exact prefix passed to ``tempfile.mkdtemp`` for
+    the output about to be created (``OUT_SEED.name + ".tmp."``). Only real
+    directories directly in OUT_SEED's parent whose name starts with that
+    prefix and whose mtime is older than ``STALE_TMP_MAX_AGE_SECONDS`` are
+    removed. OUT_SEED itself, ``*.old``, input seeds, symlinks (never
+    followed), non-directories, and anything fresher — notably a concurrent
+    merge's active tmp dir — are always kept. Every failure is ignored and
+    never aborts the merge; one summary line is printed to stderr when
+    anything was removed or failed to remove.
+    """
+    try:
+        parent_resolved = out_parent.resolve()
+        excluded = {out_root.resolve(), *(p.resolve() for p in exclude)}
+        entries = list(out_parent.iterdir())
+    except (OSError, RuntimeError):
+        return
+    cutoff = time.time() - STALE_TMP_MAX_AGE_SECONDS
+    swept = 0
+    failed = 0
+    for candidate in entries:
+        if not candidate.name.startswith(tmp_prefix) or candidate.name == tmp_prefix:
+            continue
+        try:
+            if candidate.is_symlink():  # never follow a planted/linked name
+                continue
+            st = candidate.lstat()
+            if not stat.S_ISDIR(st.st_mode):  # only dirs mkdtemp created
+                continue
+            if st.st_mtime >= cutoff:  # fresh — possibly a live concurrent merge
+                continue
+            resolved = candidate.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if resolved.parent != parent_resolved or resolved in excluded:
+            continue
+        # Re-check right before deletion to narrow the check/use gap: the
+        # dir must still be a real, still-stale dir at removal time.
+        try:
+            if candidate.is_symlink():
+                continue
+            st = candidate.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or st.st_mtime >= cutoff:
+            continue
+        try:
+            shutil.rmtree(candidate)
+        except OSError:
+            failed += 1
+            continue
+        swept += 1
+    if swept or failed:
+        print(
+            f"warning: stale-tmp sweep next to {out_root}: removed {swept} orphaned "
+            f"tmp dir(s) older than {STALE_TMP_MAX_AGE_SECONDS // 3600}h; "
+            f"{failed} failed to remove (ignored)",
+            file=sys.stderr,
+        )
+
+
+def copy_file_fsync(src: Path, dst: Path, expected_sha256: str | None = None) -> None:
+    """Copy src->dst while hashing; if expected_sha256 (the hash taken at
+    validation time) is given, a mismatch — i.e. the source changed
+    between validation and copy (a run still writing into the dir, a
+    stale-replay copy landing mid-merge) — is a validation failure and
+    nothing is published. Without this check the copy phase silently
+    re-read possibly different bytes than the ones that were validated.
+    """
+    h = hashlib.sha256() if expected_sha256 else None
     with open(src, "rb") as fin, open(dst, "wb") as fout:
-        shutil.copyfileobj(fin, fout, length=1 << 20)
+        while True:
+            chunk = fin.read(1 << 20)
+            if not chunk:
+                break
+            if h is not None:
+                h.update(chunk)
+            fout.write(chunk)
         fout.flush()
         os.fsync(fout.fileno())
+    if h is not None and h.hexdigest() != expected_sha256:
+        raise ValidationFailure(
+            f"{src}: file changed during merge (sha256 {h.hexdigest()[:16]}… != "
+            f"validated {expected_sha256[:16]}…) — refusing to publish unvalidated bytes"
+        )
 
 
 def build_output(
@@ -678,26 +832,29 @@ def build_output(
     comp: DirUnion,
     linked: DirUnion,
 ) -> None:
-    tmp.mkdir(parents=True)
+    # exist_ok: run() creates tmp exclusively via mkdtemp; direct callers
+    # may pass a not-yet-existing path.
+    tmp.mkdir(parents=True, exist_ok=True)
     s = base.seeds
     assert s.code and s.bin and s.renderer_bin and s.use
-    # .bin/.code/.renderer.bin: byte-identical copies from the base seed.
-    copy_file_fsync(s.bin, tmp / s.bin.name)
-    copy_file_fsync(s.renderer_bin, tmp / s.renderer_bin.name)
-    copy_file_fsync(s.code, tmp / s.code.name)
+    # .bin/.code/.renderer.bin: byte-identical copies from the base seed,
+    # hash-verified against the bytes validated at load time.
+    copy_file_fsync(s.bin, tmp / s.bin.name, base.bin_sha256)
+    copy_file_fsync(s.renderer_bin, tmp / s.renderer_bin.name, base.renderer_sha256)
+    copy_file_fsync(s.code, tmp / s.code.name, base.code_sha256)
     # merged manifest
     kpm_path = tmp / (s.stem + ".kpm")
     with open(kpm_path, "w", encoding="ascii", newline="\n") as fh:
         fh.write(merged_kpm)
         fh.flush()
         os.fsync(fh.fileno())
-    # .use from the chosen source
-    copy_file_fsync(use_seed.seeds.use, tmp / (s.stem + ".use"))
+    # .use from the chosen source, hash-verified against load-time bytes.
+    copy_file_fsync(use_seed.seeds.use, tmp / (s.stem + ".use"), use_seed.use_sha256 or None)
     for union, dirname in ((comp, s.stem + ".compute-v1"), (linked, s.title + ".linked-v1")):
         sub = tmp / dirname
         sub.mkdir()
         for name in sorted(union.plan):
-            copy_file_fsync(union.plan[name], sub / name)
+            copy_file_fsync(union.plan[name], sub / name, union.plan_sha256.get(name))
         fsync_dir(sub)
     fsync_dir(tmp)
 
@@ -721,12 +878,31 @@ def run(args: argparse.Namespace) -> int:
     out_root = Path(args.out_seed)
     source_roots = [Path(p) for p in args.sources]
 
-    if out_root.exists():
+    # lexists, not exists: a dangling symlink at OUT_SEED must also refuse
+    # (exists() follows the link and reports False for a broken one).
+    if os.path.lexists(out_root):
         print(f"io: output seed already exists: {out_root} (refusing to overwrite)", file=sys.stderr)
         return EXIT_IO
     if out_root.resolve() in {base_root.resolve(), *[r.resolve() for r in source_roots]}:
         print("io: OUT_SEED aliases an input seed", file=sys.stderr)
         return EXIT_IO
+    # Refuse duplicate/aliased inputs: the same dir passed twice (or as
+    # both base and source) would double-count majority-wins votes and
+    # report misleading added/identical counts. Symlink aliases resolve
+    # equal; bind-mount aliases share (st_dev, st_ino).
+    seen_inputs: dict[tuple, Path] = {}
+    for p in (base_root, *source_roots):
+        keys = [("path", str(p.resolve()))]
+        try:
+            st = p.stat()
+            keys.append(("inode", st.st_dev, st.st_ino))
+        except OSError:
+            pass
+        for k in keys:
+            if k in seen_inputs:
+                print(f"io: duplicate/aliased input seed: {p} (same as {seen_inputs[k]})", file=sys.stderr)
+                return EXIT_IO
+            seen_inputs[k] = p
 
     # Load base (always required complete).
     try:
@@ -744,7 +920,7 @@ def run(args: argparse.Namespace) -> int:
     for root in source_roots:
         label = f"source {root}"
         try:
-            loaded_sources.append(load_seed(root, label))
+            loaded_sources.append(load_seed(root, label, fresh_after=getattr(args, "fresh_after", None)))
         except ValidationFailure as e:
             msg = f"incomplete/invalid source skipped: {root}: {e}"
             if args.skip_incomplete_sources:
@@ -883,20 +1059,60 @@ def run(args: argparse.Namespace) -> int:
         print("dry-run: validation passed; no output written")
         return EXIT_OK
 
-    tmp_root = out_root.with_name(out_root.name + f".tmp.{os.getpid()}")
-    if tmp_root.exists():
-        print(f"io: temp dir already exists: {tmp_root}", file=sys.stderr)
+    out_parent = out_root.parent
+    try:
+        out_parent.mkdir(parents=True, exist_ok=True)
+        tmp_prefix = out_root.name + ".tmp."
+        # Best-effort: clear orphaned tmp dirs from crashed/killed merges
+        # before creating ours. Ours does not exist yet, so it cannot be
+        # swept here; a concurrent merge's fresh tmp is kept by the age gate.
+        sweep_stale_tmp_dirs(out_root, out_parent, tmp_prefix, exclude=(base_root, *source_roots))
+        # mkdtemp: exclusive, unpredictable — no predictable-name symlink
+        # plant and no stale-tmp-from-a-dead-pid blocking the merge.
+        tmp_root = Path(tempfile.mkdtemp(prefix=tmp_prefix, dir=str(out_parent)))
+    except OSError as e:
+        print(f"io: creating temp dir next to {out_root}: {e}", file=sys.stderr)
         return EXIT_IO
+    published = False
     try:
         build_output(tmp_root, base, merged_kpm, use_seed, comp, linked)
+        if os.path.lexists(out_root):
+            raise OSError(f"output seed appeared during merge: {out_root} (refusing to overwrite)")
         os.rename(tmp_root, out_root)
-        fsync_dir(out_root.parent)
-    except OSError as e:
-        print(f"io: writing output seed: {e}", file=sys.stderr)
+        published = True
+    except ValidationFailure as e:
         shutil.rmtree(tmp_root, ignore_errors=True)
+        print(f"validation: {e}", file=sys.stderr)
+        return EXIT_VALIDATION
+    except OSError as e:
+        if not published:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+        print(f"io: writing output seed: {e}", file=sys.stderr)
         return EXIT_IO
+    except BaseException:
+        if not published:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+        raise
+    # Rename has published the output; a parent-fsync failure must not be
+    # reported as a failed publish (the old code tried to rmtree the now
+    # nonexistent tmp path and returned EXIT_IO with OUT_SEED in place).
+    try:
+        fsync_dir(out_parent)
+    except OSError as e:
+        print(f"warning: output published at {out_root} but fsync of parent dir failed: {e}",
+              file=sys.stderr)
     print(f"wrote {out_root} (atomic rename from {tmp_root.name})")
     return EXIT_OK
+
+
+def _epoch_arg(value: str) -> float:
+    try:
+        v = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {value!r}") from None
+    if not math.isfinite(v) or v < 0:
+        raise argparse.ArgumentTypeError(f"epoch must be finite and >= 0: {value!r}")
+    return v
 
 
 class Parser(argparse.ArgumentParser):
@@ -924,6 +1140,15 @@ def main(argv: list[str] | None = None) -> int:
         "--skip-incomplete-sources",
         action="store_true",
         help="skip sources that fail completeness/validation (loudly reported) instead of failing the merge",
+    )
+    p.add_argument(
+        "--fresh-after",
+        type=_epoch_arg,
+        metavar="EPOCH",
+        default=None,
+        help="refuse (exit 3; skipped instead with --skip-incomplete-sources) any SOURCE "
+        "whose newest run-generated file (.kpm/.use/compute-v1/linked-v1) is older than "
+        "EPOCH seconds since the epoch — catches stale-replay contamination. Base seed exempt.",
     )
     args = p.parse_args(argv)
     return run(args)
