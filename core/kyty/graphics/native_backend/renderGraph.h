@@ -31,8 +31,10 @@
 #include "graphics/native_backend/resourceBroker/commandTemplate.h"
 #include "graphics/native_backend/resourceBroker/resourceTypes.h"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -115,6 +117,14 @@ struct PassNode {
 	PassId                    id{}; // broker PassId value == graph-monotonic id
 	PassKind                  kind = PassKind::Unknown;
 	uint64_t                  shader_hash = 0; // breadcrumb sh0, 0 = unknown
+	// Guest-visible shader bindings (data_addr from PM4 PGM_LO/HI writes),
+	// available at the guest submit seam before host shader lookup exists.
+	// guest_shader_addr is the primary stage (CS for compute, ES/VS for
+	// draws); guest_shader2_addr is PS for draws, 0 otherwise. These are
+	// NOT host shader hashes and must never be compared against them.
+	uint64_t                  guest_shader_addr = 0;
+	uint64_t                  guest_shader2_addr = 0;
+	uint32_t                  queue = 0; // guest submit queue (0 = graphics)
 	uint64_t                  guest_pc = 0;    // builder-trace origin, 0 = unknown
 	uint32_t                  flags = 0;       // breadcrumb flags word
 	uint32_t                  dim_x = 0, dim_y = 0, dim_z = 0;
@@ -137,6 +147,9 @@ struct PassNode {
 struct PassNodeDesc {
 	PassKind                          kind = PassKind::Unknown;
 	uint64_t                          shader_hash = 0;
+	uint64_t                          guest_shader_addr = 0;  // see PassNode
+	uint64_t                          guest_shader2_addr = 0; // see PassNode
+	uint32_t                          queue = 0;
 	uint64_t                          guest_pc = 0;
 	uint32_t                          flags = 0;
 	uint32_t                          dim_x = 0, dim_y = 0, dim_z = 0;
@@ -159,6 +172,11 @@ struct PassTemplateStep {
 	uint32_t     flags_mask = 0xFFFFFFFFu;
 	DimMatchMode dim_mode = DimMatchMode::Any;
 	uint32_t     dim_x = 0, dim_y = 0, dim_z = 0;
+	// Optional pin on the guest shader binding (exact data_addr). Intended
+	// for submit-seam records where no host shader_hash exists yet; the
+	// observed catalog does not set it (it pins host hashes instead).
+	bool         pin_guest_shader_addr = false;
+	uint64_t     pin_guest_shader_addr_value = 0;
 	// Optional pin on the node's first input range (exact addr+size).
 	bool         pin_first_input = false;
 	uint64_t     pin_input_addr = 0;
@@ -306,6 +324,13 @@ public:
 
 	PassId AddPass(PassNode node); // direct form; stamps from the open window
 
+	// Exact structural match of a standalone node sequence against the
+	// registered templates (same backtracking matcher as EndTick, minus
+	// tick-window state). On a match *matched_template_id (when non-null)
+	// receives the template id and templates_matched is incremented.
+	// Production submit-seam matching uses this; it executes nothing.
+	[[nodiscard]] bool MatchNodes(std::span<const PassNode> nodes, uint64_t* matched_template_id) const;
+
 	[[nodiscard]] RenderGraphCounters Snapshot() const noexcept;
 	[[nodiscard]] size_t pending_op_count() const;
 
@@ -345,7 +370,7 @@ private:
 		std::atomic<uint64_t> submit_boundaries{0};
 		std::atomic<uint64_t> native_by_kind[kPassKindCount]{};
 		std::atomic<uint64_t> translated_by_kind[kPassKindCount]{};
-	} counters_;
+	} mutable counters_;
 };
 
 // Env gates (pure-value helper is unit-testable without touching environ).
@@ -371,5 +396,194 @@ bool RegisterRenderGraphRecorderSeam(RenderGraphSeam seam); // false if a seam w
 void NotifyRenderGraphOp(const PassNodeDesc& desc) noexcept;
 void NotifyRenderGraphSubmit(uint64_t tick, uint64_t submit_serial) noexcept;
 void NotifyRenderGraphTickBegin(uint64_t tick, uint64_t flip_serial) noexcept;
+
+// --- Production submit-path recorder (RG-INTEGRATE) -------------------------
+// Record + match-log ONLY phase. The submit seam (EntryGpu TapSubmit /
+// SubmitDescriptor) walks one guest submit, builds one PassNodeDesc per
+// guest op, and hands the segment to RenderGraphRecorder::RecordSubmit.
+// The recorder fingerprints the exact step sequence, classifies it against
+// (a) the in-memory observed-template ring (first sight = new template,
+// exact repeat = candidate hit) and (b) the registered PassTemplate
+// catalog via RenderGraph::MatchNodes, then logs throttled
+// "[render-graph] template-hit ..." candidate lines. QUALIFIER: catalog
+// hits from the guest submit seam require guest-addr-pinned templates
+// (pin_guest_shader_addr with shader_hash left 0): at that seam
+// shader_hash is always 0 (the host hash is minted CP-side, after pipeline
+// lookup), so the registered host-hash-pinned catalog
+// (RegisterObservedTemplates) is unreachable from the seam until/unless
+// guest-addr-pinned templates are registered, and observed-ring repeats
+// are the only expected hit signal there. MatchNodes is nevertheless
+// retained in RecordSubmit (per-segment catalog-scan cost, expected miss
+// for host-hash templates; see RecordSubmit) so guest-pinned templates
+// need no rewiring. NOTHING is suppressed
+// or replayed in this phase: the guest submit always proceeds unchanged
+// and the suppressed counter stays 0. See RENDER_GRAPH.md §7 for the
+// replay execution contract a later phase must satisfy before any
+// suppression is enabled.
+
+// Exact per-op identity used for fingerprinting/ring equality. Equality is
+// field-exact (no wildcards): a repeat hit requires the identical step
+// sequence, which is the validated-replay precondition.
+struct StepKey {
+	PassKind kind = PassKind::Unknown;
+	uint64_t shader_hash = 0;         // host hash when known, else 0
+	uint64_t guest_shader_addr = 0;   // guest data_addr when known, else 0
+	uint64_t guest_shader2_addr = 0;
+	uint32_t queue = 0;               // guest submit queue (0 = graphics)
+	uint32_t flags = 0;
+	uint32_t dim_x = 0, dim_y = 0, dim_z = 0;
+	uint32_t vertex_count = 0, index_count = 0, instance_count = 0;
+	bool operator==(const StepKey&) const noexcept = default;
+};
+[[nodiscard]] StepKey StepKeyOf(const PassNode& node) noexcept;
+[[nodiscard]] StepKey StepKeyOf(const PassNodeDesc& desc) noexcept;
+// FNV-1a 64 over the step count and every StepKey field, in order. Bucket
+// key only: ring hits always re-verify with exact StepKey equality.
+[[nodiscard]] uint64_t TemplateFingerprint(std::span<const StepKey> steps) noexcept;
+
+struct ObservedTemplate {
+	uint64_t              fingerprint = 0;
+	uint64_t              observed_id = 0; // 1-based ring assignment order
+	uint64_t              observed_count = 0;
+	uint64_t              first_submit_serial = 0;
+	uint64_t              last_submit_serial = 0;
+	uint64_t              first_tick = 0;
+	uint64_t              last_tick = 0;
+	std::vector<StepKey>  steps;           // first-seen steps (bounded, see cpp)
+	bool                  steps_truncated = false;
+};
+
+struct RenderGraphProductionCounters {
+	uint64_t submitted = 0;          // RecordSubmit calls (enabled)
+	uint64_t recorded_segments = 0;  // non-empty segments classified
+	uint64_t recorded_ops = 0;       // ops handed to the recorder
+	uint64_t matched = 0;            // observed-ring repeat OR catalog hit
+	uint64_t mismatched = 0;         // neither (incl. first sight)
+	uint64_t catalog_matched = 0;    // subset of matched: catalog structural hit
+	uint64_t new_templates = 0;      // first sights inserted into the ring
+	uint64_t dropped = 0;            // lock contention / oversized segment / fingerprint
+	                                 // collision / export failure (see RecordSubmit)
+	uint64_t overflow_ops = 0;       // ops past the per-segment cap (walk-local mirror)
+	uint64_t suppressed = 0;         // ALWAYS 0 in this phase (record+log only)
+};
+[[nodiscard]] std::string FormatRenderGraphProductionCounters(const RenderGraphProductionCounters& c);
+
+enum class RecordOutcome : uint8_t {
+	Disabled,        // recorder/env off; nothing stored
+	Empty,           // zero-op submit (T0 cadence); counted as submitted only
+	NewObserved,     // exact sequence never seen: inserted as observed template.
+	                 // Exception: a fingerprint-colliding segment (same 64-bit
+	                 // hash, different exact sequence, no catalog hit) also
+	                 // reports NewObserved but is NOT inserted (new_templates
+	                 // unchanged; dropped++) -- see RecordSubmit.
+	ObservedRepeat,  // exact sequence seen before: replay candidate (logged only)
+	CatalogHit,      // registered PassTemplate matched structurally (logged only)
+	Contended,       // try_lock failed: dropped, counted, guest thread unblocked
+	TooLarge,        // segment over the op cap: dropped, counted
+};
+[[nodiscard]] inline const char* ToString(RecordOutcome outcome) noexcept {
+	switch (outcome) {
+		case RecordOutcome::Disabled: return "disabled";
+		case RecordOutcome::Empty: return "empty";
+		case RecordOutcome::NewObserved: return "new-observed";
+		case RecordOutcome::ObservedRepeat: return "observed-repeat";
+		case RecordOutcome::CatalogHit: return "catalog-hit";
+		case RecordOutcome::Contended: return "contended";
+		case RecordOutcome::TooLarge: return "too-large";
+	}
+	return "unknown";
+}
+
+struct RecordResult {
+	RecordOutcome outcome = RecordOutcome::Disabled;
+	uint64_t      fingerprint = 0;
+	uint64_t      observed_id = 0;       // ring id when classified (0 when n/a)
+	uint64_t      catalog_template_id = 0;
+	size_t        step_count = 0;
+};
+
+// Replay execution hook (stub contract, RG-INTEGRATE). A later phase sets
+// this via SetReplayHook AFTER per-template sign-off; TryReplaySegment
+// returns false (caller runs the frozen per-op guest path) unless ALL of:
+// replay env enabled, a hook is registered, and the caller presents an
+// exact-match request (fingerprint + steps re-verified by the hook
+// integrator). The hook must validate before recording GPU work, like
+// PassNode hooks. This phase never calls the hook: RecordSubmit does not
+// invoke TryReplaySegment, so suppressed stays 0 by construction.
+struct RenderGraphReplayRequest {
+	uint64_t                     fingerprint = 0;
+	uint64_t                     observed_id = 0;
+	uint64_t                     catalog_template_id = 0;
+	uint64_t                     tick = 0;
+	uint64_t                     submit_serial = 0;
+	std::span<const StepKey>     steps{};
+};
+using RenderGraphReplayFn = bool (*)(void* ctx, const RenderGraphReplayRequest& request);
+[[nodiscard]] bool RenderGraphReplayEnabledFromEnv() noexcept; // KYTY_NATIVE_BACKEND_RENDER_GRAPH_REPLAY
+
+class RenderGraphRecorder {
+public:
+	// `graph` is non-owning and may be null (observed-ring-only matching).
+	// The graph must outlive the recorder. Bounded work per RecordSubmit:
+	// <= kMaxOpsPerSegment ops, <= kMaxTemplates ring entries, try_lock only.
+	explicit RenderGraphRecorder(RenderGraph* graph = nullptr) noexcept : graph_(graph) {}
+	RenderGraphRecorder(const RenderGraphRecorder&) = delete;
+	RenderGraphRecorder& operator=(const RenderGraphRecorder&) = delete;
+
+	void SetGraph(RenderGraph* graph) noexcept { graph_ = graph; }
+	// Optional file export of newly observed templates (JSONL). Path is
+	// resolved once at first export from KYTY_RENDER_GRAPH_FILE when no
+	// explicit path was set; empty/unset = no export. Failures are silent
+	// (record path must never disturb submits) and counted as dropped.
+	void SetExportFilePath(std::string path);
+	void SetReplayHook(RenderGraphReplayFn fn, void* ctx) noexcept {
+		replay_fn_ = fn;
+		replay_ctx_ = ctx;
+	}
+	// Gated stub: false = fall back to the guest per-op path (see contract
+	// above). Never suppresses anything by itself.
+	[[nodiscard]] bool TryReplaySegment(const RenderGraphReplayRequest& request) const noexcept;
+
+	// Classify one submit segment. Never blocks long: try_lock on the ring
+	// mutex; on contention the segment is dropped (outcome Contended).
+	// `overflow_ops` is the walk-local count of ops already dropped past
+	// the cap before this call (folded into counters). Empty segments are
+	// counted as submitted only.
+	RecordResult RecordSubmit(std::span<const PassNodeDesc> ops, uint64_t tick, uint64_t submit_serial,
+	                          uint32_t overflow_ops = 0);
+
+	[[nodiscard]] RenderGraphProductionCounters Snapshot() const noexcept;
+	[[nodiscard]] size_t observed_template_count() const;
+	// Bounded copy of one ring entry for tests/diagnostics (noexcept-ish;
+	// empty when unknown).
+	[[nodiscard]] std::optional<ObservedTemplate> LookupObserved(uint64_t fingerprint) const;
+
+	static constexpr size_t kMaxOpsPerSegment = 1024;
+	static constexpr size_t kMaxTemplates = 2048;
+	static constexpr size_t kMaxStoredSteps = 256;
+
+private:
+	struct RingSlot {
+		ObservedTemplate entry;
+		bool             occupied = false;
+	};
+	RenderGraph* graph_;
+	RenderGraphReplayFn replay_fn_ = nullptr;
+	void*               replay_ctx_ = nullptr;
+
+	mutable std::mutex                              mutex_;
+	std::array<RingSlot, kMaxTemplates>             ring_{};
+	std::unordered_map<uint64_t, size_t>            by_fingerprint_;
+	size_t                                          ring_next_slot_ = 0; // FIFO eviction cursor
+	uint64_t                                        next_observed_id_ = 1;
+	std::FILE*                                      export_file_ = nullptr;
+	bool                                            export_init_done_ = false;
+	std::string                                   export_path_;
+	struct CounterSet {
+		std::atomic<uint64_t> submitted{0}, recorded_segments{0}, recorded_ops{0};
+		std::atomic<uint64_t> matched{0}, mismatched{0}, catalog_matched{0};
+		std::atomic<uint64_t> new_templates{0}, dropped{0}, overflow_ops{0}, suppressed{0};
+	} counters_;
+};
 
 } // namespace Libs::Graphics::NativeBackend

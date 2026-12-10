@@ -67,6 +67,31 @@ public:
 	[[nodiscard]] bool IsResident(uint64_t /*vaddr*/, uint64_t /*size*/) const override { return holds && ready; }
 };
 
+// Invalid timeline for the S5 validity guard: valid() is false and every
+// impl method would report success (Signal/Wait true, a large completed
+// value), so a false/0 result from BrokerTimelineSync can only come from
+// the guard -- and the call counters prove the impl was never invoked.
+class InvalidTimeline final : public ITimeline {
+public:
+	mutable int signal_calls = 0;
+	mutable int wait_calls = 0;
+	mutable int completed_calls = 0;
+
+	[[nodiscard]] bool valid() const noexcept override { return false; }
+	[[nodiscard]] uint64_t CompletedValue() const override {
+		completed_calls += 1;
+		return std::numeric_limits<uint64_t>::max();
+	}
+	bool Signal(uint64_t /*value*/) override {
+		signal_calls += 1;
+		return true;
+	}
+	bool Wait(uint64_t /*value*/, uint64_t /*timeout_ns*/) const override {
+		wait_calls += 1;
+		return true;
+	}
+};
+
 MemoryTrackerBackingStore::GuestRangeDescriptor MakeRange(uint64_t vaddr, uint64_t size) {
 	MemoryTrackerBackingStore::GuestRangeDescriptor desc;
 	desc.vaddr = vaddr;
@@ -95,6 +120,22 @@ int main() {
 	Check(backing.BackingIdForRange(0x100000, 8192) == 0, "same vaddr different size is a different range");
 	Check(backing.RegisterGuestRange(MakeRange(0x100000, 4096)) == id1, "re-register live range returns same token");
 	Check(backing.registered_range_count() == 1, "one live registered range");
+
+	// --- Different-size re-register retires the old token (S6 orphan fix) ---
+	const uint64_t id_orphan_old = backing.RegisterGuestRange(MakeRange(0x300000, 4096));
+	Check(id_orphan_old != 0, "orphan case: initial register");
+	Check(backing.RegisterGuestRange(MakeRange(0x300000, 4096)) == id_orphan_old, "orphan case: same-size idempotent");
+	const auto orphan_attached = broker.AttachResource(id_orphan_old);
+	const uint64_t id_orphan_new = backing.RegisterGuestRange(MakeRange(0x300000, 8192));
+	Check(id_orphan_new != 0 && id_orphan_new != id_orphan_old, "orphan case: different size mints new token");
+	Check(orphan_attached.ok && !broker.Lookup(orphan_attached.value).has_value(),
+	      "orphan case: broker Lookup lazily vanishes the stale handle");
+	Check(!backing.QueryResource(id_orphan_old).has_value(), "orphan case: old token tombstoned, not orphaned live");
+	Check(backing.BackingIdForRange(0x300000, 4096) == 0, "orphan case: old size no longer resolves");
+	Check(backing.BackingIdForRange(0x300000, 8192) == id_orphan_new, "orphan case: new size resolves to new token");
+	Check(backing.registered_range_count() == 2, "orphan case: exactly one live range for the vaddr (id1 + new)");
+	Check(backing.orphan_avoidance_count() == 1, "orphan case: orphan-avoidance counted");
+
 	Check(!backing.QueryResource(999999).has_value(), "unknown token has no descriptor");
 	{
 		const auto info = backing.QueryResource(id1);
@@ -174,6 +215,28 @@ int main() {
 	Check(receiver.ok && receiver.value.owner == BackendOwner::Fallback, "accept handoff after timeline wait");
 	Check(broker.Release(receiver.value).ok, "release receiver token");
 	Check(broker.DetachResource(h).ok, "cleanup detach");
+
+	// --- Invalid timeline: BrokerTimelineSync validity guard (S5) ---------
+	// The impl would succeed if called, so false/0 here prove the guard
+	// short-circuits before touching it; the counters pin that down.
+	InvalidTimeline invalid;
+	BrokerTimelineSync invalid_sync(broker, invalid);
+	const SyncPoint invalid_point = invalid_sync.MintPoint();
+	Check(invalid_point.valid() && invalid_point.broker_id == broker.broker_id(),
+	      "invalid timeline: MintPoint unaffected (broker clock only)");
+	Check(!invalid_sync.SignalPoint(invalid_point), "invalid timeline: SignalPoint fails fast");
+	Check(!invalid_sync.WaitFor(invalid_point, 0), "invalid timeline: WaitFor fails fast without waiting");
+	Check(!invalid_sync.IsCompleted(invalid_point), "invalid timeline: IsCompleted never reads complete");
+	Check(invalid_sync.CompletedValue() == 0, "invalid timeline: CompletedValue reads as nothing signalled");
+	Check(invalid.signal_calls == 0, "invalid timeline: impl Signal never invoked");
+	Check(invalid.wait_calls == 0, "invalid timeline: impl Wait never invoked");
+	Check(invalid.completed_calls == 0, "invalid timeline: impl CompletedValue never invoked");
+	// Guard order is validity first, so a foreign point is rejected the
+	// same way on an invalid timeline -- still without touching the impl.
+	Check(!invalid_sync.SignalPoint(foreign) && !invalid_sync.WaitFor(foreign, 0) &&
+		      !invalid_sync.IsCompleted(foreign) && invalid.signal_calls == 0 && invalid.wait_calls == 0 &&
+		      invalid.completed_calls == 0,
+	      "invalid timeline: foreign point rejected without touching impl");
 
 	std::printf("native_backend_adapter: %s (%d checks, %d failures)\n", g_failures == 0 ? "ok" : "FAILED", g_checks,
 	            g_failures);

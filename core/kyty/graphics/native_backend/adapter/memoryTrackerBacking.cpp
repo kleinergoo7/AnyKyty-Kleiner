@@ -1,5 +1,7 @@
 #include "graphics/native_backend/adapter/memoryTrackerBacking.h"
 
+#include <cinttypes>
+#include <cstdio>
 #include <limits>
 #include <utility>
 
@@ -27,11 +29,43 @@ uint64_t MemoryTrackerBackingStore::RegisterGuestRange(GuestRangeDescriptor desc
 	std::lock_guard lock(mutex_);
 	const auto existing = live_id_by_vaddr_.find(descriptor.vaddr);
 	if (existing != live_id_by_vaddr_.end()) {
-		const auto it = ranges_by_id_.find(existing->second);
+		const uint64_t old_id = existing->second;
+		const auto it = ranges_by_id_.find(old_id);
 		if (it != ranges_by_id_.end() && it->second.live && it->second.descriptor.size == descriptor.size) {
 			it->second.descriptor = std::move(descriptor); // same range, refreshed descriptor
-			return existing->second;
+			return old_id;
 		}
+		// Different size (or a stale/dead entry): retire the old token
+		// FIRST, inline under mutex_ -- calling UnregisterGuestRange()
+		// here would re-lock the non-recursive mutex_, and calling the
+		// broker (InvalidateBackingResource) from here would invert the
+		// broker->adapter lock order (broker queries QueryResource under
+		// its own mutex). The broker drops the old overlay lazily when
+		// its next Lookup/Acquire sees QueryResource(old_id) == nullopt.
+		const bool was_live = it != ranges_by_id_.end() && it->second.live;
+		const uint64_t old_size = was_live ? it->second.descriptor.size : 0;
+		if (was_live) {
+			it->second.live = false; // same tombstone as UnregisterGuestRange
+			orphan_avoidance_count_ += 1;
+			if (orphan_avoidance_count_ == 1) { // warn once per store (adapter precedent: vulkanBackend.cpp)
+				std::fprintf(stderr,
+				             "native_backend_adapter: WARNING: RegisterGuestRange(vaddr=0x%" PRIx64
+				             ", size=%" PRIu64 ") supersedes live range (vaddr=0x%" PRIx64 ", size=%" PRIu64
+				             ", backing_id=%" PRIu64 "); old token retired, broker overlay will vanish lazily\n",
+				             descriptor.vaddr, descriptor.size, descriptor.vaddr, old_size, old_id);
+				std::fflush(stderr);
+			}
+		} else {
+			// Old token unknown/already dead (should be unreachable via the
+			// public API): proceed with minting, but never leave
+			// live_id_by_vaddr_ pointing at the dead id (erased below).
+			std::fprintf(stderr,
+			             "native_backend_adapter: WARNING: RegisterGuestRange(vaddr=0x%" PRIx64
+			             ", size=%" PRIu64 ") found stale backing_id=%" PRIu64 " for vaddr; discarding it and minting a new token\n",
+			             descriptor.vaddr, descriptor.size, old_id);
+			std::fflush(stderr);
+		}
+		live_id_by_vaddr_.erase(existing);
 	}
 	uint64_t backing_id = next_backing_id_++;
 	if (backing_id == 0) backing_id = next_backing_id_++; // wrapped: 0 is the invalid token
@@ -71,6 +105,11 @@ size_t MemoryTrackerBackingStore::registered_range_count() const {
 		if (entry.live) count += 1;
 	}
 	return count;
+}
+
+uint64_t MemoryTrackerBackingStore::orphan_avoidance_count() const {
+	std::lock_guard lock(mutex_);
+	return orphan_avoidance_count_;
 }
 
 std::optional<BackingResourceInfo> MemoryTrackerBackingStore::QueryResource(uint64_t backing_id) const {

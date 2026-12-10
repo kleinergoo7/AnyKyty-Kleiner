@@ -11,10 +11,11 @@ namespace {
 constexpr uint32_t kSpirVMagic = 0x07230203u;
 
 struct RoleRange {
-	VkBuffer buffer = VK_NULL_HANDLE;
-	uint64_t begin  = 0; // words, relative to the buffer base
-	uint64_t end    = 0; // exclusive
-	bool     present = false;
+	VkBuffer   buffer = VK_NULL_HANDLE;
+	uint64_t   begin  = 0; // words, relative to the buffer base
+	uint64_t   end    = 0; // exclusive
+	bool       present = false;
+	ArgsGenRole role   = ArgsGenRole::None;
 };
 
 bool SetReject(ArgsGenReject* out, ArgsGenReject reject) noexcept {
@@ -58,73 +59,165 @@ void AccessedCounterWords(const ArgsGenDesc& desc, bool& need_lo_word, bool& nee
 	draw_word_index_out  = desc.draw_count_word_index;
 }
 
-} // namespace
-
-ArgsGenReject ValidateArgsGenDesc(const ArgsGenDesc& desc) noexcept {
-	if (!desc.write_lo && !desc.write_hi && !desc.write_draw) {
-		return ArgsGenReject::InvalidArgument;
-	}
-
-	uint32_t counter_words_off = 0, flag_words_off = 0, lo_words_off = 0, hi_words_off = 0, draw_words_off = 0;
-	// Alignment is required for every role the shader can touch, even
-	// when its write is disabled (offsets are pushed unconditionally).
-	if (!OffsetToWords(desc.counter_offset_bytes, counter_words_off) ||
-	    !OffsetToWords(desc.flag_offset_bytes, flag_words_off) ||
-	    !OffsetToWords(desc.dispatch_lo_offset_bytes, lo_words_off) ||
-	    !OffsetToWords(desc.dispatch_hi_offset_bytes, hi_words_off) ||
-	    !OffsetToWords(desc.draw_offset_bytes, draw_words_off)) {
-		return ArgsGenReject::MisalignedOffset;
-	}
-	if ((desc.draw_offset_bytes & 15u) != 0) {
-		return ArgsGenReject::MisalignedOffset;
-	}
+// Shared core of ValidateArgsGenDesc / ValidateArgsGenDescEx: identical
+// checks in identical order to the legacy function (which now delegates
+// here), additionally filling the evidence fields. Push order/ranges
+// for the overlap screen mirror the legacy RoleRange computation.
+ArgsGenValidationEvidence ValidateArgsGenDescCore(const ArgsGenDesc& desc) noexcept {
+	ArgsGenValidationEvidence ev{};
+	ev.write_lo            = desc.write_lo;
+	ev.write_hi            = desc.write_hi;
+	ev.write_draw          = desc.write_draw;
+	ev.draw_apply_halving  = desc.draw_apply_halving;
+	ev.draw_count_word_index = desc.draw_count_word_index;
+	ev.flag_required_words       = 1;
+	ev.dispatch_lo_required_words = desc.write_lo ? 1 : 0;
+	ev.dispatch_hi_required_words = desc.write_hi ? 1 : 0;
+	ev.draw_required_words       = desc.write_draw ? 4 : 0;
+	ev.counter_capacity_words    = desc.counter_capacity_words;
+	ev.flag_capacity_words       = desc.flag_capacity_words;
+	ev.dispatch_lo_capacity_words = desc.dispatch_lo_capacity_words;
+	ev.dispatch_hi_capacity_words = desc.dispatch_hi_capacity_words;
+	ev.draw_capacity_words       = desc.draw_capacity_words;
+	ev.counter_offset_bytes      = desc.counter_offset_bytes;
+	ev.flag_offset_bytes         = desc.flag_offset_bytes;
+	ev.dispatch_lo_offset_bytes  = desc.dispatch_lo_offset_bytes;
+	ev.dispatch_hi_offset_bytes  = desc.dispatch_hi_offset_bytes;
+	ev.draw_offset_bytes         = desc.draw_offset_bytes;
+	ev.counter_offset_aligned     = (desc.counter_offset_bytes & 3u) == 0;
+	ev.flag_offset_aligned        = (desc.flag_offset_bytes & 3u) == 0;
+	ev.dispatch_lo_offset_aligned = (desc.dispatch_lo_offset_bytes & 3u) == 0;
+	ev.dispatch_hi_offset_aligned = (desc.dispatch_hi_offset_bytes & 3u) == 0;
+	ev.draw_offset_aligned        = (desc.draw_offset_bytes & 3u) == 0;
+	ev.draw_offset_16byte_aligned = (desc.draw_offset_bytes & 15u) == 0;
 
 	bool need_lo_word = false, need_hi_word = false, need_draw_word = false;
 	uint32_t draw_word_index = 0;
 	AccessedCounterWords(desc, need_lo_word, need_hi_word, need_draw_word, draw_word_index);
+	ev.need_counter_word_lo   = need_lo_word;
+	ev.need_counter_word_hi   = need_hi_word;
+	ev.need_counter_word_draw = need_draw_word;
 
-	const bool reads_counters = need_lo_word || need_hi_word || need_draw_word;
+	const bool     reads_counters    = need_lo_word || need_hi_word || need_draw_word;
+	uint32_t       max_accessed_index = 0;
+	if (need_lo_word) max_accessed_index = kArgsGenCounterWordLo;
+	if (need_hi_word && kArgsGenCounterWordHi > max_accessed_index) {
+		max_accessed_index = kArgsGenCounterWordHi;
+	}
+	if (need_draw_word && draw_word_index > max_accessed_index) max_accessed_index = draw_word_index;
+	ev.counter_required_words =
+	    reads_counters ? (max_accessed_index == 0xffffffffu ? 0xffffffffu : max_accessed_index + 1u) : 0;
+
+	uint32_t counter_words_off = 0, flag_words_off = 0, lo_words_off = 0, hi_words_off = 0, draw_words_off = 0;
+	ev.counter_offset_words_valid = OffsetToWords(desc.counter_offset_bytes, counter_words_off);
+	ev.flag_offset_words_valid = OffsetToWords(desc.flag_offset_bytes, flag_words_off);
+	ev.dispatch_lo_offset_words_valid = OffsetToWords(desc.dispatch_lo_offset_bytes, lo_words_off);
+	ev.dispatch_hi_offset_words_valid = OffsetToWords(desc.dispatch_hi_offset_bytes, hi_words_off);
+	ev.draw_offset_words_valid = OffsetToWords(desc.draw_offset_bytes, draw_words_off);
+	ev.counter_offset_words     = counter_words_off;
+	ev.flag_offset_words        = flag_words_off;
+	ev.dispatch_lo_offset_words = lo_words_off;
+	ev.dispatch_hi_offset_words = hi_words_off;
+	ev.draw_offset_words        = draw_words_off;
+
+	const auto fail = [&ev](ArgsGenReject reject, ArgsGenValidationStage stage,
+	                        ArgsGenRole role) noexcept -> ArgsGenValidationEvidence {
+		ev.reject       = reject;
+		ev.stage        = stage;
+		ev.failing_role = role;
+		return ev;
+	};
+
+	if (!desc.write_lo && !desc.write_hi && !desc.write_draw) {
+		return fail(ArgsGenReject::InvalidArgument, ArgsGenValidationStage::InvalidArgument, ArgsGenRole::None);
+	}
+
+	// Alignment is required for every role the shader can touch, even
+	// when its write is disabled (offsets are pushed unconditionally).
+	// First failing offset in the legacy check order is reported.
+	if (!ev.counter_offset_words_valid) {
+		return fail(ArgsGenReject::MisalignedOffset, ArgsGenValidationStage::Alignment, ArgsGenRole::CounterBuffer);
+	}
+	if (!ev.flag_offset_words_valid) {
+		return fail(ArgsGenReject::MisalignedOffset, ArgsGenValidationStage::Alignment, ArgsGenRole::FlagWord);
+	}
+	if (!ev.dispatch_lo_offset_words_valid) {
+		return fail(ArgsGenReject::MisalignedOffset, ArgsGenValidationStage::Alignment, ArgsGenRole::DispatchLoWord);
+	}
+	if (!ev.dispatch_hi_offset_words_valid) {
+		return fail(ArgsGenReject::MisalignedOffset, ArgsGenValidationStage::Alignment, ArgsGenRole::DispatchHiWord);
+	}
+	if (!ev.draw_offset_words_valid) {
+		return fail(ArgsGenReject::MisalignedOffset, ArgsGenValidationStage::Alignment, ArgsGenRole::DrawRecord);
+	}
+	if (!ev.draw_offset_16byte_aligned) {
+		return fail(ArgsGenReject::MisalignedOffset, ArgsGenValidationStage::Alignment, ArgsGenRole::DrawRecord);
+	}
+
 	if (reads_counters) {
-		if (desc.counter_buffer == VK_NULL_HANDLE) return ArgsGenReject::NullBuffer;
+		if (desc.counter_buffer == VK_NULL_HANDLE) {
+			return fail(ArgsGenReject::NullBuffer, ArgsGenValidationStage::CounterBuffer, ArgsGenRole::CounterBuffer);
+		}
 		if (need_lo_word && desc.counter_capacity_words <= kArgsGenCounterWordLo) {
-			return ArgsGenReject::CounterWordOutOfRange;
+			return fail(ArgsGenReject::CounterWordOutOfRange, ArgsGenValidationStage::CounterCapacity,
+			            ArgsGenRole::CounterWordLo);
 		}
 		if (need_hi_word && desc.counter_capacity_words <= kArgsGenCounterWordHi) {
-			return ArgsGenReject::CounterWordOutOfRange;
+			return fail(ArgsGenReject::CounterWordOutOfRange, ArgsGenValidationStage::CounterCapacity,
+			            ArgsGenRole::CounterWordHi);
 		}
-		if (need_draw_word &&
-		    static_cast<uint64_t>(draw_word_index) >= desc.counter_capacity_words) {
-			return ArgsGenReject::CounterWordOutOfRange;
+		if (need_draw_word && static_cast<uint64_t>(draw_word_index) >= desc.counter_capacity_words) {
+			return fail(ArgsGenReject::CounterWordOutOfRange, ArgsGenValidationStage::CounterCapacity,
+			            ArgsGenRole::CounterWordDraw);
 		}
-		if (static_cast<uint64_t>(counter_words_off) + desc.counter_capacity_words > 0xffffffffull &&
-		    reads_counters) {
-			// The shader indexes counter_offset_words + word; the sum must
-			// stay inside u32. Capacities are integrator-derived buffer
-			// sizes, so this only fires on inconsistent descriptors.
-			const uint64_t max_index = need_draw_word ? draw_word_index
-			                              : need_hi_word ? kArgsGenCounterWordHi
-			                                           : kArgsGenCounterWordLo;
-			if (static_cast<uint64_t>(counter_words_off) + max_index > 0xffffffffull) {
-				return ArgsGenReject::OffsetOverflow;
-			}
+		// The shader indexes counter_offset_words + word for every word
+		// it reads; the highest such sum must stay inside u32. The
+		// checked index is that true maximum (checked == max), so a
+		// draw word below 4/5 can no longer mask an overflowing lo/hi
+		// word. Reject-only tightening: in-range sums still pass.
+		ev.counter_max_access_index_words =
+		    static_cast<uint64_t>(counter_words_off) + max_accessed_index;
+		ev.counter_checked_access_index_words = ev.counter_max_access_index_words;
+		if (ev.counter_max_access_index_words > 0xffffffffull) {
+			return fail(ArgsGenReject::OffsetOverflow, ArgsGenValidationStage::CounterOffsetOverflow,
+			            ArgsGenRole::CounterBuffer);
 		}
 	}
 
 	// The halving decision always reads the flag word on-device.
-	if (desc.flag_buffer == VK_NULL_HANDLE) return ArgsGenReject::NullBuffer;
-	if (desc.flag_capacity_words < 1) return ArgsGenReject::FlagWordOutOfRange;
+	if (desc.flag_buffer == VK_NULL_HANDLE) {
+		return fail(ArgsGenReject::NullBuffer, ArgsGenValidationStage::FlagWord, ArgsGenRole::FlagWord);
+	}
+	if (desc.flag_capacity_words < 1) {
+		return fail(ArgsGenReject::FlagWordOutOfRange, ArgsGenValidationStage::FlagWord, ArgsGenRole::FlagWord);
+	}
 
 	if (desc.write_lo) {
-		if (desc.dispatch_lo_buffer == VK_NULL_HANDLE) return ArgsGenReject::NullBuffer;
-		if (desc.dispatch_lo_capacity_words < 1) return ArgsGenReject::DispatchLoOutOfRange;
+		if (desc.dispatch_lo_buffer == VK_NULL_HANDLE) {
+			return fail(ArgsGenReject::NullBuffer, ArgsGenValidationStage::DispatchLo, ArgsGenRole::DispatchLoWord);
+		}
+		if (desc.dispatch_lo_capacity_words < 1) {
+			return fail(ArgsGenReject::DispatchLoOutOfRange, ArgsGenValidationStage::DispatchLo,
+			            ArgsGenRole::DispatchLoWord);
+		}
 	}
 	if (desc.write_hi) {
-		if (desc.dispatch_hi_buffer == VK_NULL_HANDLE) return ArgsGenReject::NullBuffer;
-		if (desc.dispatch_hi_capacity_words < 1) return ArgsGenReject::DispatchHiOutOfRange;
+		if (desc.dispatch_hi_buffer == VK_NULL_HANDLE) {
+			return fail(ArgsGenReject::NullBuffer, ArgsGenValidationStage::DispatchHi, ArgsGenRole::DispatchHiWord);
+		}
+		if (desc.dispatch_hi_capacity_words < 1) {
+			return fail(ArgsGenReject::DispatchHiOutOfRange, ArgsGenValidationStage::DispatchHi,
+			            ArgsGenRole::DispatchHiWord);
+		}
 	}
 	if (desc.write_draw) {
-		if (desc.draw_buffer == VK_NULL_HANDLE) return ArgsGenReject::NullBuffer;
-		if (desc.draw_capacity_words < 4) return ArgsGenReject::DrawRecordOutOfRange;
+		if (desc.draw_buffer == VK_NULL_HANDLE) {
+			return fail(ArgsGenReject::NullBuffer, ArgsGenValidationStage::DrawRecord, ArgsGenRole::DrawRecord);
+		}
+		if (desc.draw_capacity_words < 4) {
+			return fail(ArgsGenReject::DrawRecordOutOfRange, ArgsGenValidationStage::DrawRecord,
+			            ArgsGenRole::DrawRecord);
+		}
 	}
 
 	// Aliasing: same VkBuffer in several roles is allowed only when the
@@ -132,33 +225,50 @@ ArgsGenReject ValidateArgsGenDesc(const ArgsGenDesc& desc) noexcept {
 	// locals before storing) or disjoint. Partial overlap is rejected.
 	std::array<RoleRange, 8> ranges{}; // <=3 counter words + flag + lo + hi + draw
 	uint32_t range_count = 0;
-	auto push_range = [&](VkBuffer buffer, uint32_t words_off, uint32_t length) {
+	auto push_range = [&](VkBuffer buffer, uint32_t words_off, uint32_t length, ArgsGenRole role) {
 		RoleRange& r      = ranges[range_count++];
 		r.buffer          = buffer;
 		r.begin           = words_off;
 		r.end            = static_cast<uint64_t>(words_off) + length;
 		r.present         = true;
+		r.role            = role;
 	};
 	// Word-precise counter ranges: the shader touches only the words
 	// its enabled writes need (4, 5, and/or the draw index).
-	if (need_lo_word) push_range(desc.counter_buffer, counter_words_off + kArgsGenCounterWordLo, 1);
-	if (need_hi_word) push_range(desc.counter_buffer, counter_words_off + kArgsGenCounterWordHi, 1);
-	if (need_draw_word) push_range(desc.counter_buffer, counter_words_off + draw_word_index, 1);
-	push_range(desc.flag_buffer, flag_words_off, 1);
-	if (desc.write_lo) push_range(desc.dispatch_lo_buffer, lo_words_off, 1);
-	if (desc.write_hi) push_range(desc.dispatch_hi_buffer, hi_words_off, 1);
-	if (desc.write_draw) push_range(desc.draw_buffer, draw_words_off, 4);
+	if (need_lo_word) push_range(desc.counter_buffer, counter_words_off + kArgsGenCounterWordLo, 1, ArgsGenRole::CounterWordLo);
+	if (need_hi_word) push_range(desc.counter_buffer, counter_words_off + kArgsGenCounterWordHi, 1, ArgsGenRole::CounterWordHi);
+	if (need_draw_word) push_range(desc.counter_buffer, counter_words_off + draw_word_index, 1, ArgsGenRole::CounterWordDraw);
+	push_range(desc.flag_buffer, flag_words_off, 1, ArgsGenRole::FlagWord);
+	if (desc.write_lo) push_range(desc.dispatch_lo_buffer, lo_words_off, 1, ArgsGenRole::DispatchLoWord);
+	if (desc.write_hi) push_range(desc.dispatch_hi_buffer, hi_words_off, 1, ArgsGenRole::DispatchHiWord);
+	if (desc.write_draw) push_range(desc.draw_buffer, draw_words_off, 4, ArgsGenRole::DrawRecord);
 	for (uint32_t i = 0; i < range_count; ++i) {
 		for (uint32_t j = i + 1; j < range_count; ++j) {
 			if (ranges[i].buffer != ranges[j].buffer) continue;
 			if (ranges[i].begin == ranges[j].begin && ranges[i].end == ranges[j].end) continue; // read-first safe
 			if (ranges[i].begin < ranges[j].end && ranges[j].begin < ranges[i].end) {
-				return ArgsGenReject::PartialOverlap;
+				ev.overlap_role_a        = ranges[i].role;
+				ev.overlap_role_b        = ranges[j].role;
+				ev.overlap_a_begin_words = ranges[i].begin;
+				ev.overlap_a_end_words   = ranges[i].end;
+				ev.overlap_b_begin_words = ranges[j].begin;
+				ev.overlap_b_end_words   = ranges[j].end;
+				return fail(ArgsGenReject::PartialOverlap, ArgsGenValidationStage::PartialOverlap, ranges[j].role);
 			}
 		}
 	}
 
-	return ArgsGenReject::None;
+	return ev;
+}
+
+} // namespace
+
+ArgsGenReject ValidateArgsGenDesc(const ArgsGenDesc& desc) noexcept {
+	return ValidateArgsGenDescCore(desc).reject;
+}
+
+ArgsGenValidationEvidence ValidateArgsGenDescEx(const ArgsGenDesc& desc) noexcept {
+	return ValidateArgsGenDescCore(desc);
 }
 
 const char* ArgsGenRejectName(ArgsGenReject reject) noexcept {
@@ -174,6 +284,39 @@ const char* ArgsGenRejectName(ArgsGenReject reject) noexcept {
 	case ArgsGenReject::DrawRecordOutOfRange: return "draw-record-out-of-range";
 	case ArgsGenReject::OffsetOverflow: return "offset-overflow";
 	case ArgsGenReject::PartialOverlap: return "partial-overlap";
+	}
+	return "unknown";
+}
+
+const char* ArgsGenRoleName(ArgsGenRole role) noexcept {
+	switch (role) {
+	case ArgsGenRole::None: return "none";
+	case ArgsGenRole::CounterBuffer: return "counter-buffer";
+	case ArgsGenRole::CounterWordLo: return "counter-word-lo";
+	case ArgsGenRole::CounterWordHi: return "counter-word-hi";
+	case ArgsGenRole::CounterWordDraw: return "counter-word-draw";
+	case ArgsGenRole::FlagWord: return "flag-word";
+	case ArgsGenRole::DispatchLoWord: return "dispatch-lo-word";
+	case ArgsGenRole::DispatchHiWord: return "dispatch-hi-word";
+	case ArgsGenRole::DrawRecord: return "draw-record";
+	}
+	return "unknown";
+}
+
+const char* ArgsGenValidationStageName(ArgsGenValidationStage stage) noexcept {
+	switch (stage) {
+	case ArgsGenValidationStage::None: return "none";
+	case ArgsGenValidationStage::InvalidArgument: return "invalid-argument";
+	case ArgsGenValidationStage::Alignment: return "alignment";
+	case ArgsGenValidationStage::CounterBuffer: return "counter-buffer";
+	case ArgsGenValidationStage::CounterCapacity: return "counter-capacity";
+	case ArgsGenValidationStage::CounterOffsetOverflow: return "counter-offset-overflow";
+	case ArgsGenValidationStage::FlagWord: return "flag-word";
+	case ArgsGenValidationStage::DispatchLo: return "dispatch-lo";
+	case ArgsGenValidationStage::DispatchHi: return "dispatch-hi";
+	case ArgsGenValidationStage::DrawRecord: return "draw-record";
+	case ArgsGenValidationStage::PartialOverlap: return "partial-overlap";
+	case ArgsGenValidationStage::RecordPreconditions: return "record-preconditions";
 	}
 	return "unknown";
 }
@@ -253,6 +396,125 @@ bool ArgsGenHostModel(const ArgsGenHostInputs& in, ArgsGenHostOutputs& out) noex
 		out.draw[3]      = in.first_instance;
 	}
 	return true;
+}
+
+ArgsGenHostEvidence ArgsGenGuestReferenceEx(const ArgsGenHostInputs& in) noexcept {
+	ArgsGenHostEvidence ev{};
+	ev.flags                = in.flags;
+	ev.halve_condition      = ArgsGenHalveCondition(in.flags);
+	ev.counter_words        = in.counter_words;
+	ev.counters_present     = in.counters != nullptr;
+	ev.write_lo             = in.write_lo;
+	ev.write_hi             = in.write_hi;
+	ev.write_draw           = in.write_draw;
+	ev.draw_apply_halving   = in.draw_apply_halving;
+	ev.draw_count_word_index = in.draw_count_word_index;
+	ev.need_counter_word_lo =
+	    in.write_lo || (in.write_draw && in.draw_count_word_index == kArgsGenCounterWordLo);
+	ev.need_counter_word_hi =
+	    in.write_hi || (in.write_draw && in.draw_count_word_index == kArgsGenCounterWordHi);
+	ev.need_counter_word_draw = in.write_draw && in.draw_count_word_index != kArgsGenCounterWordLo &&
+	                            in.draw_count_word_index != kArgsGenCounterWordHi;
+	// Staged sources actually read (null-guarded; values meaningful
+	// only when the matching in_range flag is set).
+	if (in.counters != nullptr) {
+		if (ev.need_counter_word_lo && in.counter_words > kArgsGenCounterWordLo) {
+			ev.counter_lo_in_range = true;
+			ev.counter_lo_value    = in.counters[kArgsGenCounterWordLo];
+		}
+		if (ev.need_counter_word_hi && in.counter_words > kArgsGenCounterWordHi) {
+			ev.counter_hi_in_range = true;
+			ev.counter_hi_value    = in.counters[kArgsGenCounterWordHi];
+		}
+		if (in.write_draw && in.draw_count_word_index < in.counter_words) {
+			ev.counter_draw_in_range = true;
+			ev.counter_draw_value    = in.counters[in.draw_count_word_index];
+		}
+	}
+
+	const auto fail = [&ev](ArgsGenReject reject, ArgsGenRole role) noexcept -> ArgsGenHostEvidence {
+		ev.reject       = reject;
+		ev.failing_role = role;
+		ev.outputs      = {};
+		return ev;
+	};
+
+	if (!in.write_lo && !in.write_hi && !in.write_draw) {
+		return fail(ArgsGenReject::InvalidArgument, ArgsGenRole::None);
+	}
+	if (in.counters == nullptr) {
+		const ArgsGenRole role = ev.need_counter_word_lo     ? ArgsGenRole::CounterWordLo
+		                         : ev.need_counter_word_hi ? ArgsGenRole::CounterWordHi
+		                                                    : ArgsGenRole::CounterWordDraw;
+		return fail(ArgsGenReject::NullBuffer, role);
+	}
+	if (in.write_lo && !ev.counter_lo_in_range) {
+		return fail(ArgsGenReject::CounterWordOutOfRange, ArgsGenRole::CounterWordLo);
+	}
+	if (in.write_hi && !ev.counter_hi_in_range) {
+		return fail(ArgsGenReject::CounterWordOutOfRange, ArgsGenRole::CounterWordHi);
+	}
+	if (in.write_draw && !ev.counter_draw_in_range) {
+		return fail(ArgsGenReject::CounterWordOutOfRange, ArgsGenRole::CounterWordDraw);
+	}
+
+	// All reads proven in-range: guest formulation (lo, hi, draw), all
+	// inputs already staged above -- no partial outputs on failure.
+	const bool halve = ev.halve_condition != 0;
+	if (in.write_lo) {
+		ev.outputs.lo_written = true;
+		ev.outputs.lo         = halve ? (ev.counter_lo_value >> 1u) : ev.counter_lo_value;
+	}
+	if (in.write_hi) {
+		ev.outputs.hi_written = true;
+		ev.outputs.hi         = ev.counter_hi_value;
+	}
+	if (in.write_draw) {
+		uint32_t count = ev.counter_draw_value;
+		if (in.draw_apply_halving && halve) count >>= 1u;
+		ev.outputs.draw_written = true;
+		ev.outputs.draw[0]      = count;
+		ev.outputs.draw[1]      = in.instances;
+		ev.outputs.draw[2]      = in.first_vertex;
+		ev.outputs.draw[3]      = in.first_instance;
+	}
+	ev.reject = ArgsGenReject::None;
+	return ev;
+}
+
+ArgsGenDifferentialEvidence CheckArgsGenHostDifferential(const ArgsGenHostInputs& in) noexcept {
+	ArgsGenDifferentialEvidence result{};
+	result.guest        = ArgsGenGuestReferenceEx(in);
+	result.guest_ok     = result.guest.ok();
+	ArgsGenHostOutputs host_outputs{};
+	result.host_model_ok = ArgsGenHostModel(in, host_outputs);
+	// Normalize a refused side to empty outputs before comparing, so a
+	// legacy partial fill can never masquerade as agreement.
+	result.host_model_outputs = result.host_model_ok ? host_outputs : ArgsGenHostOutputs{};
+	const ArgsGenHostOutputs guest_outputs = result.guest_ok ? result.guest.outputs : ArgsGenHostOutputs{};
+
+	uint32_t mask = 0;
+	if (guest_outputs.lo_written != result.host_model_outputs.lo_written ||
+	    guest_outputs.lo != result.host_model_outputs.lo) {
+		mask |= kArgsGenDiffMismatchLo;
+	}
+	if (guest_outputs.hi_written != result.host_model_outputs.hi_written ||
+	    guest_outputs.hi != result.host_model_outputs.hi) {
+		mask |= kArgsGenDiffMismatchHi;
+	}
+	if (guest_outputs.draw_written != result.host_model_outputs.draw_written ||
+	    guest_outputs.draw[0] != result.host_model_outputs.draw[0]) {
+		mask |= kArgsGenDiffMismatchDrawCount;
+	}
+	if (guest_outputs.draw_written && result.host_model_outputs.draw_written &&
+	    (guest_outputs.draw[1] != result.host_model_outputs.draw[1] ||
+	     guest_outputs.draw[2] != result.host_model_outputs.draw[2] ||
+	     guest_outputs.draw[3] != result.host_model_outputs.draw[3])) {
+		mask |= kArgsGenDiffMismatchDrawRest;
+	}
+	result.mismatch_mask = mask;
+	result.outputs_match = (result.guest_ok == result.host_model_ok) && mask == 0;
+	return result;
 }
 
 ArgsGenPipelineResult CreateArgsGenPipeline(VkDevice device, const VulkanDispatch& dispatch,
@@ -353,18 +615,35 @@ void DestroyArgsGenPipeline(VkDevice device, const VulkanDispatch& dispatch,
 	pipeline = {};
 }
 
-bool RecordArgsGen(VkCommandBuffer cmd, const VulkanDispatch& dispatch, const ArgsGenPipeline& pipeline,
-                   VkDescriptorSet set, const ArgsGenDesc& desc, ArgsGenReject* reject_out) noexcept {
+namespace {
+
+// Shared core of RecordArgsGen / RecordArgsGenEx. Bodies and check
+// order are the legacy RecordArgsGen ones; `evidence_out` (Ex only)
+// is pre-filled from ValidateArgsGenDescEx so descriptor detail
+// survives even a RecordPreconditions override of reject/stage.
+bool RecordArgsGenImpl(VkCommandBuffer cmd, const VulkanDispatch& dispatch, const ArgsGenPipeline& pipeline,
+                       VkDescriptorSet set, const ArgsGenDesc& desc, ArgsGenReject* reject_out,
+                       ArgsGenValidationEvidence* evidence_out) noexcept {
+	if (evidence_out != nullptr) *evidence_out = ValidateArgsGenDescEx(desc);
+	const auto fail_record = [&](ArgsGenReject reject) noexcept -> bool {
+		if (evidence_out != nullptr) {
+			evidence_out->reject       = reject;
+			evidence_out->stage        = ArgsGenValidationStage::RecordPreconditions;
+			evidence_out->failing_role = ArgsGenRole::None;
+		}
+		return SetReject(reject_out, reject);
+	};
 	if (cmd == VK_NULL_HANDLE || set == VK_NULL_HANDLE || !pipeline.valid()) {
-		return SetReject(reject_out, ArgsGenReject::InvalidArgument);
+		return fail_record(ArgsGenReject::InvalidArgument);
 	}
-	const ArgsGenReject validation = ValidateArgsGenDesc(desc);
+	const ArgsGenReject validation =
+	    evidence_out != nullptr ? evidence_out->reject : ValidateArgsGenDesc(desc);
 	if (validation != ArgsGenReject::None) return SetReject(reject_out, validation);
 
 	if (dispatch.cmd_bind_pipeline == nullptr || dispatch.cmd_bind_descriptor_sets == nullptr ||
 	    dispatch.cmd_push_constants == nullptr || dispatch.cmd_dispatch == nullptr ||
 	    (desc.barrier_before && dispatch.cmd_pipeline_barrier == nullptr)) {
-		return SetReject(reject_out, ArgsGenReject::InvalidArgument);
+		return fail_record(ArgsGenReject::InvalidArgument);
 	}
 
 	uint32_t counter_words_off = 0, flag_words_off = 0, lo_words_off = 0, hi_words_off = 0, draw_words_off = 0;
@@ -425,6 +704,19 @@ bool RecordArgsGen(VkCommandBuffer cmd, const VulkanDispatch& dispatch, const Ar
 	dispatch.cmd_dispatch(cmd, 1, 1, 1);
 	if (reject_out != nullptr) *reject_out = ArgsGenReject::None;
 	return true;
+}
+
+} // namespace
+
+bool RecordArgsGen(VkCommandBuffer cmd, const VulkanDispatch& dispatch, const ArgsGenPipeline& pipeline,
+                   VkDescriptorSet set, const ArgsGenDesc& desc, ArgsGenReject* reject_out) noexcept {
+	return RecordArgsGenImpl(cmd, dispatch, pipeline, set, desc, reject_out, nullptr);
+}
+
+bool RecordArgsGenEx(VkCommandBuffer cmd, const VulkanDispatch& dispatch, const ArgsGenPipeline& pipeline,
+                     VkDescriptorSet set, const ArgsGenDesc& desc, ArgsGenReject* reject_out,
+                     ArgsGenValidationEvidence* evidence_out) noexcept {
+	return RecordArgsGenImpl(cmd, dispatch, pipeline, set, desc, reject_out, evidence_out);
 }
 
 } // namespace Libs::Graphics::NativeBackend

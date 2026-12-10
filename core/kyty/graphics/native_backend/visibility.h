@@ -83,6 +83,15 @@ inline constexpr uint32_t kVisibilityPushConstantSize     = 32;
 inline constexpr uint32_t kVisibilityRequiredSubgroupSize = 64;
 inline constexpr uint32_t kVisibilityPosInfBits           = 0x7f800000u;
 inline constexpr uint32_t kVisibilityNegInfBits           = 0xff800000u;
+// Hook slot-layout hypothesis (renderCompute.cpp DispatchIndirectThreads,
+// unproven until shadow evidence derives it): 48-byte staging slots, the
+// sentinel word at slot word 0, the 24-byte record at slot +16 bytes.
+inline constexpr uint32_t kVisibilitySlotBytes                 = 48;
+inline constexpr uint32_t kVisibilitySlotWords                 = kVisibilitySlotBytes / sizeof(uint32_t);
+inline constexpr uint32_t kVisibilitySlotSentinelWordOffset    = 0;
+inline constexpr uint32_t kVisibilitySlotRecordWordOffset      = 4; // +16 bytes
+inline constexpr uint32_t kVisibilitySlotSentinel30            = 30;
+inline constexpr uint32_t kVisibilitySlotSentinelMinusOne      = 0xffffffffu;
 
 [[nodiscard]] constexpr uint32_t VisibilityChunkCount(uint32_t count) noexcept {
 	return count == 0 ? 0 : (count - 1) / kVisibilityWorkgroupSize + 1;
@@ -200,6 +209,80 @@ static_assert(sizeof(VisibilityPushConstants) == kVisibilityPushConstantSize);
 // recording is proven in-range and semantically gated. Never clamps.
 [[nodiscard]] VisibilityReject ValidateVisibilityDesc(const VisibilityDesc& desc) noexcept;
 
+// Diagnostics evidence for ValidateVisibilityDesc: the aggregate reject
+// (identical, gate for gate and in the same order, to the value
+// ValidateVisibilityDesc returns for the same desc) plus per-proof
+// detail so the consumer can log WHY without re-deriving anything.
+// Scalar echoes and the simple provenance/capacity comparisons are
+// populated even when an earlier gate fails; sequential gate flags
+// (offsets_word_aligned, buffers_present, offset_no_overflow,
+// header_*_in_range, ranges_disjoint) are set only when that gate was
+// reached and passed, so false there means "failed or not reached".
+//
+// live_mask_popcount / any_live_nan are SUPPLEMENTARY host-screen
+// results over the optional caller-supplied arrays (not over desc,
+// which carries no host pointers): they never change reject, and in
+// particular a clean host NaN screen here does NOT promote the desc
+// live_nan_screened_proven gate -- the integrator must still set that
+// flag itself after screening the arrays it binds, exactly as before.
+// When live_words is non-null it must cover desc.count words; when
+// candidates is non-null (and a NaN screen is wanted) it must cover
+// 6*desc.count words; lengths cannot be checked from raw pointers.
+// live_mask_popcount_valid is true iff live_words was supplied (or
+// count==0, vacuously); live_nan_screen_valid is true iff both arrays
+// were supplied (or count==0, vacuously).
+struct VisibilityDescEvidence {
+	VisibilityReject      reject                      = VisibilityReject::InvalidArgument;
+	bool                  proven                      = false;
+	[[nodiscard]] explicit operator bool() const noexcept { return proven; }
+
+	uint32_t              count                       = 0;
+	VisibilityCountSource count_source                = VisibilityCountSource::Unknown;
+	uint32_t              candidate_capacity_records  = 0;
+	uint32_t              live_mask_capacity_words    = 0;
+	uint32_t              output_capacity_records     = 0;
+	uint32_t              header_capacity_words       = 0;
+	VisibilityLiveSource  live_source                 = VisibilityLiveSource::Unknown;
+	uint32_t              subgroup_size_declared      = 0; // desc value; 0 = pipeline's
+	uint32_t              subgroup_size_used          = 0; // declared, or required when 0
+	uint32_t              subgroup_size_required      = kVisibilityRequiredSubgroupSize;
+	uint32_t              chunk_count                 = 0; // VisibilityChunkCount(count)
+
+	bool subgroup_proven                = false;
+	bool live_nan_screened_proven       = false; // desc flag echo (the actual gate)
+	bool live_source_proven             = false;
+	bool count_source_proven            = false;
+	bool count_within_candidate_capacity = false;
+	bool count_within_mask_capacity      = false;
+	bool count_within_output_capacity    = false;
+	bool count_proven                    = false; // ValidateVisibilityCount aggregate
+	bool offsets_word_aligned            = false;
+	bool offsets_record_aligned          = false;
+	bool buffers_present                 = false;
+	bool offset_no_overflow              = false;
+	bool header_count_in_range           = false;
+	bool header_merged_in_range          = false;
+	bool ranges_disjoint                 = false;
+
+	bool     live_mask_popcount_valid      = false;
+	uint32_t live_mask_popcount            = 0;
+	bool     live_nan_screen_valid         = false;
+	bool     any_live_nan                  = false;
+	int64_t  first_live_nan_candidate      = -1;
+	uint32_t first_live_nan_component      = 0xffffffffu; // valid iff first_live_nan_candidate >= 0
+	uint32_t live_nan_record_count         = 0;
+	uint32_t live_nan_component_count      = 0;
+};
+
+// ExplainVisibilityDesc is ValidateVisibilityDesc plus the evidence
+// above; ValidateVisibilityDescEx is an alias with the same semantics.
+[[nodiscard]] VisibilityDescEvidence ExplainVisibilityDesc(const VisibilityDesc& desc,
+                                                           const uint32_t* live_words = nullptr,
+                                                           const uint32_t* candidates = nullptr) noexcept;
+[[nodiscard]] VisibilityDescEvidence ValidateVisibilityDescEx(const VisibilityDesc& desc,
+                                                              const uint32_t* live_words = nullptr,
+                                                              const uint32_t* candidates = nullptr) noexcept;
+
 struct VisibilityPipeline {
 	VkDescriptorSetLayout set_layout    = VK_NULL_HANDLE;
 	VkPipelineLayout      layout        = VK_NULL_HANDLE;
@@ -249,6 +332,8 @@ void DestroyVisibilityPipeline(VkDevice device, const VulkanDispatch& dispatch,
                                            VisibilityReject* reject_out = nullptr) noexcept;
 
 [[nodiscard]] const char* VisibilityRejectName(VisibilityReject reject) noexcept;
+[[nodiscard]] const char* VisibilityCountSourceName(VisibilityCountSource source) noexcept;
+[[nodiscard]] const char* VisibilityLiveSourceName(VisibilityLiveSource source) noexcept;
 
 // Host-side models (no Vulkan), used by the offline differential test
 // and available to the integrator for shadow checks. Both are pure
@@ -273,6 +358,57 @@ struct VisibilityHostInput {
 
 [[nodiscard]] bool VisibilityGuestReference(const VisibilityHostInput& in) noexcept;
 [[nodiscard]] bool VisibilityNativeHostModel(const VisibilityHostInput& in) noexcept;
+
+// Pure host layout probe over a raw staged-candidate word dump (e.g.
+// the hook's downloaded S words): classifies one slot-layout hypothesis
+// without Vulkan, allocation, or any recording decision. The default
+// layout is the hook hypothesis above; alternate stride/offsets can be
+// probed against the same dump to derive the real layout from s-dump
+// evidence before any consumer trusts it. Semantics mirror the hook
+// scan exactly: a slot is a sentinel iff its sentinel word is 30 or
+// 0xffffffff; a slot terminates the scan iff it is a sentinel AND its
+// record is the {+inf,+inf,+inf,-inf,-inf,-inf} identity; the candidate
+// count is the terminator slot index; a candidate is live iff its slot
+// is not a sentinel. Invalid layout (stride too small for the record,
+// sentinel/record offsets out of range or overlapping) and a null
+// buffer with nonzero word_count are reported, never clamped.
+enum class VisibilitySlotLayoutClass : uint8_t {
+	InvalidInput = 0,
+	InvalidLayout,
+	NoCompleteSlot,
+	NoTerminator,
+	Terminated,
+};
+
+struct VisibilitySlotLayout {
+	uint32_t stride_words          = kVisibilitySlotWords;
+	uint32_t sentinel_word_offset  = kVisibilitySlotSentinelWordOffset;
+	uint32_t record_word_offset    = kVisibilitySlotRecordWordOffset;
+};
+
+struct VisibilitySlotProbe {
+	VisibilitySlotLayoutClass classification = VisibilitySlotLayoutClass::InvalidInput;
+	bool     terminated                = false; // classification == Terminated
+	int64_t  terminator_slot           = -1;    // == candidate_count when terminated
+	uint32_t candidate_count           = 0;     // slots before terminator (all complete slots if none)
+	uint32_t live_popcount             = 0;     // non-sentinel candidates counted above
+	uint32_t sentinel_popcount         = 0;     // sentinel (dead) candidates counted above
+	uint32_t slots_scanned             = 0;     // complete slots examined, incl. terminator
+	uint32_t trailing_words            = 0;     // words after the last complete slot (valid layout only)
+	bool     first_slot_present        = false;
+	uint32_t first_slot_sentinel_word  = 0;     // sentinel word of slot 0 (valid iff first_slot_present)
+	bool     first_slot_is_sentinel    = false;
+	bool     first_slot_is_live        = false; // present and not a sentinel
+	bool     any_live_nan              = false;
+	int64_t  first_live_nan_slot       = -1;
+	uint32_t first_live_nan_component  = 0xffffffffu; // valid iff first_live_nan_slot >= 0
+	uint32_t live_nan_record_count     = 0;
+	uint32_t live_nan_component_count  = 0;
+};
+
+[[nodiscard]] VisibilitySlotProbe ProbeVisibilitySlotLayout(const uint32_t* words, uint32_t word_count,
+                                                            const VisibilitySlotLayout& layout = {}) noexcept;
+[[nodiscard]] const char* VisibilitySlotLayoutClassName(VisibilitySlotLayoutClass classification) noexcept;
 
 // IEEE-order key helpers shared by the models (and the exact predicate
 // the GLSL order_key implements): keys order -inf < finite < +inf

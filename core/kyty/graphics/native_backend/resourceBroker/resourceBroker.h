@@ -34,7 +34,10 @@
 //     DeriveBarriers() is computed from those declarations.
 //
 // This component owns no GPU resources and submits nothing. All public
-// methods are mutex-guarded. No exceptions, no RTTI, no Vulkan.
+// state-touching methods are mutex-guarded (broker_id()/backing_store()
+// read immutable construction-time state). Backing-store queries run under
+// mutex_: implementations must not call back into the broker. No exceptions,
+// no RTTI, no Vulkan.
 
 #include "graphics/native_backend/resourceBroker/commandTemplate.h"
 #include "graphics/native_backend/resourceBroker/resourceTypes.h"
@@ -63,16 +66,16 @@ public:
 	// UnknownResource if the backing store does not know backing_id, and
 	// AlreadyAttached if an overlay is already live for it. Re-attaching
 	// after Detach/Invalidate yields the next generation.
-	BrokerResult<ResourceHandle> AttachResource(uint64_t backing_id);
+	[[nodiscard]] BrokerResult<ResourceHandle> AttachResource(uint64_t backing_id);
 	// Ends broker oversight without freeing the backing resource. Fails with
 	// StillReferenced while any token is active or a handoff is pending.
 	// Bumps the generation: the detached handle is stale from now on.
-	StatusResult DetachResource(ResourceHandle handle);
+	[[nodiscard]] StatusResult DetachResource(ResourceHandle handle);
 	// Backing-store-initiated invalidation (tracker/cache destroy path).
 	// Unlike Detach this is forced: active tokens and any pending handoff
 	// are dropped (later Release/Accept calls fail), the generation is
 	// bumped and pass usages are discarded. Unknown backing_id fails.
-	StatusResult InvalidateBackingResource(uint64_t backing_id);
+	[[nodiscard]] StatusResult InvalidateBackingResource(uint64_t backing_id);
 	// Forgets a detached (non-attached) overlay tombstone, freeing its
 	// per-backing_id map entry. PRECONDITION: the backing store guarantees
 	// this backing_id is never reused (MemoryTrackerBackingStore's monotonic
@@ -81,7 +84,7 @@ public:
 	// next incarnation). Fails UnknownResource with no tombstone and
 	// StillReferenced while attached. The next Attach of a pruned id starts
 	// again at generation 1, which is exactly why the precondition matters.
-	StatusResult PruneDetachedOverlay(uint64_t backing_id);
+	[[nodiscard]] StatusResult PruneDetachedOverlay(uint64_t backing_id);
 	// Live merged view: overlay owner/refcount + backing desc/residency/
 	// dirty state. Nullopt for stale handles or vanished backing resources.
 	// Vanish is detected lazily here: a handle whose backing resource has
@@ -98,20 +101,20 @@ public:
 	// --- Per-pass usage declarations ------------------------------------
 	// Declarations for the same handle merge by access mode. Handles are
 	// validated against the overlay+backing (stale handles never recorded).
-	StatusResult DeclareUsage(PassId pass, std::span<const UsageDeclaration> declarations);
-	StatusResult DeclareUsage(PassId pass, UsageDeclaration declaration); // single-declaration convenience
+	[[nodiscard]] StatusResult DeclareUsage(PassId pass, std::span<const UsageDeclaration> declarations);
+	[[nodiscard]] StatusResult DeclareUsage(PassId pass, UsageDeclaration declaration); // single-declaration convenience
 	// One merged barrier requirement per declared handle, in first-use order.
 	// An undeclared pass yields an empty (successful) list; Acquire() is the
 	// gate that requires a declaration.
 	[[nodiscard]] BrokerResult<std::vector<BarrierRequirement>> DeriveBarriers(PassId pass) const;
-	StatusResult ClearPassUsage(PassId pass);
+	[[nodiscard]] StatusResult ClearPassUsage(PassId pass);
 
 	// --- Acquire / release ----------------------------------------------
 	// Access is derived from the pass's declarations for this handle.
-	BrokerResult<OwnershipToken> Acquire(PassId pass, ResourceHandle handle, BackendOwner owner);
+	[[nodiscard]] BrokerResult<OwnershipToken> Acquire(PassId pass, ResourceHandle handle, BackendOwner owner);
 	// Same rules, with the usage supplied directly (no pass bookkeeping).
-	BrokerResult<OwnershipToken> Acquire(ResourceHandle handle, BackendOwner owner, UsageDeclaration usage);
-	StatusResult Release(const OwnershipToken& token);
+	[[nodiscard]] BrokerResult<OwnershipToken> Acquire(ResourceHandle handle, BackendOwner owner, UsageDeclaration usage);
+	[[nodiscard]] StatusResult Release(const OwnershipToken& token);
 
 	// --- Timeline sync + handoff ----------------------------------------
 	// Mints and "signals" the next point on this broker's abstract timeline.
@@ -121,13 +124,16 @@ public:
 	// Consumes `token` (exclusive Native/Fallback only) and records a pending
 	// handoff to `to_owner`. `sync` must be this broker's point signalled
 	// after `token` was issued. While pending, nobody may acquire the resource.
-	BrokerResult<HandoffToken> Handoff(const OwnershipToken& token, BackendOwner to_owner, const SyncPoint& sync);
+	// A backing resource that vanished without notification lazily
+	// invalidates here (UnknownResource) instead of transferring ownership
+	// of a dead resource; the same rule applies at Accept/CancelHandoff.
+	[[nodiscard]] BrokerResult<HandoffToken> Handoff(const OwnershipToken& token, BackendOwner to_owner, const SyncPoint& sync);
 	// Completes a pending handoff exactly once. The receiver must present the
 	// identical SyncPoint recorded by Handoff().
-	BrokerResult<OwnershipToken> AcceptHandoff(const HandoffToken& handoff, BackendOwner expected_to,
+	[[nodiscard]] BrokerResult<OwnershipToken> AcceptHandoff(const HandoffToken& handoff, BackendOwner expected_to,
 	                                           const SyncPoint& sync);
 	// Undoes a pending handoff, re-issuing an ownership token to the sender.
-	BrokerResult<OwnershipToken> CancelHandoff(const HandoffToken& handoff);
+	[[nodiscard]] BrokerResult<OwnershipToken> CancelHandoff(const HandoffToken& handoff);
 
 	// --- Command-template validation (§3.4) -----------------------------
 	// Validates every TemplateKey field and every dynamic binding against

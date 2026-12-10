@@ -17,6 +17,19 @@ bool SetReject(PrefixScanReject* out, PrefixScanReject reject) noexcept {
 	return false;
 }
 
+bool CountSourceIsProven(PrefixScanCountSource source) noexcept {
+	switch (source) {
+		case PrefixScanCountSource::BufferWord108HostVerified:
+		case PrefixScanCountSource::DescriptorNumRecordsProvenEqual:
+		case PrefixScanCountSource::HostKnown:
+			return true;
+		case PrefixScanCountSource::Unknown:
+		case PrefixScanCountSource::BufferWord108Unverified:
+		default:
+			return false;
+	}
+}
+
 PrefixScanPipelineResult FailPipe(BackendError error, std::string message, VkResult vk = VK_SUCCESS) {
 	PrefixScanPipelineResult result;
 	result.ok        = false;
@@ -349,6 +362,18 @@ const char* PrefixScanRejectName(PrefixScanReject reject) noexcept {
 	return "unknown";
 }
 
+const char* PrefixScanCountSourceName(PrefixScanCountSource source) noexcept {
+	switch (source) {
+		case PrefixScanCountSource::Unknown: return "unknown";
+		case PrefixScanCountSource::BufferWord108Unverified: return "buffer-word108-unverified";
+		case PrefixScanCountSource::BufferWord108HostVerified: return "buffer-word108-host-verified";
+		case PrefixScanCountSource::DescriptorNumRecordsProvenEqual:
+			return "descriptor-num-records-proven-equal";
+		case PrefixScanCountSource::HostKnown: return "host-known";
+	}
+	return "unknown";
+}
+
 namespace {
 
 constexpr uint32_t kPosInf     = 0x7f800000u;
@@ -503,6 +528,103 @@ bool ComputePrefixScanPreamble(const uint32_t* a_words, const uint32_t* b_pre_wo
 	*out = plan;
 	if (reject_out != nullptr) *reject_out = PrefixScanReject::None;
 	return true;
+}
+
+bool ClassifyPrefixScanBranchEvidence(const uint32_t* a_words, uint32_t a_word_count,
+                                      PrefixScanCountSource count_source, uint32_t input_capacity_elems,
+                                      uint32_t output_capacity_elems, PrefixScanBranchEvidence* out) noexcept {
+	if (out != nullptr) *out = {};
+	if (a_words == nullptr || out == nullptr || a_word_count < kPrefixScanAStructBytes / sizeof(uint32_t)) {
+		return false;
+	}
+	const uint32_t a24_w0 = a_words[24 / 4];
+	const uint32_t count  = a_words[kPrefixScanCountWordOffsetBytes / 4];
+
+	PrefixScanBranchEvidence evidence;
+	evidence.preamble_branch = PrefixScanPreambleBranchFromA24Word(a24_w0);
+	evidence.scan_enabled    = PrefixScanScanEnabledFromA24Word(a24_w0);
+	evidence.scan_will_run   = evidence.scan_enabled && count != 0;
+	evidence.execution_branch =
+	    PrefixScanExecutionBranchFor(evidence.preamble_branch, evidence.scan_will_run);
+	evidence.count            = count;
+	evidence.count_source     = count_source;
+	evidence.count_validation =
+	    ValidatePrefixScanCount(count, count_source, input_capacity_elems, output_capacity_elems);
+	evidence.proofs.magic_pair_equal             = a_words[236 / 4] == a_words[240 / 4];
+	evidence.proofs.count_source_proven          = CountSourceIsProven(count_source);
+	evidence.proofs.count_within_input_capacity  = count <= input_capacity_elems;
+	evidence.proofs.count_within_output_capacity = count <= output_capacity_elems;
+	evidence.proofs.scan_capacity_sufficient =
+	    !evidence.scan_will_run ||
+	    (evidence.proofs.count_within_input_capacity && evidence.proofs.count_within_output_capacity);
+	evidence.b_pre_span_bytes = kPrefixScanPreambleInitBytes;
+	evidence.b_pre_copy_bytes = evidence.preamble_branch == PrefixScanPreambleBranch::Init
+	                                ? kPrefixScanPreambleInitBytes
+	                                : kPrefixScanPreambleMergeCopyBytes;
+	evidence.b_scan_span_bytes =
+	    evidence.scan_will_run ? uint64_t {count} * sizeof(uint32_t) : 0u;
+	evidence.a_words_valid = true;
+	*out                   = evidence;
+	return true;
+}
+
+bool MakePrefixScanBranchEvidenceFromPlan(const PrefixScanPreamblePlan* plan, PrefixScanCountSource count_source,
+                                          uint32_t input_capacity_elems, uint32_t output_capacity_elems,
+                                          PrefixScanBranchEvidence* out) noexcept {
+	if (out != nullptr) *out = {};
+	if (plan == nullptr || out == nullptr || !plan->ok) {
+		return false;
+	}
+	PrefixScanBranchEvidence evidence;
+	evidence.preamble_branch  = plan->merge ? PrefixScanPreambleBranch::Merge : PrefixScanPreambleBranch::Init;
+	evidence.scan_enabled     = plan->scan_enabled;
+	evidence.scan_will_run    = plan->scan_enabled && plan->count != 0;
+	evidence.execution_branch =
+	    PrefixScanExecutionBranchFor(evidence.preamble_branch, evidence.scan_will_run);
+	evidence.count            = plan->count;
+	evidence.count_source     = count_source;
+	evidence.count_validation =
+	    ValidatePrefixScanCount(plan->count, count_source, input_capacity_elems, output_capacity_elems);
+	evidence.proofs.magic_pair_equal             = true; // plan->ok implies the magic gate passed
+	evidence.proofs.count_source_proven          = CountSourceIsProven(count_source);
+	evidence.proofs.count_within_input_capacity  = plan->count <= input_capacity_elems;
+	evidence.proofs.count_within_output_capacity = plan->count <= output_capacity_elems;
+	evidence.proofs.scan_capacity_sufficient =
+	    !evidence.scan_will_run ||
+	    (evidence.proofs.count_within_input_capacity && evidence.proofs.count_within_output_capacity);
+	evidence.b_pre_span_bytes  = kPrefixScanPreambleInitBytes;
+	evidence.b_pre_copy_bytes  = plan->b_pre_copy_bytes;
+	evidence.b_scan_span_bytes = evidence.scan_will_run ? uint64_t {plan->count} * sizeof(uint32_t) : 0u;
+	evidence.a_words_valid     = false;
+	*out                       = evidence;
+	return true;
+}
+
+void SetPrefixScanEvidenceSpans(PrefixScanBranchEvidence* evidence, uint64_t b_pre_span_bytes,
+                                uint64_t b_scan_span_bytes) noexcept {
+	if (evidence == nullptr) return;
+	evidence->b_pre_span_bytes  = b_pre_span_bytes;
+	evidence->b_scan_span_bytes = b_scan_span_bytes;
+}
+
+const char* PrefixScanPreambleBranchName(PrefixScanPreambleBranch branch) noexcept {
+	switch (branch) {
+		case PrefixScanPreambleBranch::Unknown: return "unknown";
+		case PrefixScanPreambleBranch::Init: return "init";
+		case PrefixScanPreambleBranch::Merge: return "merge";
+	}
+	return "unknown";
+}
+
+const char* PrefixScanExecutionBranchName(PrefixScanExecutionBranch branch) noexcept {
+	switch (branch) {
+		case PrefixScanExecutionBranch::Unknown: return "unknown";
+		case PrefixScanExecutionBranch::InitOnly: return "init-only";
+		case PrefixScanExecutionBranch::MergeOnly: return "merge-only";
+		case PrefixScanExecutionBranch::InitPlusScan: return "init+scan";
+		case PrefixScanExecutionBranch::MergePlusScan: return "merge+scan";
+	}
+	return "unknown";
 }
 
 void ApplyPrefixScanPreambleOverlap(PrefixScanPreamblePlan* plan, int64_t bpre_eff_rel_a_bytes) noexcept {
@@ -760,6 +882,31 @@ PrefixScanPreamblePushConstants MakePreamblePush(const PrefixScanPreambleDesc& d
 
 } // namespace
 
+// GATE-FIX B3: host-side exports wrapping the anonymous-namespace
+// validators above (ValidatePreambleDesc / ValidateScanDescForCombined
+// / PreamblePipelineHandles), which remain the in-record defense.
+// Records nothing; false => *reject_out set via SetReject.
+bool ValidatePrefixScanGpuCombinedDesc(const PrefixScanGpuCombinedDesc& desc,
+                                       PrefixScanReject*                reject_out) noexcept {
+	if (!ValidatePreambleDesc(desc.preamble, reject_out)) return false;
+	if (desc.run_scan && !ValidateScanDescForCombined(desc.scan, reject_out)) return false;
+	if (reject_out != nullptr) *reject_out = PrefixScanReject::None;
+	return true;
+}
+
+bool ValidatePrefixScanGpuCombinedDesc(const PrefixScanGpuCombinedDesc& desc,
+                                       const PrefixScanPreamblePipeline& preamble_pipeline,
+                                       const PrefixScanPipeline&         scan_pipeline,
+                                       PrefixScanReject*                 reject_out) noexcept {
+	if (!PreamblePipelineHandles(preamble_pipeline)) {
+		return SetReject(reject_out, PrefixScanReject::InvalidArgument);
+	}
+	if (desc.run_scan && !scan_pipeline.valid()) {
+		return SetReject(reject_out, PrefixScanReject::InvalidArgument);
+	}
+	return ValidatePrefixScanGpuCombinedDesc(desc, reject_out);
+}
+
 bool RecordPrefixScanPreamble(VkCommandBuffer cmd, const VulkanDispatch& dispatch,
                               const PrefixScanPreamblePipeline& pipeline, VkDescriptorSet set,
                               const PrefixScanPreambleDesc& desc, PrefixScanReject* reject_out) noexcept {
@@ -1005,6 +1152,21 @@ void PrefixScanHostChunkedModel(const uint32_t* input, uint32_t* output, uint32_
 		}
 		carry += block_sum;
 	}
+}
+
+bool ComputeExpectedPrefixScanBScanWords(std::span<const uint32_t> bscan_input_words, uint32_t count,
+                                         std::span<uint32_t> bscan_expected_out) noexcept {
+	if (bscan_input_words.size() < count || bscan_expected_out.size() < count) return false;
+	if (count != 0 && (bscan_input_words.data() == nullptr || bscan_expected_out.data() == nullptr)) {
+		return false;
+	}
+	uint32_t acc = 0;
+	for (uint32_t i = 0; i < count; ++i) {
+		const uint32_t v = bscan_input_words[i]; // read before write: exact in-place aliasing is safe
+		bscan_expected_out[i] = acc;
+		acc += v;
+	}
+	return true;
 }
 
 } // namespace Libs::Graphics::NativeBackend

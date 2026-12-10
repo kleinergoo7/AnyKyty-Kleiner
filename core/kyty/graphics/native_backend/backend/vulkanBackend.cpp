@@ -1,5 +1,7 @@
 #include "graphics/native_backend/backend/vulkanBackend.h"
 
+#include <atomic>
+#include <cstdio>
 #include <string>
 #include <utility>
 
@@ -132,6 +134,24 @@ void VulkanBackend::ReleasePassTokensLocked() noexcept {
 
 void VulkanBackend::SetTemplateStore(TemplateStore* store, std::filesystem::path path,
                                      uint64_t recompiler_stamp) {
+	// Stamp=0 footgun guard (TEMPLATE-STAMP): a non-empty path with a zero
+	// stamp would save a store that any real config fingerprint rejects on
+	// load (whole-store mismatch). Warn once, loudly, but keep operating:
+	// existing callers may rely on the current behavior. stderr (not LOGF):
+	// this TU deliberately has no logging dependency so the GPU-free tests
+	// can link it without common/logging/fmt (cf. renderGraph.cpp).
+	if (store != nullptr && !path.empty() && recompiler_stamp == 0) {
+		static std::atomic<bool> warned{false};
+		if (!warned.exchange(true, std::memory_order_relaxed)) {
+			std::fprintf(stderr,
+			             "WARNING: VulkanBackend::SetTemplateStore: non-empty template-store path "
+			             "'%s' with recompiler_stamp=0 -- saves will be stamped 0 and rejected on "
+			             "load by any config with a nonzero fingerprint; pass the integrator's "
+			             "ShaderStoreBuildStamp.\n",
+			             path.string().c_str());
+			std::fflush(stderr);
+		}
+	}
 	template_store_       = store;
 	template_store_path_  = store != nullptr ? std::move(path) : std::filesystem::path{};
 	template_store_stamp_ = store != nullptr ? recompiler_stamp : 0;
@@ -144,13 +164,17 @@ void VulkanBackend::PersistPipelineTemplate(CommandTemplate tmpl) {
 	// format/offset/view/access/owner and template_version) for the same
 	// key: the schema template built from the desc has no resource pinned,
 	// and replacing it would silently drop the generation expectation.
-	if (const CommandTemplate* existing_ptr = template_store_->Find(tmpl.key)) {
-		const CommandTemplate existing = *existing_ptr; // copy: Upsert invalidates
+	// TEMPLATE-FIX-A: only preserve when the seeded handle is still LIVE
+	// in the broker; a stale (bumped/vanished) concrete binding must
+	// degrade to the schema binding from the desc so the next save
+	// self-heals instead of perpetuating a poisoned expectation.
+	if (const auto existing = template_store_->FindCopy(tmpl.key)) {
 		bool                     preserved = false;
 		for (BindingRequirement& binding : tmpl.bindings) {
 			if (binding.expected_handle.valid()) continue;
-			for (const BindingRequirement& seeded : existing.bindings) {
-				if (seeded.name == binding.name && seeded.expected_handle.valid()) {
+			for (const BindingRequirement& seeded : existing->bindings) {
+				if (seeded.name == binding.name && seeded.expected_handle.valid() && // TEMPLATE-FIX-A
+				    broker_.Lookup(seeded.expected_handle).has_value()) { // TEMPLATE-FIX-A: live-only preserve guard
 					binding.expected_handle = seeded.expected_handle;
 					binding.offset          = seeded.offset;
 					binding.format_tag      = seeded.format_tag;
@@ -161,7 +185,7 @@ void VulkanBackend::PersistPipelineTemplate(CommandTemplate tmpl) {
 				}
 			}
 		}
-		if (preserved) tmpl.template_version = existing.template_version;
+		if (preserved) tmpl.template_version = existing->template_version;
 	}
 	template_store_->Upsert(std::move(tmpl));
 	if (!template_store_path_.empty()) {
@@ -173,13 +197,13 @@ BackendStatus VulkanBackend::ValidateStoredTemplate(const char* op, const Templa
                                                     PipelineStageAbstract binding_stage) const {
 	if (template_store_ == nullptr) return BackendStatus::Success();
 	const std::string prefix = std::string(op) + ": ";
-	const CommandTemplate* stored_ptr = template_store_->Find(current_key);
-	if (stored_ptr == nullptr) {
+	const auto stored = template_store_->FindCopy(current_key);
+	if (!stored) {
 		return BackendStatus::Failure(BackendError::BrokerFailure,
 		                              prefix + "template validation failed: no stored template for pipeline key "
 		                                       "(configure the store before creating the pipeline or seed it)");
 	}
-	CommandTemplate tmpl = *stored_ptr; // copy: Find() is invalidated by Upsert()
+	CommandTemplate tmpl = std::move(*stored); // FindCopy copies under the store lock
 	std::vector<DynamicBinding> dynamics;
 	dynamics.reserve(tmpl.bindings.size());
 	for (size_t i = 0; i < tmpl.bindings.size(); ++i) {
@@ -254,9 +278,9 @@ BackendStatus VulkanBackend::ValidateBoundReplayTemplate(const char* op, VkPipel
 		}
 	}
 	if (owned == nullptr) return BackendStatus::Success(); // guest pipeline: not wired, old behavior
-	const CommandTemplate* stored_ptr = template_store_->Find(owned->template_key);
-	if (stored_ptr == nullptr) return BackendStatus::Success(); // no template opted in for this pipeline
-	CommandTemplate tmpl = *stored_ptr;
+	const auto stored = template_store_->FindCopy(owned->template_key);
+	if (!stored) return BackendStatus::Success(); // no template opted in for this pipeline
+	CommandTemplate tmpl = std::move(*stored);
 	bool            concrete = false;
 	for (const BindingRequirement& binding : tmpl.bindings) concrete = concrete || binding.expected_handle.valid();
 	if (!concrete) return BackendStatus::Success(); // schema-only: nothing pinnable at replay time
@@ -703,6 +727,26 @@ BackendStatus VulkanBackend::RecordComputeDispatchIndirect(VkCommandBuffer cmd, 
 	bound_compute_pipeline_ = pipeline;
 	dispatch_.cmd_dispatch_indirect(cmd, buffer, offset);
 	return BackendStatus::Success();
+}
+
+// TEMPLATE-FIX-A: public pass-scoped validation wrapper for deferred
+// record paths (renderCompute.cpp NativeComputeRecordFill) that call
+// BeginPass at host record time but record via RecordComputeFillReplay
+// after EndPass; the replay twin deliberately skips validation. Callers
+// must invoke this while the pass is active (pass_usages_ populated).
+// With template_store_==nullptr, ValidateStoredTemplate is a no-op
+// success, preserving the pre-existing behavior exactly.
+BackendStatus VulkanBackend::ValidateComputeFillTemplate(const ComputePipeline& pipeline) const {
+	// TEMPLATE-FIX-A2: defensive guards mirroring RecordComputeFillImpl's
+	// pass/pipeline preconditions, so a direct caller cannot silently
+	// validate against empty pass usages or a default template key.
+	if (!in_pass_) { // TEMPLATE-FIX-A2
+		return BackendStatus::Failure(BackendError::NotInPass, "RecordComputeFill: no active pass"); // TEMPLATE-FIX-A2
+	} // TEMPLATE-FIX-A2
+	if (!pipeline.valid()) { // TEMPLATE-FIX-A2
+		return BackendStatus::Failure(BackendError::PipelineInvalid, "RecordComputeFill: invalid pipeline"); // TEMPLATE-FIX-A2
+	} // TEMPLATE-FIX-A2
+	return ValidateStoredTemplate("RecordComputeFill", pipeline.template_key, kComputeBindingStage);
 }
 
 BackendStatus VulkanBackend::RecordComputeFill(VkCommandBuffer cmd, const ComputePipeline& pipeline,

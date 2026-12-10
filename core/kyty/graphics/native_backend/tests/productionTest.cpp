@@ -14,12 +14,15 @@
 
 #ifdef NATIVE_BACKEND_PRODUCTION_TEST_MAIN
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <set>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -108,6 +111,58 @@ bool HasMismatchReason(const ValidationResult& result, MismatchReason reason) {
 	return result.has_reason(reason);
 }
 
+// --- Concurrency section helpers -------------------------------------------
+// Bounded key space for the threaded TemplateStore section below: 200
+// distinct keys (far under the store's 4096 cap, so no eviction is needed
+// to keep this fast), upserted repeatedly and overlappingly by every
+// writer. Every field of a key/binding is a pure function of its index, so
+// a torn read (fields mixed between two upserts) is directly observable: a
+// well-formed template for index i carries exactly MakeConcurrencyKey(i)
+// and the canonical binding for i.
+inline constexpr uint64_t kConcurrencyPassBase    = 0xc0000000ull;
+inline constexpr size_t   kConcurrencyDistinctKeys = 200;
+
+TemplateKey MakeConcurrencyKey(size_t idx) {
+	TemplateKey key = MakeKey();
+	key.pass_signature_hash   = kConcurrencyPassBase + idx;
+	key.pipeline_state_hash   = 0xd0000000ull + idx;
+	key.binding_schema_hash   = 0xe0000000ull + idx;
+	key.descriptor_layout_tag = "conc-layout-" + std::to_string(idx);
+	key.barrier_pattern_hash  = 0xf0000000ull + idx;
+	key.queue_family          = static_cast<uint32_t>(1 + (idx % 4));
+	return key;
+}
+
+CommandTemplate MakeConcurrencyTemplate(size_t idx, uint64_t version) {
+	CommandTemplate tmpl;
+	tmpl.key              = MakeConcurrencyKey(idx);
+	tmpl.template_version = version;
+	const ResourceHandle handle{static_cast<uint64_t>(9000 + idx), 1};
+	tmpl.bindings = {BindingRequirement{"conc_buf", handle, static_cast<uint64_t>(idx * 64), "R32_UINT",
+	                                    static_cast<uint64_t>(idx), AccessMode::ReadWrite, BackendOwner::Unowned}};
+	return tmpl;
+}
+
+bool IsWellFormedConcurrencyTemplate(const CommandTemplate& tmpl) {
+	if (tmpl.key.pass_signature_hash < kConcurrencyPassBase) return false;
+	const size_t idx = static_cast<size_t>(tmpl.key.pass_signature_hash - kConcurrencyPassBase);
+	if (idx >= kConcurrencyDistinctKeys) return false;
+	if (!(tmpl.key == MakeConcurrencyKey(idx))) return false;
+	if (tmpl.template_version == 0 || tmpl.bindings.size() != 1) return false;
+	const BindingRequirement& binding = tmpl.bindings[0];
+	const ResourceHandle     expected_handle{static_cast<uint64_t>(9000 + idx), 1};
+	return binding.name == "conc_buf" && binding.expected_handle == expected_handle &&
+	       binding.offset == static_cast<uint64_t>(idx * 64) && binding.format_tag == "R32_UINT" &&
+	       binding.view_id == static_cast<uint64_t>(idx) && binding.access == AccessMode::ReadWrite &&
+	       binding.required_owner == BackendOwner::Unowned;
+}
+
+std::set<uint64_t> ConcurrencyPassHashes(const std::vector<CommandTemplate>& templates) {
+	std::set<uint64_t> hashes;
+	for (const CommandTemplate& tmpl : templates) hashes.insert(tmpl.key.pass_signature_hash);
+	return hashes;
+}
+
 } // namespace
 
 int main() {
@@ -162,6 +217,35 @@ int main() {
 		Check(stack->valid() && !stack->timeline_valid(), "null timeline stack valid but timeline invalid");
 		Check(stack->timeline() == nullptr && stack->timeline_sync() == nullptr, "null timeline has no sync");
 	}
+#if defined(ANYPS5_KYTY)
+	{
+		// Present-but-invalid borrowed timeline: null-device construction
+		// leaves the semaphore null, so valid() is false while the stack
+		// itself stays valid. Signal/Wait guard on the null semaphore
+		// before any driver call or timeout, so poll calls fail cleanly
+		// without blocking.
+		vk::Device              null_device = nullptr;
+		VulkanTimelineSemaphore invalid_timeline(null_device);
+		Check(!invalid_timeline.valid(), "null-device Vulkan timeline invalid");
+		Check(invalid_timeline.Handle() == nullptr, "null-device Vulkan timeline has no semaphore");
+		auto stack = CreateProductionBrokerStack(&dirty, nullptr, &invalid_timeline);
+		Check(stack != nullptr && stack->valid(), "invalid-timeline stack valid");
+		Check(stack->timeline() == &invalid_timeline, "invalid borrowed timeline exposed");
+		Check(!stack->timeline_valid(), "invalid timeline not usable");
+		Check(stack->timeline_sync() != nullptr, "invalid timeline sync present");
+		Check(!invalid_timeline.Signal(1), "invalid timeline signal fails cleanly");
+		Check(!invalid_timeline.Wait(1, 0), "invalid timeline poll-wait fails cleanly");
+		Check(invalid_timeline.CompletedValue() == 0, "invalid timeline completed stays 0");
+		if (stack->timeline_sync() != nullptr) {
+			const SyncPoint point = stack->timeline_sync()->SignalTimeline();
+			Check(point.valid() && point.broker_id == stack->broker()->broker_id(),
+			      "invalid timeline mint carries broker id");
+			Check(!stack->timeline_sync()->SignalPoint(point), "invalid timeline sync signal fails cleanly");
+			Check(!stack->timeline_sync()->WaitFor(point, 0), "invalid timeline sync wait fails cleanly");
+			Check(!stack->timeline_sync()->IsCompleted(point), "invalid timeline point not completed");
+		}
+	}
+#endif // defined(ANYPS5_KYTY)
 	// FakeTimeline poll semantics the Vulkan form now mirrors (value 0 done).
 	Check(fake_timeline.Wait(0, 0), "fake timeline wait(0) trivially complete");
 
@@ -425,6 +509,190 @@ int main() {
 		      "missing store is IoError");
 		Check(!SaveTemplateStore(dir / "no-such-dir" / "x.kytpl", {tmpl}, kStamp).ok,
 		      "save into missing directory fails cleanly");
+	}
+
+	// --- TemplateStore concurrency: writers/readers/saver under one mutex --
+	// Fixed iteration counts, join-only synchronization (no sleeps). Thread
+	// bodies never call Check() (g_checks/g_failures are not atomic); they
+	// tally into atomics and main checks the tallies after join. Find() is
+	// deliberately NOT exercised here: its pointer is valid only until the
+	// next Upsert on any thread (documented caller discipline), so the
+	// race-free surface is FindCopy()/templates()/size()/SaveToDisk().
+	{
+		const std::filesystem::path conc_dir = dir / "concurrent";
+		std::filesystem::create_directories(conc_dir, ec);
+		Check(!ec, "concurrency temp dir created");
+		const std::filesystem::path conc_path      = conc_dir / "concurrent.kytpl";
+		const std::filesystem::path quiesced_path  = conc_dir / "quiesced.kytpl";
+		constexpr uint64_t kConcStamp              = 0xc0ffee1234ull;
+		constexpr size_t   kWriterThreads          = 4;
+		constexpr size_t   kReaderThreads          = 2;
+		constexpr size_t   kRounds                 = 5;
+		constexpr size_t   kReaderIterations       = 600;
+		constexpr size_t   kSaverIterations        = 10;
+		constexpr size_t   kSnapshotEvery          = 25;
+
+		TemplateStore store;
+		std::atomic<size_t> writer_find_checks{0};
+		std::atomic<size_t> writer_find_violations{0};
+		std::atomic<size_t> reader_torn{0};
+		std::atomic<size_t> reader_hits{0};
+		std::atomic<size_t> reader_misses{0};
+		std::atomic<size_t> snapshot_checks{0};
+		std::atomic<size_t> snapshot_violations{0};
+		std::atomic<size_t> size_violations{0};
+		std::atomic<size_t> save_attempts{0};
+		std::atomic<size_t> save_failures{0};
+		std::atomic<size_t> concurrent_load_failures{0};
+
+		std::vector<std::thread> threads;
+		threads.reserve(kWriterThreads + kReaderThreads + 1);
+		for (size_t tid = 0; tid < kWriterThreads; ++tid) {
+			threads.emplace_back([&, tid] {
+				for (size_t round = 0; round < kRounds; ++round) {
+					for (size_t n = 0; n < kConcurrencyDistinctKeys; ++n) {
+						// Rotated start per writer: same 200 keys, overlapping order.
+						const size_t idx = (n + tid * 53) % kConcurrencyDistinctKeys;
+						const uint64_t version =
+						    static_cast<uint64_t>(round * kWriterThreads + tid + 1);
+						store.Upsert(MakeConcurrencyTemplate(idx, version));
+						// No deletions/eviction below the cap, so a just-upserted
+						// key must always be findable and fully formed.
+						writer_find_checks.fetch_add(1, std::memory_order_relaxed);
+						const TemplateKey        query = MakeConcurrencyKey(idx);
+						const auto               copy  = store.FindCopy(query);
+						if (!copy.has_value() || !(copy->key == query) ||
+						    !IsWellFormedConcurrencyTemplate(*copy)) {
+							writer_find_violations.fetch_add(1, std::memory_order_relaxed);
+						}
+					}
+				}
+			});
+		}
+		for (size_t rid = 0; rid < kReaderThreads; ++rid) {
+			threads.emplace_back([&, rid] {
+				for (size_t iter = 0; iter < kReaderIterations; ++iter) {
+					const size_t      idx   = (iter * 7 + rid * 31) % kConcurrencyDistinctKeys;
+					const TemplateKey query = MakeConcurrencyKey(idx);
+					if (const auto copy = store.FindCopy(query)) {
+						reader_hits.fetch_add(1, std::memory_order_relaxed);
+						if (!(copy->key == query) || !IsWellFormedConcurrencyTemplate(*copy)) {
+							reader_torn.fetch_add(1, std::memory_order_relaxed);
+						}
+					} else {
+						reader_misses.fetch_add(1, std::memory_order_relaxed);
+					}
+					if (store.size() > kConcurrencyDistinctKeys) {
+						size_violations.fetch_add(1, std::memory_order_relaxed);
+					}
+					if (iter % kSnapshotEvery == 0) {
+						snapshot_checks.fetch_add(1, std::memory_order_relaxed);
+						const std::vector<CommandTemplate> snapshot = store.templates();
+						bool                               bad      = snapshot.size() > kConcurrencyDistinctKeys ||
+						                                       ConcurrencyPassHashes(snapshot).size() != snapshot.size();
+						for (const CommandTemplate& tmpl : snapshot) {
+							bad = bad || !IsWellFormedConcurrencyTemplate(tmpl);
+						}
+						if (bad) snapshot_violations.fetch_add(1, std::memory_order_relaxed);
+					}
+				}
+			});
+		}
+		threads.emplace_back([&] {
+			for (size_t i = 0; i < kSaverIterations; ++i) {
+				save_attempts.fetch_add(1, std::memory_order_relaxed);
+				if (!store.SaveToDisk(conc_path, kConcStamp).ok) {
+					save_failures.fetch_add(1, std::memory_order_relaxed);
+					continue;
+				}
+				// Only this thread writes conc_path, so the just-saved file is
+				// stable here: it must load back as a well-formed snapshot of
+				// some prefix-free point-in-time state (<= distinct keys).
+				const auto loaded = LoadTemplateStore(conc_path, MatchingExpectations(kConcStamp));
+				bool       bad    = !loaded.ok || loaded.templates.size() > kConcurrencyDistinctKeys ||
+				             ConcurrencyPassHashes(loaded.templates).size() != loaded.templates.size();
+				for (const CommandTemplate& tmpl : loaded.templates) {
+					bad = bad || !IsWellFormedConcurrencyTemplate(tmpl);
+				}
+				if (bad) concurrent_load_failures.fetch_add(1, std::memory_order_relaxed);
+			}
+		});
+		for (std::thread& thread : threads) thread.join();
+
+		Check(writer_find_checks.load() == kWriterThreads * kRounds * kConcurrencyDistinctKeys &&
+		          writer_find_violations.load() == 0,
+		      "concurrent writers: every just-upserted key FindCopy-hits fully formed");
+		Check(reader_torn.load() == 0, "concurrent readers: FindCopy never returns a torn/mismatched template");
+		Check(reader_hits.load() + reader_misses.load() == kReaderThreads * kReaderIterations,
+		      "concurrent readers: every FindCopy accounted (hit or nullopt)");
+		Check(snapshot_checks.load() == kReaderThreads * (kReaderIterations / kSnapshotEvery) &&
+		          snapshot_violations.load() == 0,
+		      "concurrent readers: templates() snapshots always distinct-keyed and fully formed");
+		Check(size_violations.load() == 0, "concurrent readers: size() never exceeds distinct key count");
+		Check(save_attempts.load() == kSaverIterations && save_failures.load() == 0 &&
+		          concurrent_load_failures.load() == 0,
+		      "concurrent saver: every SaveToDisk loads back well-formed under writers/readers");
+
+		// Quiesced state: exactly the 200 distinct keys, each FindCopy-able.
+		Check(store.size() == kConcurrencyDistinctKeys, "after join: size() == distinct key count (<= cap)");
+		const std::vector<CommandTemplate> final_snapshot = store.templates();
+		const std::set<uint64_t>           final_hashes   = ConcurrencyPassHashes(final_snapshot);
+		bool                               all_present    = final_hashes.size() == kConcurrencyDistinctKeys;
+		bool                               all_wellformed = final_snapshot.size() == kConcurrencyDistinctKeys;
+		for (size_t idx = 0; idx < kConcurrencyDistinctKeys; ++idx) {
+			all_present = all_present &&
+			              final_hashes.count(kConcurrencyPassBase + idx) == 1;
+		}
+		for (const CommandTemplate& tmpl : final_snapshot) {
+			all_wellformed = all_wellformed && IsWellFormedConcurrencyTemplate(tmpl);
+		}
+		Check(all_present && all_wellformed, "after join: snapshot holds every key exactly once, fully formed");
+		bool all_found = true;
+		for (size_t idx = 0; idx < kConcurrencyDistinctKeys; ++idx) {
+			const TemplateKey query = MakeConcurrencyKey(idx);
+			const auto        copy  = store.FindCopy(query);
+			all_found = all_found && copy.has_value() && (copy->key == query) &&
+			            IsWellFormedConcurrencyTemplate(*copy);
+		}
+		Check(all_found, "after join: FindCopy hits every key with matching key");
+
+		// Deterministic round-trip from quiescence: SaveToDisk -> free-function
+		// load and -> LoadFromDisk into a fresh store must reproduce the
+		// snapshot's key set and per-key contents.
+		Check(store.SaveToDisk(quiesced_path, kConcStamp).ok, "after join: quiesced SaveToDisk ok");
+		const auto quiesced_loaded = LoadTemplateStore(quiesced_path, MatchingExpectations(kConcStamp));
+		Check(quiesced_loaded.ok && quiesced_loaded.templates.size() == kConcurrencyDistinctKeys &&
+		          ConcurrencyPassHashes(quiesced_loaded.templates) == final_hashes,
+		      "after join: LoadTemplateStore reproduces snapshot key set");
+		TemplateStore fresh;
+		const auto    fresh_result = fresh.LoadFromDisk(quiesced_path, MatchingExpectations(kConcStamp));
+		Check(fresh_result.ok && fresh.size() == kConcurrencyDistinctKeys,
+		      "after join: LoadFromDisk into fresh store ok with full count");
+		std::unordered_map<uint64_t, CommandTemplate> snapshot_by_hash;
+		for (const CommandTemplate& tmpl : final_snapshot) snapshot_by_hash[tmpl.key.pass_signature_hash] = tmpl;
+		bool fresh_matches = fresh.size() == final_snapshot.size();
+		for (const CommandTemplate& tmpl : fresh.templates()) {
+			const auto it = snapshot_by_hash.find(tmpl.key.pass_signature_hash);
+			if (it == snapshot_by_hash.end()) {
+				fresh_matches = false;
+				continue;
+			}
+			// Well-formed check already pins every binding field to the key
+			// index; version ties the round-trip to the snapshot's winner.
+			fresh_matches = fresh_matches && IsWellFormedConcurrencyTemplate(tmpl) &&
+			                tmpl.template_version == it->second.template_version;
+		}
+		Check(fresh_matches, "after join: fresh store contents match quiesced snapshot per key");
+
+		const auto concurrent_loaded = LoadTemplateStore(conc_path, MatchingExpectations(kConcStamp));
+		bool       concurrent_wellformed =
+		    concurrent_loaded.ok && concurrent_loaded.templates.size() <= kConcurrencyDistinctKeys &&
+		    ConcurrencyPassHashes(concurrent_loaded.templates).size() == concurrent_loaded.templates.size();
+		for (const CommandTemplate& tmpl : concurrent_loaded.templates) {
+			concurrent_wellformed = concurrent_wellformed && IsWellFormedConcurrencyTemplate(tmpl);
+		}
+		Check(concurrent_wellformed, "after join: last concurrent save still loads well-formed");
+		std::filesystem::remove_all(conc_dir, ec);
 	}
 
 	std::error_code cleanup_ec;

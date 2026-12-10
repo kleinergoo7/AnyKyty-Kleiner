@@ -2,9 +2,22 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
 #include <fstream>
 #include <limits>
 #include <utility>
+
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#include <process.h>
+#include <sys/stat.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace Libs::Graphics::NativeBackend {
 namespace {
@@ -12,6 +25,9 @@ namespace {
 constexpr std::array<char, 8> kMagic {'K', 'Y', 'T', 'Y', 'T', 'P', 'L', '1'};
 constexpr uint32_t            kFormatVersion = 1;
 constexpr uint32_t            kMaxStringBytes = 1u << 20; // sanity cap for corrupt lengths
+constexpr uint64_t            kMaxStoreBytes  = 64ull << 20; // whole-file cap, checked before allocating
+constexpr uint32_t            kMaxStoredTemplates       = 4096; // generous: production stores hold a handful
+constexpr uint32_t            kMaxBindingsPerTemplate   = 1024;
 constexpr size_t              kHeaderSize     = 8 + 4 + 8 + 8 + 8 + 4;
 
 using Bytes = std::vector<uint8_t>;
@@ -80,8 +96,14 @@ TemplateStoreResult Failure(TemplateStoreMismatch mismatch) {
 }
 
 bool SerializePayload(const std::vector<CommandTemplate>& templates, Bytes& payload) {
-	if (templates.size() > std::numeric_limits<uint32_t>::max()) return false;
-	for (const CommandTemplate& tmpl : templates) {
+	if (templates.size() > kMaxStoredTemplates) return false;
+	for (size_t t = 0; t < templates.size(); ++t) {
+		const CommandTemplate& tmpl = templates[t];
+		// Duplicate keys would make Find() ambiguous and the written store
+		// unloadable (load rejects duplicates); fail before writing anything.
+		for (size_t u = 0; u < t; ++u) {
+			if (templates[u].key == tmpl.key) return false;
+		}
 		AppendU64(payload, tmpl.template_version);
 		const TemplateKey& key = tmpl.key;
 		AppendU64(payload, key.pass_signature_hash);
@@ -95,8 +117,18 @@ bool SerializePayload(const std::vector<CommandTemplate>& templates, Bytes& payl
 		if (!AppendString(payload, key.device_tag)) return false;
 		if (!AppendString(payload, key.driver_tag)) return false;
 		if (tmpl.bindings.size() > std::numeric_limits<uint32_t>::max()) return false;
+		// TEMPLATE-FIX-A: mirror the load-side per-template cap
+		// (DeserializePayload rejects binding_count > kMaxBindingsPerTemplate)
+		// so a save can never produce a store this build would refuse to load.
+		if (tmpl.bindings.size() > kMaxBindingsPerTemplate) return false; // TEMPLATE-FIX-A
 		AppendU32(payload, static_cast<uint32_t>(tmpl.bindings.size()));
 		for (const BindingRequirement& binding : tmpl.bindings) {
+			// Mirror the load-side enum rejection here so a save can never
+			// produce a store this build would refuse to load back.
+			if ((static_cast<uint32_t>(binding.access) & ~0x3u) != 0 ||
+			    binding.required_owner > BackendOwner::SharedRead) {
+				return false;
+			}
 			if (!AppendString(payload, binding.name)) return false;
 			AppendU64(payload, binding.expected_handle.backing_id);
 			AppendU32(payload, binding.expected_handle.generation);
@@ -111,6 +143,7 @@ bool SerializePayload(const std::vector<CommandTemplate>& templates, Bytes& payl
 }
 
 bool DeserializePayload(Reader& reader, uint32_t template_count, std::vector<CommandTemplate>& templates) {
+	if (template_count > kMaxStoredTemplates) return false;
 	templates.clear();
 	for (uint32_t t = 0; t < template_count; ++t) {
 		CommandTemplate tmpl;
@@ -125,7 +158,7 @@ bool DeserializePayload(Reader& reader, uint32_t template_count, std::vector<Com
 			return false;
 		}
 		uint32_t binding_count = 0;
-		if (!reader.ReadU32(binding_count)) return false;
+		if (!reader.ReadU32(binding_count) || binding_count > kMaxBindingsPerTemplate) return false;
 		for (uint32_t b = 0; b < binding_count; ++b) {
 			BindingRequirement binding;
 			if (!reader.ReadString(binding.name) || !reader.ReadU64(binding.expected_handle.backing_id) ||
@@ -143,6 +176,10 @@ bool DeserializePayload(Reader& reader, uint32_t template_count, std::vector<Com
 			binding.required_owner  = static_cast<BackendOwner>(owner_bits);
 			tmpl.bindings.push_back(std::move(binding));
 		}
+		// Duplicate keys are ambiguous for Find()/Upsert(); reject the store.
+		for (const CommandTemplate& existing : templates) {
+			if (existing.key == tmpl.key) return false;
+		}
 		templates.push_back(std::move(tmpl));
 	}
 	return reader.Remaining() == 0;
@@ -150,6 +187,72 @@ bool DeserializePayload(Reader& reader, uint32_t template_count, std::vector<Com
 
 std::string FeatureString(const std::string& tag, uint64_t version) {
 	return tag + "@" + std::to_string(version);
+}
+
+long long CurrentProcessId() noexcept {
+#if defined(_WIN32)
+	return static_cast<long long>(::_getpid());
+#else
+	return static_cast<long long>(::getpid());
+#endif
+}
+
+bool WriteAllFd(int fd, const uint8_t* data, size_t size) noexcept {
+	size_t written = 0;
+	while (written < size) {
+#if defined(_WIN32)
+		const size_t   remaining = size - written;
+		const unsigned int want  = static_cast<unsigned int>(remaining > (1u << 30) ? (1u << 30) : remaining);
+		const int      chunk     = ::_write(fd, data + written, want);
+		if (chunk <= 0) return false;
+		written += static_cast<size_t>(chunk);
+#else
+		const ssize_t chunk = ::write(fd, data + written, size - written);
+		if (chunk < 0) {
+			if (errno == EINTR) continue;
+			return false;
+		}
+		if (chunk == 0) return false; // no progress on a regular file: do not spin
+		written += static_cast<size_t>(chunk);
+#endif
+	}
+	return true;
+}
+
+bool FsyncFd(int fd) noexcept {
+#if defined(_WIN32)
+	return ::_commit(fd) == 0;
+#else
+	while (::fsync(fd) != 0) {
+		if (errno != EINTR) return false;
+	}
+	return true;
+#endif
+}
+
+bool CloseFd(int fd) noexcept {
+#if defined(_WIN32)
+	return ::_close(fd) == 0;
+#else
+	return ::close(fd) == 0;
+#endif
+}
+
+// Best-effort sync of the directory holding `file_path` so the rename that
+// published it survives power loss. POSIX only; on Windows there is no
+// directory flush here (file contents were synced via _commit), so this is
+// a no-op. Callers must not fail a completed save on this result.
+void FsyncDirectoryBestEffort(const std::filesystem::path& file_path) {
+#if !defined(_WIN32)
+	std::filesystem::path dir = file_path.parent_path();
+	if (dir.empty()) dir = ".";
+	const int fd = ::open(dir.string().c_str(), O_RDONLY);
+	if (fd < 0) return;
+	(void)FsyncFd(fd);
+	(void)::close(fd);
+#else
+	(void)file_path;
+#endif
 }
 
 } // namespace
@@ -184,29 +287,57 @@ TemplateStoreResult SaveTemplateStore(const std::filesystem::path& path,
 	AppendU64(header, static_cast<uint64_t>(payload.size()));
 	AppendU32(header, static_cast<uint32_t>(templates.size()));
 
-	std::filesystem::path tmp_path = path;
-	tmp_path += ".tmp";
-	{
-		std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-		if (!out) {
+	// Unique tmp name ("<path>.tmp.<pid>.<seq>") created O_EXCL: a fixed
+	// "<path>.tmp" would let two processes clobber each other's in-flight save.
+	static std::atomic<uint64_t> tmp_sequence{0};
+	const long long              pid = CurrentProcessId();
+	int                          fd  = -1;
+	std::filesystem::path        tmp_path;
+	for (int attempt = 0; attempt < 16 && fd < 0; ++attempt) {
+		const uint64_t sequence = tmp_sequence.fetch_add(1, std::memory_order_relaxed);
+		tmp_path                = path;
+		tmp_path += ".tmp." + std::to_string(pid) + "." + std::to_string(sequence);
+#if defined(_WIN32)
+		fd = ::_wopen(tmp_path.wstring().c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+		fd = ::open(tmp_path.string().c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+#endif
+		if (fd < 0 && errno != EEXIST) {
 			return Failure(FileMismatch(TemplateStoreMismatchReason::IoError, path.string(), "<open failed>"));
 		}
-		out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
-		out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
-		out.flush();
-		if (!out) {
-			std::error_code ignored;
-			std::filesystem::remove(tmp_path, ignored);
-			return Failure(FileMismatch(TemplateStoreMismatchReason::IoError, path.string(), "<write failed>"));
-		}
+	}
+	if (fd < 0) {
+		return Failure(FileMismatch(TemplateStoreMismatchReason::IoError, path.string(), "<tmp exists>"));
+	}
+	// Sync contents before publishing: without this, power loss after the
+	// rename could leave a torn store instead of the previous good one.
+	const auto discard_tmp = [&]() {
+		std::error_code ignored;
+		std::filesystem::remove(tmp_path, ignored);
+	};
+	if (!WriteAllFd(fd, header.data(), header.size()) || !WriteAllFd(fd, payload.data(), payload.size())) {
+		(void)CloseFd(fd);
+		discard_tmp();
+		return Failure(FileMismatch(TemplateStoreMismatchReason::IoError, path.string(), "<write failed>"));
+	}
+	if (!FsyncFd(fd)) {
+		(void)CloseFd(fd);
+		discard_tmp();
+		return Failure(FileMismatch(TemplateStoreMismatchReason::IoError, path.string(), "<fsync failed>"));
+	}
+	if (!CloseFd(fd)) {
+		discard_tmp(); // fd already close-attempted: do not close again
+		return Failure(FileMismatch(TemplateStoreMismatchReason::IoError, path.string(), "<close failed>"));
 	}
 	std::error_code ec;
 	std::filesystem::rename(tmp_path, path, ec);
 	if (ec) {
-		std::error_code ignored;
-		std::filesystem::remove(tmp_path, ignored);
+		discard_tmp();
 		return Failure(FileMismatch(TemplateStoreMismatchReason::IoError, path.string(), ec.message()));
 	}
+	// A directory-sync failure must not fail the save: the new store is
+	// already published, so IoError would falsely imply the old one is intact.
+	FsyncDirectoryBestEffort(path);
 	TemplateStoreResult result;
 	result.ok = true;
 	return result;
@@ -224,6 +355,11 @@ TemplateStoreResult LoadTemplateStore(const std::filesystem::path& path,
 	}
 	if (static_cast<uint64_t>(file_size) < kHeaderSize) {
 		return Failure(FileMismatch(TemplateStoreMismatchReason::Truncated, std::to_string(kHeaderSize) + " header bytes",
+		                            std::to_string(file_size) + " file bytes"));
+	}
+	if (static_cast<uint64_t>(file_size) > kMaxStoreBytes) {
+		return Failure(FileMismatch(TemplateStoreMismatchReason::Malformed,
+		                            "<= " + std::to_string(kMaxStoreBytes) + " store bytes",
 		                            std::to_string(file_size) + " file bytes"));
 	}
 	in.seekg(0, std::ios::beg);
@@ -304,33 +440,60 @@ TemplateStoreResult LoadTemplateStore(const std::filesystem::path& path,
 }
 
 void TemplateStore::Upsert(CommandTemplate tmpl) {
+	// TEMPLATE-FIX-A2: reject oversized templates as a no-op (Upsert
+	// signature is void; do not change it -- callers in vulkanBackend
+	// rely on it). The serialize cap in SerializePayload stays as the
+	// backstop for templates that reach disk by any other route.
+	if (tmpl.bindings.size() > kMaxBindingsPerTemplate) return; // TEMPLATE-FIX-A2
+	const std::lock_guard lock(mutex_);
 	for (CommandTemplate& existing : templates_) {
 		if (existing.key == tmpl.key) {
 			existing = std::move(tmpl);
 			return;
 		}
 	}
+	// Bounded growth: evict oldest (front) entries beyond the cap so a
+	// long-lived store cannot grow without bound. Production use holds a
+	// handful of templates; the cap is a sanity bound, not a working set.
+	while (templates_.size() >= kMaxStoredTemplates && !templates_.empty()) {
+		templates_.erase(templates_.begin());
+	}
 	templates_.push_back(std::move(tmpl));
 }
 
 const CommandTemplate* TemplateStore::Find(const TemplateKey& key) const noexcept {
+	const std::lock_guard lock(mutex_);
 	for (const CommandTemplate& tmpl : templates_) {
 		if (tmpl.key == key) return &tmpl;
 	}
 	return nullptr;
 }
 
-CommandTemplate* TemplateStore::Find(const TemplateKey& key) noexcept {
-	for (CommandTemplate& tmpl : templates_) {
-		if (tmpl.key == key) return &tmpl;
+std::optional<CommandTemplate> TemplateStore::FindCopy(const TemplateKey& key) const {
+	const std::lock_guard lock(mutex_);
+	for (const CommandTemplate& tmpl : templates_) {
+		if (tmpl.key == key) return tmpl;
 	}
-	return nullptr;
+	return std::nullopt;
+}
+
+TemplateStoreResult TemplateStore::SaveToDisk(const std::filesystem::path& path,
+                                              uint64_t recompiler_stamp) const {
+	std::vector<CommandTemplate> snapshot;
+	{
+		const std::lock_guard lock(mutex_);
+		snapshot = templates_;
+	}
+	return SaveTemplateStore(path, snapshot, recompiler_stamp);
 }
 
 TemplateStoreResult TemplateStore::LoadFromDisk(const std::filesystem::path& path,
                                                 const TemplateStoreExpectations& expected) {
 	TemplateStoreResult result = LoadTemplateStore(path, expected);
-	if (result.ok) templates_ = result.templates;
+	if (result.ok) {
+		const std::lock_guard lock(mutex_);
+		templates_ = result.templates;
+	}
 	return result;
 }
 

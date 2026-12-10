@@ -17,6 +17,12 @@ std::string HandleString(ResourceHandle handle) {
 	return std::to_string(handle.backing_id) + ":" + std::to_string(handle.generation);
 }
 
+// AccessMode is a 2-bit mask (Read|Write); any other bit is a forged or
+// corrupted enum value and must be rejected, not merged into barriers.
+bool IsValidAccessBits(AccessMode access) noexcept {
+	return (static_cast<uint32_t>(access) & ~0x3u) == 0;
+}
+
 } // namespace
 
 ResourceBroker::ResourceBroker(IResourceBackingStore& backing): backing_(backing), broker_id_(NextBrokerId()) {}
@@ -71,11 +77,6 @@ void ResourceBroker::InvalidateOverlayLocked(uint64_t backing_id) const {
 BrokerResult<ResourceHandle> ResourceBroker::AttachResource(uint64_t backing_id) {
 	using Result = BrokerResult<ResourceHandle>;
 	if (backing_id == 0) return Result::Failure(BrokerError::InvalidArgument, "backing_id 0 is invalid");
-	// Backing contract: QueryResource must not call back into the broker.
-	if (!backing_.QueryResource(backing_id).has_value()) {
-		return Result::Failure(BrokerError::UnknownResource,
-		                       "backing store does not know backing_id " + std::to_string(backing_id));
-	}
 	std::lock_guard lock(mutex_);
 	Overlay* existing = FindOverlayLocked(backing_id);
 	if (existing != nullptr && existing->attached) {
@@ -85,6 +86,14 @@ BrokerResult<ResourceHandle> ResourceBroker::AttachResource(uint64_t backing_id)
 	if (existing != nullptr && existing->retired) {
 		return Result::Failure(BrokerError::StaleGeneration,
 		                       "generation wrapped for backing_id " + std::to_string(backing_id));
+	}
+	// Existence is queried under the lock (as in every other entry point):
+	// querying before the lock let a resource vanish between the check and
+	// the attach, handing out a live handle for a dead backing resource.
+	// Backing contract: QueryResource must not call back into the broker.
+	if (!backing_.QueryResource(backing_id).has_value()) {
+		return Result::Failure(BrokerError::UnknownResource,
+		                       "backing store does not know backing_id " + std::to_string(backing_id));
 	}
 	Overlay& overlay = overlays_[backing_id];
 	// Detach/Invalidate already bumped the tombstone generation, so an
@@ -186,6 +195,10 @@ StatusResult ResourceBroker::DeclareUsage(PassId pass, std::span<const UsageDecl
 			return StatusResult::Failure(BrokerError::InvalidUsage,
 			                             "usage for handle " + HandleString(decl.handle) + " declares no access");
 		}
+		if (!IsValidAccessBits(decl.access)) {
+			return StatusResult::Failure(BrokerError::InvalidUsage,
+			                             "usage for handle " + HandleString(decl.handle) + " declares invalid access bits");
+		}
 		if (!backing_.QueryResource(decl.handle.backing_id).has_value()) {
 			// Lazily invalidate the vanished overlay (generation bump) so the
 			// stale handle cannot resurrect if the backing_id is re-registered.
@@ -226,7 +239,10 @@ BrokerResult<std::vector<BarrierRequirement>> ResourceBroker::DeriveBarriers(Pas
 		std::vector<uint64_t> vanished;
 		for (const UsageDeclaration& decl : it->second) {
 			if (ClassifyHandleLocked(decl.handle) == BrokerError::Ok &&
-			    !backing_.QueryResource(decl.handle.backing_id).has_value()) {
+			    !backing_.QueryResource(decl.handle.backing_id).has_value() &&
+			    std::find(vanished.begin(), vanished.end(), decl.handle.backing_id) == vanished.end()) {
+				// Deduped: several stages may declare the same handle, and
+				// invalidating twice would bump the generation twice.
 				vanished.push_back(decl.handle.backing_id);
 			}
 		}
@@ -284,6 +300,10 @@ BrokerResult<OwnershipToken> ResourceBroker::AcquireLocked(ResourceHandle handle
 	}
 	if (access == AccessMode::None) {
 		return Result::Failure(BrokerError::InvalidUsage, "acquire of " + HandleString(handle) + " declares no access");
+	}
+	if (!IsValidAccessBits(access)) {
+		return Result::Failure(BrokerError::InvalidUsage,
+		                       "acquire of " + HandleString(handle) + " declares invalid access bits");
 	}
 	if (owner == BackendOwner::SharedRead && HasWrite(access)) {
 		return Result::Failure(BrokerError::InvalidUsage,
@@ -415,6 +435,14 @@ BrokerResult<HandoffToken> ResourceBroker::Handoff(const OwnershipToken& token, 
 	if (overlay == nullptr || overlay->in_handoff) {
 		return Result::Failure(BrokerError::ResourceInHandoff, "handle " + HandleString(token.handle) + " is already mid-handoff");
 	}
+	if (!backing_.QueryResource(token.handle.backing_id).has_value()) {
+		// Vanished without InvalidateBackingResource: lazily invalidate
+		// (drops the sender token, `it` included) instead of recording a
+		// handoff for a dead backing resource. Same rule as Acquire/Lookup.
+		InvalidateOverlayLocked(token.handle.backing_id);
+		return Result::Failure(BrokerError::UnknownResource,
+		                       "backing resource vanished for handle " + HandleString(token.handle));
+	}
 	active_tokens_.erase(it);
 	overlay->in_handoff = true;
 	overlay->ref_count = 0; // owner field keeps naming the sender until accept
@@ -451,8 +479,20 @@ BrokerResult<OwnershipToken> ResourceBroker::AcceptHandoff(const HandoffToken& h
 	if (!(sync == handoff.sync_point)) {
 		return Result::Failure(BrokerError::SyncPointMismatch, "presented SyncPoint differs from the handoff SyncPoint");
 	}
+	if (!backing_.QueryResource(handoff.handle.backing_id).has_value()) {
+		// Vanished while pending: invalidate (drops the pending record,
+		// `it` included) rather than issuing a token for a dead resource.
+		InvalidateOverlayLocked(handoff.handle.backing_id);
+		return Result::Failure(BrokerError::UnknownResource,
+		                       "backing resource vanished for handle " + HandleString(handoff.handle));
+	}
 	pending_handoffs_.erase(it);
 	Overlay* overlay = FindOverlayLocked(handoff.handle.backing_id);
+	if (overlay == nullptr) {
+		// Unreachable while the pending-implies-attached invariant holds;
+		// fail closed instead of dereferencing null if it ever breaks.
+		return Result::Failure(BrokerError::HandoffStale, "pending handoff has no overlay");
+	}
 	overlay->in_handoff = false;
 	overlay->owner = handoff.to_owner;
 	overlay->ref_count = 1;
@@ -473,8 +513,20 @@ BrokerResult<OwnershipToken> ResourceBroker::CancelHandoff(const HandoffToken& h
 	if (ClassifyHandleLocked(handoff.handle) != BrokerError::Ok) {
 		return Result::Failure(BrokerError::HandoffStale, "handoff handle " + HandleString(handoff.handle) + " is stale");
 	}
+	if (!backing_.QueryResource(handoff.handle.backing_id).has_value()) {
+		// Vanished while pending: invalidate (drops the pending record,
+		// `it` included) rather than re-issuing a token for a dead resource.
+		InvalidateOverlayLocked(handoff.handle.backing_id);
+		return Result::Failure(BrokerError::UnknownResource,
+		                       "backing resource vanished for handle " + HandleString(handoff.handle));
+	}
 	pending_handoffs_.erase(it);
 	Overlay* overlay = FindOverlayLocked(handoff.handle.backing_id);
+	if (overlay == nullptr) {
+		// Unreachable while the pending-implies-attached invariant holds;
+		// fail closed instead of dereferencing null if it ever breaks.
+		return Result::Failure(BrokerError::HandoffStale, "pending handoff has no overlay");
+	}
 	overlay->in_handoff = false;
 	overlay->owner = handoff.from_owner;
 	overlay->ref_count = 1;

@@ -152,6 +152,38 @@
 //     while B_scan-region mismatches are real defects. The
 //     deferred compare additionally reports per-region mismatch
 //     dword counts and the preamble status word.
+//
+// KNOWN SHADOW-COMPARE ARTIFACT -- A-region compare-time overwrites
+// (do not chase these as native defects): the deferred shadow
+// compare downloads the GUEST span at compare time, long after the
+// sampled dispatch executed, while the native arena bytes are the
+// frozen result of the arena op. The 256B A struct is a reused
+// per-tick working struct: a later producer/dispatch in the same
+// tick (or a subsequent tick before the deferred host op runs) may
+// overwrite guest A after both the guest and native ops ran, so an
+// A-region dword can differ purely because the guest side moved on
+// -- this is the documented "A-region compare-time overwrite"
+// artifact class, NOT evidence the native preamble/scan diverged.
+// A second, related A-only source is live-vs-downloaded gate
+// divergence: host-recorded gates (count, predicted s2, q32/q80,
+// magic) come from the record-time A download, whereas the GPU
+// preamble re-derives branch/s2/count from live device A, so fields
+// derived from those (e.g. the A+24 tail word, A+128 scan-enable
+// words) can legitimately differ when a same-tick producer updated
+// A between download and execution (the preamble status word flags
+// exactly those cases). The B_scan region is the clean signal: a
+// B_scan-region mismatch is a real defect in the scan (or in the
+// count/length actually recorded). Note also that the consumer's
+// deferred compare buckets mismatches A-first (A, else B_pre, else
+// B_scan), so with the evidenced qword(A+32)=0 geometry the
+// effective B_pre rows that lie inside the A struct are counted in
+// the A bucket, not the B_pre bucket. When auditing shadow logs,
+// therefore: trust B_scan first, treat isolated A-region
+// mismatches (especially with a non-zero preamble status word) as
+// the known artifact unless they reproduce as B_scan/B_pre-region
+// or status-word failures, and use the branch-aware evidence API
+// below to state which branch/count a given validation actually
+// took instead of re-deriving it from the log line.
 
 #include "graphics/native_backend/backend/vulkanBackend.h"
 
@@ -347,6 +379,142 @@ struct PrefixScanPreamblePlan {
                                              PrefixScanPreamblePlan* out,
                                              PrefixScanReject* reject_out = nullptr) noexcept;
 
+// ---------------------------------------------------------------------------
+// Branch-aware evidence API (additive; zero behavior change to the
+// record paths above). The guest dispatch has two orthogonal branch
+// dimensions that the consumer previously re-derived ad hoc in log
+// lines: (a) the preamble branch, init vs merge, from the live
+// A+24 word (init iff (int32_t)(w0<<20) > 0), and (b) whether a scan
+// follows the preamble, from s2 = (A+24.w0 & 16) != 0 plus a non-zero
+// count. Collapsing those into a single "init vs full-scan" label
+// loses exactly the cases the flip audit needs (init+scan and
+// merge-only are both real), so the evidence records both axes and
+// a combined execution branch. This is a PURE host classification
+// of the A snapshot it is handed: under L3-SCAN6 the GPU preamble
+// re-derives branch/s2/count from live device A, so when the live
+// values diverge from the downloaded snapshot the evidence describes
+// the host-side validation that was actually recorded (which is
+// what an audit of the flip decision needs), and the preamble
+// status word remains the record of any live divergence. No Vulkan
+// calls are made by any function in this section.
+// ---------------------------------------------------------------------------
+
+enum class PrefixScanPreambleBranch : uint8_t {
+	Unknown = 0,
+	Init,  // (int32_t)(A+24.w0 << 20) > 0
+	Merge, // otherwise (guest merge branch; MIN3/MAX3 + mask row)
+};
+
+enum class PrefixScanExecutionBranch : uint8_t {
+	Unknown = 0,
+	InitOnly,      // init preamble, no scan dispatch follows
+	MergeOnly,     // merge preamble, no scan dispatch follows
+	InitPlusScan,  // init preamble, scan dispatch follows (s2 && count != 0)
+	MergePlusScan, // merge preamble, scan dispatch follows (s2 && count != 0)
+};
+
+[[nodiscard]] constexpr PrefixScanPreambleBranch PrefixScanPreambleBranchFromA24Word(uint32_t a24_w0) noexcept {
+	return static_cast<int32_t>(a24_w0 << 20u) > 0 ? PrefixScanPreambleBranch::Init
+	                                                : PrefixScanPreambleBranch::Merge;
+}
+
+[[nodiscard]] constexpr bool PrefixScanScanEnabledFromA24Word(uint32_t a24_w0) noexcept {
+	return (a24_w0 & 16u) != 0; // s2
+}
+
+[[nodiscard]] constexpr PrefixScanExecutionBranch PrefixScanExecutionBranchFor(
+    PrefixScanPreambleBranch preamble_branch, bool scan_will_run) noexcept {
+	switch (preamble_branch) {
+		case PrefixScanPreambleBranch::Init:
+			return scan_will_run ? PrefixScanExecutionBranch::InitPlusScan
+			                     : PrefixScanExecutionBranch::InitOnly;
+		case PrefixScanPreambleBranch::Merge:
+			return scan_will_run ? PrefixScanExecutionBranch::MergePlusScan
+			                     : PrefixScanExecutionBranch::MergeOnly;
+		case PrefixScanPreambleBranch::Unknown:
+		default:
+			return PrefixScanExecutionBranch::Unknown;
+	}
+}
+
+// Per-proof pass/fail for one validation, kept separate so callers
+// can apply branch-appropriate gate policy (e.g. the live consumer
+// always requires the magic proof, but requires a proven count
+// only on the scan-running branches).
+struct PrefixScanBranchProofs {
+	bool magic_pair_equal             = false; // A+236 == A+240 in the snapshot taken
+	bool count_source_proven          = false; // source is a proven PrefixScanCountSource
+	bool count_within_input_capacity  = false; // raw count <= input_capacity_elems argument
+	bool count_within_output_capacity = false; // raw count <= output_capacity_elems argument
+	// True when no scan will run (vacuously sufficient), otherwise
+	// count within BOTH capacities handed to the classifier.
+	bool scan_capacity_sufficient     = false;
+};
+
+struct PrefixScanBranchEvidence {
+	PrefixScanPreambleBranch  preamble_branch  = PrefixScanPreambleBranch::Unknown;
+	PrefixScanExecutionBranch execution_branch = PrefixScanExecutionBranch::Unknown;
+	bool                      scan_enabled     = false; // s2 from the snapshot taken
+	bool                      scan_will_run    = false; // scan_enabled && count != 0 (classification only)
+	uint32_t                  count            = 0;     // A+108 word from the snapshot taken
+	PrefixScanCountSource     count_source     = PrefixScanCountSource::Unknown;
+	PrefixScanCountValidation count_validation{};       // ValidatePrefixScanCount(count, ...)
+	PrefixScanBranchProofs    proofs{};
+	// Canonical span from the EFFECTIVE B_pre row base (s8+64) in
+	// the L3-SCAN6 live path: segment identification, the arena
+	// copy and the descriptor range all use 128B whenever the
+	// branch is known (init writes all 128B; merge reads its rows
+	// within the first 112B). 0 when the branch is unknown. The
+	// integrator may overwrite with the actual segment/arena span
+	// via SetPrefixScanEvidenceSpans before logging.
+	uint64_t                  b_pre_span_bytes = 0;
+	// Host-plan-equivalent staging copy size (init 128B / merge
+	// 16B, matching PrefixScanPreamblePlan::b_pre_copy_bytes). The
+	// GPU preamble copies nothing (it operates in place on live
+	// device memory); this field is the plan yardstick only.
+	uint32_t                  b_pre_copy_bytes = 0;
+	// count*4 when scan_will_run, else 0 (64-bit, never truncated).
+	uint64_t                  b_scan_span_bytes = 0;
+	// True when classified from a full 64-word (256B) A snapshot;
+	// false for plan-derived evidence and for failed calls.
+	bool                      a_words_valid     = false;
+	[[nodiscard]] bool count_proven() const noexcept { return count_validation.proven; }
+};
+
+// Classifies branch/count/proofs from a downloaded A snapshot.
+// Requires a_word_count >= 64 (the full 256B struct: branch/count
+// live at words 6/27 and the magic pair at words 59/60). On success
+// returns true and fills *out (even when individual proofs fail --
+// returning true means "evidence produced", NOT "gates passed";
+// check proofs/count_validation for the gate outcome). On a null or
+// short snapshot returns false and resets *out to Unknown/empty.
+[[nodiscard]] bool ClassifyPrefixScanBranchEvidence(const uint32_t* a_words, uint32_t a_word_count,
+                                                    PrefixScanCountSource count_source,
+                                                    uint32_t input_capacity_elems,
+                                                    uint32_t output_capacity_elems,
+                                                    PrefixScanBranchEvidence* out) noexcept;
+
+// Same classification from an already-computed host plan instead of
+// A words (a_words_valid stays false; the magic proof mirrors
+// plan->ok, which ComputePrefixScanPreamble only sets after the
+// magic gate passed). Returns false (resetting *out) for a null or
+// not-ok plan.
+[[nodiscard]] bool MakePrefixScanBranchEvidenceFromPlan(const PrefixScanPreamblePlan* plan,
+                                                        PrefixScanCountSource count_source,
+                                                        uint32_t input_capacity_elems,
+                                                        uint32_t output_capacity_elems,
+                                                        PrefixScanBranchEvidence* out) noexcept;
+
+// Overwrites the canonical span sizes with the integrator's actual
+// spans (e.g. segment remaining bytes or the shadow arena span)
+// before logging/auditing. Null evidence is a no-op.
+void SetPrefixScanEvidenceSpans(PrefixScanBranchEvidence* evidence, uint64_t b_pre_span_bytes,
+                                uint64_t b_scan_span_bytes) noexcept;
+
+[[nodiscard]] const char* PrefixScanPreambleBranchName(PrefixScanPreambleBranch branch) noexcept;
+[[nodiscard]] const char* PrefixScanExecutionBranchName(PrefixScanExecutionBranch branch) noexcept;
+[[nodiscard]] const char* PrefixScanCountSourceName(PrefixScanCountSource source) noexcept;
+
 // L3-SCAN5 overlap composition. The evidenced runtime geometry is
 // qword(A+32)=0, i.e. the EFFECTIVE B_pre rows (nominal+64) lie INSIDE
 // the 256B A struct (A+64..A+191 init), overlapping A words that the
@@ -479,6 +647,21 @@ struct PrefixScanGpuCombinedDesc {
                                                const PrefixScanGpuCombinedDesc& desc,
                                                PrefixScanReject* reject_out = nullptr) noexcept;
 
+// GATE-FIX B3: pure host-side validation of a GPU combined desc (no
+// Vulkan calls, records nothing). Wraps the same anonymous-namespace
+// validators RecordPrefixScanGpuCombined uses in-record (defense in
+// depth: the in-record checks stay) plus, in the 4-arg overload,
+// pipeline-handle checks. The scan half is validated iff run_scan,
+// mirroring the record path exactly (a preamble-only desc may carry
+// empty scan buffers/pipeline). False => *reject_out set (None on
+// success when non-null); caller must fall back to the guest shader.
+[[nodiscard]] bool ValidatePrefixScanGpuCombinedDesc(const PrefixScanGpuCombinedDesc& desc,
+                                                     PrefixScanReject*                reject_out = nullptr) noexcept;
+[[nodiscard]] bool ValidatePrefixScanGpuCombinedDesc(const PrefixScanGpuCombinedDesc& desc,
+                                                     const PrefixScanPreamblePipeline& preamble_pipeline,
+                                                     const PrefixScanPipeline&         scan_pipeline,
+                                                     PrefixScanReject*                 reject_out = nullptr) noexcept;
+
 [[nodiscard]] const char* PrefixScanPreambleStatusName(uint32_t status) noexcept;
 
 // CPU simulation of the preamble SHADER's semantics over a flat word
@@ -572,5 +755,30 @@ inline bool PrefixScanIntegrationEnabled() {
 // block sum, running carry), including exact in-place aliasing.
 void PrefixScanHostReference(const uint32_t* input, uint32_t* output, uint32_t count) noexcept;
 void PrefixScanHostChunkedModel(const uint32_t* input, uint32_t* output, uint32_t count) noexcept;
+
+// Pure host-side expected-output helper for offline differential
+// tests (no Vulkan calls): computes the expected post-scan B_scan
+// words, i.e. the exclusive prefix sum (mod 2^32) of the INITIAL
+// B_scan words, into bscan_expected_out[0..count).
+//
+// Note the input is the initial B_scan content, NOT the A struct:
+// expected B_scan words cannot be derived from A alone -- A supplies
+// only the branch/s2/count classification (see
+// ClassifyPrefixScanBranchEvidence, which reads the count from
+// A+108); the scan's own input words must come from B_scan itself
+// (downloaded/arena snapshot taken before the scan runs).
+//
+// Bounds-checked, unlike the void helpers above (which silently
+// no-op on null): returns false and writes nothing when either span
+// holds fewer than count words (or has a null data pointer with
+// count > 0). count == 0 always succeeds and writes nothing.
+// Entries at/after count in bscan_expected_out are untouched.
+// Exact in-place aliasing (input.data() == output.data()) is
+// supported, matching the guest in-place case; other partial
+// overlaps are not supported. Wrapping uint32_t addition is the
+// guest semantics, so no overflow is reported.
+[[nodiscard]] bool ComputeExpectedPrefixScanBScanWords(std::span<const uint32_t> bscan_input_words,
+                                                       uint32_t count,
+                                                       std::span<uint32_t> bscan_expected_out) noexcept;
 
 } // namespace Libs::Graphics::NativeBackend

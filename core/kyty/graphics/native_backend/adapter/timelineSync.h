@@ -30,6 +30,17 @@
 // AcceptHandoff checks point identity, not GPU completion, so the
 // receiver must WaitFor the point before accepting. That external wait
 // is the caller's obligation, pinned by the sequence docs and tests.
+//
+// Validity guard (defense-in-depth, NOT the gate): BrokerTimelineSync
+// consults ITimeline::valid() before every timeline-touching operation
+// and fails fast without calling into the impl when it is false (see the
+// class comment below). This cannot replace the caller's own checks:
+// the bool returns are discardable and this adapter cannot see or veto
+// an AcceptHandoff. Any future production handoff caller must still
+// check ProductionBrokerStack::timeline_valid() before arming a handoff
+// and must observe a successful WaitFor before AcceptHandoff (the S5
+// consumer spec); BrokerTimelineSync only ensures that an invalid
+// timeline can never signal, wait, or read as completed through it.
 
 #include "graphics/native_backend/resourceBroker/resourceTypes.h"
 
@@ -47,6 +58,12 @@ class ResourceBroker;
 
 struct ITimeline {
 	virtual ~ITimeline() = default;
+	// True when this timeline is usable, i.e. its underlying object/handle
+	// was successfully created. The default is true because timelines with
+	// no fallible creation step (FakeTimeline) are always usable; a subclass
+	// whose creation can fail (e.g. a null semaphore handle) MUST override
+	// this -- inheriting the default would mask that failure.
+	[[nodiscard]] virtual bool valid() const noexcept { return true; }
 	// Highest completed/signalled value (0 = nothing signalled yet).
 	[[nodiscard]] virtual uint64_t CompletedValue() const = 0;
 	// Records `value` as completed. False for value 0 or a failed signal;
@@ -89,6 +106,22 @@ private:
 // Pairs one ResourceBroker with one ITimeline. broker_id is captured at
 // construction; points minted by any other broker are rejected here
 // before the timeline is touched (the broker repeats this check itself).
+//
+// Validity: every timeline-touching operation (SignalPoint, WaitFor,
+// IsCompleted, CompletedValue) first checks timeline_.valid(). On an
+// invalid timeline it returns that API's existing failure encoding
+// immediately -- false for the bool operations, 0 ("nothing signalled
+// yet") for CompletedValue -- WITHOUT calling the impl's Signal/Wait/
+// CompletedValue, so WaitFor cannot spin/block on polling inside a
+// broken impl and IsCompleted cannot read as complete from a stale
+// counter. This is defense-in-depth only, not the handoff gate (see
+// the file header): callers must still check timeline_valid() before
+// arming handoffs and WaitFor successfully before AcceptHandoff.
+// MintPoint()/SignalTimeline() do not touch the timeline (broker clock
+// only) and are unaffected; a point minted against an invalid timeline
+// simply can never complete through this adapter. Valid timelines
+// (including FakeTimeline, whose valid() is the ITimeline default true)
+// are behaviour-identical to before this guard.
 class BrokerTimelineSync final {
 public:
 	BrokerTimelineSync(ResourceBroker& broker, ITimeline& timeline) noexcept:
@@ -103,12 +136,16 @@ public:
 	// Alias of MintPoint() named after the broker operation it wraps;
 	// foreign points are still rejected by SignalPoint/WaitFor below.
 	[[nodiscard]] SyncPoint SignalTimeline() const { return MintPoint(); }
+	// 0 without touching the impl when the timeline is invalid.
 	[[nodiscard]] uint64_t CompletedValue() const;
 	// Signals the timeline at the point's value (host-signal form).
+	// False without touching the impl when the timeline is invalid.
 	bool SignalPoint(const SyncPoint& point);
+	// False without querying the impl when the timeline is invalid.
 	[[nodiscard]] bool IsCompleted(const SyncPoint& point) const;
 	// The receiver-side gate for handoffs: block until the point's value
 	// completes on the timeline. Must be true before AcceptHandoff.
+	// False immediately (no wait/poll) when the timeline is invalid.
 	bool WaitFor(const SyncPoint& point, uint64_t timeout_ns) const;
 
 private:
@@ -137,7 +174,7 @@ public:
 	VulkanTimelineSemaphore(const VulkanTimelineSemaphore&) = delete;
 	VulkanTimelineSemaphore& operator=(const VulkanTimelineSemaphore&) = delete;
 
-	[[nodiscard]] bool valid() const noexcept { return semaphore_ != nullptr; }
+	[[nodiscard]] bool valid() const noexcept override { return semaphore_ != nullptr; }
 	[[nodiscard]] vk::Semaphore Handle() const noexcept { return semaphore_; }
 	[[nodiscard]] vk::Device Device() const noexcept { return device_; }
 

@@ -29,7 +29,9 @@
 //   IoError (open/read failure) -> Truncated (short header/payload) ->
 //   BadMagic -> UnsupportedFormatVersion -> ChecksumMismatch (any payload
 //   byte tampered) -> Malformed (bad lengths/enums inside a checksummed
-//   payload) -> stamp mismatches: DeviceMismatch, DriverMismatch,
+//   payload, duplicate TemplateKeys, or counts/sizes over the sanity caps:
+//   64 MiB file, 4096 templates, 1024 bindings per template) -> stamp
+//   mismatches: DeviceMismatch, DriverMismatch,
 //   FeatureSetMismatch (tag and/or version), RecompilerMismatch (header
 //   stamp vs expected). Stamp mismatches are collected per template (the
 //   recompiler stamp once, globally) and reject the whole store: templates
@@ -57,6 +59,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -145,27 +149,67 @@ struct TemplateStoreExpectations {
 // set of CommandTemplates keyed by TemplateKey. This is the object a
 // VulkanBackend is pointed at via SetTemplateStore(); the free functions
 // above remain the on-disk format. Upsert() replaces the template with an
-// equal key (append/replace-by-key) or appends a new one. Find() pointers
-// are invalidated by the next Upsert(), so callers copy what they need.
+// equal key (append/replace-by-key) or appends a new one, evicting the
+// oldest entries beyond 4096 templates so growth stays bounded. Find() is
+// const-only: its pointer is invalidated by the next Upsert() on any
+// thread, so callers copy what they need. There is deliberately no mutable
+// Find(): mutating a stored key/handles in place would bypass Upsert()'s
+// invariants (the 4096 cap/eviction and the duplicate-key rejection on
+// save/load). To change a template, copy it out, modify the copy, and
+// Upsert() it back.
 // LoadFromDisk() replaces the contents only on a fully successful load
 // (stale stores are never handed back half-valid, matching LoadTemplateStore).
+//
+// Threading contract: every public method is safe to call concurrently from
+// any threads (an internal mutex guards templates_; disk IO in
+// SaveToDisk()/LoadFromDisk() runs outside it on a snapshot). Two escape
+// hatches remain caller-disciplined: the pointer returned by Find() is
+// valid only until the next Upsert()/LoadFromDisk() on any thread -- copy
+// *the pointee* immediately, before any other thread can mutate the store
+// (or use FindCopy(), which copies under the lock). templates() likewise
+// returns a by-value snapshot taken under the lock, never a reference into
+// the store. The store is a non-copyable identity object (it is meant to
+// be borrowed by pointer, e.g. VulkanBackend::SetTemplateStore()); the
+// mutex does not protect the backend's own template-store fields
+// (template_store_/path/stamp/last save), which stay configure-before-use.
 class TemplateStore {
 public:
+	TemplateStore() = default;
+	TemplateStore(const TemplateStore&)            = delete;
+	TemplateStore& operator=(const TemplateStore&) = delete;
+	TemplateStore(TemplateStore&&)                 = delete;
+	TemplateStore& operator=(TemplateStore&&)      = delete;
+
 	void Upsert(CommandTemplate tmpl);
+	// Pointer into templates_: valid only until the next Upsert()/
+	// LoadFromDisk() on any thread. Copy the pointee immediately (see the
+	// threading contract above); prefer FindCopy() across threads.
 	[[nodiscard]] const CommandTemplate* Find(const TemplateKey& key) const noexcept;
-	[[nodiscard]] CommandTemplate*       Find(const TemplateKey& key) noexcept;
-	[[nodiscard]] size_t                 size() const noexcept { return templates_.size(); }
-	[[nodiscard]] bool                   empty() const noexcept { return templates_.empty(); }
-	[[nodiscard]] const std::vector<CommandTemplate>& templates() const noexcept { return templates_; }
+	// Copy-out variant of Find(): the copy is made under the lock, so the
+	// result is race-free against concurrent Upsert()/LoadFromDisk().
+	[[nodiscard]] std::optional<CommandTemplate> FindCopy(const TemplateKey& key) const;
+	[[nodiscard]] size_t size() const noexcept {
+		const std::lock_guard lock(mutex_);
+		return templates_.size();
+	}
+	[[nodiscard]] bool empty() const noexcept {
+		const std::lock_guard lock(mutex_);
+		return templates_.empty();
+	}
+	// By-value snapshot copied under the lock (never a reference into the
+	// store, which a concurrent Upsert() could invalidate or mutate).
+	[[nodiscard]] std::vector<CommandTemplate> templates() const {
+		const std::lock_guard lock(mutex_);
+		return templates_;
+	}
 
 	[[nodiscard]] TemplateStoreResult SaveToDisk(const std::filesystem::path& path,
-	                                             uint64_t recompiler_stamp) const {
-		return SaveTemplateStore(path, templates_, recompiler_stamp);
-	}
+	                                             uint64_t recompiler_stamp) const;
 	[[nodiscard]] TemplateStoreResult LoadFromDisk(const std::filesystem::path& path,
 	                                               const TemplateStoreExpectations& expected);
 
 private:
+	mutable std::mutex           mutex_;
 	std::vector<CommandTemplate> templates_;
 };
 

@@ -101,12 +101,27 @@ public:
 	//     stored template for a backend-owned pipeline (registry truth at
 	//     host record time); other pipelines keep the old behavior.
 	// `store` is borrowed: it must outlive this backend's
-	// SetTemplateStore-enabled lifetime and must not be mutated
-	// concurrently. `recompiler_stamp` is the same stamp handed to
+	// SetTemplateStore-enabled lifetime. The store itself is internally
+	// synchronized: Upsert/FindCopy/SaveToDisk/LoadFromDisk (and the
+	// templates() snapshot) may be called concurrently from any threads.
+	// The backend's own fields are not: template_store_/template_store_path_/
+	// template_store_stamp_ (and last_template_save_) are unsynchronized, so
+	// call SetTemplateStore once at backend construction, before any
+	// pipeline creation or recording on any thread, and do not reconfigure
+	// them concurrently. Find() pointer escape: the returned pointer is
+	// valid only until the next Upsert()/LoadFromDisk() on any thread --
+	// copy the pointee immediately, or use FindCopy() across threads.
+	// `recompiler_stamp` is the same stamp handed to
 	// SaveTemplateStore/ShaderStoreBuildStamp by the integrator.
+	// The `= 0` default is kept for the in-memory-only/nullptr call shape;
+	// with a non-empty `path` the stamp must be nonzero (a stamp=0 save is
+	// rejected on load by any real config fingerprint) -- SetTemplateStore
+	// warns once on that combination but does not fail.
 	void SetTemplateStore(TemplateStore* store, std::filesystem::path path, uint64_t recompiler_stamp = 0);
 	[[nodiscard]] bool HasTemplateStore() const noexcept { return template_store_ != nullptr; }
-	[[nodiscard]] TemplateStore* GetTemplateStore() noexcept { return template_store_; }
+	// Const view only: mutation (Upsert/LoadFromDisk) goes through the
+	// owning store object / the backend's save-on-create flow, never here.
+	[[nodiscard]] const TemplateStore* GetTemplateStore() const noexcept { return template_store_; }
 	[[nodiscard]] const TemplateStoreResult& LastTemplateStoreSave() const noexcept {
 		return last_template_save_;
 	}
@@ -161,6 +176,15 @@ public:
 	                                uint32_t elements, uint32_t value) override;
 	BackendStatus RecordComputeFillReplay(VkCommandBuffer cmd, const ComputePipeline& pipeline, VkDescriptorSet set,
 	                                      uint32_t elements, uint32_t value) override;
+	// TEMPLATE-FIX-A: pass-scoped host-record validation for the deferred
+	// (RecordRaw/replay) compute-fill path in renderCompute.cpp, whose
+	// lambda runs after EndPass and therefore cannot call the validating
+	// RecordComputeFill twin. Delegates to ValidateStoredTemplate; with
+	// no template store configured it is a no-op success (as today).
+	// TEMPLATE-FIX-A2 preconditions: the caller must be inside an active
+	// pass (NotInPass otherwise) and pass a valid pipeline
+	// (PipelineInvalid otherwise), mirroring RecordComputeFillImpl.
+	[[nodiscard]] BackendStatus ValidateComputeFillTemplate(const ComputePipeline& pipeline) const;
 	BackendStatus Barrier(VkCommandBuffer cmd, const ImageBarrierDesc& barrier) override;
 	BackendStatus Resolve(VkCommandBuffer cmd, VkImage src, VkImage dst) override;
 	BackendStatus Copy(VkCommandBuffer cmd, VkImage src, VkImage dst) override;

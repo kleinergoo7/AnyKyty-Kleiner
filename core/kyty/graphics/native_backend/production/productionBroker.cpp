@@ -16,7 +16,7 @@ struct ProductionBrokerStackAccess {
 	                         std::unique_ptr<ITimeline> owned_timeline) {
 		stack.owned_timeline_ = std::move(owned_timeline);
 		stack.timeline_ = timeline;
-		stack.timeline_usable_ = timeline != nullptr;
+		stack.timeline_usable_ = (timeline != nullptr) && timeline->valid();
 		if (timeline != nullptr && stack.broker_ != nullptr) {
 			stack.sync_ = std::make_unique<BrokerTimelineSync>(*stack.broker_, *timeline);
 		}

@@ -107,19 +107,76 @@ VisibilityCountValidation ValidateVisibilityCount(uint32_t count, VisibilityCoun
 	return {true, VisibilityReject::None};
 }
 
-VisibilityReject ValidateVisibilityDesc(const VisibilityDesc& desc) noexcept {
-	if (desc.subgroup_size != 0 && desc.subgroup_size != kVisibilityRequiredSubgroupSize) {
-		return VisibilityReject::InvalidSubgroupSize;
+VisibilityDescEvidence ExplainVisibilityDesc(const VisibilityDesc& desc, const uint32_t* live_words,
+                                             const uint32_t* candidates) noexcept {
+	VisibilityDescEvidence evidence;
+	evidence.count                      = desc.count;
+	evidence.count_source               = desc.count_source;
+	evidence.candidate_capacity_records = desc.candidate_capacity_records;
+	evidence.live_mask_capacity_words   = desc.live_mask_capacity_words;
+	evidence.output_capacity_records    = desc.output_capacity_records;
+	evidence.header_capacity_words      = desc.header_capacity_words;
+	evidence.live_source                = desc.live_source;
+	evidence.subgroup_size_declared     = desc.subgroup_size;
+	evidence.subgroup_size_used =
+	    desc.subgroup_size != 0 ? desc.subgroup_size : kVisibilityRequiredSubgroupSize;
+	evidence.subgroup_size_required = kVisibilityRequiredSubgroupSize;
+	evidence.chunk_count            = VisibilityChunkCount(desc.count);
+	evidence.subgroup_proven =
+	    desc.subgroup_size == 0 || desc.subgroup_size == kVisibilityRequiredSubgroupSize;
+	evidence.live_nan_screened_proven = desc.live_nan_screened_proven;
+	evidence.live_source_proven       = desc.live_source == VisibilityLiveSource::GuestLivePredicateProvenEqual ||
+	                                      desc.live_source == VisibilityLiveSource::HostKnown;
+	evidence.count_source_proven      = desc.count_source == VisibilityCountSource::BufferWordHostVerified ||
+	                                      desc.count_source == VisibilityCountSource::DescriptorNumRecordsProvenEqual ||
+	                                      desc.count_source == VisibilityCountSource::HostKnown;
+	evidence.count_within_candidate_capacity = desc.count <= desc.candidate_capacity_records;
+	evidence.count_within_mask_capacity      = desc.count <= desc.live_mask_capacity_words;
+	evidence.count_within_output_capacity    = desc.count <= desc.output_capacity_records;
+	evidence.count_proven = evidence.count_source_proven && evidence.count_within_candidate_capacity &&
+	                        evidence.count_within_mask_capacity && evidence.count_within_output_capacity;
+
+	// Supplementary host screens (never affect reject; see header).
+	evidence.live_mask_popcount_valid = live_words != nullptr || desc.count == 0;
+	if (live_words != nullptr) {
+		for (uint32_t i = 0; i < desc.count; ++i) {
+			if (live_words[i] != 0) ++evidence.live_mask_popcount;
+		}
 	}
-	if (!desc.live_nan_screened_proven) return VisibilityReject::LiveNaNUnscreened;
-	switch (desc.live_source) {
-		case VisibilityLiveSource::GuestLivePredicateProvenEqual:
-		case VisibilityLiveSource::HostKnown:
-			break;
-		case VisibilityLiveSource::Unknown:
-		case VisibilityLiveSource::DerivedUnproven:
-		default:
-			return VisibilityReject::UnprovenLiveSource;
+	evidence.live_nan_screen_valid =
+	    desc.count == 0 || (live_words != nullptr && candidates != nullptr);
+	if (evidence.live_nan_screen_valid && desc.count != 0) {
+		for (uint32_t i = 0; i < desc.count; ++i) {
+			if (live_words[i] == 0) continue;
+			bool record_nan = false;
+			for (uint32_t c = 0; c < kVisibilityRecordWords; ++c) {
+				if (!VisibilityIsNaNBits(candidates[static_cast<size_t>(i) * kVisibilityRecordWords + c])) {
+					continue;
+				}
+				++evidence.live_nan_component_count;
+				record_nan = true;
+				if (evidence.first_live_nan_candidate < 0) {
+					evidence.first_live_nan_candidate = static_cast<int64_t>(i);
+					evidence.first_live_nan_component = c;
+				}
+			}
+			if (record_nan) ++evidence.live_nan_record_count;
+		}
+		evidence.any_live_nan = evidence.live_nan_record_count != 0;
+	}
+
+	const auto fail = [&evidence](VisibilityReject reject) noexcept {
+		evidence.reject  = reject;
+		evidence.proven  = false;
+		return evidence;
+	};
+
+	if (!evidence.subgroup_proven) {
+		return fail(VisibilityReject::InvalidSubgroupSize);
+	}
+	if (!desc.live_nan_screened_proven) return fail(VisibilityReject::LiveNaNUnscreened);
+	if (!evidence.live_source_proven) {
+		return fail(VisibilityReject::UnprovenLiveSource);
 	}
 
 	uint32_t cand_words_off = 0, mask_words_off = 0, out_words_off = 0, count_words_off = 0, merged_words_off = 0;
@@ -128,36 +185,43 @@ VisibilityReject ValidateVisibilityDesc(const VisibilityDesc& desc) noexcept {
 	    !OffsetToWords(desc.output_offset_bytes, out_words_off) ||
 	    !OffsetToWords(desc.count_offset_bytes, count_words_off) ||
 	    !OffsetToWords(desc.merged_offset_bytes, merged_words_off)) {
-		return VisibilityReject::MisalignedOffset;
+		return fail(VisibilityReject::MisalignedOffset);
 	}
+	evidence.offsets_word_aligned = true;
 	if ((desc.candidate_offset_bytes % kVisibilityRecordBytes) != 0 ||
 	    (desc.output_offset_bytes % kVisibilityRecordBytes) != 0) {
-		return VisibilityReject::RecordMisalignedOffset;
+		return fail(VisibilityReject::RecordMisalignedOffset);
 	}
+	evidence.offsets_record_aligned = true;
 
 	if (desc.candidate_buffer == VK_NULL_HANDLE || desc.live_mask_buffer == VK_NULL_HANDLE ||
 	    desc.output_buffer == VK_NULL_HANDLE || desc.header_buffer == VK_NULL_HANDLE) {
-		return VisibilityReject::NullBuffer;
+		return fail(VisibilityReject::NullBuffer);
 	}
+	evidence.buffers_present = true;
 
 	const VisibilityCountValidation validation =
 	    ValidateVisibilityCount(desc.count, desc.count_source, desc.candidate_capacity_records,
 	                            desc.live_mask_capacity_words, desc.output_capacity_records);
-	if (!validation) return validation.reject;
+	evidence.count_proven = validation.proven;
+	if (!validation) return fail(validation.reject);
 
 	const uint64_t cand_records_bytes = static_cast<uint64_t>(desc.count) * kVisibilityRecordBytes;
 	if (cand_records_bytes > 0xffffffffull * sizeof(uint32_t) ||
 	    static_cast<uint64_t>(cand_words_off) + cand_records_bytes / sizeof(uint32_t) > 0xffffffffull ||
 	    static_cast<uint64_t>(out_words_off) + cand_records_bytes / sizeof(uint32_t) > 0xffffffffull ||
 	    static_cast<uint64_t>(mask_words_off) + desc.count > 0xffffffffull) {
-		return VisibilityReject::OffsetOverflow;
+		return fail(VisibilityReject::OffsetOverflow);
 	}
+	evidence.offset_no_overflow = true;
 	if (static_cast<uint64_t>(count_words_off) + 1 > desc.header_capacity_words) {
-		return VisibilityReject::HeaderCountOutOfRange;
+		return fail(VisibilityReject::HeaderCountOutOfRange);
 	}
+	evidence.header_count_in_range = true;
 	if (static_cast<uint64_t>(merged_words_off) + kVisibilityRecordWords > desc.header_capacity_words) {
-		return VisibilityReject::HeaderMergedOutOfRange;
+		return fail(VisibilityReject::HeaderMergedOutOfRange);
 	}
+	evidence.header_merged_in_range = true;
 
 	std::array<RoleRange, 5> ranges{};
 	uint32_t range_count = 0;
@@ -179,11 +243,23 @@ VisibilityReject ValidateVisibilityDesc(const VisibilityDesc& desc) noexcept {
 			if (!ranges[j].present || ranges[j].begin == ranges[j].end) continue;
 			if (ranges[i].buffer != ranges[j].buffer) continue;
 			if (ranges[i].begin < ranges[j].end && ranges[j].begin < ranges[i].end) {
-				return VisibilityReject::PartialOverlap;
+				return fail(VisibilityReject::PartialOverlap);
 			}
 		}
 	}
-	return VisibilityReject::None;
+	evidence.ranges_disjoint = true;
+	evidence.reject          = VisibilityReject::None;
+	evidence.proven          = true;
+	return evidence;
+}
+
+VisibilityReject ValidateVisibilityDesc(const VisibilityDesc& desc) noexcept {
+	return ExplainVisibilityDesc(desc).reject;
+}
+
+VisibilityDescEvidence ValidateVisibilityDescEx(const VisibilityDesc& desc, const uint32_t* live_words,
+                                                const uint32_t* candidates) noexcept {
+	return ExplainVisibilityDesc(desc, live_words, candidates);
 }
 
 VisibilityPipelineResult CreateVisibilityPipeline(VkDevice device, const VulkanDispatch& dispatch,
@@ -369,6 +445,27 @@ const char* VisibilityRejectName(VisibilityReject reject) noexcept {
 	return "unknown";
 }
 
+const char* VisibilityCountSourceName(VisibilityCountSource source) noexcept {
+	switch (source) {
+		case VisibilityCountSource::Unknown: return "unknown";
+		case VisibilityCountSource::BufferWordUnverified: return "buffer-word-unverified";
+		case VisibilityCountSource::BufferWordHostVerified: return "buffer-word-host-verified";
+		case VisibilityCountSource::DescriptorNumRecordsProvenEqual: return "descriptor-num-records-proven-equal";
+		case VisibilityCountSource::HostKnown: return "host-known";
+	}
+	return "unknown";
+}
+
+const char* VisibilityLiveSourceName(VisibilityLiveSource source) noexcept {
+	switch (source) {
+		case VisibilityLiveSource::Unknown: return "unknown";
+		case VisibilityLiveSource::DerivedUnproven: return "derived-unproven";
+		case VisibilityLiveSource::GuestLivePredicateProvenEqual: return "guest-live-predicate-proven-equal";
+		case VisibilityLiveSource::HostKnown: return "host-known";
+	}
+	return "unknown";
+}
+
 bool VisibilityGuestReference(const VisibilityHostInput& in) noexcept {
 	if (!HostInputProven(in)) return false;
 	uint32_t merged[kVisibilityRecordWords];
@@ -437,6 +534,86 @@ bool VisibilityNativeHostModel(const VisibilityHostInput& in) noexcept {
 	*in.header_count = total;
 	std::memcpy(in.merged_out, acc, sizeof(acc));
 	return true;
+}
+
+VisibilitySlotProbe ProbeVisibilitySlotLayout(const uint32_t* words, uint32_t word_count,
+                                              const VisibilitySlotLayout& layout) noexcept {
+	VisibilitySlotProbe probe;
+	const uint64_t record_end =
+	    static_cast<uint64_t>(layout.record_word_offset) + kVisibilityRecordWords;
+	if (layout.stride_words == 0 || record_end > layout.stride_words ||
+	    layout.sentinel_word_offset >= layout.stride_words ||
+	    (layout.sentinel_word_offset >= layout.record_word_offset && layout.sentinel_word_offset < record_end)) {
+		probe.classification = VisibilitySlotLayoutClass::InvalidLayout;
+		return probe;
+	}
+	if (words == nullptr && word_count != 0) {
+		probe.classification = VisibilitySlotLayoutClass::InvalidInput;
+		return probe;
+	}
+	probe.trailing_words = word_count % layout.stride_words;
+	if (word_count < layout.stride_words) {
+		probe.classification = VisibilitySlotLayoutClass::NoCompleteSlot;
+		return probe;
+	}
+
+	for (uint32_t slot = 0;; ++slot) {
+		const uint64_t base64 = static_cast<uint64_t>(slot) * layout.stride_words;
+		if (base64 + layout.stride_words > word_count) break;
+		const size_t        base     = static_cast<size_t>(base64);
+		const uint32_t      word0    = words[base + layout.sentinel_word_offset];
+		const uint32_t*     rec      = words + base + layout.record_word_offset;
+		const bool          sentinel = word0 == kVisibilitySlotSentinel30 || word0 == kVisibilitySlotSentinelMinusOne;
+		const bool          inf_identity =
+		    rec[0] == kVisibilityPosInfBits && rec[1] == kVisibilityPosInfBits &&
+		    rec[2] == kVisibilityPosInfBits && rec[3] == kVisibilityNegInfBits &&
+		    rec[4] == kVisibilityNegInfBits && rec[5] == kVisibilityNegInfBits;
+		if (slot == 0) {
+			probe.first_slot_present       = true;
+			probe.first_slot_sentinel_word = word0;
+			probe.first_slot_is_sentinel   = sentinel;
+			probe.first_slot_is_live       = !sentinel;
+		}
+		++probe.slots_scanned;
+		if (sentinel && inf_identity) {
+			probe.any_live_nan   = probe.live_nan_record_count != 0;
+			probe.classification = VisibilitySlotLayoutClass::Terminated;
+			probe.terminated     = true;
+			probe.terminator_slot = static_cast<int64_t>(slot);
+			return probe;
+		}
+		++probe.candidate_count;
+		if (sentinel) {
+			++probe.sentinel_popcount;
+			continue;
+		}
+		++probe.live_popcount;
+		bool record_nan = false;
+		for (uint32_t c = 0; c < kVisibilityRecordWords; ++c) {
+			if (!VisibilityIsNaNBits(rec[c])) continue;
+			++probe.live_nan_component_count;
+			record_nan = true;
+			if (probe.first_live_nan_slot < 0) {
+				probe.first_live_nan_slot      = static_cast<int64_t>(slot);
+				probe.first_live_nan_component = c;
+			}
+		}
+		if (record_nan) ++probe.live_nan_record_count;
+	}
+	probe.any_live_nan   = probe.live_nan_record_count != 0;
+	probe.classification = VisibilitySlotLayoutClass::NoTerminator;
+	return probe;
+}
+
+const char* VisibilitySlotLayoutClassName(VisibilitySlotLayoutClass classification) noexcept {
+	switch (classification) {
+		case VisibilitySlotLayoutClass::InvalidInput: return "invalid-input";
+		case VisibilitySlotLayoutClass::InvalidLayout: return "invalid-layout";
+		case VisibilitySlotLayoutClass::NoCompleteSlot: return "no-complete-slot";
+		case VisibilitySlotLayoutClass::NoTerminator: return "no-terminator";
+		case VisibilitySlotLayoutClass::Terminated: return "terminated";
+	}
+	return "unknown";
 }
 
 } // namespace Libs::Graphics::NativeBackend

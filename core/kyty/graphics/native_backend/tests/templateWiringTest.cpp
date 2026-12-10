@@ -523,6 +523,147 @@ int main() {
 		      "missing-template: SetTemplateStore(nullptr) restores pre-wiring behavior");
 	}
 
+	// --- TEMPLATE-FIX-A2 (a): direct ValidateComputeFillTemplate call. -----
+	{
+		FakeBackingStore backing;
+		backing.Add(40, "dst_ssbo", ResourceKind::Buffer, "R32_UINT");
+		ResourceBroker broker(backing);
+		const auto       attached = broker.AttachResource(40);
+		Check(attached.ok, "fix-a2(a): attach gen1");
+		const ResourceHandle handle = attached.value;
+
+		TemplateStore    store;
+		CommandTemplate seeded = MakeComputeCommandTemplate(BaseComputeDesc(), handle);
+		seeded.template_version       = 7;
+		seeded.bindings[0].format_tag = "R32_UINT";
+		store.Upsert(seeded);
+
+		g_fake = FakeVk{};
+		VulkanBackend backend(FakeDevice(), FakeDispatch(), broker);
+		backend.SetTemplateStore(&store, {}, 0);
+		const auto compute = backend.CreateComputePipeline(BaseComputeDesc());
+		Check(compute.ok, "fix-a2(a): compute creation with seeded concrete store succeeds");
+
+		// TEMPLATE-FIX-A2 (minor3 guards): outside a pass -> NotInPass.
+		const BackendStatus outside =
+		    backend.ValidateComputeFillTemplate(compute.value); // TEMPLATE-FIX-A2
+		Check(!outside.ok && outside.error == BackendError::NotInPass, // TEMPLATE-FIX-A2
+		      "fix-a2(a): direct validate outside pass returns NotInPass"); // TEMPLATE-FIX-A2
+
+		Check(backend.BeginPass(ComputePass(PassId{41}, handle)).ok, "fix-a2(a): BeginPass gen1");
+		Check(backend.ValidateComputeFillTemplate(compute.value).ok, // TEMPLATE-FIX-A2
+		      "fix-a2(a): direct ValidateComputeFillTemplate succeeds on seeded concrete template"); // TEMPLATE-FIX-A2
+		// TEMPLATE-FIX-A2 (minor3 guards): invalid pipeline inside a pass.
+		const BackendStatus invalid = backend.ValidateComputeFillTemplate(ComputePipeline{}); // TEMPLATE-FIX-A2
+		Check(!invalid.ok && invalid.error == BackendError::PipelineInvalid, // TEMPLATE-FIX-A2
+		      "fix-a2(a): direct validate with invalid pipeline returns PipelineInvalid"); // TEMPLATE-FIX-A2
+		Check(backend.EndPass().ok, "fix-a2(a): EndPass");
+	}
+
+	// --- TEMPLATE-FIX-A2 (b): compute SCHEMA-only publishes + validates. ---
+	{
+		FakeBackingStore backing;
+		backing.Add(40, "dst_ssbo", ResourceKind::Buffer, "R32_UINT");
+		ResourceBroker broker(backing);
+		const auto       attached = broker.AttachResource(40);
+		Check(attached.ok, "fix-a2(b): attach gen1");
+		const ResourceHandle handle = attached.value;
+
+		TemplateStore store;
+		CommandTemplate schema = MakeComputeCommandTemplate(BaseComputeDesc()); // schema-only: invalid handle
+		Check(schema.bindings.size() == 1 && !schema.bindings[0].expected_handle.valid(),
+		      "fix-a2(b): seeded compute template is schema-only");
+		store.Upsert(schema);
+		Check(store.size() == 1, "fix-a2(b): schema template seeded");
+
+		g_fake = FakeVk{};
+		VulkanBackend backend(FakeDevice(), FakeDispatch(), broker);
+		backend.SetTemplateStore(&store, {}, 0);
+		const auto compute = backend.CreateComputePipeline(BaseComputeDesc());
+		Check(compute.ok, "fix-a2(b): compute creation succeeds");
+		const CommandTemplate* stored = store.Find(compute.value.template_key);
+		Check(stored != nullptr && stored->bindings.size() == 1 &&
+		          !stored->bindings[0].expected_handle.valid(),
+		      "fix-a2(b): creation publishes the schema template (still invalid handle)");
+
+		Check(backend.BeginPass(ComputePass(PassId{42}, handle)).ok, "fix-a2(b): BeginPass gen1");
+		Check(backend.ValidateComputeFillTemplate(compute.value).ok, // TEMPLATE-FIX-A2
+		      "fix-a2(b): schema-only template validates via direct wrapper (pass instantiation)");
+		g_fake = FakeVk{};
+		Check(backend.RecordComputeFill(FakeCmd(), compute.value, FakeSet(), 128, 3).ok && g_fake.dispatch == 1,
+		      "fix-a2(b): RecordComputeFill passes validation (schema instantiated) and records");
+		Check(backend.EndPass().ok, "fix-a2(b): EndPass");
+	}
+
+	// --- TEMPLATE-FIX-A2 (c): M2 stale-at-create degrades to schema. -------
+	{
+		FakeBackingStore backing;
+		backing.Add(40, "dst_ssbo", ResourceKind::Buffer, "R32_UINT");
+		ResourceBroker broker(backing);
+		const auto       attached = broker.AttachResource(40);
+		Check(attached.ok, "fix-a2(c): attach gen1");
+		const ResourceHandle gen1 = attached.value;
+
+		TemplateStore    store;
+		CommandTemplate seeded = MakeComputeCommandTemplate(BaseComputeDesc(), gen1);
+		seeded.template_version       = 7;
+		seeded.bindings[0].format_tag = "R32_UINT";
+		store.Upsert(seeded);
+
+		// Bump generation before any creation: detach gen1, re-attach at gen2.
+		Check(broker.DetachResource(gen1).ok, "fix-a2(c): detach gen1");
+		const auto gen2 = broker.AttachResource(40);
+		Check(gen2.ok && gen2.value.generation == gen1.generation + 1, "fix-a2(c): re-attach at gen2");
+
+		g_fake = FakeVk{};
+		VulkanBackend backend(FakeDevice(), FakeDispatch(), broker);
+		backend.SetTemplateStore(&store, {}, 0);
+		const auto compute = backend.CreateComputePipeline(BaseComputeDesc()); // Persist-on-create path
+		Check(compute.ok, "fix-a2(c): compute creation after gen bump succeeds");
+		const CommandTemplate* stored = store.Find(compute.value.template_key);
+		Check(stored != nullptr && stored->bindings.size() == 1 &&
+		          !stored->bindings[0].expected_handle.valid() && stored->template_version == 1,
+		      "fix-a2(c): stale concrete binding degrades to schema on create (not preserved)");
+	}
+
+	// --- TEMPLATE-FIX-A2 (d): Upsert cap + SaveTemplateStore backstop. -----
+	{
+		const std::filesystem::path cap_path = dir / "cap-templates.kytpl"; // TEMPLATE-FIX-A2
+		TemplateStore               store;
+		const CommandTemplate       good = MakeComputeCommandTemplate(BaseComputeDesc());
+		store.Upsert(good);
+		Check(store.size() == 1, "fix-a2(d): good template seeded");
+		Check(store.SaveToDisk(cap_path, kStamp).ok, "fix-a2(d): good store saves to disk");
+		const auto loaded_good = LoadTemplateStore(cap_path, MatchingExpectations(kStamp));
+		Check(loaded_good.ok && loaded_good.templates.size() == 1, "fix-a2(d): good store loads");
+
+		CommandTemplate oversized_same = good;
+		oversized_same.bindings.resize(1025);
+		Check(oversized_same.bindings.size() == 1025, "fix-a2(d): oversized fixture has 1025 bindings");
+		store.Upsert(oversized_same); // TEMPLATE-FIX-A2: rejected (void no-op)
+		const auto after_same = store.FindCopy(good.key);
+		Check(store.size() == 1 && after_same.has_value() && after_same->bindings.size() == 1,
+		      "fix-a2(d): oversized same-key Upsert rejected, stored template unchanged");
+
+		CommandTemplate oversized_new = oversized_same;
+		oversized_new.key.pipeline_state_hash ^= 0xA2A2ULL;
+		store.Upsert(oversized_new); // TEMPLATE-FIX-A2: rejected (void no-op)
+		Check(store.size() == 1 && store.Find(oversized_new.key) == nullptr,
+		      "fix-a2(d): oversized new-key Upsert rejected, store size unchanged");
+
+		const auto refused = SaveTemplateStore(cap_path, {oversized_same}, kStamp); // TEMPLATE-FIX-A2: serialize backstop
+		Check(!refused.ok && refused.has_reason(TemplateStoreMismatchReason::Malformed),
+		      "fix-a2(d): SaveTemplateStore refuses oversized template (Malformed)");
+		const auto loaded_after = LoadTemplateStore(cap_path, MatchingExpectations(kStamp));
+		Check(loaded_after.ok && loaded_after.templates.size() == 1,
+		      "fix-a2(d): on-disk store unchanged and still loadable after refusal");
+		Check(store.SaveToDisk(cap_path, kStamp).ok, "fix-a2(d): store still saves after rejected upserts");
+		const auto loaded_final = LoadTemplateStore(cap_path, MatchingExpectations(kStamp));
+		Check(loaded_final.ok && loaded_final.templates.size() == 1 &&
+		          loaded_final.templates[0].key == good.key,
+		      "fix-a2(d): final saved store loadable with the good template only");
+	}
+
 	std::error_code cleanup_ec;
 	std::filesystem::remove_all(dir, cleanup_ec);
 

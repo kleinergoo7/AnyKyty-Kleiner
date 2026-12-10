@@ -51,29 +51,18 @@
 // timeline_valid()==false and every sync op failing cleanly. valid() means
 // broker+backing exist; check timeline_valid() before arming handoffs.
 //
-// Exact integrator insertion (follow-up, NOT done here -- renderContext.*
-// and the two ad-hoc call sites are main-session files):
-//
-//   * renderContext.h: include this header, add public
-//       NativeBackend::ProductionBrokerStack* GetNativeBroker() noexcept
-//     and, AFTER m_buffer_cache in the private member block (so the stack
-//     is destroyed before BufferCache/tracker/mirror), add
-//       std::unique_ptr<NativeBackend::ProductionBrokerStack> m_native_broker;
-//   * renderContext.cpp RenderContext ctor body, after m_ray_tracing is
-//     created (BufferCache ctor has completed by then, so its MemoryTracker
-//     and GuestMirror exist; graphics.device is already live):
-//       m_native_broker = NativeBackend::CreateProductionBrokerStack(m_buffer_cache, graphics.device);
-//   * renderCompute.cpp NativeComputeState: replace the two ad-hoc
-//     make_unique<MemoryTrackerBackingStore>(nullptr,nullptr) /
-//     make_unique<ResourceBroker> lines in NativeComputeEnsure with one
-//     retained ProductionBrokerStack obtained from
-//     command.GetContext().GetNativeBroker() (fall back to a form-3 stack
-//     over null queries only if RenderContext wiring is not yet in), then
-//     use stack->backing_store() / stack->broker().
-//   * swapchain.cpp NativeCompositeState::NativeCompositeEnsure: same
-//     replacement for its two ad-hoc lines, using the Presenter's
-//     RenderContext (*owner.render_context).GetNativeBroker() instead of a
-//     second stack: one broker per RenderContext, shared by consumers.
+// Integrator wiring (landed): RenderContext owns the one production stack
+// (renderContext.h: m_native_broker declared AFTER m_buffer_cache so it is
+// destroyed before BufferCache/tracker/mirror, plus GetNativeBroker();
+// renderContext.cpp ctor: CreateProductionBrokerStack(m_buffer_cache,
+// graphics.device) under ANYPS5_KYTY, after m_ray_tracing is created).
+// renderCompute.cpp (NativeComputeState) and swapchain.cpp
+// (NativeCompositeState) borrow it via GetNativeBroker(). Their fallback
+// when it is absent/invalid is an owned form-3 stack over null queries --
+// a DIFFERENT broker/backing pair (different broker_id, separate range
+// tokens), so handles and SyncPoints are not transferable between the
+// shared and fallback stacks. One broker per RenderContext is the rule;
+// the fallback exists only for contexts created without the stack.
 
 #include "graphics/native_backend/adapter/memoryTrackerBacking.h"
 #include "graphics/native_backend/adapter/timelineSync.h"

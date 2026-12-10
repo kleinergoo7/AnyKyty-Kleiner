@@ -113,7 +113,11 @@ ValidationResult ResourceBroker::ValidateTemplate(const CommandTemplate& tmpl, c
 		}
 		// Registry truth: overlay generation + live backing existence/owner.
 		const BrokerError classified = ClassifyHandleLocked(requirement.expected_handle);
-		if (classified == BrokerError::UnknownResource) {
+		if (classified == BrokerError::InvalidHandle) {
+			// Uninstantiated schema-only requirement (or a partially-zero
+			// handle): fail closed as a handle mismatch, not a stale gen.
+			add(MismatchReason::HandleMismatch, HandleString(requirement.expected_handle), "<invalid handle>");
+		} else if (classified == BrokerError::UnknownResource) {
 			add(MismatchReason::UnknownResource, HandleString(requirement.expected_handle), "<not attached>");
 		} else if (classified != BrokerError::Ok) {
 			add(MismatchReason::StaleGeneration, HandleString(requirement.expected_handle), "<stale>");
@@ -140,7 +144,13 @@ ValidationResult ResourceBroker::ValidateTemplate(const CommandTemplate& tmpl, c
 		if (dynamic.view_id != requirement.view_id) {
 			add(MismatchReason::ViewMismatch, std::to_string(requirement.view_id), std::to_string(dynamic.view_id));
 		}
-		if (dynamic.access != requirement.access) {
+		if ((static_cast<uint32_t>(requirement.access) & ~0x3u) != 0 ||
+		    (static_cast<uint32_t>(dynamic.access) & ~0x3u) != 0) {
+			// Equal-but-invalid access values must not pass the equality
+			// check below; reject out-of-range enums on either side.
+			add(MismatchReason::AccessMismatch, "<valid AccessMode>",
+			    AccessString(requirement.access) + "/" + AccessString(dynamic.access));
+		} else if (dynamic.access != requirement.access) {
 			add(MismatchReason::AccessMismatch, AccessString(requirement.access), AccessString(dynamic.access));
 		}
 	}

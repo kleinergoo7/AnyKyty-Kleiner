@@ -32,6 +32,13 @@
 // stale broker handles can never alias it. Registering the exact same
 // range twice while it is live returns the existing token (idempotent
 // owner-side registration) and updates the descriptor fields.
+// Registering the same vaddr with a DIFFERENT size while the old range is
+// live first retires the old token (same tombstone as UnregisterGuestRange,
+// inline under the store mutex -- never a broker call from here, see the
+// threading note below) and only then mints the new one, so the old range
+// is never orphaned live-but-unreachable. The broker overlay for the old
+// token is dropped by the broker's own lazy-vanish detection on its next
+// Lookup/Acquire (QueryResource now returns nullopt for it).
 //
 // Threading/lifetime: all methods are mutex-guarded. The dirty/mirror
 // query objects are non-owning and must outlive this store. Queries must
@@ -108,6 +115,9 @@ public:
 	// Live token for an exact (vaddr, size) range, 0 if not registered.
 	[[nodiscard]] uint64_t BackingIdForRange(uint64_t vaddr, uint64_t size) const;
 	[[nodiscard]] size_t registered_range_count() const;
+	// Live ranges retired implicitly by a different-size re-register of
+	// the same vaddr (see RegisterGuestRange). Counted under mutex_.
+	[[nodiscard]] uint64_t orphan_avoidance_count() const;
 
 	[[nodiscard]] std::optional<BackingResourceInfo> QueryResource(uint64_t backing_id) const override;
 	[[nodiscard]] bool IsGuestRangeCpuModified(uint64_t vaddr, uint64_t size) const override;
@@ -123,6 +133,7 @@ private:
 	IGuestDirtyQuery* dirty_query_ = nullptr; // non-owning
 	IGuestMirrorResidencyQuery* mirror_query_ = nullptr; // non-owning
 	uint64_t next_backing_id_ = 1; // monotonic, never reused, 0 unwraps
+	uint64_t orphan_avoidance_count_ = 0; // different-size re-registers that retired a live token
 	std::unordered_map<uint64_t, RegisteredRange> ranges_by_id_;
 	std::unordered_map<uint64_t, uint64_t> live_id_by_vaddr_; // vaddr -> backing_id (exact-size checked at use)
 };

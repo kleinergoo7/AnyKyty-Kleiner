@@ -97,6 +97,41 @@ enum class ArgsGenReject : uint8_t {
 	PartialOverlap,       // same VkBuffer, accessed ranges partially overlap
 };
 
+// Finer-grained identification for ArgsGenValidationEvidence /
+// ArgsGenHostEvidence: which buffer role, counter word, or validation
+// stage failed. ArgsGenReject alone cannot distinguish e.g. which
+// offset was misaligned, which buffer was null, or which counter word
+// (4, 5, or the draw index) was out of range.
+enum class ArgsGenRole : uint8_t {
+	None = 0,
+	CounterBuffer,    // counter offset / null-buffer failures (offset shared by all counter words)
+	CounterWordLo,    // accessed counter word kArgsGenCounterWordLo (C[4])
+	CounterWordHi,    // accessed counter word kArgsGenCounterWordHi (C[5])
+	CounterWordDraw,  // accessed counter word at draw_count_word_index (neither 4 nor 5)
+	FlagWord,
+	DispatchLoWord,
+	DispatchHiWord,
+	DrawRecord,
+};
+
+// Validation/record stages in the exact order ValidateArgsGenDesc (and
+// RecordArgsGen) evaluate them: the first failing stage is the one
+// reported in the evidence; every earlier stage passed.
+enum class ArgsGenValidationStage : uint8_t {
+	None = 0,
+	InvalidArgument,       // no writes enabled
+	Alignment,             // misaligned offset, or offset not expressible in u32 words
+	CounterBuffer,         // counter buffer null while a counter word is read
+	CounterCapacity,       // an accessed counter word exceeds counter capacity
+	CounterOffsetOverflow, // counter word offset + accessed index overflows u32 word space
+	FlagWord,              // flag buffer null, or flag capacity < 1
+	DispatchLo,            // dispatch-lo buffer null, or capacity < 1
+	DispatchHi,            // dispatch-hi buffer null, or capacity < 1
+	DrawRecord,            // draw buffer null, or capacity < 4
+	PartialOverlap,        // same VkBuffer, accessed ranges partially overlap
+	RecordPreconditions,   // RecordArgsGenEx only: null cmd/set, invalid pipeline, incomplete dispatch
+};
+
 struct ArgsGenDesc {
 	// Role 0: counter buffer (guest C; dfb6/af6e tail SRT s4+144, 27ee s4+80).
 	VkBuffer     counter_buffer           = VK_NULL_HANDLE;
@@ -155,6 +190,107 @@ static_assert(sizeof(ArgsGenPushConstants) == kArgsGenPushConstantSize);
 [[nodiscard]] ArgsGenReject ValidateArgsGenDesc(const ArgsGenDesc& desc) noexcept;
 
 [[nodiscard]] const char* ArgsGenRejectName(ArgsGenReject reject) noexcept;
+[[nodiscard]] const char* ArgsGenRoleName(ArgsGenRole role) noexcept;
+[[nodiscard]] const char* ArgsGenValidationStageName(ArgsGenValidationStage stage) noexcept;
+
+// Per-validation proof detail for ValidateArgsGenDescEx / RecordArgsGenEx,
+// so a consumer hook can log WHY the native replacement did or did not
+// fire (which screen, which role, supplied-vs-required capacities)
+// without re-deriving it from the descriptor. Guaranteed consistent
+// with ValidateArgsGenDesc: `reject` is exactly its return value (for
+// RecordArgsGenEx, `reject`/`stage` are overridden to RecordPreconditions
+// when recording itself is impossible, while the descriptor fields
+// below still describe the descriptor).
+//
+// No counter/flag VALUES appear here by design: validation sees only
+// VkBuffer handles + capacities and never reads device memory. Staged
+// host-side values are in ArgsGenHostEvidence. Raw screen inputs
+// (capacities, alignment booleans, offsets) are populated for every
+// role regardless of stage; `*_offset_words` fields are meaningful
+// only when the matching `*_offset_words_valid` is true. The u32
+// offset-overflow screen checks counter_offset_words + the TRUE
+// highest accessed counter index (see
+// counter_checked_access_index_words /
+// counter_max_access_index_words, which are equal): a draw word
+// with index < 4 read alongside lo/hi words does not mask them.
+struct ArgsGenValidationEvidence {
+	ArgsGenReject          reject       = ArgsGenReject::None;
+	ArgsGenValidationStage stage        = ArgsGenValidationStage::None;
+	ArgsGenRole            failing_role = ArgsGenRole::None; // role of the first failing check
+	// Partial-overlap detail; meaningful iff stage == PartialOverlap.
+	// Ranges are word ranges from the buffer base, in the push order
+	// counter lo, counter hi, counter draw, flag, lo, hi, draw.
+	ArgsGenRole overlap_role_a        = ArgsGenRole::None;
+	ArgsGenRole overlap_role_b        = ArgsGenRole::None;
+	uint64_t    overlap_a_begin_words = 0;
+	uint64_t    overlap_a_end_words   = 0;
+	uint64_t    overlap_b_begin_words = 0;
+	uint64_t    overlap_b_end_words   = 0;
+	// Enables and the counter words (count sources) they read.
+	bool     write_lo                = false;
+	bool     write_hi                = false;
+	bool     write_draw              = false;
+	bool     draw_apply_halving      = false;
+	bool     need_counter_word_lo    = false;
+	bool     need_counter_word_hi    = false;
+	bool     need_counter_word_draw  = false;
+	uint32_t draw_count_word_index   = kArgsGenCounterWordLo;
+	// Required vs supplied word counts (required is 0 for a disabled
+	// write; flag is always required because the shader always reads
+	// it; counter_required_words is max accessed index + 1 saturating
+	// at UINT32_MAX, or 0 when no counter word is read).
+	uint32_t counter_required_words    = 0;
+	uint32_t flag_required_words       = 1;
+	uint32_t dispatch_lo_required_words = 0;
+	uint32_t dispatch_hi_required_words = 0;
+	uint32_t draw_required_words       = 0;
+	uint32_t counter_capacity_words    = 0;
+	uint32_t flag_capacity_words       = 0;
+	uint32_t dispatch_lo_capacity_words = 0;
+	uint32_t dispatch_hi_capacity_words = 0;
+	uint32_t draw_capacity_words       = 0;
+	// Offset screens. Alignment is evaluated for every role (offsets
+	// are pushed unconditionally), even disabled writes. An offset is
+	// words-valid iff it is 4-byte aligned and fits in u32 words --
+	// the same conjunction the legacy OffsetToWords check folds into
+	// MisalignedOffset. draw_offset_16byte_aligned is the separate
+	// second alignment screen for the draw record.
+	VkDeviceSize counter_offset_bytes    = 0;
+	VkDeviceSize flag_offset_bytes       = 0;
+	VkDeviceSize dispatch_lo_offset_bytes = 0;
+	VkDeviceSize dispatch_hi_offset_bytes = 0;
+	VkDeviceSize draw_offset_bytes       = 0;
+	bool counter_offset_aligned       = false;
+	bool flag_offset_aligned          = false;
+	bool dispatch_lo_offset_aligned   = false;
+	bool dispatch_hi_offset_aligned   = false;
+	bool draw_offset_aligned          = false;
+	bool draw_offset_16byte_aligned   = false;
+	bool counter_offset_words_valid   = false;
+	bool flag_offset_words_valid      = false;
+	bool dispatch_lo_offset_words_valid = false;
+	bool dispatch_hi_offset_words_valid = false;
+	bool draw_offset_words_valid      = false;
+	uint32_t counter_offset_words    = 0;
+	uint32_t flag_offset_words       = 0;
+	uint32_t dispatch_lo_offset_words = 0;
+	uint32_t dispatch_hi_offset_words = 0;
+	uint32_t draw_offset_words       = 0;
+	// Counter offset-overflow screen inputs (u64 sums, meaningful iff
+	// counter_offset_words_valid && a counter word is read): both are
+	// counter_offset_words + the true highest accessed counter index
+	// (checked == max; see struct comment).
+	uint64_t counter_checked_access_index_words = 0;
+	uint64_t counter_max_access_index_words     = 0;
+
+	[[nodiscard]] bool ok() const noexcept { return reject == ArgsGenReject::None; }
+	[[nodiscard]] explicit operator bool() const noexcept { return ok(); }
+};
+
+// Same proof as ValidateArgsGenDesc, plus the evidence above. The
+// legacy function is a thin wrapper over the same core, so the two
+// can never disagree on `reject`.
+[[nodiscard]] ArgsGenValidationEvidence ValidateArgsGenDescEx(const ArgsGenDesc& desc) noexcept;
 
 [[nodiscard]] constexpr uint32_t ArgsGenHalveCondition(uint32_t flags) noexcept {
 	return (((flags & 1u) != 0u) && ((flags & 2u) == 0u)) ? 1u : 0u;
@@ -192,6 +328,88 @@ struct ArgsGenHostOutputs {
 // mirror of ValidateArgsGenDesc's capacity proof.
 [[nodiscard]] bool ArgsGenGuestReference(const ArgsGenHostInputs& in, ArgsGenHostOutputs& out) noexcept;
 [[nodiscard]] bool ArgsGenHostModel(const ArgsGenHostInputs& in, ArgsGenHostOutputs& out) noexcept;
+
+// Pure host-side reference with proof detail: given staged counter
+// words + flag in host memory (e.g. read back from a shadow arena),
+// compute the expected d812 output words entirely on the host, for
+// differential testing against GPU native/guest outputs. No Vulkan
+// calls; clearly separate from the GPU record path. Unlike the legacy
+// bool pair above (which may leave partially filled outputs on
+// failure), this formulation is all-or-nothing: on !ok(), `outputs`
+// is empty. `reject` reuses the ArgsGenReject vocabulary (counters ==
+// nullptr while a word is read -> NullBuffer; index >= counter_words
+// -> CounterWordOutOfRange; no writes enabled -> InvalidArgument).
+//
+// Value screens: counters/flags are u32 words end to end -- there is
+// no float path in d812 or argsGen.comp, so a NaN screen is vacuous:
+// every u32 value (0, odd, UINT32_MAX) is handled by the shift below
+// and never clamped or rejected (integer_value_screen_passed is true
+// by construction for all inputs). Host indices are relative and
+// compared directly with no offset addition, so the index-overflow
+// screen likewise passes by construction. Per-source values are the
+// staged words actually read (`counter_draw_value` aliases the lo/hi
+// value when draw_count_word_index is 4/5); a *_value field is
+// meaningful only when its *_in_range flag is true.
+struct ArgsGenHostEvidence {
+	ArgsGenReject reject       = ArgsGenReject::InvalidArgument;
+	ArgsGenRole   failing_role = ArgsGenRole::None;
+	uint32_t      flags              = 0;
+	uint32_t      halve_condition    = 0; // ArgsGenHalveCondition(flags)
+	uint32_t      counter_words      = 0; // staged window size
+	bool          counters_present   = false;
+	bool          write_lo           = false;
+	bool          write_hi           = false;
+	bool          write_draw         = false;
+	bool          draw_apply_halving = false;
+	uint32_t      draw_count_word_index = kArgsGenCounterWordLo;
+	bool          need_counter_word_lo   = false;
+	bool          need_counter_word_hi   = false;
+	bool          need_counter_word_draw = false;
+	bool          counter_lo_in_range    = false;
+	uint32_t      counter_lo_value       = 0; // staged counters[kArgsGenCounterWordLo]
+	bool          counter_hi_in_range    = false;
+	uint32_t      counter_hi_value       = 0; // staged counters[kArgsGenCounterWordHi]
+	bool          counter_draw_in_range  = false;
+	uint32_t      counter_draw_value     = 0; // staged counters[draw_count_word_index]
+	bool          integer_value_screen_passed = true;  // u32-only domain; no NaN/inf path exists
+	bool          index_overflow_screen_passed = true; // relative indices, no addition to overflow
+	ArgsGenHostOutputs outputs{};
+
+	[[nodiscard]] bool ok() const noexcept { return reject == ArgsGenReject::None; }
+	[[nodiscard]] explicit operator bool() const noexcept { return ok(); }
+};
+
+// Expected d812 output for staged host words, with evidence. Succeeds
+// (reject == None) iff ArgsGenGuestReference would; never writes
+// device memory and never touches Vulkan state.
+[[nodiscard]] ArgsGenHostEvidence ArgsGenGuestReferenceEx(const ArgsGenHostInputs& in) noexcept;
+
+// Field-wise mismatch bits for ArgsGenDifferentialEvidence.
+inline constexpr uint32_t kArgsGenDiffMismatchLo        = 1u << 0;
+inline constexpr uint32_t kArgsGenDiffMismatchHi        = 1u << 1;
+inline constexpr uint32_t kArgsGenDiffMismatchDrawCount = 1u << 2;
+inline constexpr uint32_t kArgsGenDiffMismatchDrawRest  = 1u << 3; // instances/firstVertex/firstInstance
+
+// Differential checker over the host pair: runs the literal guest
+// reference (ArgsGenGuestReferenceEx, as `guest`) against the shader
+// mirror (legacy ArgsGenHostModel), normalizing a refused side's
+// outputs to empty, and reports which output fields disagreed.
+// ok() means the two formulations agree -- both refused for the same
+// staged input, or both produced identical outputs; check guest_ok /
+// host_model_ok separately before comparing values.
+struct ArgsGenDifferentialEvidence {
+	bool                guest_ok          = false;
+	bool                host_model_ok     = false;
+	bool                outputs_match     = false;
+	uint32_t            mismatch_mask     = 0; // kArgsGenDiffMismatch* bits
+	ArgsGenHostEvidence guest{};               // expected output + proof detail
+	ArgsGenHostOutputs  host_model_outputs{};  // empty when host_model_ok is false
+
+	[[nodiscard]] bool ok() const noexcept { return guest_ok == host_model_ok && outputs_match; }
+	[[nodiscard]] explicit operator bool() const noexcept { return ok(); }
+};
+
+[[nodiscard]] ArgsGenDifferentialEvidence CheckArgsGenHostDifferential(const ArgsGenHostInputs& in) noexcept;
 
 struct ArgsGenPipeline {
 	VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
@@ -231,5 +449,17 @@ void DestroyArgsGenPipeline(VkDevice device, const VulkanDispatch& dispatch,
 [[nodiscard]] bool RecordArgsGen(VkCommandBuffer cmd, const VulkanDispatch& dispatch,
                                  const ArgsGenPipeline& pipeline, VkDescriptorSet set,
                                  const ArgsGenDesc& desc, ArgsGenReject* reject_out = nullptr) noexcept;
+
+// RecordArgsGen with full validation evidence for the failure (or the
+// proof, on success) in *evidence_out when non-null: which screen and
+// role rejected, supplied-vs-required capacities, offset screens.
+// Same recording behavior as RecordArgsGen (which delegates to the
+// same core); on a RecordPreconditions failure the descriptor fields
+// are still populated but reject/stage describe the recording
+// precondition, not the descriptor.
+[[nodiscard]] bool RecordArgsGenEx(VkCommandBuffer cmd, const VulkanDispatch& dispatch,
+                                   const ArgsGenPipeline& pipeline, VkDescriptorSet set,
+                                   const ArgsGenDesc& desc, ArgsGenReject* reject_out,
+                                   ArgsGenValidationEvidence* evidence_out) noexcept;
 
 } // namespace Libs::Graphics::NativeBackend

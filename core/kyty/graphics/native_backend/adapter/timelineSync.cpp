@@ -27,21 +27,24 @@ SyncPoint BrokerTimelineSync::MintPoint() const {
 }
 
 uint64_t BrokerTimelineSync::CompletedValue() const {
+	// Invalid timeline: 0 = nothing signalled yet, impl not consulted.
+	if (!timeline_.valid()) return 0;
 	return timeline_.CompletedValue();
 }
 
 bool BrokerTimelineSync::SignalPoint(const SyncPoint& point) {
-	if (!point.valid() || point.broker_id != broker_.broker_id()) return false;
+	if (!timeline_.valid() || !point.valid() || point.broker_id != broker_.broker_id()) return false;
 	return timeline_.Signal(point.timeline_value);
 }
 
 bool BrokerTimelineSync::IsCompleted(const SyncPoint& point) const {
-	if (!point.valid() || point.broker_id != broker_.broker_id()) return false;
+	if (!timeline_.valid() || !point.valid() || point.broker_id != broker_.broker_id()) return false;
 	return timeline_.CompletedValue() >= point.timeline_value;
 }
 
 bool BrokerTimelineSync::WaitFor(const SyncPoint& point, uint64_t timeout_ns) const {
-	if (!point.valid() || point.broker_id != broker_.broker_id()) return false;
+	// Invalid timeline fails fast: no impl Wait, so no poll/block/spin.
+	if (!timeline_.valid() || !point.valid() || point.broker_id != broker_.broker_id()) return false;
 	return timeline_.Wait(point.timeline_value, timeout_ns);
 }
 
