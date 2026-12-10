@@ -258,6 +258,8 @@ public:
 	// Registers a watch range; returns true when newly added (false on exact
 	// dedupe). Total watches are capped (64, FIFO eviction of the oldest).
 	bool               AddBufferWatch(uint64_t address, uint64_t size, const char* tag);
+	[[nodiscard]] bool HasBufferWatch() const noexcept { return m_has_buffer_watch.load(std::memory_order_relaxed); }
+	[[nodiscard]] bool WatchIntersects(uint64_t address, uint64_t size) const;
 	[[nodiscard]] bool DownloadMemorySync(uint64_t vaddr, uint64_t size);
 	// F1 arbitration pre-check: does [vaddr,size) intersect the authoritative
 	// GPU-modified set? (Dual-dirty overlap with a pending CPU upload is the

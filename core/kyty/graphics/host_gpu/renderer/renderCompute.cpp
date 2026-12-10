@@ -818,6 +818,33 @@ static void ExtractPointerTargetWatches(BufferCache& cache, const PreparedBindin
 	}
 }
 
+// Writer attribution: log dispatches whose bound buffers intersect watched
+// ranges (candidate producers of watched data). Throttled per shader.
+static void NoteWatchWriterCandidate(BufferCache& cache, const PreparedBindings& bindings, uint64_t shader_hash,
+                                     uint64_t tick) {
+	if (!cache.HasBufferWatch()) return;
+	for (const auto& src: bindings.buffer_sources) {
+		if (src.size != 0 && cache.WatchIntersects(src.address, src.size)) {
+			static std::atomic<uint64_t>                writer_logged {0};
+			static std::unordered_map<uint64_t, uint64_t> last_tick_by_shader;
+			static std::mutex                             writer_mutex;
+			{
+				std::scoped_lock lock(writer_mutex);
+				if (writer_logged.load(std::memory_order_relaxed) >= 512) return;
+				auto& last = last_tick_by_shader[shader_hash];
+				if (tick - last < 1) return;
+				last = tick;
+				writer_logged.fetch_add(1, std::memory_order_relaxed);
+			}
+			LOGF("[kyty-watch] writer-candidate shader=0x%016" PRIx64 " tick=%llu addr=0x%016" PRIx64
+			     " size=0x%016" PRIx64 "\n",
+			     shader_hash, static_cast<unsigned long long>(tick), src.address,
+			     static_cast<uint64_t>(src.size));
+			return;
+		}
+	}
+}
+
 static void MaybeRegisterBufferWatch(BufferCache& cache, const PreparedBindings& bindings, uint64_t shader_hash,
                                      uint64_t tick, uint64_t args_addr = 0) {
 	const uint64_t want = BufferWatchShaderHash();
@@ -1826,6 +1853,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			m_context.GetPipelineCache().NoteProducerSkipped(
 			    ConsumerRangesOf(input_info.stage, *descriptor_stage), program.shader_hash, input_info.stage.module->id);
 		}
+		NoteWatchWriterCandidate(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash, m_context.GetCommandScheduler().CurrentTick());
 		MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash,
 		                                          m_context.GetCommandScheduler().CurrentTick());
 		const bool indirect_writes = PrepareIndirectWriteTargets(m_context, bindings) |
@@ -2940,7 +2968,8 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		m_context.GetPipelineCache().NoteProducerSkipped(
 		    ConsumerRangesOf(input_info.stage, *descriptor_stage), program.shader_hash, input_info.stage.module->id);
 	}
-	MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash,
+	NoteWatchWriterCandidate(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash, m_context.GetCommandScheduler().CurrentTick());
+		MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash,
 		                                          m_context.GetCommandScheduler().CurrentTick());
 	const bool self_sized_writes = PrepareSelfSizedBuffers(m_context, input_info.stage);
 	if (!program.info.uses_dma &&
@@ -3211,6 +3240,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			m_context.GetPipelineCache().NoteProducerSkipped(
 			    ConsumerRangesOf(input_info.stage, *descriptor_stage), program.shader_hash, input_info.stage.module->id);
 		}
+		NoteWatchWriterCandidate(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash, m_context.GetCommandScheduler().CurrentTick());
 		MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash,
 		                                          m_context.GetCommandScheduler().CurrentTick(), args_addr);
 		if (BufferWatchShaderHash() == program.shader_hash) {

@@ -2882,6 +2882,15 @@ bool BufferCache::AddBufferWatch(uint64_t address, uint64_t size, const char* ta
 	return true;
 }
 
+bool BufferCache::WatchIntersects(uint64_t address, uint64_t size) const {
+	if (!m_has_buffer_watch.load(std::memory_order_relaxed) || size == 0) return false;
+	std::scoped_lock lock(m_watch_mutex);
+	for (const auto& [begin, bytes]: m_watch_ranges) {
+		if (address < begin + bytes && begin < address + size) return true;
+	}
+	return false;
+}
+
 void BufferCache::LogWatchTransition(const char* what, uint64_t address, uint64_t bytes) {
 	std::vector<std::pair<uint64_t, uint64_t>> ranges;
 	{
