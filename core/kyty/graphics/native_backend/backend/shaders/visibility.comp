@@ -1,0 +1,81 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer CandBuf { uint cand[]; } candb;
+layout(std430, set = 0, binding = 1) readonly buffer MaskBuf { uint live_words[]; } maskb;
+layout(std430, set = 0, binding = 2) buffer OutBuf { uint out_recs[]; } outb;
+layout(std430, set = 0, binding = 3) buffer HeaderBuf { uint header[]; } headerb;
+layout(push_constant) uniform Push {
+	uint count;
+	uint cand_offset_words;
+	uint mask_offset_words;
+	uint out_offset_words;
+	uint count_offset_words;
+	uint merged_offset_words;
+	uint reserved0;
+	uint reserved1;
+} pc;
+uint order_key(uint bits) {
+	return (bits & 0x80000000u) != 0u ? ~bits : bits ^ 0x80000000u;
+}
+uint gmin_bits(uint a, uint b) {
+	return order_key(a) <= order_key(b) ? a : b;
+}
+uint gmax_bits(uint a, uint b) {
+	return order_key(a) >= order_key(b) ? a : b;
+}
+void main() {
+	uint lane = gl_LocalInvocationID.x;
+	uint merged[6];
+	merged[0] = 0x7f800000u;
+	merged[1] = 0x7f800000u;
+	merged[2] = 0x7f800000u;
+	merged[3] = 0xff800000u;
+	merged[4] = 0xff800000u;
+	merged[5] = 0xff800000u;
+	uint total = 0u;
+	for (uint base = 0u; base < pc.count; base += 64u) {
+		uint idx = base + lane;
+		bool valid = idx < pc.count;
+		uint rec[6];
+		for (uint c = 0u; c < 6u; ++c) rec[c] = 0u;
+		if (valid) {
+			for (uint c = 0u; c < 6u; ++c) rec[c] = candb.cand[pc.cand_offset_words + idx * 6u + c];
+		}
+		bool live = valid && maskb.live_words[pc.mask_offset_words + idx] != 0u;
+		uvec4 ballot = subgroupBallot(live);
+		uint chunk_count = bitCount(ballot.x) + bitCount(ballot.y) + bitCount(ballot.z) + bitCount(ballot.w);
+		uint v = live ? 1u : 0u;
+		for (uint off = 1u; off < 64u; off <<= 1u) {
+			uint t = subgroupShuffleUp(v, off);
+			if (lane >= off) v += t;
+		}
+		uint excl = v - (live ? 1u : 0u);
+		if (live) {
+			uint dst = pc.out_offset_words + (total + excl) * 6u;
+			for (uint c = 0u; c < 6u; ++c) outb.out_recs[dst + c] = rec[c];
+		}
+		uint chunk_merged[6];
+		for (uint c = 0u; c < 6u; ++c) {
+			chunk_merged[c] = c < 3u ? 0x7f800000u : 0xff800000u;
+			if (live) chunk_merged[c] = rec[c];
+		}
+		for (uint off = 1u; off < 64u; off <<= 1u) {
+			for (uint c = 0u; c < 6u; ++c) {
+				uint other = subgroupShuffleXor(chunk_merged[c], off);
+				chunk_merged[c] = c < 3u ? gmin_bits(chunk_merged[c], other) : gmax_bits(chunk_merged[c], other);
+			}
+		}
+		for (uint c = 0u; c < 6u; ++c) {
+			merged[c] = c < 3u ? gmin_bits(merged[c], chunk_merged[c]) : gmax_bits(merged[c], chunk_merged[c]);
+		}
+		total += chunk_count;
+	}
+	if (lane == 0u) {
+		headerb.header[pc.count_offset_words] = total;
+		for (uint c = 0u; c < 6u; ++c) headerb.header[pc.merged_offset_words + c] = merged[c];
+	}
+}

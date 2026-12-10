@@ -1,0 +1,146 @@
+#version 450
+// Native meshlet decode (L3-C4, master plan §15.1 Stage 3): ONE compute
+// dispatch decoding a meshlet payload from guest/native buffers into
+// device-resident vertex/index buffers. See meshlet.h / MESHLET.md for
+// the payload format and the verified-bounds contract; the host side
+// proves every bound before recording, and this shader re-checks each
+// header/index against the pushed capacities as defence in depth. An
+// invalid meshlet or corner produces NO store for that item (never a
+// clamped/substituted value) and sets the status word to 1; in the
+// host-proven path the status word is unreachable.
+//
+// Polaris/GFX8 form: the grid is a single workgroup of 64 invocations
+// (one wave64) looping over meshlets. Destination bases are running
+// register counters (no pre-scan, no global scratch beyond the output
+// buffers and the one status word). Per meshlet: lane 0 stages the
+// 4-word header in LDS, all lanes copy vertex words lane-strided, and
+// indices are decoded in 64-corner LDS tiles (snapshot -> barrier ->
+// rebase/store -> barrier). Single-workgroup sequencing also makes
+// identical-range in-place vertex/index aliasing safe (meshlets and
+// tiles touch disjoint elements in order).
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer HeaderBuf { uint header_words[]; } hdr;
+layout(std430, set = 0, binding = 1) readonly buffer SrcVertexBuf { uint src_vertex_words[]; } svb;
+layout(std430, set = 0, binding = 2) readonly buffer SrcIndexBuf { uint src_index_words[]; } sib;
+layout(std430, set = 0, binding = 3) buffer DstVertexBuf { uint dst_vertex_words[]; } dvb;
+layout(std430, set = 0, binding = 4) buffer DstIndexBuf { uint dst_index_words[]; } dib;
+layout(std430, set = 0, binding = 5) buffer StatusBuf { uint status_words[]; } stb;
+layout(push_constant) uniform PushConstants {
+	uint meshlet_count;
+	uint corners; // 1..4
+	uint vertex_stride_words;
+	uint header_offset_words;
+	uint src_vertex_offset_words;
+	uint src_index_offset_words;
+	uint dst_vertex_offset_words;
+	uint dst_index_offset_words;
+	uint status_offset_words;
+	uint header_capacity_words; // words from header_offset_words
+	uint src_vertex_capacity_words;
+	uint src_index_capacity_words;
+	uint dst_vertex_capacity_words;
+	uint dst_index_capacity_words;
+	uint status_capacity_words;
+	uint reserved0;
+} pc;
+shared uint s_header[4];
+shared uint s_valid;
+shared uint s_bad_total;
+shared uint s_tile[64];
+void main() {
+	uint lane = gl_LocalInvocationID.x;
+	if (lane == 0u) s_bad_total = 0u;
+	barrier();
+	uint dst_vert_words_pos = pc.dst_vertex_offset_words;
+	uint dst_vert_elems_pos = 0u;
+	uint dst_index_pos      = pc.dst_index_offset_words;
+	uint bad                = 0u;
+	for (uint m = 0u; m < pc.meshlet_count; ++m) {
+		if (lane == 0u) {
+			uint vc = 0u, tc = 0u, voff = 0u, toff = 0u;
+			uint valid = 1u;
+			uint hbase = pc.header_offset_words + m * 4u;
+			if (pc.vertex_stride_words == 0u || pc.corners == 0u || pc.corners > 4u ||
+			    pc.status_capacity_words < 1u) {
+				valid = 0u;
+			} else if (m >= pc.header_capacity_words / 4u) {
+				valid = 0u;
+			} else {
+				vc   = hdr.header_words[hbase + 0u];
+				tc   = hdr.header_words[hbase + 1u];
+				voff = hdr.header_words[hbase + 2u];
+				toff = hdr.header_words[hbase + 3u];
+				// Source ranges (division form cannot overflow u32).
+				if (voff > pc.src_vertex_capacity_words ||
+				    vc > (pc.src_vertex_capacity_words - voff) / pc.vertex_stride_words) {
+					valid = 0u;
+				}
+				if (toff > pc.src_index_capacity_words ||
+				    tc > (pc.src_index_capacity_words - toff) / pc.corners) {
+					valid = 0u;
+				}
+				// Destination ranges, including the running bases.
+				uint need_vw = vc * pc.vertex_stride_words;
+				uint need_i  = tc * pc.corners;
+				if (valid != 0u) {
+					if (dst_vert_words_pos < pc.dst_vertex_offset_words ||
+					    dst_vert_words_pos > pc.dst_vertex_offset_words + pc.dst_vertex_capacity_words ||
+					    need_vw > pc.dst_vertex_offset_words + pc.dst_vertex_capacity_words - dst_vert_words_pos) {
+						valid = 0u;
+					}
+					if (dst_index_pos < pc.dst_index_offset_words ||
+					    dst_index_pos > pc.dst_index_offset_words + pc.dst_index_capacity_words ||
+					    need_i > pc.dst_index_offset_words + pc.dst_index_capacity_words - dst_index_pos) {
+						valid = 0u;
+					}
+				}
+			}
+			s_header[0] = vc;
+			s_header[1] = tc;
+			s_header[2] = voff;
+			s_header[3] = toff;
+			s_valid     = valid;
+		}
+		barrier();
+		if (s_valid != 0u) {
+			uint vc   = s_header[0];
+			uint tc   = s_header[1];
+			uint voff = s_header[2];
+			uint toff = s_header[3];
+			uint total_vw = vc * pc.vertex_stride_words;
+			for (uint w = lane; w < total_vw; w += 64u) {
+				dvb.dst_vertex_words[dst_vert_words_pos + w] =
+				    svb.src_vertex_words[pc.src_vertex_offset_words + voff + w];
+			}
+			uint total_corners = tc * pc.corners;
+			for (uint base = 0u; base < total_corners; base += 64u) {
+				uint cpos = base + lane;
+				uint v    = cpos < total_corners
+				                ? sib.src_index_words[pc.src_index_offset_words + toff + cpos]
+				                : 0u;
+				s_tile[lane] = v;
+				if (cpos < total_corners && v >= vc) atomicAdd(s_bad_total, 1u);
+				barrier();
+				v = s_tile[lane];
+				if (cpos < total_corners && v < vc) {
+					dib.dst_index_words[dst_index_pos + cpos] = dst_vert_elems_pos + v;
+				}
+				barrier();
+			}
+		}
+		barrier();
+		if (lane == 0u) {
+			if (s_valid == 0u || s_bad_total != 0u) bad = 1u;
+			s_bad_total = 0u;
+			if (s_valid != 0u) {
+				dst_vert_words_pos += s_header[0] * pc.vertex_stride_words;
+				dst_vert_elems_pos += s_header[0];
+				dst_index_pos += s_header[1] * pc.corners;
+			}
+		}
+		barrier();
+	}
+	if (lane == 0u && bad != 0u && pc.status_capacity_words >= 1u) {
+		stb.status_words[pc.status_offset_words] = 1u;
+	}
+}
