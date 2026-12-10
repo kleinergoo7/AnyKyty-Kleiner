@@ -1881,15 +1881,21 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 	// paths and the caller degrades gracefully. A future deferred caller
 	// must not crash the process; it simply gets no readback-queue read.
 	if (CommandScheduler::InDeferredOperation()) return false; // BUFFER-GUARD4
-	if (!m_graphics.readback_queue || m_device_address_pending) {
+	if (!m_graphics.readback_queue) {
 		return false;
 	}
 	ApplyPendingReplayedWrites();
-	uint64_t needed  = m_device_address_tick;
-	bool     unknown = false;
-	bool     written = false;
+	uint64_t needed         = 0; // PENDING-LOCK3: seeded under the lock below
+	bool     unknown        = false;
+	bool     written        = false;
+	bool     device_pending = false; // PENDING-LOCK3: seeded under the lock below
 	{
 		std::lock_guard readback_lock(m_readback_state_mutex);
+		// PENDING-LOCK3: coherent device-pair snapshot under lock (was the
+		// pre-lock pending gate and tick seed): CommitWriteTicks between
+		// those two old reads could pair pending=false with a stale-low tick.
+		device_pending = m_device_address_pending; // PENDING-LOCK3
+		needed         = m_device_address_tick;    // PENDING-LOCK3
 		m_gpu_modified_ranges.ForEachInRange(pages_begin, pages_end - pages_begin, [&](uint64_t start,
 		                                                                              uint64_t end) {
 			const auto latest = m_write_ticks.Latest(start, end);
@@ -1901,7 +1907,7 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 			}
 		});
 	}
-	if (!written || unknown || needed > m_scheduler.SubmittedTick()) {
+	if (device_pending || !written || unknown || needed > m_scheduler.SubmittedTick()) { // PENDING-LOCK3: pending gate now on the under-lock snapshot
 		return false;
 	}
 	ReadbackQueueSlot* slot = nullptr;
@@ -1943,11 +1949,12 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 			if (!Holds(page, TRACKER_PAGE_SIZE)) {
 				continue;
 			}
-			uint64_t latest       = m_device_address_tick;
-			bool     page_unknown = false;
+			uint64_t latest        = 0; // PENDING-LOCK3: seeded under the lock below
+			bool     page_unknown  = false;
 			bool     page_eligible = false;
 			{
 				std::lock_guard readback_lock(m_readback_state_mutex);
+				latest = m_device_address_tick; // PENDING-LOCK3 (was pre-lock seed)
 				if (m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE) &&
 				    InFlightReadbackTick(page, end) == 0) {
 					page_eligible = true;
@@ -4154,11 +4161,27 @@ void BufferCache::CommitWriteTicks() {
 	// PENDING-LOCK2 snapshot in DownloadOnReadbackQueue, and
 	// RecordReadbackTraceState moved inside its lock block); every
 	// m_write_ticks Latest reader likewise, and Assign is now under the
-	// same lock so no Latest can race an Assign. Remaining unlocked
-	// accesses are scalar m_device_address_pending/m_device_address_tick
-	// reads before the lock in StartReadbackQueueRead/TryReadMirroredGpuWrites
-	// and the unlocked write in NoteDeviceAddressUse (bufferCache.h) --
-	// not m_pending_writes/m_write_ticks readers, left for a follow-up.
+	// same lock so no Latest can race an Assign.
+	// PENDING-LOCK3/PENDING-LOCK4: device-pair (pending/tick) coverage in
+	// bufferCache.{cpp,h} is snapshot-coherent, not complete: the
+	// StartReadbackQueueRead and TryReadMirroredGpuWrites snapshots are
+	// coherent within their m_readback_state_mutex blocks (pending+tick
+	// seeded inside), and NoteDeviceAddressUse writes pending+epoch
+	// under that mutex (bufferCache.h), but both paths release the lock
+	// before proceeding, so a post-snapshot NoteDeviceAddressUse/
+	// CommitWriteTicks/NoteWrite landing before the later use is not
+	// seen by that snapshot -- a pre-existing TOCTOU, narrowed (no
+	// incoherent pending/tick pairing) but not eliminated.
+	// DownloadOnReadbackQueue additionally revalidates its entry
+	// snapshot against current state post-fence, under the lock, before
+	// publishing. Remaining unlocked scalar access after PENDING-LOCK4
+	// (grep m_device_address_pending/m_device_address_tick/
+	// m_device_address_epoch in bufferCache.{cpp,h}): none for
+	// pending/tick; DeviceAddressWriteEpoch() (bufferCache.h) reads
+	// m_device_address_epoch via an atomic acquire load (PENDING-LOCK4,
+	// mirroring RegistrationEpoch()), against the locked fetch_add in
+	// NoteDeviceAddressUse -- an epoch-only reader, claiming no
+	// pending/tick pairing.
 	// WriteTicks::Assign (below) is a leaf map/array update only: no waits,
 	// callbacks, or lock acquisition, so holding the lock across it is safe.
 	// MarkMirrorLinesWritten below stays outside the lock, as before.
@@ -4232,15 +4255,21 @@ void BufferCache::AddMirrorLine(uint64_t line) {
 
 bool BufferCache::TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t size) {
 	KYTY_FRAME_STAGE(Readback);
-	if (size == 0 || size > MirrorMaxRead || m_device_address_pending ||
-	    !GuestGpu::IsGpuThread()) {
+	if (size == 0 || size > MirrorMaxRead || !GuestGpu::IsGpuThread()) {
 		return false;
 	}
 	ApplyPendingReplayedWrites();
-	uint64_t needed  = m_device_address_tick;
+	uint64_t needed  = 0; // PENDING-LOCK3: seeded under the lock below
 	bool     unknown = false;
 	{
 		std::lock_guard readback_lock(m_readback_state_mutex);
+		// PENDING-LOCK3: coherent device-pair snapshot under lock (was the
+		// pre-lock pending gate and tick seed): CommitWriteTicks between
+		// those two old reads could pair pending=false with a stale-low tick.
+		if (m_device_address_pending) { // PENDING-LOCK3
+			return false;
+		}
+		needed = m_device_address_tick; // PENDING-LOCK3
 		if (InFlightReadbackTick(vaddr, vaddr + size) != 0) {
 			return false;
 		}
@@ -4580,6 +4609,54 @@ bool BufferCache::DownloadOnReadbackQueue(std::span<const vk::BufferCopy> copies
 		}
 	} else {
 		m_scheduler.WaitPriorityOperations(needed);
+	}
+	// PENDING-LOCK3 post-fence revalidation: the entry snapshot above was
+	// taken before the submit/fence wait, during which a GPU-thread
+	// NoteDeviceAddressUse/CommitWriteTicks or a new NoteWrite may have
+	// landed on these ranges, making the staged copy stale. Blocking
+	// lock_guard (not try_to_lock) is safe here: this point is past the
+	// SubmittedTick spin, the fence-status spin above, and the
+	// WaitPriorityOperations / deferred pending-check just above, so a
+	// brief leaf lock is no worse than the waits this function already
+	// did; and entry's successful try_to_lock (released since) proves
+	// this caller does not already hold the mutex, so no self-deadlock.
+	// Exact predicate -- stale iff ANY of:
+	//   (a) current m_device_address_pending != device_pending, or
+	//       current m_device_address_tick != device_tick (entry
+	//       device_pending is always false here, since entry returned
+	//       false on it, so this is: pending now true, or tick moved);
+	//   (b) per-copy m_write_ticks.Latest(begin, end) != latest_snapshot[i]
+	//       for any copy i (latest_snapshot pairs with copy_ranges by
+	//       construction at entry);
+	//   (c) any CURRENT m_pending_writes entry (not the snapshot --
+	//       entries appended since entry are exactly what this catches,
+	//       and entry already proved the snapshot had no overlap)
+	//       overlaps any copy range.
+	// On stale: publish nothing (staging contents discarded; fence was
+	// already reset above and m_readback.Finish is skipped, the same
+	// shape as the deferred-priority early return just above) and
+	// return false. // PENDING-LOCK4: the sole caller, DownloadMemory
+	// (!async), does not retry here: in deferred context it returns
+	// false at its BUFFER-GUARD below with GPU-modified tracking
+	// preserved (the peek never consumed it), so a later sync can
+	// retry; non-deferred it falls through to the ordered main-queue
+	// publish below in DownloadMemory.
+	{
+		std::lock_guard readback_lock(m_readback_state_mutex); // PENDING-LOCK3
+		bool            stale = m_device_address_pending != device_pending ||
+		                        m_device_address_tick != device_tick; // PENDING-LOCK3 (a)
+		for (size_t index = 0; index < copy_ranges.size() && !stale; ++index) { // PENDING-LOCK3 (b)
+			stale = m_write_ticks.Latest(copy_ranges[index].first, copy_ranges[index].second) !=
+			        latest_snapshot[index];
+		}
+		for (const auto& [pending, bytes]: m_pending_writes) { // PENDING-LOCK3 (c): CURRENT list
+			for (const auto& [begin, end]: copy_ranges) {
+				stale |= pending < end && begin < pending + bytes;
+			}
+		}
+		if (stale) { // PENDING-LOCK3
+			return false;
+		}
 	}
 	staging.Invalidate(0, total_size);
 	const auto* mapped = staging.Mapped().data();
