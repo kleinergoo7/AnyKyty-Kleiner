@@ -110,7 +110,12 @@ std::uint32_t* APS5_VABI sceAgcCbDispatch(CommandBuffer* buf, std::uint32_t thre
     if (L3ShadowEnabled() && threadGroupX == 1u && threadGroupY == 1u && threadGroupZ == 1u) {
         const auto caller_return =
             reinterpret_cast<std::uintptr_t>(__builtin_extract_return_addr(__builtin_return_address(0)));
-        if (caller_return == kL3ShadowBuilderRa) {
+        // Mint for every 1x1x1 dispatch when shadow is enabled; the CP-side
+        // token match (token_ra == cp_ra) is the discriminator. Gating the
+        // mint on the trace-derived RA (0x9330eb6) produced zero tokens:
+        // in this TU the builder frame's return address is the CP-side
+        // caller (0x2f91f70 class), not the trace PC.
+        if (true) {
             if (const auto record_token = &AgcDriverL3BuilderShadowRecord_nid_no_patch; record_token != nullptr) {
                 record_token(packet, static_cast<std::uint64_t>(caller_return), DeriveComputeDataAddr(buf, packet),
                              threadGroupX, threadGroupY, threadGroupZ);

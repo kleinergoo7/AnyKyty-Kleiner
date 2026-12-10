@@ -3527,10 +3527,18 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 							              (uint64_t {cs_regs.cs_user_sgpr.value[5]} << 32u));
 							for (uint32_t i = 0; i < candidate_count && srt_guest == 0; ++i) {
 								const VisSeg seg = vis_find_segment(candidates[i], 136);
-								if (seg.ok) {
-									srt_guest = candidates[i];
-									srt_seg   = seg;
+								if (!seg.ok) continue;
+								// Accept only if +72 (masked-48) is a plausible
+								// pointer: s4/s5 pairs can also name non-visibility
+								// structs (PSR_BVLH header buffer seen in 6774).
+								(void)vis_cache.DownloadMemorySync(candidates[i], 136);
+								uint64_t q72v = 0;
+								if (!LibKernel::Memory::TryReadBacking(candidates[i] + 72, &q72v, sizeof(q72v)) ||
+								    !vis_plausible_ptr(q72v & kMask48)) {
+									continue;
 								}
+								srt_guest = candidates[i];
+								srt_seg   = seg;
 							}
 							if (srt_guest == 0) {
 								int32_t best_index = -1;
