@@ -512,3 +512,53 @@ every skip counted/logged; no fabricated metrics.
 3. Implement B incrementally behind op-ts validation; L3 replacements per A
    ranking; D (args sanitization) only where per-function bounds (Amendment 3)
    justify it.
+
+## 14. Effort allocation and L3 coverage milestones (2026-12-10)
+
+Effort split: **~70% L3 engine-level interception**, ~20% supporting L2,
+~10% shared stability. L3 is implementation, not research: discovery feeds
+directly into independently validated native replacements. The 900 s
+stability gate of the L1 renderer is NOT a prerequisite for L3 work; native
+replacements are validated differentially (focused experiments against the
+frozen path) while stability fixes proceed concurrently. Stop investing in
+elaborate low-level containment when the subsystem can be replaced at
+engine level (suspect gates are diagnostic containment, scheduled for
+removal as Workstream B dependency scheduling covers each path).
+
+### L2 vs L3 distinction (mandatory labelling)
+
+- **L2 shader-pattern replacement (host executor):** recognizing a guest
+  shader/command pattern at DispatchDirect/DispatchIndirect/draw resolution
+  and substituting a native Vulkan implementation. Bridge technology,
+  explicitly not the destination.
+- **L3 engine-function interception:** intercepting the enclosing RAGE
+  routine before AGC/PM4 generation (hot paths inline PM4 in guest code —
+  confirmed by Workstream A: no PLT stubs for the multi-draw builders), then
+  executing the operation natively with engine-resource contracts preserved.
+
+### L3 coverage milestones (measured via PM4-elimination counters, G-workstream)
+
+- **L3-C1:** first native replacement live behind differential validation
+  (prefix-sum scan for the 817d pattern), with pc_elim counters showing its
+  dispatches eliminated from the PM4 path.
+- **L3-C2:** visibility compaction native path (fb3c tier-a: native float
+  atomics in recompiler or full replacement per equivalence proof).
+- **L3-C3:** indirect-command generation replaced at the enclosing routine
+  or args-production level (producer registration + native args assembly).
+- **L3-C4:** meshlet processing via compute geometry generation (Polaris has
+  no HW mesh shaders; mesh-as-compute fallback only).
+- **L3-C5:** render-graph pass interception (first full pass native).
+
+Coverage metric: per-run [kyty-pm4-elim] line (native vs PM4 submits/draws/
+dispatches) plus pass-level accounting added with each interception. Honest
+FPS only: actual rendered 3D frames/sec with animated content.
+
+### Infrastructure invariants
+
+- seed-base-10 is the current persistent seed (config-gated atomic merges via
+  scripts/seed_merge.py; harness auto-merges after every run).
+- Op-timestamp attribution and buffer watchpoints remain the diagnostic
+  standard for Class R; tools live outside /tmp (server restarts wipe it).
+- Workstream B (dependency-aware scheduling) is the architectural
+  correctness mechanism for producer/consumer ordering; F1/F5/F6 coherence
+  fixes stay. Suspect gates are removed per-path as B coverage proves out.
