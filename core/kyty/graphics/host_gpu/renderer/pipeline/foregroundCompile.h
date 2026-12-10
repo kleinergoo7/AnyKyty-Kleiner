@@ -34,6 +34,9 @@ public:
 	// without a Cancel), the caller stops waiting and the job is marked
 	// abandoned; the worker still runs it to completion in the background
 	// and its result lands in TakeAbandoned() for later harvest/destruction.
+	// A deadline already in the past (e.g. an exhausted cumulative frame
+	// budget) therefore queues the job, times out immediately, and leaves
+	// the result for harvest -- the compile still makes background progress.
 	// *timed_out (when given) is set only for this deadline expiry, never
 	// for a Cancel, so callers can tell a budget expiry from a shutdown.
 	template <class Function>

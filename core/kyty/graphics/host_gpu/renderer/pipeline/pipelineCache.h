@@ -863,15 +863,58 @@ private:
 		bool                               harvestable    = false;
 	};
 	ForegroundCompile<ForegroundPipeline> m_foreground_compile;
-	// Frame-budget fallback for synchronous pipeline waits on the execute
+	// Per-compile budget for synchronous pipeline waits on the execute
 	// thread (KYTY_SYNC_COMPILE_BUDGET_MS, default 2000, 0 = unlimited).
-	// NoteSyncBudgetExceeded logs once per (kind, pipeline hash).
+	// NoteSyncBudgetExceeded logs once per (kind, pipeline hash, expiry class).
 	[[nodiscard]] static std::chrono::milliseconds SyncCompileBudgetMs();
+	// Cumulative per-frame budget (KYTY_SYNC_FRAME_BUDGET_MS, default 2000,
+	// 0 = disabled): accumulated sync wait within one frame (identity =
+	// RenderContext flip number, FrameProfile open frame, or a window
+	// anchored at the first sync wait when neither is available). The
+	// effective deadline of each wait is min(per-compile, frame remaining).
+	[[nodiscard]] static std::chrono::milliseconds SyncFrameBudgetMs();
 	void                                       NoteSyncBudgetExceeded(uint64_t hash, int64_t waited_ms,
-	                                                                  const char* kind);
+	                                                                  const char* kind, int64_t frame_waited_ms = -1,
+	                                                                  bool frame_exceeded = false);
 	void                                       DrainAbandonedForegroundCompiles();
+	struct SyncFrameBegin {
+		uint64_t                                              frame_key   = 0;
+		int64_t                                               already_ms  = 0;
+		std::optional<std::chrono::steady_clock::time_point>  deadline;
+	};
+	[[nodiscard]] SyncFrameBegin               BeginSyncFrameWait(std::chrono::steady_clock::time_point now);
+	void                                       DebitSyncFrameWait(uint64_t frame_key,
+	                                                              std::chrono::steady_clock::time_point from,
+	                                                              std::chrono::steady_clock::time_point to);
+	// RAII segment accounting: construction opens a sync-wait segment in the
+	// current frame, destruction (or FinishSegment) debits its elapsed time
+	// to that frame's accumulated sync wait. Inactive when the frame budget
+	// is disabled, so Deadline() is then nullopt and nothing is debited.
+	class SyncFrameWait {
+	public:
+		explicit SyncFrameWait(PipelineCache* self);
+		~SyncFrameWait();
+		SyncFrameWait(const SyncFrameWait&)            = delete;
+		SyncFrameWait& operator=(const SyncFrameWait&) = delete;
+		void                                       FinishSegment();
+		[[nodiscard]] bool                         Active() const { return m_active; }
+		[[nodiscard]] std::optional<std::chrono::steady_clock::time_point> Deadline() const {
+			return m_begin.deadline;
+		}
+		[[nodiscard]] int64_t                      FrameWaitedMs(std::chrono::steady_clock::time_point now) const;
+		[[nodiscard]] bool                         FrameExhausted(std::chrono::steady_clock::time_point now) const;
+	private:
+		PipelineCache*                             m_self      = nullptr;
+		SyncFrameBegin                             m_begin;
+		std::chrono::steady_clock::time_point      m_started {};
+		bool                                       m_active = false;
+	};
 	std::mutex                                 m_sync_budget_mutex;
 	std::unordered_set<uint64_t>               m_sync_budget_logged;
+	uint64_t                                   m_sync_frame_key = 0;
+	std::chrono::steady_clock::duration        m_sync_frame_waited {};
+	std::chrono::steady_clock::time_point      m_sync_frame_window_start {};
+	uint64_t                                   m_sync_frame_fallback_serial = 0;
 	std::chrono::steady_clock::time_point m_use_logged {};
 	std::optional<std::stop_callback<std::function<void()>>> m_cancel_on_stop;
 	bool m_compile_workers_stopped = false;

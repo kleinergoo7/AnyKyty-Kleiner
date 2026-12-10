@@ -4867,21 +4867,140 @@ std::chrono::milliseconds PipelineCache::SyncCompileBudgetMs() {
 	return budget;
 }
 
-void PipelineCache::NoteSyncBudgetExceeded(uint64_t hash, int64_t waited_ms, const char* kind) {
+std::chrono::milliseconds PipelineCache::SyncFrameBudgetMs() {
+	// Parsed once: KYTY_SYNC_FRAME_BUDGET_MS (default 2000; 0 = disabled,
+	// i.e. no cumulative cap beyond the per-compile budget).
+	static const std::chrono::milliseconds budget = [] {
+		const char* value = std::getenv("KYTY_SYNC_FRAME_BUDGET_MS");
+		if (value == nullptr || value[0] == '\0') return std::chrono::milliseconds {2000};
+		char*                 end      = nullptr;
+		const long long       parsed   = std::strtoll(value, &end, 10);
+		constexpr long long   maxValue = 3600000;
+		if (end == value || *end != '\0' || parsed < 0 || parsed > maxValue) {
+			PipelineCacheLog("sync pipeline frame budget: ignoring KYTY_SYNC_FRAME_BUDGET_MS={} "
+			                 "(expected 0..{} ms), using 2000 ms",
+			                 value, maxValue);
+			return std::chrono::milliseconds {2000};
+		}
+		return std::chrono::milliseconds {parsed};
+	}();
+	return budget;
+}
+
+namespace {
+// Effective deadline of one sync wait: the earlier of the per-compile and
+// cumulative frame deadlines (either may be absent = unbounded on that axis).
+std::optional<std::chrono::steady_clock::time_point> EffectiveSyncDeadline(
+    std::optional<std::chrono::steady_clock::time_point> per_compile,
+    std::optional<std::chrono::steady_clock::time_point> frame) {
+	if (!per_compile) return frame;
+	if (!frame) return per_compile;
+	return std::min(*per_compile, *frame);
+}
+}  // namespace
+
+PipelineCache::SyncFrameBegin PipelineCache::BeginSyncFrameWait(std::chrono::steady_clock::time_point now) {
+	const auto budget = SyncFrameBudgetMs();
+	if (budget.count() == 0) return {};
+	// Frame identity, in preference order: guest flip number (constant within
+	// a frame, changes at the flip), FrameProfile open frame (only while
+	// profiling), else a serialised window anchored at the first sync wait
+	// and expiring one frame budget later.
+	constexpr uint64_t FlipTag     = uint64_t {1} << 63u;
+	constexpr uint64_t ProfileTag  = uint64_t {1} << 62u;
+	constexpr uint64_t FallbackTag = uint64_t {1} << 61u;
+	std::scoped_lock   lock(m_sync_budget_mutex);
+	uint64_t           key = 0;
+#if defined(ANYPS5_KYTY)
+	if (auto* const render = m_render.load(std::memory_order_acquire); render != nullptr) {
+		key = FlipTag | render->FlipNumber();
+	}
+#endif
+	if (key == 0) {
+		if (const auto open = Common::FrameProfile::OpenFrame(); open != 0) {
+			key = ProfileTag | (open & (FallbackTag - 1u));
+		}
+	}
+	if (key == 0) {
+		const bool window_live = (m_sync_frame_key & (FlipTag | ProfileTag | FallbackTag)) == FallbackTag &&
+		                         now < m_sync_frame_window_start + budget;
+		key                    = window_live ? m_sync_frame_key
+		                                     : FallbackTag | ++m_sync_frame_fallback_serial;
+	}
+	if (key != m_sync_frame_key) {
+		m_sync_frame_key         = key;
+		m_sync_frame_waited      = {};
+		m_sync_frame_window_start = now;
+	}
+	const auto already_ms = static_cast<int64_t>(
+	    std::chrono::duration_cast<std::chrono::milliseconds>(m_sync_frame_waited).count());
+	const auto remaining = std::max<int64_t>(budget.count() - already_ms, 0);
+	return {.frame_key = key, .already_ms = already_ms, .deadline = now + std::chrono::milliseconds {remaining}};
+}
+
+void PipelineCache::DebitSyncFrameWait(uint64_t frame_key, std::chrono::steady_clock::time_point from,
+                                       std::chrono::steady_clock::time_point to) {
+	if (frame_key == 0 || to <= from) return;
+	std::scoped_lock lock(m_sync_budget_mutex);
+	// A segment that started in an earlier frame (flip landed mid-wait) is
+	// discarded rather than charged to the new frame.
+	if (m_sync_frame_key == frame_key) m_sync_frame_waited += to - from;
+}
+
+PipelineCache::SyncFrameWait::SyncFrameWait(PipelineCache* self)
+    : m_self(self), m_started(std::chrono::steady_clock::now()) {
+	if (m_self != nullptr) {
+		m_begin  = m_self->BeginSyncFrameWait(m_started);
+		m_active = m_begin.frame_key != 0;
+	}
+}
+
+void PipelineCache::SyncFrameWait::FinishSegment() {
+	if (!m_active || m_self == nullptr) return;
+	m_active = false;
+	m_self->DebitSyncFrameWait(m_begin.frame_key, m_started, std::chrono::steady_clock::now());
+}
+
+PipelineCache::SyncFrameWait::~SyncFrameWait() {
+	FinishSegment();
+}
+
+int64_t PipelineCache::SyncFrameWait::FrameWaitedMs(std::chrono::steady_clock::time_point now) const {
+	if (!m_active) return -1;
+	const auto elapsed = now > m_started
+	                         ? static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - m_started).count())
+	                         : int64_t {0};
+	return m_begin.already_ms + elapsed;
+}
+
+bool PipelineCache::SyncFrameWait::FrameExhausted(std::chrono::steady_clock::time_point now) const {
+	return m_active && FrameWaitedMs(now) >= SyncFrameBudgetMs().count();
+}
+
+void PipelineCache::NoteSyncBudgetExceeded(uint64_t hash, int64_t waited_ms, const char* kind,
+                                           int64_t frame_waited_ms, bool frame_exceeded) {
 	uint64_t kind_hash = 1469598103934665603ull;
 	for (const char* p = kind; *p != '\0'; ++p) {
 		kind_hash = (kind_hash ^ static_cast<uint8_t>(*p)) * 1099511628211ull;
 	}
-	const uint64_t key = hash ^ (kind_hash << 1u);
+	const uint64_t key = hash ^ (kind_hash << 1u) ^ (frame_exceeded ? 0x9e3779b97f4a7c15ull : 0ull);
 	bool           first   = false;
 	{
 		std::scoped_lock lock(m_sync_budget_mutex);
 		first = m_sync_budget_logged.insert(key).second;
 	}
 	if (!first) return;
-	PipelineCacheLog("[kyty-sync-budget] {} 0x{:016x} waited {} ms exceeds budget {} ms; "
-	                 "draw/dispatch skipped this frame, compile continues in background",
-	                 kind, hash, waited_ms, SyncCompileBudgetMs().count());
+	if (frame_waited_ms >= 0) {
+		PipelineCacheLog("[kyty-sync-budget] {} 0x{:016x} waited {} ms exceeds budget {} ms "
+		                 "(frame_waited {} ms, frame_budget {} ms{}); "
+		                 "draw/dispatch skipped this frame, compile continues in background",
+		                 kind, hash, waited_ms, SyncCompileBudgetMs().count(), frame_waited_ms,
+		                 SyncFrameBudgetMs().count(), frame_exceeded ? ", frame budget exhausted" : "");
+	} else {
+		PipelineCacheLog("[kyty-sync-budget] {} 0x{:016x} waited {} ms exceeds budget {} ms; "
+		                 "draw/dispatch skipped this frame, compile continues in background",
+		                 kind, hash, waited_ms, SyncCompileBudgetMs().count());
+	}
 }
 
 void PipelineCache::DrainAbandonedForegroundCompiles() {
@@ -6275,8 +6394,13 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	                         : (stages[0] != nullptr ? stages[0]->info.shader_hash : uint64_t {0});
 	const auto sync_budget       = SyncCompileBudgetMs();
 	const auto sync_wait_started = std::chrono::steady_clock::now();
-	const std::optional<std::chrono::steady_clock::time_point> sync_deadline =
-	    sync_budget.count() > 0 ? std::optional {sync_wait_started + sync_budget} : std::nullopt;
+	// Cumulative frame segment for the async wait below; finished before the
+	// foreground compile (which opens its own segment) so no time is double
+	// counted. Returns inside the loop debit via the destructor.
+	SyncFrameWait frame_wait {this};
+	const std::optional<std::chrono::steady_clock::time_point> sync_deadline = EffectiveSyncDeadline(
+	    sync_budget.count() > 0 ? std::optional {sync_wait_started + sync_budget} : std::nullopt,
+	    frame_wait.Deadline());
 	if (m_async_handoff || ready_only) {
 #if defined(ANYPS5_KYTY)
 		if (allow_async && m_async_threads.empty()) {
@@ -6330,7 +6454,8 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 				                       std::chrono::duration_cast<std::chrono::milliseconds>(
 				                           std::chrono::steady_clock::now() - sync_wait_started)
 				                           .count(),
-				                       "graphics-sync");
+				                       "graphics-sync", frame_wait.FrameWaitedMs(std::chrono::steady_clock::now()),
+				                       frame_wait.FrameExhausted(std::chrono::steady_clock::now()));
 				Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, budget_hash);
 				return nullptr;
 			}
@@ -6476,7 +6601,8 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 				}
 			}
 			if (wait_until && std::chrono::steady_clock::now() < *wait_until &&
-			    WaitGraphicsPipeline(lock, key, *wait_until)) {
+			    WaitGraphicsPipeline(lock, key,
+			                         sync_deadline ? std::min(*wait_until, *sync_deadline) : *wait_until)) {
 				continue;
 			}
 			if (m_async_stopping) {
@@ -6546,6 +6672,9 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 			stall.emplace(*this);
 #endif
 		}
+		// Close the async-wait segment; CompileGraphicsPipeline opens (and
+		// debits) its own foreground segment.
+		frame_wait.FinishSegment();
 		if (!CompileGraphicsPipeline(pipeline, key, stages)) {
 			m_graphics_pipelines.erase(key);
 			return nullptr;
@@ -6573,7 +6702,10 @@ bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPi
                                             const std::array<const ShaderModule*, 4>& stages) {
 	const auto        started   = std::chrono::steady_clock::now();
 	const auto        budget    = SyncCompileBudgetMs();
-	const auto        deadline  = budget.count() > 0 ? started + budget : std::chrono::steady_clock::time_point::max();
+	SyncFrameWait     frame_wait {this};
+	const auto        effective = EffectiveSyncDeadline(
+            budget.count() > 0 ? std::optional {started + budget} : std::nullopt, frame_wait.Deadline());
+	const auto        deadline  = effective ? *effective : std::chrono::steady_clock::time_point::max();
 	const uint64_t    hash      = stages[3] != nullptr ? stages[3]->info.shader_hash
 	                                                   : (stages[0] != nullptr ? stages[0]->info.shader_hash : 0);
 	bool              timed_out = false;
@@ -6610,7 +6742,8 @@ bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPi
 			                       std::chrono::duration_cast<std::chrono::milliseconds>(
 			                           std::chrono::steady_clock::now() - started)
 			                           .count(),
-			                       "graphics-sync");
+			                       "graphics-sync", frame_wait.FrameWaitedMs(std::chrono::steady_clock::now()),
+			                       frame_wait.FrameExhausted(std::chrono::steady_clock::now()));
 			Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, hash);
 		} else {
 			Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, hash);
@@ -6627,13 +6760,14 @@ bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPi
 			m_graphics.device.destroyPipeline(partial.mesh_compute_pipeline, nullptr);
 		}
 		DestroyPreparedPipeline(partial);
-		if (budget.count() > 0 &&
-		    std::chrono::steady_clock::now() - started >= budget) {
+		if ((budget.count() > 0 && std::chrono::steady_clock::now() - started >= budget) ||
+		    frame_wait.FrameExhausted(std::chrono::steady_clock::now())) {
 			NoteSyncBudgetExceeded(hash,
 			                       std::chrono::duration_cast<std::chrono::milliseconds>(
 			                           std::chrono::steady_clock::now() - started)
 			                           .count(),
-			                       "graphics-sync");
+			                       "graphics-sync", frame_wait.FrameWaitedMs(std::chrono::steady_clock::now()),
+			                       frame_wait.FrameExhausted(std::chrono::steady_clock::now()));
 		}
 		Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, hash);
 		return false;
@@ -7027,8 +7161,12 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 	// queued/running job are retained for a later frame's ready path.
 	const auto sync_budget       = SyncCompileBudgetMs();
 	const auto sync_wait_started = std::chrono::steady_clock::now();
-	const std::optional<std::chrono::steady_clock::time_point> sync_deadline =
-	    sync_budget.count() > 0 ? std::optional {sync_wait_started + sync_budget} : std::nullopt;
+	// Cumulative frame segment for the async wait below; finished before the
+	// foreground compile (its own segment) so no time is double counted.
+	SyncFrameWait frame_wait {this};
+	const std::optional<std::chrono::steady_clock::time_point> sync_deadline = EffectiveSyncDeadline(
+	    sync_budget.count() > 0 ? std::optional {sync_wait_started + sync_budget} : std::nullopt,
+	    frame_wait.Deadline());
 	if (m_async_handoff) {
 		std::unique_lock lock(m_async_mutex);
 		for (;;) {
@@ -7151,7 +7289,8 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 				                       std::chrono::duration_cast<std::chrono::milliseconds>(
 				                           std::chrono::steady_clock::now() - sync_wait_started)
 				                           .count(),
-				                       "compute-sync");
+				                       "compute-sync", frame_wait.FrameWaitedMs(std::chrono::steady_clock::now()),
+				                       frame_wait.FrameExhausted(std::chrono::steady_clock::now()));
 				Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, module.info.shader_hash);
 				return nullptr;
 			}
@@ -7206,6 +7345,10 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 	}
 
 	const auto started = std::chrono::steady_clock::now();
+	// Close the async-wait segment; the foreground segment below opens (and
+	// debits) its own, so the frame total is not double counted.
+	frame_wait.FinishSegment();
+	SyncFrameWait foreground_frame_wait {this};
 	{
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
@@ -7222,8 +7365,10 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 		LogComputeDispatchOrigin(module, "sync");
 #endif
 		const auto budget    = SyncCompileBudgetMs();
-		const auto deadline  = budget.count() > 0 ? std::chrono::steady_clock::now() + budget
-		                                          : std::chrono::steady_clock::time_point::max();
+		const auto effective = EffectiveSyncDeadline(
+		    budget.count() > 0 ? std::optional {std::chrono::steady_clock::now() + budget} : std::nullopt,
+		    foreground_frame_wait.Deadline());
+		const auto deadline  = effective ? *effective : std::chrono::steady_clock::time_point::max();
 		bool       timed_out = false;
 		auto       compiled  = m_foreground_compile.RunUntil(
 		    [this, &module, deadline] {
@@ -7247,7 +7392,8 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 			if (timed_out) {
 				NoteSyncBudgetExceeded(module.info.shader_hash,
 				                       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count(),
-				                       "compute-sync");
+				                       "compute-sync", foreground_frame_wait.FrameWaitedMs(std::chrono::steady_clock::now()),
+				                       foreground_frame_wait.FrameExhausted(std::chrono::steady_clock::now()));
 				Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, module.info.shader_hash);
 			} else {
 				Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, module.info.shader_hash);
@@ -7264,10 +7410,12 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 				m_graphics.device.destroyPipeline(partial.mesh_compute_pipeline, nullptr);
 			}
 			DestroyPreparedPipeline(partial);
-			if (budget.count() > 0 && std::chrono::steady_clock::now() >= deadline) {
+			if ((budget.count() > 0 && std::chrono::steady_clock::now() >= deadline) ||
+			    foreground_frame_wait.FrameExhausted(std::chrono::steady_clock::now())) {
 				NoteSyncBudgetExceeded(module.info.shader_hash,
 				                       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count(),
-				                       "compute-sync");
+				                       "compute-sync", foreground_frame_wait.FrameWaitedMs(std::chrono::steady_clock::now()),
+				                       foreground_frame_wait.FrameExhausted(std::chrono::steady_clock::now()));
 			}
 			Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, module.info.shader_hash);
 			complete_manifest(false);
