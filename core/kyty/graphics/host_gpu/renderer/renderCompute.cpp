@@ -708,6 +708,28 @@ static void ExtractPointerTargetWatches(BufferCache& cache, const PreparedBindin
 		(void)cache.DownloadMemorySync(src.address, bytes);
 		ScannedSource scan {.address = src.address, .bytes = bytes};
 		if (!LibKernel::Memory::TryReadBacking(src.address, scan.data.data(), bytes)) continue;
+		{
+			// SRT qword dump (once per source address): names the D/E pointer
+			// fields even when extraction range checks reject them.
+			static std::mutex                          dump_mutex;
+			static std::unordered_set<uint64_t>        dumped;
+			bool                                       fresh = false;
+			{
+				std::scoped_lock lock(dump_mutex);
+				fresh = dumped.insert(scan.address).second;
+			}
+			if (fresh && scan.bytes >= 104) {
+				uint64_t qwords[4] {};
+				constexpr uint64_t kDumpOffsets[] = {56, 72, 88, 96};
+				for (uint32_t i = 0; i < 4; ++i) {
+					std::memcpy(&qwords[i], scan.data.data() + kDumpOffsets[i], sizeof(uint64_t));
+				}
+				LOGF("[kyty-watch] srt-dump src=0x%016" PRIx64 " size=%llu q56=0x%016" PRIx64 " q72=0x%016" PRIx64
+				     " q88=0x%016" PRIx64 " q96=0x%016" PRIx64 " tick=%llu\n",
+				     scan.address, static_cast<unsigned long long>(scan.bytes), qwords[0], qwords[1],
+				     qwords[2], qwords[3], static_cast<unsigned long long>(tick));
+			}
+		}
 		scanned.push_back(std::move(scan));
 	}
 	if (scanned.empty()) return;
