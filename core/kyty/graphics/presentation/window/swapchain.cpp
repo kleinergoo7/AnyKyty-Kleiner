@@ -32,6 +32,7 @@
 #include "graphics/native_backend/adapter/memoryTrackerBacking.h"
 #include "graphics/native_backend/backend/vulkanBackend.h"
 #include "graphics/native_backend/resourceBroker/resourceBroker.h"
+#include "graphics/native_backend/production/productionBroker.h"
 
 #include <algorithm>
 #include <array>
@@ -550,8 +551,11 @@ private:
 	// env-gated (KYTY_NATIVE_BACKEND_COMPOSITE), plain-blit arm only, frozen
 	// path untouched on any failure. Lazily created on first eligible frame.
 	struct NativeCompositeState {
-		std::unique_ptr<NativeBackend::MemoryTrackerBackingStore> backing;
-		std::unique_ptr<NativeBackend::ResourceBroker>            broker;
+		// Shared production stack borrowed from RenderContext when available;
+		// owned_stack keeps the fallback stack alive otherwise.
+		std::unique_ptr<NativeBackend::ProductionBrokerStack>   owned_stack;
+		NativeBackend::MemoryTrackerBackingStore*               backing = nullptr;
+		NativeBackend::ResourceBroker*                          broker = nullptr;
 		std::unique_ptr<NativeBackend::VulkanBackend>             backend;
 		NativeBackend::CompositePipeline                          pipeline{};
 		bool                                                   failed = false;
@@ -1683,8 +1687,16 @@ bool Swapchain::NativeCompositeEnsure() {
 	};
 	auto& graphics = m_window.graphic_ctx;
 	const auto device = static_cast<VkDevice>(graphics.device);
-	state->backing = std::make_unique<NativeBackend::MemoryTrackerBackingStore>(nullptr, nullptr);
-	state->broker = std::make_unique<NativeBackend::ResourceBroker>(*state->backing);
+	if (auto* shared = m_window.render_context ? m_window.render_context->GetNativeBroker() : nullptr;
+	    shared != nullptr && shared->valid()) {
+		state->backing = shared->backing_store();
+		state->broker = shared->broker();
+	} else {
+		state->owned_stack = NativeBackend::CreateProductionBrokerStack(nullptr, nullptr, nullptr);
+		if (!state->owned_stack || !state->owned_stack->valid()) return fail("broker stack");
+		state->backing = state->owned_stack->backing_store();
+		state->broker = state->owned_stack->broker();
+	}
 	state->backend = std::make_unique<NativeBackend::VulkanBackend>(
 	    device, NativeBackend::LoadVulkanDispatch(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, device),
 	    *state->broker);

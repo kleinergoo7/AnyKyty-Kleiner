@@ -29,6 +29,7 @@
 #include "graphics/native_backend/adapter/memoryTrackerBacking.h"
 #include "graphics/native_backend/backend/vulkanBackend.h"
 #include "graphics/native_backend/resourceBroker/resourceBroker.h"
+#include "graphics/native_backend/production/productionBroker.h"
 #include <unordered_map>
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "common/skipLog.h"
@@ -299,8 +300,12 @@ namespace {
 // KYTY_NATIVE_BACKEND_COMPUTE (default off); any failure falls back to the
 // frozen FillBuffer path with nothing recorded.
 struct NativeComputeState {
-	std::unique_ptr<NativeBackend::MemoryTrackerBackingStore> backing;
-	std::unique_ptr<NativeBackend::ResourceBroker>            broker;
+	// Shared production stack borrowed from RenderContext when available;
+	// owned_stack keeps the fallback stack alive otherwise. backing/broker
+	// are non-owning pointers into whichever stack is active.
+	std::unique_ptr<NativeBackend::ProductionBrokerStack>    owned_stack;
+	NativeBackend::MemoryTrackerBackingStore*                backing = nullptr;
+	NativeBackend::ResourceBroker*                           broker = nullptr;
 	std::unique_ptr<NativeBackend::VulkanBackend>             backend;
 	NativeBackend::ComputePipeline                            pipeline{};
 	bool                                                     tried = false;
@@ -316,7 +321,8 @@ NativeComputeState& NativeComputeStateInstance() {
 	return state;
 }
 
-bool NativeComputeEnsure(GraphicContext& graphics) {
+bool NativeComputeEnsure(RenderContext& context) {
+	auto& graphics = context.GetGraphics();
 	auto& state = NativeComputeStateInstance();
 	std::lock_guard lock(state.mutex);
 	if (state.tried) return !state.failed;
@@ -327,8 +333,15 @@ bool NativeComputeEnsure(GraphicContext& graphics) {
 		state.failed = true;
 		return false;
 	};
-	state.backing = std::make_unique<NativeBackend::MemoryTrackerBackingStore>(nullptr, nullptr);
-	state.broker = std::make_unique<NativeBackend::ResourceBroker>(*state.backing);
+	if (auto* shared = context.GetNativeBroker(); shared != nullptr && shared->valid()) {
+		state.backing = shared->backing_store();
+		state.broker = shared->broker();
+	} else {
+		state.owned_stack = NativeBackend::CreateProductionBrokerStack(nullptr, nullptr, nullptr);
+		if (!state.owned_stack || !state.owned_stack->valid()) return fail("broker stack");
+		state.backing = state.owned_stack->backing_store();
+		state.broker = state.owned_stack->broker();
+	}
 	const auto device = static_cast<VkDevice>(graphics.device);
 	state.backend = std::make_unique<NativeBackend::VulkanBackend>(
 	    device, NativeBackend::LoadVulkanDispatch(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, device),
@@ -517,7 +530,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		}
 		if (size != 0 && (size % 4) == 0 && fill_groups <= m_context.GetGraphics().physical_device_properties.limits.maxComputeWorkGroupCount[0] &&
 		    (mode == 0x41u || mode == 0x61u) &&
-		    NativeBackend::ComputeEnabledFromEnv() && NativeComputeEnsure(m_context.GetGraphics())) {
+		    NativeBackend::ComputeEnabledFromEnv() && NativeComputeEnsure(m_context)) {
 			auto& buffer_cache = m_context.GetBufferCache();
 			{
 				const bool gpu_modified = buffer_cache.IsRegionGpuModified(descriptor.Base48(), size);

@@ -81,6 +81,9 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 #endif
 	m_ray_tracing = std::make_unique<RayTracing>(*this);
 #if defined(ANYPS5_KYTY)
+	m_native_broker = NativeBackend::CreateProductionBrokerStack(m_buffer_cache, graphics.device);
+#endif
+#if defined(ANYPS5_KYTY)
 	m_pipeline_cache.SetRenderContext(this);
 #endif
 	Common::FrameProfile::Configure();

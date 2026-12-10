@@ -20,6 +20,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/native_backend/production/productionBroker.h"
 #include "graphics/host_gpu/renderer/pipeline/strictWatch.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/shader/shader.h"
@@ -99,6 +100,9 @@ public:
 	StrictWatch&        GetStrictWatch() { return m_strict_watch; }
 	SamplerCache&       GetSamplerCache() { return m_sampler_cache; }
 	BufferCache&        GetBufferCache() { return m_buffer_cache; }
+	[[nodiscard]] NativeBackend::ProductionBrokerStack* GetNativeBroker() noexcept {
+		return m_native_broker.get();
+	}
 	TextureCache&       GetTextureCache() { return m_texture_cache; }
 	CaptureReadback&    GetCaptureReadback() { return m_capture_readback; }
 	IndirectWriteTables& GetIndirectWriteTables() { return m_indirect_write_tables; }
@@ -224,6 +228,9 @@ private:
 	SamplerCache              m_sampler_cache;
 	PageManager               m_page_manager;
 	BufferCache               m_buffer_cache;
+	// Native-backend production broker stack (ARCH): declared after
+	// m_buffer_cache so it is destroyed before the tracker/mirror it queries.
+	std::unique_ptr<NativeBackend::ProductionBrokerStack> m_native_broker;
 	TextureCache              m_texture_cache;
 	CaptureReadback           m_capture_readback;
 	ImageHeap                 m_image_heap;
