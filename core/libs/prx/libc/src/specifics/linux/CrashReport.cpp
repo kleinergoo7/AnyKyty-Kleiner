@@ -27,6 +27,9 @@ constexpr std::size_t NameBytes = 64;
 constexpr int FrameLimit = 32;
 constexpr int CandidateLimit = 24;
 constexpr std::uint64_t CandidateSpan = 32 * 1024;
+// Guest watchdog stub VA seen in watchdog deaths 6748/6752/6769: park here,
+// next to the rip dump, a snapshot of the guest GPU blocked wait.
+constexpr std::uint64_t WatchdogStubRip = 0x8fd3a40;
 
 struct Mapping {
     std::uint64_t start;
@@ -244,6 +247,17 @@ void Report(int signal, const siginfo_t* info, const ucontext_t* context) {
     line.Text("  rip ");
     DescribeAddress(line, rip);
     line.Write();
+    if (rip == WatchdogStubRip) {
+        // Signal-safe only: a POD snapshot from TU-static atomics in
+        // kyty_gpu (weak *_nid_no_patch, null when kyty_gpu is absent),
+        // formatted with the same ReportLine used above. No fmt, Log,
+        // locks, or allocations. valid=0 when no consistent blocked wait.
+        crash_text::BlockedWaitSnapshot snapshot{};
+        if (auto* accessor = &KytyBlockedWaitSnapshot_nid_no_patch; accessor != nullptr) snapshot = accessor();
+        line.Text("[kyty-label-wait] event=watchdog valid=").Decimal(snapshot.valid);
+        line.Text(" addr=").Hex(snapshot.address, 16).Text(" ref=").Hex(snapshot.reference, 16).Text(" mask=").Hex(snapshot.mask, 16);
+        line.Text(" func=").Decimal(snapshot.function).Text(" queue=").Decimal(snapshot.queue).Write();
+    }
     if (signal == SIGILL) {
         std::uint8_t bytes[clwb::kMaxInstructionSize];
         std::size_t available = sizeof(bytes);

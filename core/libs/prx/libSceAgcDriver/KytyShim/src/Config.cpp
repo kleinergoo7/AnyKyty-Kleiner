@@ -7,6 +7,7 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/runtimeSwitches.h"
+#include "kytyGitVersion.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -304,6 +305,7 @@ void StartRuntime(bool persistentPipelineCache) {
         Config::Load(options);
         Log::Initialize();
         ConfigureDriverShaderDiskCache(persistentPipelineCache);
+        std::fprintf(stderr, "[kyty] build: %s\n", KYTY_BUILD_LABEL);
         std::fprintf(stderr, "[kyty] runtime started, settings: %s\n", applied.empty() ? "Kyty's defaults" : applied.c_str());
     });
 }

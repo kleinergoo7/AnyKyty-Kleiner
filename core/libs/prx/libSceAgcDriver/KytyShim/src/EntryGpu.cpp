@@ -28,6 +28,8 @@ extern "C" void KernelEnableHostTermination_nid_no_patch();
 #include "graphics/host_gpu/renderer/pipeline/graphicsDefects.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/native_backend/renderGraph.h"
+#include "graphics/native_backend/renderGraphPasses.h"
 #include "graphics/host_gpu/trackerTrace.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/videoOut.h"
@@ -913,22 +915,41 @@ std::uint64_t CaptureBuilderOrigin(const std::uint32_t* packet, std::uint32_t co
 }
 
 // ---------------------------------------------------------------------------
-// L3 shadow tokens (ENC-IMPL Phase 1, ENCLOSING_ROUTINES_2.md section 10).
-// The stub30 builder (libSceAgc Cb/src/Dispatch.cpp, sceAgcCbDispatch) mints
-// one token per RA-matching 1x1x1 dispatch when KYTY_L3_BUILDER_SHADOW=1,
-// WITHOUT suppressing the PM4 packet (shadow only, Phase 1). The mint gate
-// rechecked here is caller RA == private const AND builder-derived
-// data_addr == expected (env KYTY_L3_BUILDER_SHADOW_DATA_ADDR override,
-// default the run-6768 builder-trace 817d cluster address; data_addr may
-// vary per run/ASLR, the CP-side shader-hash comparison in renderCompute.cpp
-// is the authoritative registry lookup). Tokens enter a bounded FIFO ring
-// (try_lock mint: guest builder threads never block, drops are counted);
-// at the submit seam, TraceBuilderDispatches stamps each queued token with
-// (submit_serial, ordinal) by exact packet address; the CP-side consumer
-// (RenderExecutor::DispatchDirect 817d gate) pops tokens in order and logs
-// alignment against the live dispatch (hash, builder RA, cs data_addr).
-// No suppression happens anywhere in Phase 1.
-inline constexpr std::uint64_t L3ShadowBuilderRa = 0x9330eb6ull;  // private const, keep in sync with prefixScan.h kPrefixScanDominantBuilderRa and Cb/Dispatch.cpp
+// L3 shadow tokens (ENC-IMPL Phase 1, ENCLOSING_ROUTINES_2.md section 10;
+// TOKEN-DERIVE rework, section 12). Authority split after TOKEN-DERIVE:
+//   mint   = record-all: the stub30 builder (libSceAgc Cb/src/Dispatch.cpp,
+//            sceAgcCbDispatch) records one token per 1x1x1 dispatch when
+//            KYTY_L3_BUILDER_SHADOW=1, RA and builder-derived data_addr stored
+//            AS-IS. No expected-address (and no RA) rejection at mint: the
+//            baked-in expected constant broke on any layout/session variance
+//            (run-6768 default 0xa8f5600 vs recent runs' 0xa957a00 cluster ->
+//            queue empty 7/7). The only mint drop left is derived
+//            data_addr == 0 (packet derived no COMPUTE_PGM LO/HI pair:
+//            value-independent pre-filter, counted as unresolved) plus
+//            bounded-ring pressure (counted, see below).
+//   stamp  = bind to submit: TraceBuilderDispatches stamps each queued token
+//            with (submit_serial, ordinal) by exact packet address, recording
+//            the trace-walk data_addr as-is (stamped_data_addr). The stamp
+//            RA conjunction (trace guest_pc == builder RA) is retained as a
+//            recorded gate for Phase-2 drain use; the address is never a
+//            stamp gate.
+//   CP     = verify (the real authority, renderCompute.cpp, read-only here):
+//            token_data == cs_regs.data_addr AND shader_hash == 817d AND
+//            token_ra == cp_ra at the DispatchDirect 817d gate.
+//   drain  = telemetry / log-only would-suppress decision (section 11):
+//            data check is self-consistency token.data_addr ==
+//            candidate.data_addr (builder-derived vs trace-walk, same walk),
+//            never == the expected constant; ack identity vs token and
+//            kind >= 2 retained (ENC-FIX). suppressed stays 0.
+// The expected address (env KYTY_L3_BUILDER_SHADOW_DATA_ADDR, default the
+// run-6768 cluster) now ONLY steers the telemetry baseline: mismatches are
+// counted (addr_vs_expected_mismatch; ra_vs_expected_mismatch likewise for
+// the builder RA) but never reject, drop, or stamp-gate a token. Tokens
+// enter a bounded FIFO ring (4096; try_lock mint: guest builder threads
+// never block, drops are counted); the CP-side consumer pops tokens in
+// order and logs alignment against the live dispatch. No suppression
+// happens anywhere in Phase 1.
+inline constexpr std::uint64_t L3ShadowBuilderRa = 0x9330eb6ull;  // private const (sole shadow-token copy; Cb kL3ShadowBuilderRa deleted in DISPATCH-FIX — Cb mint is record-all since TOKEN-DERIVE and records RA as-is; CP-side match is authority; keep in sync with prefixScan.h kPrefixScanDominantBuilderRa)
 
 inline bool L3ShadowEnabled() {
     static const bool enabled = [] {
@@ -938,6 +959,31 @@ inline bool L3ShadowEnabled() {
     return enabled;
 }
 
+// L3 Phase-2 suppression prep (ENCLOSING_ROUTINES_2.md section 11). HARD
+// GATE, default OFF on both axes: suppression *decisions* are only ever
+// evaluated when KYTY_L3_BUILDER_SUPPRESS=1 AND KYTY_L3_BUILDER_SHADOW=1
+// (exact "1" matches, cached once, same pattern as above). Even then this
+// workstream ONLY logs would-suppress decisions at the submit drain: no
+// span is copied, excised, or substituted anywhere (see the drain
+// comment below), so there is no env combination that suppresses a packet.
+inline bool L3SuppressRequested() {
+    static const bool requested = [] {
+        const char* value = std::getenv("KYTY_L3_BUILDER_SUPPRESS");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    return requested;
+}
+
+inline bool L3SuppressEnabled() {
+    return L3SuppressRequested() && L3ShadowEnabled();
+}
+
+// TELEMETRY BASELINE ONLY (TOKEN-DERIVE, section 12): the expected address
+// is no longer compared as a gate anywhere (mint/stamp/drain). It exists so
+// addr_vs_expected_mismatch can report how far live builder-derived
+// addresses drift from the env override / run-6768 default cluster. The env
+// var now steers only that baseline; setting it can never make tokens mint
+// or not mint.
 inline std::uint64_t L3ShadowExpectedDataAddr() {
     static const std::uint64_t expected = [] {
         const char* value = std::getenv("KYTY_L3_BUILDER_SHADOW_DATA_ADDR");
@@ -953,13 +999,64 @@ inline std::uint64_t L3ShadowExpectedDataAddr() {
 
 struct L3ShadowToken {
     std::uint64_t packet_addr = 0;
-    std::uint64_t caller_return = 0;
-    std::uint64_t data_addr = 0;
+    std::uint64_t caller_return = 0;  // builder RA recorded as-is at mint
+    std::uint64_t data_addr = 0;      // builder-derived at mint, recorded as-is
+    std::uint64_t stamped_data_addr = 0;  // trace-walk data_addr at stamp time,
+                                          // recorded as-is (TOKEN-DERIVE); the
+                                          // drain compares mint vs walk values
     std::uint64_t builder_seq = 0;
     std::uint64_t submit_serial = 0;  // 0 until stamped at the submit seam
     std::uint32_t ordinal = 0;        // builder-trace ordinal-in-submit
     std::uint32_t stamped = 0;
+    std::uint32_t ra_conjunction = 0;  // 1 iff the submit-seam trace record for
+                                       // this packet carried guest_pc == L3ShadowBuilderRa
+                                       // at stamp time (Phase-2 gate input, section 11)
     std::uint32_t groups[3] = {0, 0, 0};
+};
+
+// One token stamped during a single TraceBuilderDispatches walk, captured
+// into a per-walk stack-local vector by BuilderTraceWalk (owned by the
+// submitting thread's walk object and moved out by TraceBuilderDispatches --
+// not thread_local storage) and handed to the submit drain
+// (SubmitDescriptor) for the Phase-2 would-suppress decision. Carries
+// only values proven at stamp time; the drain re-reads the queued token and
+// the ack registry under the token mutex before deciding.
+// Per-walk cap (MINOR-5): candidates past this are dropped into
+// suppress_candidates_overflow instead of growing the vector unboundedly.
+inline constexpr std::size_t kL3MaxSuppressCandidatesPerWalk = 64;
+struct L3StampedCandidate {
+    std::uint64_t packet_addr = 0;
+    std::uint64_t submit_serial = 0;
+    std::uint64_t data_addr = 0;  // trace-walk data_addr at the dispatch
+    std::uint32_t ordinal = 0;
+    bool ra_ok = false;  // trace guest_pc == L3ShadowBuilderRa at stamp time
+    bool stamped_ok = false;  // L3ShadowStampToken found+stamped the queued token
+};
+
+// CP ack registry (Phase-2 prep): one entry per consumed token, keyed by
+// (submit_serial, ordinal), retained after the FIFO token is popped/cleared
+// so the submit drain can consult it. Bounded hash table (AckSlots slots,
+// <=64 probes; a full probe window evicts the home slot, counted). Guarded by the
+// L3ShadowState mutex (same leaf lock as the ring; helpers below assume it
+// is held). kind: 1 = popped by the CP 817d gate (existing ConsumeNext call
+// site in renderCompute.cpp, read-only for this workstream: proves the CP
+// reached the 817d-hash gate and popped this token, NOT that the token-data/
+// RA/dims classification matched and NOT that a native op was recorded --
+// both happen after ConsumeNext returns, inside renderCompute.cpp);
+// 2 = explicit AgcDriverL3BuilderShadowAck_nid_no_patch call (reserved for
+// main to wire after match+native-recorded in renderCompute.cpp). The drain
+// requires kind==2 AND ack.builder_seq/data_addr identity == the queued
+// token's before would-suppress (log only); a kind==1 ack (CP popped the
+// token, nothing more proven) gets its own ack_kind1_only bucket and never
+// authorizes. Because excision is deferred (section 11) this distinction
+// cannot affect execution.
+struct L3AckEntry {
+    std::uint64_t serial = 0;
+    std::uint64_t builder_seq = 0;
+    std::uint64_t data_addr = 0;
+    std::uint32_t ordinal = 0;
+    std::uint32_t present = 0;
+    std::uint32_t kind = 0;
 };
 
 struct L3ShadowState {
@@ -971,11 +1068,36 @@ struct L3ShadowState {
     std::atomic<std::uint64_t> next_seq {0};
     std::atomic<std::uint64_t> minted {0};
     std::atomic<std::uint64_t> dropped {0};
-    std::atomic<std::uint64_t> rejected_ra {0};
-    std::atomic<std::uint64_t> rejected_addr {0};
+    // TOKEN-DERIVE telemetry (section 12): mismatch-vs-expected counters.
+    // Never gates mint/stamp/drain; the old rejected_ra/rejected_addr names
+    // are kept as log aliases only (see the counter emitters below).
+    std::atomic<std::uint64_t> ra_vs_expected_mismatch {0};
+    std::atomic<std::uint64_t> addr_vs_expected_mismatch {0};
     std::atomic<std::uint64_t> unresolved {0};
     std::atomic<std::uint64_t> stamped {0};
     std::atomic<std::uint64_t> consumed {0};
+    std::atomic<std::uint64_t> stale_dropped {0};  // TOKEN-FIX-6792: head drops via DropHeadIfSeq (not consumed-as-matched)
+    // Phase-2 prep (section 11). suppress_applied is NEVER incremented by
+    // this workstream (excision deferred to main; the guest span is always
+    // submitted untouched) and exists so summaries/logs state it explicitly.
+    inline static constexpr std::size_t AckSlots = 8192;
+    static_assert((AckSlots & (AckSlots - 1u)) == 0u, "AckSlots must be a power of two (mask indexing)");
+    std::array<L3AckEntry, AckSlots> acks{};
+    std::atomic<std::uint64_t> ack_evicted {0};
+    std::atomic<std::uint64_t> token_counters_decimation {0};
+    std::atomic<std::uint64_t> suppress_candidates_overflow {0};
+    std::atomic<std::uint64_t> suppress_applied {0};
+    std::atomic<std::uint64_t> suppress_would {0};
+    std::atomic<std::uint64_t> suppress_fb_shadow_off {0};
+    std::atomic<std::uint64_t> suppress_fb_trace_off {0};
+    std::atomic<std::uint64_t> suppress_fb_unstamped {0};
+    std::atomic<std::uint64_t> suppress_fb_data_addr {0};
+    std::atomic<std::uint64_t> suppress_fb_ra {0};
+    std::atomic<std::uint64_t> suppress_fb_no_ack {0};
+    std::atomic<std::uint64_t> suppress_fb_token_gone {0};
+    std::atomic<std::uint64_t> suppress_fb_ack_kind1_only {0};
+    std::atomic<std::uint64_t> suppress_fb_ack_identity {0};
+    std::atomic<std::uint64_t> suppress_fb_ack_present_token_gone {0};
 };
 
 L3ShadowState& L3Shadow() {
@@ -983,21 +1105,94 @@ L3ShadowState& L3Shadow() {
     return state;
 }
 
+// Ack registry helpers; caller must hold state.mutex (leaf lock, no nesting).
+inline std::size_t L3AckHomeSlot(std::uint64_t serial, std::uint32_t ordinal) {
+    const std::uint64_t hash = (serial * 0x9e3779b97f4a7c15ull) ^ (static_cast<std::uint64_t>(ordinal) * 0xbf58476d1ce4e5b9ull);
+    return static_cast<std::size_t>(hash >> 32u) & (L3ShadowState::AckSlots - 1u);
+}
+
+void L3ShadowAckInsertLocked(std::uint64_t serial, std::uint32_t ordinal, std::uint64_t builder_seq,
+                             std::uint64_t data_addr, std::uint32_t kind) {
+    auto& state = L3Shadow();
+    const std::size_t home = L3AckHomeSlot(serial, ordinal);
+    for (std::size_t probe = 0; probe < 64u; ++probe) {
+        auto& entry = state.acks[(home + probe) & (L3ShadowState::AckSlots - 1u)];
+        if (entry.present != 0 && entry.serial == serial && entry.ordinal == ordinal) {
+            // Non-crashing MAJOR-2 rule: only a kind >= existing entry may
+            // overwrite kind+identity (a late kind=1 must not clobber kind=2).
+            if (kind >= entry.kind) {
+                entry.kind = kind;
+                entry.builder_seq = builder_seq;
+                entry.data_addr = data_addr;
+            }
+            return;
+        }
+        if (entry.present == 0) {
+            entry.serial = serial;
+            entry.ordinal = ordinal;
+            entry.builder_seq = builder_seq;
+            entry.data_addr = data_addr;
+            entry.present = 1;
+            entry.kind = kind;
+            return;
+        }
+    }
+    auto& entry = state.acks[home];  // probe window full: evict home slot (MINOR-2: counted in ack_evicted; lookup misses degrade to fallback)
+    state.ack_evicted.fetch_add(1, std::memory_order_relaxed);
+    entry.serial = serial;
+    entry.ordinal = ordinal;
+    entry.builder_seq = builder_seq;
+    entry.data_addr = data_addr;
+    entry.present = 1;
+    entry.kind = kind;
+}
+
+// MAJOR-2: lookup returns the full ack identity, not just kind, so the
+// drain can require builder_seq/data_addr equality with the queued token.
+struct L3AckLookupResult {
+    bool present = false;
+    std::uint32_t kind = 0;
+    std::uint64_t builder_seq = 0;
+    std::uint64_t data_addr = 0;
+};
+
+L3AckLookupResult L3ShadowAckLookupLocked(std::uint64_t serial, std::uint32_t ordinal) {
+    const auto& state = L3Shadow();
+    const std::size_t home = L3AckHomeSlot(serial, ordinal);
+    for (std::size_t probe = 0; probe < 64u; ++probe) {
+        const auto& entry = state.acks[(home + probe) & (L3ShadowState::AckSlots - 1u)];
+        if (entry.present == 0) return {};
+        if (entry.serial == serial && entry.ordinal == ordinal)
+            return {true, entry.kind, entry.builder_seq, entry.data_addr};
+    }
+    return {};
+}
+
+// TOKEN-DERIVE mint = record-all (section 12): every 1x1x1 stub30 dispatch
+// the builder forwards (Cb/src/Dispatch.cpp already gates on shadow+1x1x1)
+// is recorded with its RA and builder-derived data_addr AS-IS. Neither the
+// expected address nor the builder RA rejects here any more -- both are
+// counted as telemetry mismatches only (addr_vs_expected_mismatch /
+// ra_vs_expected_mismatch). The CP-side match (token_data == cs data_addr,
+// token_ra == cp_ra, hash == 817d) remains the sole authority; mint sits
+// under a bounded 4096 ring with try_lock so record-all can never block a
+// guest builder thread or grow memory (overflow = dropped, counted).
+// Sole remaining mint filter: data_addr == 0, i.e. the builder derived no
+// COMPUTE_PGM LO/HI pair for this packet (unresolved). That is a
+// value-independent pre-filter, not an expected-address filter.
 void L3ShadowRecordToken(const std::uint32_t* packet, std::uint64_t caller_return, std::uint64_t data_addr,
                          std::uint32_t thread_group_x, std::uint32_t thread_group_y, std::uint32_t thread_group_z) {
     if (!L3ShadowEnabled() || packet == nullptr) return;
     auto& state = L3Shadow();
-    if (caller_return != L3ShadowBuilderRa) {
-        state.rejected_ra.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
     if (data_addr == 0) {
         state.unresolved.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    if (caller_return != L3ShadowBuilderRa) {
+        state.ra_vs_expected_mismatch.fetch_add(1, std::memory_order_relaxed);
+    }
     if (data_addr != L3ShadowExpectedDataAddr()) {
-        state.rejected_addr.fetch_add(1, std::memory_order_relaxed);
-        return;
+        state.addr_vs_expected_mismatch.fetch_add(1, std::memory_order_relaxed);
     }
     L3ShadowToken token;
     token.packet_addr = reinterpret_cast<std::uint64_t>(packet);
@@ -1018,10 +1213,13 @@ void L3ShadowRecordToken(const std::uint32_t* packet, std::uint64_t caller_retur
 }
 
 // Stamp the oldest still-queued token for this exact packet address with the
-// submit-seam (submit_serial, ordinal). Called from the builder-trace walk
-// after CaptureBuilderOrigin/Push have released their locks (no nesting).
-void L3ShadowStampToken(std::uint64_t packet_addr, std::uint64_t submit_serial, std::uint32_t ordinal) {
-    if (!L3ShadowEnabled() || packet_addr == 0) return;
+// submit-seam (submit_serial, ordinal), recording the trace-walk data_addr
+// as-is (TOKEN-DERIVE: no expected-address comparison or substitution at
+// stamp). Called from the builder-trace walk after CaptureBuilderOrigin/
+// Push have released their locks (no nesting).
+bool L3ShadowStampToken(std::uint64_t packet_addr, std::uint64_t submit_serial, std::uint32_t ordinal, bool ra_conjunction,
+                        std::uint64_t walk_data_addr) {
+    if (!L3ShadowEnabled() || packet_addr == 0) return false;
     auto& state = L3Shadow();
     std::lock_guard lock(state.mutex);
     for (std::uint64_t index = state.ring_tail; index < state.ring_head; ++index) {
@@ -1030,12 +1228,21 @@ void L3ShadowStampToken(std::uint64_t packet_addr, std::uint64_t submit_serial, 
             token.submit_serial = submit_serial;
             token.ordinal = ordinal;
             token.stamped = 1;
+            token.ra_conjunction = ra_conjunction ? 1u : 0u;
+            token.stamped_data_addr = walk_data_addr;
             state.stamped.fetch_add(1, std::memory_order_relaxed);
-            return;
+            return true;
         }
     }
+    return false;
 }
 
+// ENC-M1: legacy/dangerous bare pop, kept only for compatibility. Pops the
+// head token (ring_tail++) and inserts the kind=1 ack BEFORE the caller has
+// classified the token, regardless of whether it matches the live dispatch.
+// Any bypassed 817d dispatch therefore desynchronizes the ring and the next
+// caller pops (and may falsely "match") a stale token. New callers must use
+// L3ShadowPeekToken + L3ShadowConsumeIfSeqToken (peek-then-decide) below.
 bool L3ShadowConsumeToken(std::uint64_t* builder_seq, std::uint64_t* submit_serial, std::uint32_t* ordinal,
                           std::uint64_t* data_addr, std::uint64_t* caller_return, std::uint32_t* stamped) {
     auto& state = L3Shadow();
@@ -1048,20 +1255,440 @@ bool L3ShadowConsumeToken(std::uint64_t* builder_seq, std::uint64_t* submit_seri
     if (data_addr != nullptr) *data_addr = token.data_addr;
     if (caller_return != nullptr) *caller_return = token.caller_return;
     if (stamped != nullptr) *stamped = token.stamped;
+    // Phase-2 prep (section 11): CP ack, kind=1 (popped at the CP 817d gate;
+    // see L3AckEntry for what this does and does not prove). Written here --
+    // the only CP-consume entry point in this TU -- because the existing
+    // renderCompute.cpp call site is read-only for this workstream and
+    // returns no outcome to EntryGpu. Only stamped tokens can ack (an
+    // unstamped pop has no (serial, ordinal) key); only when suppression was
+    // requested+shadowed (otherwise Phase-1 behavior is byte-identical).
+    if (token.stamped != 0 && L3SuppressEnabled())
+        L3ShadowAckInsertLocked(token.submit_serial, token.ordinal, token.builder_seq, token.data_addr, 1u);
     state.ring[state.ring_tail % L3ShadowState::RingSlots] = L3ShadowToken{};
     ++state.ring_tail;
     state.consumed.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
-void L3ShadowCounters(std::uint64_t* minted, std::uint64_t* dropped, std::uint64_t* rejected_addr,
+// ENC-M1: peek the head token WITHOUT popping it. Returns false iff the ring
+// is empty (ring_tail >= ring_head); on true every non-null out-pointer is
+// filled from the head token (packet_addr, caller_return, data_addr,
+// builder_seq, submit_serial, ordinal, stamped, groups[0..2] via `groups`,
+// an array of 3 uint32_t). No state is mutated and no counter changes: the
+// caller classifies the snapshot against its live dispatch and, only on a
+// match, pops via L3ShadowConsumeIfSeqToken with the peeked builder_seq.
+bool L3ShadowPeekToken(std::uint64_t* packet_addr, std::uint64_t* caller_return, std::uint64_t* data_addr,
+                       std::uint64_t* builder_seq, std::uint64_t* submit_serial, std::uint32_t* ordinal,
+                       std::uint32_t* stamped, std::uint32_t* groups) {
+    auto& state = L3Shadow();
+    std::lock_guard lock(state.mutex);
+    if (state.ring_tail >= state.ring_head) return false;
+    const auto& token = state.ring[state.ring_tail % L3ShadowState::RingSlots];
+    if (packet_addr != nullptr) *packet_addr = token.packet_addr;
+    if (caller_return != nullptr) *caller_return = token.caller_return;
+    if (data_addr != nullptr) *data_addr = token.data_addr;
+    if (builder_seq != nullptr) *builder_seq = token.builder_seq;
+    if (submit_serial != nullptr) *submit_serial = token.submit_serial;
+    if (ordinal != nullptr) *ordinal = token.ordinal;
+    if (stamped != nullptr) *stamped = token.stamped;
+    if (groups != nullptr)
+        for (std::size_t axis = 0; axis < 3u; ++axis) groups[axis] = token.groups[axis];
+    return true;
+}
+
+// ENC-M1: pop the head token ONLY if its builder_seq equals the expected seq
+// (as previously returned by L3ShadowPeekToken). Returns false without
+// popping when the ring is empty, expected_seq == 0, or the head seq differs
+// (another consumer won the race between peek and consume, or the peeked head
+// was already replaced). On a successful pop the kind=1 ack is written exactly
+// as in L3ShadowConsumeToken (only for a stamped token while suppression is
+// enabled), the slot is cleared, ring_tail advances, and consumed increments.
+bool L3ShadowConsumeIfSeqToken(std::uint64_t expected_builder_seq) {
+    if (expected_builder_seq == 0) return false;
+    auto& state = L3Shadow();
+    std::lock_guard lock(state.mutex);
+    if (state.ring_tail >= state.ring_head) return false;
+    const auto& token = state.ring[state.ring_tail % L3ShadowState::RingSlots];
+    if (token.builder_seq != expected_builder_seq) return false;
+    if (token.stamped != 0 && L3SuppressEnabled())
+        L3ShadowAckInsertLocked(token.submit_serial, token.ordinal, token.builder_seq, token.data_addr, 1u);
+    state.ring[state.ring_tail % L3ShadowState::RingSlots] = L3ShadowToken{};
+    ++state.ring_tail;
+    state.consumed.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+// TOKEN-FIX-6792: pop the head token ONLY if its builder_seq equals the
+// expected seq, WITHOUT writing any ack (kind stays 0/absent: a dropped
+// token is NOT consumed-as-matched) and WITHOUT incrementing consumed.
+// Increments stale_dropped instead. Mirrors L3ShadowConsumeIfSeqToken
+// exactly except for the ack/consumed omission. Returns false without
+// popping when the ring is empty, expected_seq == 0, or the head seq
+// differs (raced). The caller (renderCompute ENC block) must only call
+// this after K=16 consecutive stale classifications of this same seq;
+// this function itself guarantees only seq equality under the lock at
+// pop time.
+bool L3ShadowDropHeadIfSeqToken(std::uint64_t expected_builder_seq) {
+    if (expected_builder_seq == 0) return false;
+    auto& state = L3Shadow();
+    std::lock_guard lock(state.mutex);
+    if (state.ring_tail >= state.ring_head) return false;
+    const auto& token = state.ring[state.ring_tail % L3ShadowState::RingSlots];
+    if (token.builder_seq != expected_builder_seq) return false;
+    state.ring[state.ring_tail % L3ShadowState::RingSlots] = L3ShadowToken{};
+    ++state.ring_tail;
+    state.stale_dropped.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+// NOTE (TOKEN-DERIVE): the third out-param kept its positional slot for the
+// read-only CP-side caller (renderCompute.cpp prints it as "rejected_addr");
+// its value is now addr_vs_expected_mismatch (telemetry, never a rejection
+// count -- mint rejects on address no more). Main may relabel CP-side later.
+// TOKEN-FIX-6792: positional signature deliberately unchanged -- all five
+// out-params are occupied (no spare for stale_dropped); stale_dropped is
+// exposed via the fprintf emitters below and the CP-side counter instead.
+void L3ShadowCounters(std::uint64_t* minted, std::uint64_t* dropped, std::uint64_t* addr_vs_expected_mismatch,
                       std::uint64_t* unresolved, std::uint64_t* stamped) {
     auto& state = L3Shadow();
     if (minted != nullptr) *minted = state.minted.load(std::memory_order_relaxed);
     if (dropped != nullptr) *dropped = state.dropped.load(std::memory_order_relaxed);
-    if (rejected_addr != nullptr) *rejected_addr = state.rejected_addr.load(std::memory_order_relaxed);
+    if (addr_vs_expected_mismatch != nullptr) *addr_vs_expected_mismatch = state.addr_vs_expected_mismatch.load(std::memory_order_relaxed);
     if (unresolved != nullptr) *unresolved = state.unresolved.load(std::memory_order_relaxed);
     if (stamped != nullptr) *stamped = state.stamped.load(std::memory_order_relaxed);
+}
+
+// Explicit CP ack (kind=2): reserved for main to call from renderCompute.cpp
+// after BOTH the Phase-1 classification matched (stamped, token_data ==
+// cs_regs.data_addr, token_ra == CP RA, 1x1x1) AND a native op was recorded
+// (TryPrefixScanAtDispatchSite / shadow-record outcome). No caller exists in
+// this workstream (renderCompute.cpp is read-only here); the strong symbol
+// below is the plumbing main wires when excision is implemented. No-op
+// unless suppression+shadow are both on.
+void L3ShadowAckToken(std::uint64_t submit_serial, std::uint32_t ordinal, std::uint64_t builder_seq, std::uint64_t data_addr) {
+    if (!L3SuppressEnabled() || submit_serial == 0) return;
+    auto& state = L3Shadow();
+    std::lock_guard lock(state.mutex);
+    L3ShadowAckInsertLocked(submit_serial, ordinal, builder_seq, data_addr, 2u);
+}
+
+// MINOR-1: shadow_off/ra/data_addr fallback buckets are redundant single-source checks today (same cached env / same stamp-time conjunction re-proven at drain); kept distinct only for observability.
+enum class L3SuppressReason : std::uint32_t {
+    kShadowOff = 0,
+    kTraceOff,
+    kUnstamped,
+    kDataAddr,
+    kRaMissing,
+    kNoCpAck,
+    kTokenGone,
+    kAckKind1Only,
+    kAckIdentityMismatch,
+    kAckPresentTokenGone,
+    kCount,
+};
+
+std::uint64_t L3SuppressNoteFallback(L3SuppressReason reason) {
+    auto& state = L3Shadow();
+    switch (reason) {
+        case L3SuppressReason::kShadowOff: return state.suppress_fb_shadow_off.fetch_add(1, std::memory_order_relaxed) + 1;
+        case L3SuppressReason::kTraceOff: return state.suppress_fb_trace_off.fetch_add(1, std::memory_order_relaxed) + 1;
+        case L3SuppressReason::kUnstamped: return state.suppress_fb_unstamped.fetch_add(1, std::memory_order_relaxed) + 1;
+        case L3SuppressReason::kDataAddr: return state.suppress_fb_data_addr.fetch_add(1, std::memory_order_relaxed) + 1;
+        case L3SuppressReason::kRaMissing: return state.suppress_fb_ra.fetch_add(1, std::memory_order_relaxed) + 1;
+        case L3SuppressReason::kNoCpAck: return state.suppress_fb_no_ack.fetch_add(1, std::memory_order_relaxed) + 1;
+        case L3SuppressReason::kTokenGone: return state.suppress_fb_token_gone.fetch_add(1, std::memory_order_relaxed) + 1;
+        case L3SuppressReason::kAckKind1Only: return state.suppress_fb_ack_kind1_only.fetch_add(1, std::memory_order_relaxed) + 1;
+        case L3SuppressReason::kAckIdentityMismatch: return state.suppress_fb_ack_identity.fetch_add(1, std::memory_order_relaxed) + 1;
+        case L3SuppressReason::kAckPresentTokenGone: return state.suppress_fb_ack_present_token_gone.fetch_add(1, std::memory_order_relaxed) + 1;
+        case L3SuppressReason::kCount: break;
+    }
+    return 0;
+}
+
+const char* L3SuppressReasonName(L3SuppressReason reason) {
+    switch (reason) {
+        case L3SuppressReason::kShadowOff: return "shadow_off";
+        case L3SuppressReason::kTraceOff: return "trace_off";
+        case L3SuppressReason::kUnstamped: return "unstamped";
+        case L3SuppressReason::kDataAddr: return "data_addr";
+        case L3SuppressReason::kRaMissing: return "ra_conjunction_missing";
+        case L3SuppressReason::kNoCpAck: return "no_cp_ack";
+        case L3SuppressReason::kTokenGone: return "token_gone";
+        case L3SuppressReason::kAckKind1Only: return "ack_kind1_only";
+        case L3SuppressReason::kAckIdentityMismatch: return "ack_identity_mismatch";
+        case L3SuppressReason::kAckPresentTokenGone: return "ack_present_token_gone";
+        case L3SuppressReason::kCount: break;
+    }
+    return "unknown";
+}
+
+void L3SuppressLogSummary() {
+    auto& state = L3Shadow();
+    const std::uint64_t fallbacks = state.suppress_fb_shadow_off.load(std::memory_order_relaxed) +
+                                    state.suppress_fb_trace_off.load(std::memory_order_relaxed) +
+                                    state.suppress_fb_unstamped.load(std::memory_order_relaxed) +
+                                    state.suppress_fb_data_addr.load(std::memory_order_relaxed) +
+                                    state.suppress_fb_ra.load(std::memory_order_relaxed) +
+                                    state.suppress_fb_no_ack.load(std::memory_order_relaxed) +
+                                    state.suppress_fb_token_gone.load(std::memory_order_relaxed) +
+                                    state.suppress_fb_ack_kind1_only.load(std::memory_order_relaxed) +
+                                    state.suppress_fb_ack_identity.load(std::memory_order_relaxed) +
+                                    state.suppress_fb_ack_present_token_gone.load(std::memory_order_relaxed);
+    std::fprintf(stderr,
+                 "[l3-suppress] summary would_suppress=%llu suppressed=%llu fallback=%llu "
+                 "shadow_off=%llu trace_off=%llu unstamped=%llu data_addr=%llu ra_missing=%llu no_cp_ack=%llu token_gone=%llu "
+                 "ack_kind1_only=%llu ack_identity_mismatch=%llu ack_present_token_gone=%llu ack_evicted=%llu "
+                 "minted=%llu dropped=%llu addr_vs_expected_mismatch=%llu rejected_addr=%llu "
+                 "ra_vs_expected_mismatch=%llu rejected_ra=%llu unresolved=%llu stamped=%llu consumed=%llu "
+                 "stale_dropped=%llu candidates_overflow=%llu excision=deferred\n",  // TOKEN-FIX-6792
+                 static_cast<unsigned long long>(state.suppress_would.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.suppress_applied.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(fallbacks),
+                 static_cast<unsigned long long>(state.suppress_fb_shadow_off.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.suppress_fb_trace_off.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.suppress_fb_unstamped.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.suppress_fb_data_addr.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.suppress_fb_ra.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.suppress_fb_no_ack.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.suppress_fb_token_gone.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.suppress_fb_ack_kind1_only.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.suppress_fb_ack_identity.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.suppress_fb_ack_present_token_gone.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.ack_evicted.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.minted.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.dropped.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.addr_vs_expected_mismatch.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.addr_vs_expected_mismatch.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.ra_vs_expected_mismatch.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.ra_vs_expected_mismatch.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.unresolved.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.stamped.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.consumed.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.stale_dropped.load(std::memory_order_relaxed)),  // TOKEN-FIX-6792
+                 static_cast<unsigned long long>(state.suppress_candidates_overflow.load(std::memory_order_relaxed)));
+    std::fflush(stderr);
+}
+
+std::uint64_t L3SuppressDecisionTotal() {
+    auto& state = L3Shadow();
+    return state.suppress_would.load(std::memory_order_relaxed) +
+           state.suppress_fb_shadow_off.load(std::memory_order_relaxed) +
+           state.suppress_fb_trace_off.load(std::memory_order_relaxed) +
+           state.suppress_fb_unstamped.load(std::memory_order_relaxed) +
+           state.suppress_fb_data_addr.load(std::memory_order_relaxed) +
+           state.suppress_fb_ra.load(std::memory_order_relaxed) +
+           state.suppress_fb_no_ack.load(std::memory_order_relaxed) +
+           state.suppress_fb_token_gone.load(std::memory_order_relaxed) +
+           state.suppress_fb_ack_kind1_only.load(std::memory_order_relaxed) +
+           state.suppress_fb_ack_identity.load(std::memory_order_relaxed) +
+           state.suppress_fb_ack_present_token_gone.load(std::memory_order_relaxed);
+}
+
+// TOKEN COUNTER EMISSION (EVIDENCE-6791): [l3-token-counters] is emitted from
+// L3SuppressDrainDecide (EntryGpu submit drain, every 256th drain call when
+// KYTY_L3_BUILDER_SHADOW=1, allocation-free fprintf, leaf lock only for the
+// queue-depth snapshot on that tick). Unlike the CP-side [l3-shadow-token]
+// summary in renderCompute.cpp -- which prints only every 256
+// matched/mismatched and only on a successful pop, so an all-empty-queue run
+// never surfaces minted/dropped/addr_vs_expected_mismatch -- this site is
+// reached on ordinary submits regardless of CP pops or suppress env. The
+// full token counters are also folded into L3SuppressLogSummary above. The
+// builder (guest) side stays silent; this summary is the mechanism.
+// TOKEN-DERIVE (section 12): rejected_addr/rejected_ra keys are retained as
+// aliases of addr_vs_expected_mismatch/ra_vs_expected_mismatch (same values,
+// telemetry only -- nothing is rejected on address or RA at mint any more).
+// suppressed=0 is printed literally and always: the drain is log-only.
+void L3ShadowLogTokenCounters() {
+    if (!L3ShadowEnabled()) return;
+    auto& state = L3Shadow();
+    std::uint64_t queue_depth = 0;
+    {
+        std::lock_guard lock(state.mutex);
+        queue_depth = state.ring_head >= state.ring_tail ? state.ring_head - state.ring_tail : 0u;
+    }
+    std::fprintf(stderr,
+                 "[l3-token-counters] minted=%llu dropped=%llu addr_vs_expected_mismatch=%llu rejected_addr=%llu "
+                 "ra_vs_expected_mismatch=%llu rejected_ra=%llu unresolved=%llu "
+                 "stamped=%llu consumed=%llu stale_dropped=%llu queue_depth=%llu ack_evicted=%llu ack_kind1_only=%llu "  // TOKEN-FIX-6792
+                 "ack_identity_mismatch=%llu ack_present_token_gone=%llu candidates_overflow=%llu "
+                 "would_suppress=%llu suppressed=0\n",
+                 static_cast<unsigned long long>(state.minted.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.dropped.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.addr_vs_expected_mismatch.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.addr_vs_expected_mismatch.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.ra_vs_expected_mismatch.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.ra_vs_expected_mismatch.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.unresolved.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.stamped.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.consumed.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.stale_dropped.load(std::memory_order_relaxed)),  // TOKEN-FIX-6792
+                 static_cast<unsigned long long>(queue_depth),
+                 static_cast<unsigned long long>(state.ack_evicted.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.suppress_fb_ack_kind1_only.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.suppress_fb_ack_identity.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.suppress_fb_ack_present_token_gone.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.suppress_candidates_overflow.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.suppress_would.load(std::memory_order_relaxed)));
+    std::fflush(stderr);
+}
+
+// Submit-drain would-suppress decision (Phase-2 prep, LOG ONLY). Called from
+// SubmitDescriptor after TraceBuilderDispatches (which stamped the tokens
+// and returned the per-walk candidates) and before the guest span is handed
+// to Submit()/the FrameRecorder. It NEVER modifies, copies, or substitutes
+// the span: the untouched guest span is always submitted, so
+// suppress_applied stays 0 by construction in this workstream.
+//
+// Excision is deferred to main for cause (section 11): (i) causality -- a CP
+// ack for a token of THIS submit normally cannot exist at drain time, because
+// the CP consumes the token only after Submit() enqueues this very submit, so
+// a same-submit ack-gated excision would need a deferred/blocked submit the
+// scheduler does not offer at this seam. Caveat (not "cannot exist"): a
+// concurrent duplicate/replayed submit of the same packet (another guest
+// thread submitting the same buffer, or a resubmit) can race this drain --
+// the CP may pop the token from the earlier submit between stamp and drain,
+// making token_gone (or ack_present_token_gone, telemetry only) the
+// observable outcome; that race does not prove an ack pre-existed for THIS
+// submit. (ii) span lifetime --
+// GuestGpu::Submit stores the span pointer in an async Submission, so a host
+// copy would need lifetime ownership in the scheduler (not owned here);
+// (iii) EOP-flip splitting in Submit() and the FrameRecorder descriptor path
+// both operate on the original span/descriptor; (iv) stamped ordinals span
+// INDIRECT_BUFFER inners, which are not part of the outer span at all.
+// Decision per candidate requires ALL of (precedence order): suppress env
+// on, shadow env on, token still queued and stamped (with packet_addr ==
+// candidate.packet_addr), token.data_addr == candidate.data_addr
+// (self-consistency: builder-derived mint value vs trace-walk capture from
+// the same walk; TOKEN-DERIVE -- never == the expected constant), RA
+// conjunction record present (trace guest_pc AND token.ra_conjunction AND
+// token.caller_return), CP ack recorded for (serial, ordinal) with
+// ack.kind == 2 AND ack.builder_seq/data_addr ==
+// token.builder_seq/data_addr. Any failure => fallback, counted by reason,
+// guest packet kept (always). Fresh tokens therefore normally log fallback
+// reason=no_cp_ack: that is the causality proof, not a bug.
+void L3SuppressDrainDecide(const std::vector<L3StampedCandidate>& candidates) {
+    // Token-counter emission (EVIDENCE-6791): throttled [l3-token-counters]
+    // every 256th drain call, reachable in shadow-only runs (before the
+    // suppress-requested early return below) and on submits with no
+    // candidates, unlike the CP-side summary which needs a successful pop.
+    if (L3ShadowEnabled()) {
+        const std::uint64_t n = L3Shadow().token_counters_decimation.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n % 256u == 0u) L3ShadowLogTokenCounters();
+    }
+    if (!L3SuppressRequested()) return;
+    if (candidates.empty()) {
+        // No stampable token this submit. Count only configuration doubt
+        // (shadow/trace off, which make stamping impossible); a trace-on
+        // submit with zero 817d candidates needs no decision and is not
+        // counted (most submits).
+        if (!L3ShadowEnabled()) {
+            const std::uint64_t n = L3SuppressNoteFallback(L3SuppressReason::kShadowOff);
+            if (n <= 16u || n % 64u == 0u) {
+                std::fprintf(stderr, "[l3-suppress] fallback reason=shadow_off kept=guest n=%llu excision=deferred\n",
+                             static_cast<unsigned long long>(n));
+                std::fflush(stderr);
+            }
+        } else if (!BuilderTraceEnabled() || BuilderTrace().file == nullptr) {
+            const std::uint64_t n = L3SuppressNoteFallback(L3SuppressReason::kTraceOff);
+            if (n <= 16u || n % 64u == 0u) {
+                std::fprintf(stderr, "[l3-suppress] fallback reason=trace_off kept=guest n=%llu excision=deferred\n",
+                             static_cast<unsigned long long>(n));
+                std::fflush(stderr);
+            }
+        }
+        return;
+    }
+    auto& state = L3Shadow();
+    for (const auto& candidate : candidates) {
+        L3SuppressReason reason = L3SuppressReason::kCount;  // kCount == would-suppress
+        std::uint32_t ack_kind = 0;
+        std::uint64_t seq = 0;
+        {
+            std::lock_guard lock(state.mutex);
+            const auto ack = L3ShadowAckLookupLocked(candidate.submit_serial, candidate.ordinal);
+            ack_kind = ack.kind;
+            const L3ShadowToken* found = nullptr;
+            for (std::uint64_t index = state.ring_tail; index < state.ring_head; ++index) {
+                const auto& token = state.ring[index % L3ShadowState::RingSlots];
+                if (token.stamped != 0 && token.submit_serial == candidate.submit_serial && token.ordinal == candidate.ordinal) {
+                    found = &token;
+                    break;
+                }
+            }
+            if (!L3SuppressEnabled()) {
+                reason = L3SuppressReason::kShadowOff;
+            } else if (found == nullptr) {
+                // MAJOR-3 telemetry (never authorization): ack was looked up
+                // above, before this branch, solely so ack-present-but-token-
+                // popped is its own bucket instead of plain token_gone.
+                // Never stamped (mint dropped/unresolved: stamp call failed)
+                // vs stamped then popped/overwritten before the drain ran.
+                if (candidate.stamped_ok && ack.present)
+                    reason = L3SuppressReason::kAckPresentTokenGone;
+                else
+                    reason = candidate.stamped_ok ? L3SuppressReason::kTokenGone : L3SuppressReason::kUnstamped;
+            } else if (found->packet_addr != candidate.packet_addr) {
+                // MINOR-3: cheap identity guard; mismatch counts as token_gone.
+                reason = L3SuppressReason::kTokenGone;
+                seq = found->builder_seq;
+            } else if (found->data_addr != candidate.data_addr) {
+                // TOKEN-DERIVE: self-consistency (mint-derived vs walk-derived
+                // data_addr for the same stamped packet), not == expected.
+                // found->stamped_data_addr was recorded from this same walk
+                // value at stamp time; the mint-vs-walk comparison above is
+                // the independent cross-check.
+                reason = L3SuppressReason::kDataAddr;
+                seq = found->builder_seq;
+            } else if (!candidate.ra_ok || found->ra_conjunction == 0 || found->caller_return != L3ShadowBuilderRa) {
+                reason = L3SuppressReason::kRaMissing;
+                seq = found->builder_seq;
+            } else if (!ack.present || ack.kind == 0) {
+                reason = L3SuppressReason::kNoCpAck;
+                seq = found->builder_seq;
+            } else if (ack.builder_seq != found->builder_seq || ack.data_addr != found->data_addr) {
+                // MAJOR-2: ack identity must equal the queued token's identity.
+                reason = L3SuppressReason::kAckIdentityMismatch;
+                seq = found->builder_seq;
+            } else if (ack.kind < 2u) {
+                // MAJOR-1: kind==1 (CP popped, nothing more proven) never
+                // authorizes would-suppress; distinct counted bucket.
+                reason = L3SuppressReason::kAckKind1Only;
+                seq = found->builder_seq;
+            } else {
+                // MAJOR-3 reachability (would-suppress, LOG ONLY, suppressed=0):
+                // requires ack.kind==2 wired up by main in renderCompute.cpp
+                // after match+native-recorded (no caller exists today) AND
+                // the token still queued at drain. Currently unreachable by
+                // construction: kind=2 has no caller, and a kind=1 ack implies
+                // the CP already popped this token (found==nullptr above).
+                seq = found->builder_seq;
+            }
+        }
+        if (reason == L3SuppressReason::kCount) {
+            const std::uint64_t n = state.suppress_would.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 16u || n % 64u == 0u) {
+                std::fprintf(stderr,
+                             "[l3-suppress] would-suppress serial=%llu ordinal=%u seq=%llu ack_kind=%u suppressed=0 kept=guest excision=deferred n=%llu\n",
+                             static_cast<unsigned long long>(candidate.submit_serial), candidate.ordinal,
+                             static_cast<unsigned long long>(seq), ack_kind,
+                             static_cast<unsigned long long>(n));
+                std::fflush(stderr);
+            }
+        } else {
+            const std::uint64_t n = L3SuppressNoteFallback(reason);
+            if (n <= 16u || n % 64u == 0u) {
+                std::fprintf(stderr,
+                             "[l3-suppress] fallback reason=%s serial=%llu ordinal=%u seq=%llu ack_kind=%u suppressed=0 kept=guest excision=deferred n=%llu\n",
+                             L3SuppressReasonName(reason),
+                             static_cast<unsigned long long>(candidate.submit_serial), candidate.ordinal,
+                             static_cast<unsigned long long>(seq), ack_kind,
+                             static_cast<unsigned long long>(n));
+                std::fflush(stderr);
+            }
+        }
+        const std::uint64_t total = L3SuppressDecisionTotal();
+        if (total != 0u && total % 256u == 0u) L3SuppressLogSummary();
+    }
 }
 
 namespace {
@@ -1097,6 +1724,10 @@ struct BuilderTraceWalk {
     bool stopped = false;
     std::uint32_t budget = kWalkBudgetDw;
     std::unordered_set<std::uint64_t> visited;
+    // Phase-2 prep: stampable 817d candidates from this walk, returned to
+    // SubmitDescriptor for the log-only drain decision (empty unless
+    // KYTY_L3_BUILDER_SUPPRESS=1; see L3SuppressDrainDecide).
+    std::vector<L3StampedCandidate> suppress_candidates;
 
     // Resolve an INDIRECT_BUFFER body {addr_lo, addr_hi, control}; empty span
     // (and no state change) when unmapped/zero/over-budget/already visited.
@@ -1120,13 +1751,31 @@ struct BuilderTraceWalk {
         record.data_addr = data_addr;
         record.guest_pc = CaptureBuilderOrigin(packet, count);
         BuilderTrace().Push(record);
-        // L3 shadow token stamp (Phase 1): bind the queued builder token for
-        // this exact packet to (submit_serial, ordinal) at the submit seam.
+        // L3 shadow token stamp (Phase 1; TOKEN-DERIVE section 12): bind the
+        // queued builder token for this exact packet to (submit_serial,
+        // ordinal) at the submit seam, recording the walk data_addr as-is.
         // Sequential after the origin/trace locks above (no lock nesting);
-        // no-ops unless KYTY_L3_BUILDER_SHADOW=1 and RA+data_addr both match.
+        // no-ops unless KYTY_L3_BUILDER_SHADOW=1 and the trace guest_pc is
+        // the builder RA (stamp RA conjunction retained). The expected
+        // address no longer gates stamping (telemetry only, counted at mint).
         if (L3ShadowEnabled() && kind == BuilderDispatchKind::Direct &&
-            record.guest_pc == L3ShadowBuilderRa && record.data_addr == L3ShadowExpectedDataAddr()) {
-            L3ShadowStampToken(reinterpret_cast<std::uint64_t>(packet), record.submit_serial, record.ordinal);
+            record.guest_pc == L3ShadowBuilderRa) {
+            const bool stamped_ok = L3ShadowStampToken(reinterpret_cast<std::uint64_t>(packet), record.submit_serial,
+                                                       record.ordinal, record.guest_pc == L3ShadowBuilderRa,
+                                                       record.data_addr);
+            // Phase-2 prep: hand every stampable candidate (stamped or not --
+            // the drain distinguishes via stamped_ok) to the submit drain.
+            // Only collected when suppression was requested, so shadow-only
+            // runs keep Phase-1 behavior exactly.
+            if (L3SuppressRequested()) {
+                if (suppress_candidates.size() < kL3MaxSuppressCandidatesPerWalk) {
+                    suppress_candidates.push_back(L3StampedCandidate{
+                        reinterpret_cast<std::uint64_t>(packet), record.submit_serial, record.data_addr,
+                        record.ordinal, record.guest_pc == L3ShadowBuilderRa, stamped_ok});
+                } else {
+                    L3Shadow().suppress_candidates_overflow.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
         }
     }
 
@@ -1233,11 +1882,12 @@ struct BuilderTraceWalk {
     }
 };
 
-void TraceBuilderDispatches(const Packet& descriptor) {
-    if (!BuilderTraceEnabled() || descriptor.addr == nullptr || descriptor.dw_num == 0) return;
+std::vector<L3StampedCandidate> TraceBuilderDispatches(const Packet& descriptor) {
+    std::vector<L3StampedCandidate> candidates;
+    if (!BuilderTraceEnabled() || descriptor.addr == nullptr || descriptor.dw_num == 0) return candidates;
     auto& trace = BuilderTrace();
     trace.Init();
-    if (trace.file == nullptr) return;
+    if (trace.file == nullptr) return candidates;
     try {
         BuilderTraceWalk walk;
         walk.serial = trace.serial.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1246,15 +1896,396 @@ void TraceBuilderDispatches(const Packet& descriptor) {
         const std::uint64_t outer = reinterpret_cast<std::uint64_t>(descriptor.addr);
         walk.visited.insert(((outer >> 2u) * 0x9e3779b97f4a7c15ull) ^ descriptor.dw_num);
         walk.Walk({descriptor.addr, descriptor.dw_num}, 0);
+        candidates = std::move(walk.suppress_candidates);
     } catch (...) {
-        // Tracing must never disturb the submit path.
+        // Tracing must never disturb the submit path. Candidates collected
+        // before the failure are dropped (drain then sees none / trace path
+        // counts configuration doubt only); records already pushed to the
+        // trace ring are still flushed below, exactly as in Phase 1.
+        candidates.clear();
     }
     trace.Flush();
+    return candidates;
 }
 
 }  // namespace
 
 namespace {
+
+// ---------------------------------------------------------------------------
+// RG-INTEGRATE production render-graph recorder (record + match-log ONLY).
+// Wired at SubmitDescriptor (after TapSubmit/TraceBuilderDispatches, before
+// any guest submission): when KYTY_NATIVE_BACKEND_RENDER_GRAPH is enabled,
+// walk this one guest submit's PM4 stream (same bounded shape as the L3
+// builder-trace walk above: depth<=4, 4M-dword budget, mapped-only indirect
+// dereference, cycle set, malformed/re-wind stops the walk), build one
+// PassNodeDesc per guest op, and hand the segment to
+// NativeBackend::RenderGraphRecorder::RecordSubmit. Nothing is suppressed
+// or replayed: the submit proceeds unchanged (suppressed stays 0 by
+// construction; see renderGraph.h replay-stub contract and
+// RENDER_GRAPH.md §7).
+//
+// Identity available at this seam (and its limits, stated honestly):
+//   * kind + dims/counts are decoded from the PM4 packet bodies exactly as
+//     the CP handlers consume them (pm4Dispatch/pm4Handlers.cpp).
+//   * guest_shader_addr is the CS (compute) / ES+PS (draws) data_addr
+//     reconstructed from SET_SH_REG PGM_LO/HI writes *within this submit*
+//     with the CP handlers' exact masks. Bindings set by earlier submits
+//     are invisible here (recorded as 0), mirroring BuilderTraceWalk. The
+//     host breadcrumb sh0 (module shader_hash) does NOT exist yet at this
+//     seam -- it is minted CP-side after pipeline lookup -- so
+//     PassNodeDesc::shader_hash stays 0 and fingerprints key on the guest
+//     binding instead. Catalog templates pinning host hashes therefore do
+//     not match submit-seam segments: a catalog hit from this seam
+//     requires guest-addr-pinned templates (pin_guest_shader_addr, hash
+//     unpinned), so the registered host-hash catalog is unreachable until
+//     such templates exist and observed-ring repeats are the only
+//     expected hit signal this phase. The recorder's MatchNodes scan is
+//     retained (per-segment cost, expected miss) for that future case.
+//   * guest_pc: compute packets resolve via CaptureBuilderOrigin (exact
+//     address+count+words), draws via CaptureDrawOrigin; 0 = no match.
+//   * flags are PM4-derived synthetic bits defined below (the breadcrumb
+//     host flag word is likewise CP-side only).
+// Threading: submits may arrive on many guest threads. The walk is
+// thread-local; classification is mutex-guarded inside the recorder with
+// try_lock (contended => dropped+counted, never a long block); per-submit
+// work is bounded by the walk budget and the recorder op cap.
+namespace NB = Libs::Graphics::NativeBackend;
+
+inline bool RenderGraphProductionEnabled() {
+    static const bool enabled = NB::RenderGraphEnabledFromEnv();
+    return enabled;
+}
+
+struct RenderGraphProducerState {
+    NB::RenderGraph* graph = nullptr;
+    NB::RenderGraphRecorder* recorder = nullptr;
+    std::once_flag init_once;
+    std::atomic<std::uint64_t> serial {0};
+
+    void Init() {
+        std::call_once(init_once, [this] {
+            graph = new NB::RenderGraph(nullptr);
+            graph->SetNativeReplayEnabled(false);  // shadow: never execute hooks/replay
+            NB::RegisterObservedTemplates(*graph);
+            recorder = new NB::RenderGraphRecorder(graph);
+            std::fprintf(stderr, "[render-graph] production recorder enabled (record+match-log only; suppressed=0)\n");
+            std::fflush(stderr);
+        });
+    }
+};
+
+RenderGraphProducerState& RenderGraphProducer() {
+    static auto* producer = new RenderGraphProducerState();
+    return *producer;
+}
+
+// PM4 constants mirrored from graphics/guest_gpu/pm4.h (same precedent as
+// the builder-trace walk: no new include dependency for a logging walk).
+constexpr std::uint32_t kRgDispatchDirect = 0x15;
+constexpr std::uint32_t kRgDispatchIndirect = 0x16;
+constexpr std::uint32_t kRgDrawIndirect = 0x24;
+constexpr std::uint32_t kRgDrawIndexIndirect = 0x25;
+constexpr std::uint32_t kRgDrawIndirectMulti = 0x2C;
+constexpr std::uint32_t kRgDrawIndexAuto = 0x2D;
+constexpr std::uint32_t kRgDrawIndex2 = 0x27;
+constexpr std::uint32_t kRgDrawIndexOffset2 = 0x35;
+constexpr std::uint32_t kRgDrawIndexIndirectMulti = 0x38;
+constexpr std::uint32_t kRgDrawIndexMultiInst = 0x3A;
+constexpr std::uint32_t kRgIndirectBuffer = 0x3F;
+constexpr std::uint32_t kRgRewind = 0x59;
+constexpr std::uint32_t kRgSetShRegIndirect = 0x63;
+constexpr std::uint32_t kRgSetShReg = 0x76;
+constexpr std::uint32_t kRgNumInstances = 0x2F;
+constexpr std::uint32_t kRgClearState = 0x12;
+constexpr std::uint32_t kRgPsPgmLo = 0x8;    // SPI_SHADER_PGM_LO_PS
+constexpr std::uint32_t kRgPsPgmHi = 0x9;    // SPI_SHADER_PGM_HI_PS
+constexpr std::uint32_t kRgEsPgmLo = 0xC8;   // SPI_SHADER_PGM_LO_ES
+constexpr std::uint32_t kRgEsPgmHi = 0xC9;   // SPI_SHADER_PGM_HI_ES
+constexpr std::uint32_t kRgCsPgmLo = 0x20C;  // COMPUTE_PGM_LO
+constexpr std::uint32_t kRgCsPgmHi = 0x20D;  // COMPUTE_PGM_HI
+constexpr std::uint32_t kRgUseThreadDimensions = 1u << 5u;
+// Synthetic PM4-derived PassNodeDesc::flags bits (documented divergence
+// from the CP-side breadcrumb Flag word, which needs host pipeline state):
+constexpr std::uint32_t kRgFlagIndirect = 1u << 0;
+constexpr std::uint32_t kRgFlagThreadDimensions = 1u << 1;
+constexpr std::uint32_t kRgFlagIndexed = 1u << 2;
+constexpr std::uint32_t kRgWalkBudgetDw = 1u << 22u;
+
+struct RenderGraphWalk {
+    std::uint64_t tick = 0;
+    std::uint64_t serial = 0;
+    std::uint32_t queue = 0;
+    std::uint64_t cs_addr = 0, es_addr = 0, ps_addr = 0;
+    std::uint32_t num_instances = 1;
+    bool stopped = false;
+    std::uint32_t budget = kRgWalkBudgetDw;
+    std::unordered_set<std::uint64_t> visited;
+    std::vector<NB::PassNodeDesc> ops;
+    std::uint32_t overflow = 0;
+
+    std::span<const std::uint32_t> ResolveIndirect(const std::uint32_t* body) {
+        const std::uint64_t address = (body[0] & ~0x3ull) | (static_cast<std::uint64_t>(body[1]) << 32u);
+        const std::uint32_t dwords = body[2] & 0xfffffu;
+        if (address == 0 || dwords == 0 || dwords > budget) return {};
+        const std::uint64_t key = ((address >> 2u) * 0x9e3779b97f4a7c15ull) ^ dwords;
+        if (!visited.insert(key).second) return {};
+        const std::uint64_t bytes = static_cast<std::uint64_t>(dwords) * sizeof(std::uint32_t);
+        if (!Libs::LibKernel::Memory::IsFullyMapped(address, static_cast<std::size_t>(bytes))) return {};
+        return {reinterpret_cast<const std::uint32_t*>(address), dwords};
+    }
+
+    void PushOp(const NB::PassNodeDesc& desc) {
+        if (ops.size() < NB::RenderGraphRecorder::kMaxOpsPerSegment) {
+            ops.push_back(desc);
+        } else {
+            ++overflow;
+        }
+    }
+
+    void TrackShReg(std::uint32_t reg, std::uint32_t value) {
+        // Exact masks of the CP PGM_LO/HI handlers (pm4Handlers.cpp).
+        auto track = [](std::uint64_t& addr, bool lo, std::uint32_t v) {
+            if (lo) {
+                addr &= 0xFFFFFF00000000FFull;
+                addr |= static_cast<std::uint64_t>(v) << 8u;
+            } else {
+                addr &= 0xFFFF00FFFFFFFFFFull;
+                addr |= (static_cast<std::uint64_t>(v) & 0xffu) << 40u;
+            }
+        };
+        switch (reg) {
+            case kRgCsPgmLo: track(cs_addr, true, value); break;
+            case kRgCsPgmHi: track(cs_addr, false, value); break;
+            case kRgEsPgmLo: track(es_addr, true, value); break;
+            case kRgEsPgmHi: track(es_addr, false, value); break;
+            case kRgPsPgmLo: track(ps_addr, true, value); break;
+            case kRgPsPgmHi: track(ps_addr, false, value); break;
+            default: break;
+        }
+    }
+
+    void ClearBindings() {
+        cs_addr = es_addr = ps_addr = 0;
+        num_instances = 1;
+    }
+
+    void NoteCompute(const std::uint32_t* packet, std::uint32_t count, NB::PassKind kind,
+                     std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint32_t flags) {
+        NB::PassNodeDesc desc;
+        desc.kind = kind;
+        desc.guest_shader_addr = cs_addr;
+        desc.queue = queue;
+        desc.flags = flags;
+        desc.dim_x = x;
+        desc.dim_y = y;
+        desc.dim_z = z;
+        desc.instance_count = 1;
+        desc.tick = tick;
+        desc.submit_serial = serial;
+        desc.guest_pc = CaptureBuilderOrigin(packet, count);
+        PushOp(desc);
+    }
+
+    void NoteDraw(std::span<const std::uint32_t> packet, NB::PassKind kind, std::uint32_t dim0,
+                  std::uint32_t vertex_count, std::uint32_t index_count, std::uint32_t instance_count,
+                  std::uint32_t flags) {
+        NB::PassNodeDesc desc;
+        desc.kind = kind;
+        desc.guest_shader_addr = es_addr;
+        desc.guest_shader2_addr = ps_addr;
+        desc.queue = queue;
+        desc.flags = flags;
+        desc.dim_x = dim0;
+        desc.dim_z = 1;
+        desc.vertex_count = vertex_count;
+        desc.index_count = index_count;
+        desc.instance_count = instance_count;
+        desc.tick = tick;
+        desc.submit_serial = serial;
+        desc.guest_pc = CaptureDrawOrigin(packet);
+        PushOp(desc);
+    }
+
+    void Walk(std::span<const std::uint32_t> commands, std::uint32_t depth) {
+        for (std::size_t position = 0; position < commands.size() && !stopped;) {
+            const std::uint32_t header = commands[position];
+            if (header == 0x80000000u || Pm4PacketSizeDw(header) == 1u) {
+                // Skipped dwords consume budget too (RG walk only): without
+                // this a guest stream of 1-dword packets could force a scan
+                // of the full guest-controlled dw_num past the budget.
+                if (budget == 0) {
+                    stopped = true;
+                    return;
+                }
+                --budget;
+                ++position;
+                continue;
+            }
+            if ((header >> 30u) != 3u) {
+                stopped = true;
+                return;
+            }
+            const std::uint32_t length = Pm4PacketSizeDw(header);
+            if (length < 2u || length > commands.size() - position) {
+                stopped = true;
+                return;
+            }
+            if (length > budget) {
+                stopped = true;
+                return;
+            }
+            budget -= length;
+            const auto* packet = commands.data() + position;
+            const auto body = commands.subspan(position + 1, length - 1);
+            position += length;
+            const std::uint32_t opcode = (header >> 8u) & 0xffu;
+            if (opcode == kRgRewind) {
+                stopped = true;
+                return;
+            }
+            if (opcode == kRgIndirectBuffer) {
+                if (body.size() == 13u) {
+                    if ((body[0] & 0x3u) == 2u && depth < 4u) {
+                        if (const auto inner = ResolveIndirect(body.data() + 10); !inner.empty())
+                            Walk(inner, depth + 1);
+                    }
+                    commands = ResolveIndirect(body.data() + 7);
+                    position = 0;
+                } else if (body.size() == 3u) {
+                    const bool chain = (body[2] & (1u << 20u)) != 0;
+                    if (chain) {
+                        commands = ResolveIndirect(body.data());
+                        position = 0;
+                    } else if (depth < 4u) {
+                        if (const auto inner = ResolveIndirect(body.data()); !inner.empty())
+                            Walk(inner, depth + 1);
+                    }
+                } else {
+                    stopped = true;
+                    return;
+                }
+                continue;
+            }
+            switch (opcode) {
+                case kRgSetShReg: {
+                    if (!body.empty()) {
+                        for (std::size_t i = 1; i < body.size(); ++i) {
+                            TrackShReg(body[0] + static_cast<std::uint32_t>(i - 1), body[i]);
+                        }
+                    }
+                    break;
+                }
+                case kRgSetShRegIndirect:
+                    ClearBindings();  // staged writes are not decoded here
+                    break;
+                case kRgClearState:
+                    ClearBindings();
+                    break;
+                case kPm4Nop:
+                    if (((header >> 2u) & 0x3fu) == kPm4RContextState) ClearBindings();
+                    break;
+                case kRgNumInstances:
+                    if (!body.empty()) num_instances = body[0];
+                    break;
+                case kRgDispatchDirect:
+                    if (body.size() == 4u) {
+                        NoteCompute(packet, 5, NB::PassKind::Compute, body[0], body[1], body[2], 0);
+                    }
+                    break;
+                case kRgDispatchIndirect: {
+                    std::uint32_t mode = 0;
+                    std::uint32_t count = 0;
+                    if (header == 0xc0021600u && body.size() == 3u) {
+                        mode = body[2];
+                        count = 4;
+                    } else if (header == 0xc0011600u && body.size() == 2u) {
+                        mode = body[1];
+                        count = 3;
+                    } else {
+                        break;
+                    }
+                    const std::uint32_t flags = kRgFlagIndirect |
+                        ((mode & kRgUseThreadDimensions) != 0 ? kRgFlagThreadDimensions : 0u);
+                    NoteCompute(packet, count, NB::PassKind::ComputeIndirect, 0, 0, 0, flags);
+                    break;
+                }
+                case kRgDrawIndex2:
+                    if (header == 0xc0042700u && body.size() >= 5u) {
+                        NoteDraw({packet, length}, NB::PassKind::DrawIndexed, body[3], 0, body[3],
+                                 num_instances, kRgFlagIndexed);
+                    }
+                    break;
+                case kRgDrawIndexOffset2:
+                    if (header == 0xc0033500u && body.size() >= 4u) {
+                        NoteDraw({packet, length}, NB::PassKind::DrawIndexed, body[2], 0, body[2],
+                                 num_instances, kRgFlagIndexed);
+                    }
+                    break;
+                case kRgDrawIndexMultiInst:
+                    if (header == 0xc0073a00u && body.size() >= 8u) {
+                        NoteDraw({packet, length}, NB::PassKind::DrawIndexed, body[6], 0, body[6],
+                                 body[0], kRgFlagIndexed);
+                    }
+                    break;
+                case kRgDrawIndexAuto:
+                    if (header == 0xc0012d00u && body.size() >= 2u) {
+                        NoteDraw({packet, length}, NB::PassKind::Draw, body[0], body[0], 0,
+                                 num_instances, 0);
+                    }
+                    break;
+                case kRgDrawIndirect:
+                    if (header == 0xc0032400u && body.size() >= 4u) {
+                        NoteDraw({packet, length}, NB::PassKind::Draw, 0, 0, 0, num_instances,
+                                 kRgFlagIndirect);
+                    }
+                    break;
+                case kRgDrawIndexIndirect:
+                    if (header == 0xc0032500u && body.size() >= 4u) {
+                        NoteDraw({packet, length}, NB::PassKind::DrawIndexed, 0, 0, 0, num_instances,
+                                 kRgFlagIndirect | kRgFlagIndexed);
+                    }
+                    break;
+                case kRgDrawIndirectMulti:
+                    if (header == 0xc0082c00u && body.size() >= 9u) {
+                        NoteDraw({packet, length}, NB::PassKind::Draw, 0, 0, 0, num_instances,
+                                 kRgFlagIndirect);
+                    }
+                    break;
+                case kRgDrawIndexIndirectMulti:
+                    if (header == 0xc0083800u && body.size() >= 9u) {
+                        NoteDraw({packet, length}, NB::PassKind::DrawIndexed, 0, 0, 0, num_instances,
+                                 kRgFlagIndirect | kRgFlagIndexed);
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+};
+
+void RecordRenderGraphSubmit(const Packet& descriptor, std::uint32_t queue) {
+    if (!RenderGraphProductionEnabled() || descriptor.addr == nullptr || descriptor.dw_num == 0) return;
+    try {
+        // Allocation + Init inside the try: allocation failure must never
+        // throw across the shim boundary (call_once retry semantics are
+        // preserved -- a throwing Init leaves the once_flag unconsumed).
+        auto& producer = RenderGraphProducer();
+        producer.Init();
+        RenderGraphWalk walk;
+        walk.serial = producer.serial.fetch_add(1, std::memory_order_relaxed) + 1;
+        walk.queue = queue;
+        if (auto* renderer = state().renderer.load(std::memory_order_acquire))
+            walk.tick = renderer->GetCommandScheduler().CurrentTick();
+        const std::uint64_t outer = reinterpret_cast<std::uint64_t>(descriptor.addr);
+        walk.visited.insert(((outer >> 2u) * 0x9e3779b97f4a7c15ull) ^ descriptor.dw_num);
+        walk.Walk({descriptor.addr, descriptor.dw_num}, 0);
+        (void)producer.recorder->RecordSubmit(walk.ops, walk.tick, walk.serial, walk.overflow);
+    } catch (...) {
+        // Recording must never disturb the submit path.
+    }
+}
 
 void TapSubmit(const Packet& descriptor, std::uint32_t queue, const void* host_ra) {
     auto& tap = Tap();
@@ -1337,8 +2368,22 @@ void SubmitDescriptor(const Packet& descriptor, std::uint32_t queue) {
     // T0 tap: synchronous snapshot while the guest buffer is validated/live.
     TapSubmit(descriptor, queue, __builtin_return_address(0));
     // L3 builder trace: per-dispatch guest-PC records for this submit (no-op
-    // single cached-bool check when KYTY_BUILDER_TRACE is off).
-    TraceBuilderDispatches(descriptor);
+    // single cached-bool check when KYTY_BUILDER_TRACE is off). Also returns
+    // the Phase-2 stampable candidates for the drain decision below.
+    const auto l3_stamped_candidates = TraceBuilderDispatches(descriptor);
+    // RG-INTEGRATE render-graph production recorder: record + match-log
+    // only (no-op single cached-bool check when
+    // KYTY_NATIVE_BACKEND_RENDER_GRAPH is off; never suppresses/replays).
+    // Env rule here: unset/empty/0 = OFF, anything else = ON (unlike exact-"1" elsewhere).
+    RecordRenderGraphSubmit(descriptor, queue);
+    // L3 Phase-2 prep (section 11): submit-drain would-suppress decision,
+    // LOG ONLY -- after the trace walk, before guest accept (Submit /
+    // FrameRecorder below), and it never alters the span handed to either:
+    // the untouched guest span is submitted in all cases and
+    // suppress_applied stays 0. No-op single cached-bool check when
+    // KYTY_L3_BUILDER_SUPPRESS != 1. Excision deferred to main (see
+    // L3SuppressDrainDecide for the causality/lifetime reasons).
+    L3SuppressDrainDecide(l3_stamped_candidates);
     const auto commands = std::span<const std::uint32_t>(descriptor.addr, descriptor.dw_num);
 #if !defined(ANYPS5_KYTY_DLL)
     if (auto* recorder = AgcDriver::FrameRecorder::Active()) {
@@ -1615,6 +2660,8 @@ extern "C" void AgcDriverL3BuilderShadowRecord_nid_no_patch(const std::uint32_t*
     KytyShim::Entry::L3ShadowRecordToken(packet, callerReturn, dataAddr, threadGroupX, threadGroupY, threadGroupZ);
 }
 
+// ENC-M1: legacy bare pop (see L3ShadowConsumeToken). Kept for compatibility;
+// new consume sites must peek-then-consume-if-seq instead.
 extern "C" bool AgcDriverL3BuilderShadowConsumeNext_nid_no_patch(std::uint64_t* builderSeq,
                                                                  std::uint64_t* submitSerial, std::uint32_t* ordinal,
                                                                  std::uint64_t* dataAddr, std::uint64_t* callerReturn,
@@ -1622,10 +2669,43 @@ extern "C" bool AgcDriverL3BuilderShadowConsumeNext_nid_no_patch(std::uint64_t* 
     return KytyShim::Entry::L3ShadowConsumeToken(builderSeq, submitSerial, ordinal, dataAddr, callerReturn, stamped);
 }
 
+// ENC-M1: strong symbols like ConsumeNext. PeekNext returns the head token's
+// fields (packet_addr, caller_return, data_addr, builder_seq, submit_serial,
+// ordinal, stamped, groups[0..2]) without popping; false iff the ring is
+// empty. ConsumeIfSeq pops only when the head builder_seq matches.
+extern "C" bool AgcDriverL3BuilderShadowPeekNext_nid_no_patch(std::uint64_t* packetAddr, std::uint64_t* callerReturn,
+                                                              std::uint64_t* dataAddr, std::uint64_t* builderSeq,
+                                                              std::uint64_t* submitSerial, std::uint32_t* ordinal,
+                                                              std::uint32_t* stamped, std::uint32_t* groups) {
+    return KytyShim::Entry::L3ShadowPeekToken(packetAddr, callerReturn, dataAddr, builderSeq, submitSerial, ordinal,
+                                              stamped, groups);
+}
+
+extern "C" bool AgcDriverL3BuilderShadowConsumeIfSeq_nid_no_patch(std::uint64_t builderSeq) {
+    return KytyShim::Entry::L3ShadowConsumeIfSeqToken(builderSeq);
+}
+
+// TOKEN-FIX-6792: strong symbol like PeekNext/ConsumeIfSeq above. Pops the
+// head only if builderSeq matches (no ack written, consumed not incremented;
+// stale_dropped increments). Callers must apply the K=16 stale-head policy.
+extern "C" bool AgcDriverL3BuilderShadowDropHeadIfSeq_nid_no_patch(std::uint64_t builderSeq) {
+    return KytyShim::Entry::L3ShadowDropHeadIfSeqToken(builderSeq);
+}
+
 extern "C" void AgcDriverL3BuilderShadowCounters_nid_no_patch(std::uint64_t* minted, std::uint64_t* dropped,
                                                               std::uint64_t* rejectedAddr, std::uint64_t* unresolved,
                                                               std::uint64_t* stamped) {
     KytyShim::Entry::L3ShadowCounters(minted, dropped, rejectedAddr, unresolved, stamped);
+}
+
+// L3 Phase-2 prep (section 11): explicit CP ack (kind=2, "matched AND native
+// op recorded"). Strong definition here, no caller in this workstream
+// (renderCompute.cpp is read-only for ENC-PHASE2; main wires the call there
+// when excision is implemented). No-op unless KYTY_L3_BUILDER_SUPPRESS=1 and
+// KYTY_L3_BUILDER_SHADOW=1.
+extern "C" void AgcDriverL3BuilderShadowAck_nid_no_patch(std::uint64_t submitSerial, std::uint32_t ordinal,
+                                                         std::uint64_t builderSeq, std::uint64_t dataAddr) {
+    KytyShim::Entry::L3ShadowAckToken(submitSerial, ordinal, builderSeq, dataAddr);
 }
 
 // T0 guest-PC origin: guest builders record submit-span origins here; the

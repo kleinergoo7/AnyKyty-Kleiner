@@ -85,6 +85,37 @@ inline const char* AmdOnlyInstruction(const std::uint8_t* bytes, std::size_t siz
     }
 }
 
+// POD snapshot of one blocked guest GPU wait (the label a queue is stuck
+// on), filled by KytyBlockedWaitSnapshot_nid_no_patch below. Passed by
+// value so a signal handler never dereferences live GPU state. `valid` is
+// 1 only when a seqlock-consistent, non-zero blocked wait was copied; it
+// stays 0 (with every other field 0) when no GPU exists, no queue is
+// blocked, or no slot read consistently within the bounded retry.
+struct BlockedWaitSnapshot {
+    std::uint64_t address   = 0;
+    std::uint64_t reference = 0;
+    std::uint64_t mask      = 0;
+    std::uint32_t function  = 0;
+    std::uint32_t bytes     = 0;
+    std::uint32_t queue     = 0;
+    std::uint32_t valid     = 0;
+};
+
 }
+
+#if defined(__GNUC__) || defined(__clang__)
+// Defined in core/kyty/graphics/guest_gpu/graphicsRun.cpp (kyty_gpu),
+// which mirrors GuestGpu::m_blocked_slots into TU-static atomics in
+// RecordBlockedWait. Weak, following the AgcDriverL3BuilderShadow*_nid_no_patch
+// precedent (renderCompute.cpp): libc.prx must load and link in processes
+// and tests where kyty_gpu is absent, where the address is null and the
+// caller reports valid=0. The _nid_no_patch suffix marks it host-internal
+// (not a guest NID import). Implementations must touch atomics only: no
+// locks, allocations, or logging, so it is callable from a fatal-signal
+// handler; libc is linked -z now, so the weak address is settled at load.
+extern "C" __attribute__((weak)) crash_text::BlockedWaitSnapshot KytyBlockedWaitSnapshot_nid_no_patch();
+#else
+extern "C" crash_text::BlockedWaitSnapshot KytyBlockedWaitSnapshot_nid_no_patch();
+#endif
 
 #endif

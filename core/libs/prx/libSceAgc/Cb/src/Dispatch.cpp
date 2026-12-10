@@ -13,26 +13,37 @@
 // 10): implemented host-side in KytyShim EntryGpu.cpp, same nid_no_patch
 // pattern as AgcDriverRecordComputePacketOrigin above/below. Shadow only:
 // the PM4 packet is always emitted first; this call never suppresses it.
-// Weak declaration: in DLL mode KytyShim/src/*.cpp (incl. EntryGpu.cpp) is
-// replaced by host/DllHost.cpp, which does not define this symbol, and the
-// libSceAgc unit tests may link without the shim; a null weak address then
-// means "no host consumer" and the mint is skipped.
-// Strong declaration: the guest loader resolves AgcDriver*_nid_no_patch by
-// NID across PRX boundaries (same as AgcDriverRecordComputePacketOrigin);
-// a weak undefined symbol stays null at runtime and the mint never fires.
+// L3 Phase-2 prep (ENCLOSING_ROUTINES_2.md section 11): this builder
+// deliberately does NOT read KYTY_L3_BUILDER_SUPPRESS. Packet emission
+// (Emit + TraceDispatch + mint below) is byte-for-byte Phase-1 behavior in
+// every env combination; any future Tier-A excision happens host-side at
+// the EntryGpu submit drain (deferred to main, log-only plumbing today),
+// and a Tier-B builder-level drop would be a separate, later workstream.
+// Changing that requires re-proving RA+data_addr at this seam -- RA alone
+// is insufficient.
+// TOKEN-DERIVE (ENCLOSING_ROUTINES_2.md section 12): mint is record-all --
+// this builder forwards every 1x1x1 dispatch (shadow on) and EntryGpu
+// records RA + derived data_addr as-is; no expected-address gate exists at
+// mint/stamp/drain any more (expected addr is telemetry baseline only,
+// KYTY_L3_BUILDER_SHADOW_DATA_ADDR). The CP-side match in renderCompute.cpp
+// (token_data == cs_regs.data_addr, token_ra == cp_ra, hash == 817d) is the
+// sole authority. This file's behavior is unchanged by TOKEN-DERIVE.
+// Strong declaration (required): the guest loader resolves
+// AgcDriver*_nid_no_patch by NID across PRX boundaries (same as
+// AgcDriverRecordComputePacketOrigin); a weak undefined symbol stays null
+// at runtime and the mint never fires. In DLL mode KytyShim/src/*.cpp
+// (incl. EntryGpu.cpp) is replaced by host/DllHost.cpp, which provides a
+// no-op stub for this symbol, so the chain is inert there (tokens never
+// mint; CP consume null-skips weak). The `!= nullptr` check at the call
+// site below is a formality the compiler folds away for a strong symbol.
 extern "C" void AgcDriverL3BuilderShadowRecord_nid_no_patch(const std::uint32_t* packet, std::uint64_t callerReturn,
                                                             std::uint64_t dataAddr, std::uint32_t threadGroupX,
                                                             std::uint32_t threadGroupY, std::uint32_t threadGroupZ);
 
 namespace {
 
-// Private const: guest return address of the 817d stub30 site (keep in sync
-// with prefixScan.h kPrefixScanDominantBuilderRa and EntryGpu.cpp
-// L3ShadowBuilderRa). RA alone is not sufficient (this site also serves
-// other shaders), so the token additionally requires 1x1x1 geometry here
-// and a matching derived data_addr host-side, and the CP consumer re-proves
-// shader_hash == 817d before logging a match.
-constexpr std::uint64_t kL3ShadowBuilderRa = 0x9330eb6ull;
+// The CP consumer re-proves token_data/token_ra and shader_hash == 817d
+// before logging a match.
 constexpr std::uint32_t kComputePgmLo = 0x20cu;  // COMPUTE_PGM_LO (pm4.h mirror)
 constexpr std::uint32_t kComputePgmHi = 0x20du;  // COMPUTE_PGM_HI (pm4.h mirror)
 constexpr std::uint64_t kMaxShadowScanDw = 1ull << 20;
@@ -55,7 +66,9 @@ bool L3ShadowEnabled() {
 // packet. The builder has no module-registry lookup API (host renderer
 // state is not reachable from this guest-side TU); the CP consumer's
 // resolved program (shader_hash + cs_regs.data_addr) is the authoritative
-// check, this derivation only gates minting.
+// check. TOKEN-DERIVE: this derivation no longer gates minting on the
+// derived VALUE -- EntryGpu records it as-is and drops only the unresolved
+// (0 = no COMPUTE_PGM pair derived) case, counted there.
 std::uint64_t DeriveComputeDataAddr(const CommandBuffer* buffer, const std::uint32_t* packet) {
     if (buffer == nullptr || buffer->bottom == nullptr || packet == nullptr || packet < buffer->bottom) return 0;
     const std::uint64_t count = static_cast<std::uint64_t>(packet - buffer->bottom);

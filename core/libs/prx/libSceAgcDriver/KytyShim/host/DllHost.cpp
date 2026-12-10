@@ -504,6 +504,12 @@ extern "C" void AgcDriverRecordDrawOrigin_nid_no_patch(const std::uint32_t*, std
 
 extern "C" void AgcDriverRecordSubmitOrigin_nid_no_patch(const std::uint32_t*, std::uint32_t, std::uint64_t) {}
 
+// L3 shadow mint: strong-referenced by libSceAgc (Cb Dispatch.cpp). In DLL
+// mode EntryGpu.cpp is replaced by this host TU, so this no-op satisfies the
+// link: tokens never mint here, and the CP-side consume in kyty_gpu
+// null-skips its weak L3 symbols -- the shadow chain is inert, no crash.
+extern "C" void AgcDriverL3BuilderShadowRecord_nid_no_patch(const std::uint32_t*, std::uint64_t, std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t) {}
+
 extern "C" void AgcDriverNoteCommandSegment_nid_no_patch(std::uint64_t address, std::size_t bytes) {
     Check(Api().note_command_segment(address, bytes));
 }
