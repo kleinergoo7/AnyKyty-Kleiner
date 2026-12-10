@@ -928,6 +928,17 @@ private:
 	// every miss of the same module in one frame is pure waste. Cleared on
 	// frame change alongside m_sync_frame_exhausted.
 	std::unordered_set<uint64_t>               m_compute_binary_miss;
+	// Workstream B (dependency-aware scheduling): guest ranges written by
+	// compute dispatches that were budget-skipped this frame (producer
+	// outputs never produced). Consumers intersecting these ranges must not
+	// execute against stale data (Class R): they are skipped (counted,
+	// logged) until the producer runs in a later frame. Replaces the blunt
+	// suspect-window heuristic per-path as coverage lands. Frame-keyed like
+	// the budget memo; conservatively registers ALL bound buffers of the
+	// skipped dispatch as potential outputs.
+	std::vector<std::pair<uint64_t, uint64_t>> m_skipped_producer_ranges;
+	uint64_t                                   m_skipped_producer_frame_key = 0;
+	// (declarations moved to public section below)
 	// Per-frame budget for synchronous binary-probe pipeline creation
 	// (CreateGraphicsPipelineNow / FindComputePipeline): each probe can cost
 	// tens of ms creating a real VkPipeline, and flood frames issued hundreds
@@ -951,6 +962,9 @@ private:
 	std::atomic<uint64_t>                      m_sync_skip_frame_key {0};
 public:
 	[[nodiscard]] bool                         AnySyncBudgetSkipThisFrame();
+	void                                       NoteProducerSkipped(std::span<const std::pair<uint64_t, uint64_t>> ranges);
+	[[nodiscard]] bool                         SkippedProducerIntersects(
+	                                            std::span<const std::pair<uint64_t, uint64_t>> ranges);
 	// Wider window (in guest flips) for cross-frame staleness: a producer
 	// skipped in flip F leaves its output buffer unwritten for F..F+n, and
 	// consumers in those flips still read garbage (Class R 673b/673c).

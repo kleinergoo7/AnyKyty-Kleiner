@@ -5153,6 +5153,8 @@ PipelineCache::SyncFrameBegin PipelineCache::BeginSyncFrameWait(std::chrono::ste
 		m_sync_frame_window_start = now;
 		m_sync_frame_exhausted.clear();
 		m_compute_binary_miss.clear();
+		m_skipped_producer_ranges.clear();
+		m_skipped_producer_frame_key = key;
 	}
 	const auto already_ms = static_cast<int64_t>(
 	    std::chrono::duration_cast<std::chrono::milliseconds>(m_sync_frame_waited).count());
@@ -5239,6 +5241,37 @@ bool PipelineCache::AnySyncBudgetSkipThisFrame() {
 	if (SyncFrameBudgetMs().count() == 0) return false;
 	const uint64_t key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key;
 	return key != 0 && m_sync_skip_frame_key.load(std::memory_order_relaxed) == key;
+}
+
+void PipelineCache::NoteProducerSkipped(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
+	const uint64_t frame_key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key;
+	if (frame_key == 0) return;
+	std::scoped_lock lock(m_sync_budget_mutex);
+	if (frame_key != m_skipped_producer_frame_key) {
+		m_skipped_producer_frame_key = frame_key;
+		m_skipped_producer_ranges.clear();
+	}
+	for (const auto& [address, size]: ranges) {
+		if (size != 0 && m_skipped_producer_ranges.size() < 8192) {
+			m_skipped_producer_ranges.emplace_back(address, size);
+		}
+	}
+}
+
+bool PipelineCache::SkippedProducerIntersects(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
+	if (ranges.empty()) return false;
+	const uint64_t frame_key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key;
+	if (frame_key == 0) return false;
+	std::scoped_lock lock(m_sync_budget_mutex);
+	if (frame_key != m_skipped_producer_frame_key) return false;
+	for (const auto& [address, size]: ranges) {
+		if (size == 0) continue;
+		const uint64_t end = address + size;
+		for (const auto& [begin, bytes]: m_skipped_producer_ranges) {
+			if (address < begin + bytes && begin < end) return true;
+		}
+	}
+	return false;
 }
 
 void PipelineCache::NoteSyncBudgetExceeded(uint64_t hash, int64_t waited_ms, const char* kind,
