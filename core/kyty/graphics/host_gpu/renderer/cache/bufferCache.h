@@ -753,7 +753,7 @@ private:
 	std::mutex                                        m_watch_mutex;
 	std::vector<std::pair<uint64_t, uint64_t>>        m_watch_ranges;
 	std::atomic<bool>                                 m_has_buffer_watch {false};
-	std::atomic<uint64_t>                             m_fault_drain_tick {0};
+	std::atomic<uint64_t>                             m_fault_drain_ring_next {0};
 	std::vector<uint32_t>                             m_upload_batch_counts;
 	std::vector<vk::BufferCopy>                       m_upload_batch_copies;
 	vk::DescriptorSetLayout                           m_wait_set_layout = nullptr;

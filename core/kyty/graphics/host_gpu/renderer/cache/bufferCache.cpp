@@ -2899,8 +2899,18 @@ bool BufferCache::HasAuthoritativeGpuModified(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::DrainFaultsOncePerTick() {
-	const uint64_t tick = m_scheduler.CurrentTick();
-	if (tick != 0 && m_fault_drain_tick.exchange(tick, std::memory_order_relaxed) != tick) {
+	// F5b: drain once per NEW refault batch (ring advance), not once per
+	// tick: a refault landing after this tick's drain (same recording tick)
+	// would otherwise leave its first GPU reads at zero for the rest of the
+	// tick (P4 sentinel-walk wedges). Ring advances are rare (age-eviction
+	// refaults), so cost stays negligible vs per-dispatch Process calls.
+	uint64_t seen_next = 0;
+	{
+		Common::ScopedLock lock {m_refault_mutex};
+		seen_next = m_refault_ring_next;
+	}
+	if (seen_next != 0 && seen_next != m_fault_drain_ring_next.load(std::memory_order_relaxed)) {
+		m_fault_drain_ring_next.store(seen_next, std::memory_order_relaxed);
 		ProcessFaultBuffer();
 	}
 }
@@ -2941,8 +2951,12 @@ bool BufferCache::DrainFaultsIfRefaulted(std::span<const std::pair<uint64_t, uin
 		return false;
 	};
 	if (!intersects_refault_ring()) return false;
-	const uint64_t tick = m_scheduler.CurrentTick();
-	if (tick != 0 && m_fault_drain_tick.load(std::memory_order_relaxed) == tick) return false;
+	uint64_t seen_next = 0;
+	{
+		Common::ScopedLock lock {m_refault_mutex};
+		seen_next = m_refault_ring_next;
+	}
+	if (seen_next != 0 && m_fault_drain_ring_next.load(std::memory_order_relaxed) == seen_next) return false;
 	struct DrainGuard {
 		bool& flag;
 		~DrainGuard() { flag = false; }
@@ -2950,7 +2964,7 @@ bool BufferCache::DrainFaultsIfRefaulted(std::span<const std::pair<uint64_t, uin
 	draining_faults = true;
 	const DrainGuard guard {draining_faults};
 	ProcessFaultBuffer();
-	m_fault_drain_tick.store(tick, std::memory_order_relaxed);
+	m_fault_drain_ring_next.store(seen_next, std::memory_order_relaxed);
 	const bool still_refaulted = intersects_refault_ring();
 	static std::atomic<int64_t> last_report {0};
 	const auto                  now      = SteadyNs();
