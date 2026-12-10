@@ -1491,8 +1491,8 @@ void RenderExecutor::CommitThinDraw(
 	if (args_buffer.first == nullptr) {
 		EmitDrawPrimitives(ucfg, vk_buffer, draw, vertex_offset, emit_instance);
 	} else {
-		EmitIndirectDrawPrimitives(vk_buffer, draw.indexed, args_buffer, count_buffer, indirect.count,
-		                           indirect.stride);
+		EmitValidatedIndirectDraws(vk_buffer, draw.indexed, args_buffer, count_buffer, indirect.address,
+		                           indirect.count_address, indirect.count, indirect.stride, 0, 0);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);

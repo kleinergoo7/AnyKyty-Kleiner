@@ -2660,6 +2660,103 @@ void RenderExecutor::EmitIndirectDrawPrimitives(CommandRecorder vk_buffer, bool 
 	}
 }
 
+void RenderExecutor::EmitValidatedIndirectDraws(CommandRecorder vk_buffer, bool indexed,
+                                                  std::pair<Buffer*, uint64_t> args_buffer,
+                                                  std::pair<Buffer*, uint64_t> count_buffer,
+                                                  uint64_t args_address, uint64_t count_address,
+                                                  uint32_t command_count,
+                                                  uint32_t stride, uint32_t geometry_vertex_bound,
+                                                  uint32_t index_capacity) {
+	const auto command_size = indexed ? sizeof(vk::DrawIndexedIndirectCommand)
+	                                  : sizeof(vk::DrawIndirectCommand);
+	uint32_t commands = command_count;
+	if (count_buffer.first != nullptr) {
+		m_context.GetBufferCache().ReadMemory(count_address, sizeof(uint32_t));
+		uint32_t gpu_commands = 0;
+		std::memcpy(&gpu_commands, reinterpret_cast<const uint8_t*>(count_address),
+		            sizeof(gpu_commands));
+		if (gpu_commands < commands) {
+			LOGF("GPU: clamped indirect commands %u -> %u (guest count buffer)\n", commands, gpu_commands);
+			commands = gpu_commands;
+		}
+	}
+	const auto host_limit = std::max<uint32_t>(
+	    1u, m_context.GetGraphics().physical_device_properties.limits.maxDrawIndirectCount);
+	if (commands > host_limit) {
+		LOGF("GPU: clamped indirect commands %u -> %u (host limit)\n", commands, host_limit);
+		commands = host_limit;
+	}
+	if (stride == 0u || stride < command_size) {
+		LOGF("GPU: clamped indirect commands %u -> 1 (bad stride %u)\n", commands, stride);
+		commands = std::min<uint32_t>(commands, 1u);
+	}
+	constexpr uint32_t kMaxIndirectVertexCount = 1u << 24;
+	constexpr uint32_t kMaxIndirectInstanceCount = 1u << 16;
+	for (uint32_t i = 0; i < commands; ++i) {
+		const auto address = args_address + uint64_t {i} * stride;
+		if (!args_buffer.first->IsInBounds(address, command_size)) {
+			LOGF("GPU: skipped indirect command %u outside args buffer\n", i);
+			break;
+		}
+		m_context.GetBufferCache().ReadMemory(address, command_size);
+		const auto* bytes = reinterpret_cast<const uint8_t*>(address);
+		uint32_t count = 0, instances = 0, first = 0, first_instance = 0;
+		int32_t vertex_offset = 0;
+		if (indexed) {
+			vk::DrawIndexedIndirectCommand cmd {};
+			std::memcpy(&cmd, bytes, sizeof(cmd));
+			count = cmd.indexCount; instances = cmd.instanceCount; first = cmd.firstIndex;
+			first_instance = cmd.firstInstance; vertex_offset = cmd.vertexOffset;
+			if (index_capacity != 0) {
+				if (first >= index_capacity) {
+					LOGF("GPU: skipped indexed indirect command %u at/after index capacity %u\n", i, index_capacity);
+					continue;
+				}
+				if (count > index_capacity - first) {
+					LOGF("GPU: clamped indexed indirect command %u indices %u -> %u (index capacity)\n",
+					     i, count, index_capacity - first);
+					count = index_capacity - first;
+				}
+			}
+		} else {
+			vk::DrawIndirectCommand cmd {};
+			std::memcpy(&cmd, bytes, sizeof(cmd));
+			count = cmd.vertexCount; instances = cmd.instanceCount; first = cmd.firstVertex;
+			first_instance = cmd.firstInstance;
+			if (geometry_vertex_bound != 0) {
+				if (first >= geometry_vertex_bound) {
+					LOGF("GPU: skipped indirect command %u at/after vertex capacity %u\n", i, geometry_vertex_bound);
+					continue;
+				}
+				if (count > geometry_vertex_bound - first) {
+					LOGF("GPU: clamped indirect command %u vertices %u -> %u (vertex capacity)\n",
+					     i, count, geometry_vertex_bound - first);
+					count = geometry_vertex_bound - first;
+				}
+			}
+		}
+		if (count == 0 || instances == 0) {
+			LOGF("GPU: skipped zero-count indirect command %u\n", i);
+			continue;
+		}
+		if (count > kMaxIndirectVertexCount) {
+			LOGF("GPU: clamped indirect command %u count %u -> %u (sanity bound)\n", i, count,
+			     kMaxIndirectVertexCount);
+			count = kMaxIndirectVertexCount;
+		}
+		if (instances > kMaxIndirectInstanceCount) {
+			LOGF("GPU: clamped indirect command %u instances %u -> %u (sanity bound)\n", i, instances,
+			     kMaxIndirectInstanceCount);
+			instances = kMaxIndirectInstanceCount;
+		}
+		if (indexed) {
+			vk_buffer.drawIndexed(count, instances, first, vertex_offset, first_instance);
+		} else {
+			vk_buffer.draw(count, instances, first, first_instance);
+		}
+	}
+}
+
 bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo& draw,
                                       const DrawEmitInfo& emit, const DrawRenderState& state) {
 	if (!buffer.GetRegisters().GetRenderControl().copy_depth_to_color) {
@@ -3841,87 +3938,23 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				}
 			}
 		} else {
-			// Ordinary indirect draws: validate GPU-written args host-side
-			// (mirrors the tessellation pattern above). Unbounded counts
-			// have hung the GPU (Class R); per-command readback is the
-			// bounded cost. Clamps are logged, never silent.
-			const auto command_size = draw.indexed ? sizeof(vk::DrawIndexedIndirectCommand)
-			                                      : sizeof(vk::DrawIndirectCommand);
-			uint32_t commands = emit.indirect.count;
-			if (count_buffer.first != nullptr) {
-				m_context.GetBufferCache().ReadMemory(emit.indirect.count_address, sizeof(uint32_t));
-				uint32_t gpu_commands = 0;
-				std::memcpy(&gpu_commands,
-				            reinterpret_cast<const uint8_t*>(emit.indirect.count_address),
-				            sizeof(gpu_commands));
-				if (gpu_commands < commands) {
-					LOGF("GPU: clamped indirect commands %u -> %u (guest count buffer)\n",
-					     commands, gpu_commands);
-					commands = gpu_commands;
+			// Ordinary indirect draws: validated, geometry-bounded emit
+			// (Class R; see EmitValidatedIndirectDraws).
+			uint32_t geometry_bound = 0;
+			for (uint32_t bi = 0; bi < vertex_bindings.count; ++bi) {
+				const auto stride_b = state.vertex_info[0].buffers[bi].stride;
+				if (stride_b != 0) {
+					const auto cap = static_cast<uint32_t>(vertex_bindings.sizes[bi] / stride_b);
+					geometry_bound = geometry_bound == 0 ? cap : std::min(geometry_bound, cap);
 				}
 			}
-			const auto host_limit = std::max<uint32_t>(
-			    1u, m_context.GetGraphics().physical_device_properties.limits.maxDrawIndirectCount);
-			if (commands > host_limit) {
-				LOGF("GPU: clamped indirect commands %u -> %u (host limit)\n", commands, host_limit);
-				commands = host_limit;
-			}
-			if (emit.indirect.stride == 0u || emit.indirect.stride < command_size) {
-				LOGF("GPU: clamped indirect commands %u -> 1 (bad stride %u)\n", commands,
-				     emit.indirect.stride);
-				commands = std::min<uint32_t>(commands, 1u);
-			}
-			constexpr uint32_t kMaxIndirectVertexCount = 1u << 24;
-			constexpr uint32_t kMaxIndirectInstanceCount = 1u << 16;
-			for (uint32_t i = 0; i < commands; ++i) {
-				const auto address = emit.indirect.address + uint64_t {i} * emit.indirect.stride;
-				if (!args_buffer.first->IsInBounds(address, command_size)) {
-					LOGF("GPU: skipped indirect command %u outside args buffer\n", i);
-					break;
-				}
-				m_context.GetBufferCache().ReadMemory(address, command_size);
-				const auto* bytes = reinterpret_cast<const uint8_t*>(address);
-				uint32_t count          = 0;
-				uint32_t instances      = 0;
-				uint32_t first          = 0;
-				uint32_t first_instance = 0;
-				int32_t  vertex_offset  = 0;
-				if (draw.indexed) {
-					vk::DrawIndexedIndirectCommand cmd {};
-					std::memcpy(&cmd, bytes, sizeof(cmd));
-					count          = cmd.indexCount;
-					instances      = cmd.instanceCount;
-					first          = cmd.firstIndex;
-					first_instance = cmd.firstInstance;
-					vertex_offset  = cmd.vertexOffset;
-				} else {
-					vk::DrawIndirectCommand cmd {};
-					std::memcpy(&cmd, bytes, sizeof(cmd));
-					count          = cmd.vertexCount;
-					instances      = cmd.instanceCount;
-					first          = cmd.firstVertex;
-					first_instance = cmd.firstInstance;
-				}
-				if (count == 0 || instances == 0) {
-					LOGF("GPU: skipped zero-count indirect command %u\n", i);
-					continue;
-				}
-				if (count > kMaxIndirectVertexCount) {
-					LOGF("GPU: clamped indirect command %u count %u -> %u (sanity bound)\n", i, count,
-					     kMaxIndirectVertexCount);
-					count = kMaxIndirectVertexCount;
-				}
-				if (instances > kMaxIndirectInstanceCount) {
-					LOGF("GPU: clamped indirect command %u instances %u -> %u (sanity bound)\n", i,
-					     instances, kMaxIndirectInstanceCount);
-					instances = kMaxIndirectInstanceCount;
-				}
-				if (draw.indexed) {
-					vk_buffer.drawIndexed(count, instances, first, vertex_offset, first_instance);
-				} else {
-					vk_buffer.draw(count, instances, first, first_instance);
-				}
-			}
+			const uint32_t index_capacity = index_source.guest_element_size != 0
+			                                    ? static_cast<uint32_t>(index_source.size / index_source.guest_element_size)
+			                                    : 0;
+			EmitValidatedIndirectDraws(vk_buffer, draw.indexed, args_buffer, count_buffer,
+			                           emit.indirect.address, emit.indirect.count_address,
+			                           emit.indirect.count, emit.indirect.stride,
+			                           geometry_bound, index_capacity);
 		}
 	}
 	if (profiling && failures == Common::FrameProfile::FailureSerial()) {

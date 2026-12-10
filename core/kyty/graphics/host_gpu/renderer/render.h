@@ -269,6 +269,12 @@ public:
 	                               uint32_t max_indices = std::numeric_limits<uint32_t>::max());
 	[[nodiscard]] static uint32_t AncillaryPrimitiveType(const HW::UserConfig& ucfg, const DrawRenderState& state,
 	                                                     bool mesh_active);
+	void EmitValidatedIndirectDraws(CommandRecorder vk_buffer, bool indexed,
+	                                  std::pair<Buffer*, uint64_t> args_buffer,
+	                                  std::pair<Buffer*, uint64_t> count_buffer, uint64_t args_address,
+	                                  uint64_t count_address,
+	                                  uint32_t command_count, uint32_t stride,
+	                                  uint32_t geometry_vertex_bound, uint32_t index_capacity);
 	static void EmitIndirectDrawPrimitives(CommandRecorder vk_buffer, bool indexed,
 	                                       std::pair<Buffer*, uint64_t> args_buffer,
 	                                       std::pair<Buffer*, uint64_t> count_buffer, uint32_t count,
