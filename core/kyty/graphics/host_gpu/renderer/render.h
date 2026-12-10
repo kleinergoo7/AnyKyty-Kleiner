@@ -274,7 +274,8 @@ public:
 	                                  std::pair<Buffer*, uint64_t> count_buffer, uint64_t args_address,
 	                                  uint64_t count_address,
 	                                  uint32_t command_count, uint32_t stride,
-	                                  uint32_t geometry_vertex_bound, uint32_t index_capacity);
+	                                  uint32_t geometry_vertex_bound, uint32_t index_capacity,
+	                                  uint64_t vs_hash_for_diag = 0, uint64_t ps_hash_for_diag = 0);
 	static void EmitIndirectDrawPrimitives(CommandRecorder vk_buffer, bool indexed,
 	                                       std::pair<Buffer*, uint64_t> args_buffer,
 	                                       std::pair<Buffer*, uint64_t> count_buffer, uint32_t count,

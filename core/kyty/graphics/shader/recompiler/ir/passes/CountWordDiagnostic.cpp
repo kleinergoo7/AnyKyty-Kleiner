@@ -212,6 +212,7 @@ CountWordDiagnostics InstrumentCountWordDiagnostics(Program& program, bool obser
 					}
 				}
 				entry.site.validated = true;
+				++diagnostics.validated_sites;
 			}
 		}
 		if (observe) {

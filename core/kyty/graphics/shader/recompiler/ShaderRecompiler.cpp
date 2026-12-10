@@ -682,6 +682,16 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	if (ir.stage == ShaderType::Pixel) {
 		const bool requested = IR::CountWordDiagnosticsRequested();
 		const auto count_word = IR::InstrumentCountWordDiagnostics(ir, requested);
+		if (count_word.validated_sites == 0) {
+			uint32_t loop_count = 0;
+			for (const auto* block : ir.blocks) {
+				if (block->terminator.loop_header) ++loop_count;
+			}
+			if (loop_count >= 3) {
+				LOGF("ShaderRecompiler %s count word validator: zero validated sites (loops=%u) hash=0x%016" PRIx64 "\n",
+				     stage, loop_count, ir.shader_hash);
+			}
+		}
 		if (requested) {
 			LOGF("ShaderRecompiler %s count word diagnostic: hash=0x%016" PRIx64 " requested sites=%u\n",
 			     stage, ir.shader_hash, count_word.sites);

@@ -32,6 +32,7 @@ struct CountWordSite {
 
 struct CountWordDiagnostics {
 	uint32_t                   sites = 0;
+	uint32_t                   validated_sites = 0;
 	std::vector<CountWordSite> details;
 };
 

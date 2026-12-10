@@ -2666,7 +2666,8 @@ void RenderExecutor::EmitValidatedIndirectDraws(CommandRecorder vk_buffer, bool 
                                                   uint64_t args_address, uint64_t count_address,
                                                   uint32_t command_count,
                                                   uint32_t stride, uint32_t geometry_vertex_bound,
-                                                  uint32_t index_capacity) {
+                                                  uint32_t index_capacity, uint64_t vs_hash_for_diag,
+                                                  uint64_t ps_hash_for_diag) {
 	const auto command_size = indexed ? sizeof(vk::DrawIndexedIndirectCommand)
 	                                  : sizeof(vk::DrawIndirectCommand);
 	uint32_t commands = command_count;
@@ -2734,6 +2735,14 @@ void RenderExecutor::EmitValidatedIndirectDraws(CommandRecorder vk_buffer, bool 
 					count = geometry_vertex_bound - first;
 				}
 			}
+		}
+		if (vs_hash_for_diag == 0x6f9e978243267b71ull) {
+			LOGF("E2DIAG indirect-family vs=0x%016" PRIx64 " ps=0x%016" PRIx64 " cmd=%u addr=0x%016" PRIx64
+			     " stride=%u count=%u instances=%u first=%u first_instance=%u vertex_offset=%d "
+			     "geometry_bound=%u index_capacity=%u\n",
+			     vs_hash_for_diag, ps_hash_for_diag, i,
+			     static_cast<unsigned long long>(address), stride, count, instances, first,
+			     first_instance, vertex_offset, geometry_vertex_bound, index_capacity);
 		}
 		if (count == 0 || instances == 0) {
 			LOGF("GPU: skipped zero-count indirect command %u\n", i);
@@ -3016,15 +3025,23 @@ bool NativeDrawRecord(CommandBuffer& buffer, const PipelineCache::Pipeline& pipe
 		NativeBackend::VulkanBackend* backend = nullptr;
 		VkPipeline                    pipeline = VK_NULL_HANDLE;
 		VkPipelineLayout              layout = VK_NULL_HANDLE;
-		std::uint32_t                 vertex_count = 0, instance_count = 0, first_vertex = 0, first_instance = 0;
+		bool                          indexed = false;
+		std::uint32_t                 count = 0, instance_count = 0, first = 0, first_instance = 0;
+		int32_t                       vertex_offset = 0;
 	};
-	const BoundDraw bound{state.backend.get(), desc.pipeline, desc.layout, draw.index_count,
+	const BoundDraw bound{state.backend.get(), desc.pipeline, desc.layout, draw.indexed, draw.index_count,
 	                      draw.instance_count, static_cast<std::uint32_t>(emit.vertex_offset),
-	                      emit.first_instance};
+	                      emit.first_instance, emit.vertex_offset};
 	buffer.Handle().RecordRaw([bound](vk::CommandBuffer c) {
-		bound.backend->DrawBoundReplay(static_cast<VkCommandBuffer>(c), bound.pipeline, bound.layout,
-		                               bound.vertex_count, bound.instance_count, bound.first_vertex,
-		                               bound.first_instance);
+		if (bound.indexed) {
+			bound.backend->DrawIndexedBoundReplay(static_cast<VkCommandBuffer>(c), bound.pipeline, bound.layout,
+			                                      bound.count, bound.instance_count, 0, bound.vertex_offset,
+			                                      bound.first_instance);
+		} else {
+			bound.backend->DrawBoundReplay(static_cast<VkCommandBuffer>(c), bound.pipeline, bound.layout,
+			                               bound.count, bound.instance_count, bound.first,
+			                               bound.first_instance);
+		}
 	});
 	state.backend->EndPass();
 	return true;
@@ -3811,8 +3828,17 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	} else {
 		buffer.BeginRendering(rendering);
 		pipeline.last_use = PipelineCache::UseClock();
+		if (state.vertex_info[0].stage.module->info.shader_hash == 0x6f9e978243267b71ull) {
+			LOGF("E2DIAG family-draw-entry indexed=%d count=%u instances=%u indirect_addr=0x%016" PRIx64
+			     " stride=%u topology=%u\n",
+			     draw.indexed ? 1 : 0, draw.index_count, draw.instance_count,
+			     static_cast<unsigned long long>(emit.indirect.address), emit.indirect.stride,
+			     static_cast<unsigned>(state.topology));
+		}
 		bool native_done = false;
-		if (NativeBackend::DrawEnabledFromEnv() && !draw.indexed && emit.indirect.address == 0 &&
+		if (NativeBackend::DrawEnabledFromEnv() &&
+		    (!draw.indexed || (index_source.guest_element_size != 0 && index_source.size != 0)) &&
+		    emit.indirect.address == 0 &&
 		    args_buffer.first == nullptr && !mesh_active && !mesh_task && !tess_patch &&
 		    draw.index_count > 0 && draw.instance_count > 0 &&
 		    state.topology == vk::PrimitiveTopology::eTriangleList &&
@@ -3825,8 +3851,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			if (native_done) {
 				static std::atomic<uint32_t> native_draw_logged {0};
 				if (native_draw_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
-					LOGF("rage-native draw: native opaque draw vertices=%u instances=%u\n",
-					     draw.index_count, draw.instance_count);
+					LOGF("rage-native draw: native opaque draw vertices=%u instances=%u indexed=%d\n",
+					     draw.index_count, draw.instance_count, draw.indexed ? 1 : 0);
 				}
 			}
 		}
@@ -3954,7 +3980,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			EmitValidatedIndirectDraws(vk_buffer, draw.indexed, args_buffer, count_buffer,
 			                           emit.indirect.address, emit.indirect.count_address,
 			                           emit.indirect.count, emit.indirect.stride,
-			                           geometry_bound, index_capacity);
+			                           geometry_bound, index_capacity,
+			                           state.vertex_info[0].stage.module->info.shader_hash,
+			                           state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0);
 		}
 	}
 	if (profiling && failures == Common::FrameProfile::FailureSerial()) {
