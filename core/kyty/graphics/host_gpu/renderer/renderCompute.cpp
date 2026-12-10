@@ -1731,6 +1731,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		PreparedBindings* descriptor_stage = &bindings;
 		CacheComputeDmaBases(input_info.stage);
 		FindBuffers(std::span {&descriptor_stage, 1u});
+		// Workstream B taint propagation: execution on skipped-producer
+		// inputs taints this dispatch's outputs for dependent consumers.
+		if (m_context.GetPipelineCache().SkippedProducerIntersects(ProducerRangesOf(*descriptor_stage))) {
+			m_context.GetPipelineCache().NoteProducerSkipped(
+			    ProducerRangesOf(*descriptor_stage), program.shader_hash, input_info.stage.module->id);
+		}
 		MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash,
 		                                          m_context.GetCommandScheduler().CurrentTick());
 		const bool indirect_writes = PrepareIndirectWriteTargets(m_context, bindings) |
@@ -2839,6 +2845,12 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;
 	FindBuffers(std::span {&descriptor_stage, 1u});
+	// Workstream B taint propagation: execution on skipped-producer
+	// inputs taints this dispatch's outputs for dependent consumers.
+	if (m_context.GetPipelineCache().SkippedProducerIntersects(ProducerRangesOf(*descriptor_stage))) {
+		m_context.GetPipelineCache().NoteProducerSkipped(
+		    ProducerRangesOf(*descriptor_stage), program.shader_hash, input_info.stage.module->id);
+	}
 	MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash,
 		                                          m_context.GetCommandScheduler().CurrentTick());
 	const bool self_sized_writes = PrepareSelfSizedBuffers(m_context, input_info.stage);
@@ -3104,6 +3116,12 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		PreparedBindings* descriptor_stage = &bindings;
 		CacheComputeDmaBases(input_info.stage);
 		FindBuffers(std::span {&descriptor_stage, 1u});
+		// Workstream B taint propagation: execution on skipped-producer
+		// inputs taints this dispatch's outputs for dependent consumers.
+		if (m_context.GetPipelineCache().SkippedProducerIntersects(ProducerRangesOf(*descriptor_stage))) {
+			m_context.GetPipelineCache().NoteProducerSkipped(
+			    ProducerRangesOf(*descriptor_stage), program.shader_hash, input_info.stage.module->id);
+		}
 		MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash,
 		                                          m_context.GetCommandScheduler().CurrentTick(), args_addr);
 		if (BufferWatchShaderHash() == program.shader_hash) {
