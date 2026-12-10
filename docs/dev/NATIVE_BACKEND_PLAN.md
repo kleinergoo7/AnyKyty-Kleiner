@@ -562,3 +562,79 @@ FPS only: actual rendered 3D frames/sec with animated content.
 - Workstream B (dependency-aware scheduling) is the architectural
   correctness mechanism for producer/consumer ordering; F1/F5/F6 coherence
   fixes stay. Suspect gates are removed per-path as B coverage proves out.
+
+## 15. Acceleration directive (2026-12-10, user-approved)
+
+Effort remains ~70% L3 / 20% L2 / 10% shared stability. L3 concrete native
+implementations take priority over further diagnostic infrastructure. The
+900 s stability gate is NOT a prerequisite for L3 work; validate replacements
+independently (differential tests, focused experiments) in parallel.
+
+### 15.1 Immediate implementation sequence
+
+1. **Prefix-sum preamble port (completes L3-C1).** Port the full 817d guest
+   operation in the native module: header checks (A+236 magic pair, trap on
+   mismatch → fallback), branch on signed(A+24.word0<<20), init path
+   (8x DWORDX4 sentinel stores to B+0..112), merge path (MIN3/MAX3 row merge
+   + B+0 mask store), scan (existing module), common tail (7 stores to A:
+   +144/+24/+128/+160/+240/+192/+224). Host-side preamble where values are
+   scalar/constant; tiny preamble dispatch only for merge MIN3/MAX3.
+   Count: host-verified via download-first peek (measured <=8 normally);
+   invalid/unproven => guest fallback, never clamp (Amendment 3).
+   Differential gate: shadow mismatches must go to zero across init AND
+   merge branches (sample until both branches exercised, branch logged),
+   then flip env-gated replacement on with PM4-counter verification.
+2. **Enclosing-routine interception (first genuine L3 path).** Builder-trace
+   run (per-dispatch guest-PC capture joined to breadcrumbs by tick) to
+   attribute 817d/fb3c dispatches to enclosing routines; implement shim-
+   builder hook at stub30 (wrapper tail-jmp gives caller RA) so the native
+   operation replaces the engine call BEFORE PM4 packet generation.
+   Fallback placement: CP hash-match (L2-labelled) until shim hook lands.
+3. **Coherent subsystem replacement (visibility + geometry prep + indirect
+   generation as one native pipeline).** These share buffers and run in
+   sequence per tick; replace together to eliminate intermediate
+   guest-memory dependencies (the corruption surface) and translation
+   overhead in one design:
+   - Stage 1: native indirect-args generation (replaces producer chain
+     dfb6/af6e -> d812 halver -> 27ee/bbaa semantics; verified bounds from
+     A-report capsule analysis; output = family args buffer contract).
+   - Stage 2: native visibility compaction (fb3c semantics: ticketed LDS
+     AABB reduction + sentinel walk replaced by ballot compaction;
+     equivalence proof vs guest on captured inputs first).
+   - Stage 3: meshlet/geometry prep compute (Polaris: no HW mesh shaders;
+     meshlet decode in compute, fed by Stage 1/2 outputs directly in
+     device memory — no guest-memory round-trips).
+   Shared device-resident buffers owned by the native pipeline; guest
+   mirrors maintained only at subsystem boundaries the guest CPU reads.
+4. **Deferred execution done right (replaces skip semantics).** Producer
+   budget-skip triggers prioritized compile; consumer dep-block becomes:
+   stall-compile producer within watchdog-safe bound, then REPLAY producer
+   from stored record context (input_info + bindings snapshot) immediately
+   before consumer in the same stream. If replay is impossible for a path,
+   consumer stalls the tick (submission not fake-completed) rather than
+   skipping silently. Guest-visible completion only after real execution.
+5. **P3/P4/P6 coherence fixes in parallel:** spoiled-bind elimination
+   (fail submit into re-recordable error vs executing unbound), BDA
+   fault-drain ordering (drain before first bind of the tick's footprint,
+   not just refault-ring-gated), window move/drop residency repair.
+
+### 15.2 Measurement (Amendment 6, extended)
+
+- PM4-elimination counters (live): native vs PM4 submits/draws/dispatches.
+- Per-interception: eliminated PM4 packets/dwords per call (ENCLOSING
+  estimates), native pass GPU time (op-ts pair durations + frameGpuTimer),
+  differential mismatch counters.
+- Coverage gates: L3-C1 = prefix-sum native path live with zero shadow
+  mismatches (both branches) and PM4 counters moving; L3-C2 = visibility
+  native; L3-C3 = indirect generation native; L3-C4 = meshlet native;
+  L3-C5 = first full pass in native render graph. Each gate also requires
+  its subsystem's Class R wedge class to stop recurring in validation.
+
+### 15.3 Execution notes
+
+- Subagents: implementation responsibilities with disjoint file ownership
+  (L3-scan preamble+hook, L3-subsystem pipeline stages, B-deferred-execution,
+  F-coherence P3/P4/P6, Polaris tuning per landing). No model restrictions.
+- Master plan §15 merged at next checkpoint; STATUS.md updated per run.
+- Safety unchanged: one ring timeout stops the test; evidence preserved.
+
