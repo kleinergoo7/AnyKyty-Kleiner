@@ -1219,9 +1219,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		// via ConsumerRangesOf). Residual gap, accepted: producers skipped
 		// outside the three compute registration sites (graphics draws,
 		// module/RuntimeTablesFit misses) do not register.
-		const bool op_ts_dep_blocked = m_context.GetPipelineCache().SkippedProducerIntersects(
-		    ConsumerRangesOf(input_info.stage, *descriptor_stage));
-		const bool op_ts_suspect     = op_ts_dep_blocked;
+		// B3: direct dispatches are NOT dependency-blocked (A/B proof:
+		// dep-blocking direct dispatches fake-completes submissions whose
+		// outputs the guest CPU job system reads, crashing it - run 6759
+		// null-vtable triage; DEP_BLOCK=0 run 6762 had no guest crash).
+		// Producer prioritization (below) is the direct-path remedy.
+		const bool op_ts_suspect     = m_context.GetPipelineCache().AnySyncBudgetSkipThisFrame();
 		// L3-SCAN integration probe (env KYTY_PREFIXSCAN_PROBE=1): sample the
 		// +108 count word candidates of the 817d prefix-sum shader's buffers
 		// to identify the A struct and the runtime count distribution before
@@ -1234,15 +1237,16 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 				static std::atomic<uint64_t> probe_seen {0};
 				if (probe_seen.fetch_add(1, std::memory_order_relaxed) % 256 == 0) {
 					for (uint32_t i = 0; i < descriptor_stage->buffer_sources.size(); ++i) {
-						const auto&  src     = descriptor_stage->buffer_sources[i];
+						const auto& src = descriptor_stage->buffer_sources[i];
+						if (src.size <= 112) continue;
+						(void)m_context.GetBufferCache().DownloadMemorySync(
+						    src.address, std::min<uint64_t>(src.size, 4096));
 						uint32_t     word108 = 0;
 						uint32_t     word80  = 0;
-						const bool   ok108   = src.size > 112 &&
-						                   LibKernel::Memory::TryReadGpuCleanBacking(
-						                       src.address + 108, &word108, sizeof(word108));
-						const bool ok80 = src.size > 84 &&
-						                  LibKernel::Memory::TryReadGpuCleanBacking(
-						                      src.address + 80, &word80, sizeof(word80));
+						const bool   ok108   = LibKernel::Memory::TryReadBacking(
+						    src.address + 108, &word108, sizeof(word108));
+						const bool ok80 =
+						    LibKernel::Memory::TryReadBacking(src.address + 80, &word80, sizeof(word80));
 						LOGF("[prefixscan-probe] tick=%llu buf=%u addr=0x%016" PRIx64 " size=%llu "
 						     "word108=%08x(%d) word80=%08x(%d)\n",
 						     static_cast<unsigned long long>(
@@ -1256,8 +1260,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		if (op_ts_suspect) {
 			static std::atomic<uint32_t> direct_suspect_logged {0};
 			if (direct_suspect_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-				LOGF("GPU: skipped direct dispatch shader 0x%016llx groups %ux%ux%u (dependency-blocked: "
-				     "producer skipped, stale/unwritten data?)\n",
+				LOGF("GPU: skipped direct dispatch shader 0x%016llx groups %ux%ux%u (suspect window; "
+				     "stale/unwritten producer data?)\n",
 				     static_cast<unsigned long long>(program.shader_hash), thread_group_x, thread_group_y,
 				     thread_group_z);
 			}

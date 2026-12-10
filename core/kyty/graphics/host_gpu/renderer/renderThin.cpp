@@ -687,12 +687,13 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 				if (probe_seen.fetch_add(1, std::memory_order_relaxed) % 256 == 0) {
 					for (const auto& [addr, sz]: dep_ranges) {
 						if (sz <= 112) continue;
+						(void)m_context.GetBufferCache().DownloadMemorySync(addr, std::min<uint64_t>(sz, 4096));
 						uint32_t w108 = 0;
 						uint32_t w80  = 0;
 						const bool ok108 =
-						    LibKernel::Memory::TryReadGpuCleanBacking(addr + 108, &w108, sizeof(w108));
+						    LibKernel::Memory::TryReadBacking(addr + 108, &w108, sizeof(w108));
 						const bool ok80 =
-						    LibKernel::Memory::TryReadGpuCleanBacking(addr + 80, &w80, sizeof(w80));
+						    LibKernel::Memory::TryReadBacking(addr + 80, &w80, sizeof(w80));
 						LOGF("[prefixscan-probe] tick=%llu addr=0x%016" PRIx64 " size=%llu word108=%08x(%d) "
 						     "word80=%08x(%d)\n",
 						     static_cast<unsigned long long>(

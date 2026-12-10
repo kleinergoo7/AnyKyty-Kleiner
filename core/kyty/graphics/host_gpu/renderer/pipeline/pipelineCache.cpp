@@ -7673,6 +7673,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 				                       "compute-sync", frame_wait.FrameWaitedMs(std::chrono::steady_clock::now()),
 				                       frame_wait.FrameExhausted(std::chrono::steady_clock::now()));
 				Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, module.info.shader_hash);
+				if (m_manifest_warm) WantManifestCompute(module.id);
 				return nullptr;
 			}
 			const auto drop_queued = [&] {
@@ -7791,6 +7792,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 				                       "compute-sync", frame_wait.FrameWaitedMs(std::chrono::steady_clock::now()),
 				                       frame_wait.FrameExhausted(std::chrono::steady_clock::now()));
 				Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, module.info.shader_hash);
+				if (m_manifest_warm) WantManifestCompute(module.id);
 				return nullptr;
 			}
 			// One bounded nap, then re-evaluate the owner liveness above. A
@@ -7919,6 +7921,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 				                       "compute-sync", foreground_frame_wait.FrameWaitedMs(std::chrono::steady_clock::now()),
 				                       foreground_frame_wait.FrameExhausted(std::chrono::steady_clock::now()));
 				Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, module.info.shader_hash);
+				if (m_manifest_warm) WantManifestCompute(module.id);
 			} else {
 				Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, module.info.shader_hash);
 			}
@@ -7942,6 +7945,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 				                       foreground_frame_wait.FrameExhausted(std::chrono::steady_clock::now()));
 			}
 			Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, module.info.shader_hash);
+			if (m_manifest_warm) WantManifestCompute(module.id);
 			complete_manifest(false);
 			m_compute_pipelines.erase(module.id);
 			return nullptr;
