@@ -1235,7 +1235,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			    std::getenv("KYTY_PREFIXSCAN_PROBE")[0] != '0';
 			if (probe_enabled) {
 				static std::atomic<uint64_t> probe_seen {0};
-				if (probe_seen.fetch_add(1, std::memory_order_relaxed) % 256 == 0) {
+				if (probe_seen.fetch_add(1, std::memory_order_relaxed) % 16 == 0) {
 					for (uint32_t i = 0; i < descriptor_stage->buffer_sources.size(); ++i) {
 						const auto& src = descriptor_stage->buffer_sources[i];
 						if (src.size <= 112) continue;

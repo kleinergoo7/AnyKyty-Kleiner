@@ -345,8 +345,10 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 					dep_ranges.emplace_back(buf.address, buf.size);
 				}
 			}
-			const uint64_t thin_hash =
-			    bound.module != nullptr ? bound.module->info.shader_hash : uint64_t {0};
+			const uint64_t thin_hash = bound.module != nullptr   ? bound.module->info.shader_hash
+			                             : entry->plan.module != nullptr
+			                                 ? entry->plan.module->info.shader_hash
+			                                 : entry->plan.shader_hash;
 			// 817d count probe on the thin path (env KYTY_PREFIXSCAN_PROBE=1).
 			if (thin_hash == 0x817d9d2f8e73938dull) {
 				static const bool probe_enabled =
@@ -354,7 +356,7 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 				    std::getenv("KYTY_PREFIXSCAN_PROBE")[0] != '0';
 				if (probe_enabled) {
 					static std::atomic<uint64_t> probe_seen {0};
-					if (probe_seen.fetch_add(1, std::memory_order_relaxed) % 256 == 0) {
+					if (probe_seen.fetch_add(1, std::memory_order_relaxed) % 16 == 0) {
 						for (const auto& [addr, sz]: dep_ranges) {
 							if (sz <= 112) continue;
 							(void)m_context.GetBufferCache().DownloadMemorySync(
@@ -737,7 +739,7 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 			    std::getenv("KYTY_PREFIXSCAN_PROBE")[0] != '0';
 			if (probe_enabled) {
 				static std::atomic<uint64_t> probe_seen {0};
-				if (probe_seen.fetch_add(1, std::memory_order_relaxed) % 256 == 0) {
+				if (probe_seen.fetch_add(1, std::memory_order_relaxed) % 16 == 0) {
 					for (const auto& [addr, sz]: dep_ranges) {
 						if (sz <= 112) continue;
 						(void)m_context.GetBufferCache().DownloadMemorySync(addr, std::min<uint64_t>(sz, 4096));
