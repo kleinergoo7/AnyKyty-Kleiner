@@ -1222,6 +1222,37 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		const bool op_ts_dep_blocked = m_context.GetPipelineCache().SkippedProducerIntersects(
 		    ConsumerRangesOf(input_info.stage, *descriptor_stage));
 		const bool op_ts_suspect     = op_ts_dep_blocked;
+		// L3-SCAN integration probe (env KYTY_PREFIXSCAN_PROBE=1): sample the
+		// +108 count word candidates of the 817d prefix-sum shader's buffers
+		// to identify the A struct and the runtime count distribution before
+		// engaging the native scan (Amendment 3: verified bounds only).
+		if (program.shader_hash == 0x817d9d2f8e73938dull) {
+			static const bool probe_enabled =
+			    std::getenv("KYTY_PREFIXSCAN_PROBE") != nullptr &&
+			    std::getenv("KYTY_PREFIXSCAN_PROBE")[0] != '0';
+			if (probe_enabled) {
+				static std::atomic<uint64_t> probe_seen {0};
+				if (probe_seen.fetch_add(1, std::memory_order_relaxed) % 256 == 0) {
+					for (uint32_t i = 0; i < descriptor_stage->buffer_sources.size(); ++i) {
+						const auto&  src     = descriptor_stage->buffer_sources[i];
+						uint32_t     word108 = 0;
+						uint32_t     word80  = 0;
+						const bool   ok108   = src.size > 112 &&
+						                   LibKernel::Memory::TryReadGpuCleanBacking(
+						                       src.address + 108, &word108, sizeof(word108));
+						const bool ok80 = src.size > 84 &&
+						                  LibKernel::Memory::TryReadGpuCleanBacking(
+						                      src.address + 80, &word80, sizeof(word80));
+						LOGF("[prefixscan-probe] tick=%llu buf=%u addr=0x%016" PRIx64 " size=%llu "
+						     "word108=%08x(%d) word80=%08x(%d)\n",
+						     static_cast<unsigned long long>(
+						         m_context.GetCommandScheduler().CurrentTick()),
+						     i, src.address, static_cast<unsigned long long>(src.size), word108,
+						     ok108 ? 1 : 0, word80, ok80 ? 1 : 0);
+					}
+				}
+			}
+		}
 		if (op_ts_suspect) {
 			static std::atomic<uint32_t> direct_suspect_logged {0};
 			if (direct_suspect_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
