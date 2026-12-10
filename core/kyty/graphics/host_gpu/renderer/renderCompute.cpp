@@ -825,6 +825,41 @@ static std::span<const std::pair<uint64_t, uint64_t>> ProducerRangesOf(
 // like one binding it as an SSBO. Windows whose base register cannot be
 // resolved or would overflow are skipped (conservative miss, logged nowhere:
 // the SSBO ranges still gate the common case).
+// Producer-side ranges for a skipped dispatch: decoded bound buffers plus
+// DMA-window reaches (BDA-written outputs are not in buffer_sources; fb3c
+// producers write through BDA pointers - B4b).
+static std::span<const std::pair<uint64_t, uint64_t>> ProducerRangesOfStage(const ShaderStageRuntime& stage) {
+	static thread_local std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	ranges.clear();
+	if (stage.module == nullptr || stage.resources == nullptr) return ranges;
+	const auto& program = stage.module->info;
+	for (const auto& value: stage.resources->buffers) {
+		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(value);
+		if (descriptor.Base48() != 0 && descriptor.GetSize() != 0) {
+			ranges.emplace_back(descriptor.Base48(), descriptor.GetSize());
+		}
+	}
+	const auto& user = stage.resources->user_data;
+	for (const auto& window: program.info.dma_windows) {
+		const auto index = uint64_t {window.base_register} - program.user_data_base;
+		if (window.base_register < program.user_data_base || index + 1u >= user.size()) {
+			continue;
+		}
+		const auto base   = user[index] | (uint64_t {user[index + 1u]} << 32u);
+		const auto before = static_cast<uint64_t>(-window.first) + 8u;
+		if (base < before || base > UINT64_MAX - window.last) {
+			continue;
+		}
+		ranges.emplace_back(base - before, before + window.last);
+		const auto buffer_base = base & UINT64_C(0x0000ffffffffffff);
+		if (base != buffer_base) {
+			const auto first = buffer_base > before ? buffer_base - before : 0;
+			ranges.emplace_back(first, buffer_base + window.last - first);
+		}
+	}
+	return ranges;
+}
+
 static std::span<const std::pair<uint64_t, uint64_t>> ConsumerRangesOf(const ShaderStageRuntime& stage,
                                                                        const PreparedBindings&   bindings,
                                                                        uint64_t extra_addr = 0,
@@ -1711,7 +1746,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			// not execute against stale data (Class R). Conservative: all
 			// bound buffers.
 			m_context.GetPipelineCache().NoteProducerSkipped(
-			    ProducerRangesOf(input_info.stage.resources->buffers),
+			    ProducerRangesOfStage(input_info.stage),
 			    input_info.stage.module->info.shader_hash, input_info.stage.module->id);
 			Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, input_info.stage.module->info.shader_hash);
 			return;
@@ -1733,9 +1768,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		FindBuffers(std::span {&descriptor_stage, 1u});
 		// Workstream B taint propagation: execution on skipped-producer
 		// inputs taints this dispatch's outputs for dependent consumers.
-		if (m_context.GetPipelineCache().SkippedProducerIntersects(ProducerRangesOf(*descriptor_stage))) {
+		if (m_context.GetPipelineCache().SkippedProducerIntersects(ConsumerRangesOf(input_info.stage, *descriptor_stage))) {
 			m_context.GetPipelineCache().NoteProducerSkipped(
-			    ProducerRangesOf(*descriptor_stage), program.shader_hash, input_info.stage.module->id);
+			    ConsumerRangesOf(input_info.stage, *descriptor_stage), program.shader_hash, input_info.stage.module->id);
 		}
 		MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash,
 		                                          m_context.GetCommandScheduler().CurrentTick());
@@ -2831,7 +2866,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	if (!compiled) {
 		// Workstream B v2: see DispatchDirect site (producer registration).
 		m_context.GetPipelineCache().NoteProducerSkipped(
-		    ProducerRangesOf(input_info.stage.resources->buffers), program.shader_hash,
+		    ProducerRangesOfStage(input_info.stage), program.shader_hash,
 		    input_info.stage.module->id);
 		Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, input_info.stage.module->info.shader_hash);
 		return;
@@ -2847,9 +2882,9 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	// Workstream B taint propagation: execution on skipped-producer
 	// inputs taints this dispatch's outputs for dependent consumers.
-	if (m_context.GetPipelineCache().SkippedProducerIntersects(ProducerRangesOf(*descriptor_stage))) {
+	if (m_context.GetPipelineCache().SkippedProducerIntersects(ConsumerRangesOf(input_info.stage, *descriptor_stage))) {
 		m_context.GetPipelineCache().NoteProducerSkipped(
-		    ProducerRangesOf(*descriptor_stage), program.shader_hash, input_info.stage.module->id);
+		    ConsumerRangesOf(input_info.stage, *descriptor_stage), program.shader_hash, input_info.stage.module->id);
 	}
 	MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash,
 		                                          m_context.GetCommandScheduler().CurrentTick());
@@ -3095,7 +3130,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			// not execute against stale data (Class R). Conservative: all
 			// bound buffers.
 			m_context.GetPipelineCache().NoteProducerSkipped(
-			    ProducerRangesOf(input_info.stage.resources->buffers),
+			    ProducerRangesOfStage(input_info.stage),
 			    input_info.stage.module->info.shader_hash, input_info.stage.module->id);
 			Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, input_info.stage.module->info.shader_hash);
 			return;
@@ -3118,9 +3153,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		FindBuffers(std::span {&descriptor_stage, 1u});
 		// Workstream B taint propagation: execution on skipped-producer
 		// inputs taints this dispatch's outputs for dependent consumers.
-		if (m_context.GetPipelineCache().SkippedProducerIntersects(ProducerRangesOf(*descriptor_stage))) {
+		if (m_context.GetPipelineCache().SkippedProducerIntersects(ConsumerRangesOf(input_info.stage, *descriptor_stage))) {
 			m_context.GetPipelineCache().NoteProducerSkipped(
-			    ProducerRangesOf(*descriptor_stage), program.shader_hash, input_info.stage.module->id);
+			    ConsumerRangesOf(input_info.stage, *descriptor_stage), program.shader_hash, input_info.stage.module->id);
 		}
 		MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash,
 		                                          m_context.GetCommandScheduler().CurrentTick(), args_addr);
