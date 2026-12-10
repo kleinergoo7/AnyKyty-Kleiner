@@ -1,0 +1,176 @@
+#version 450
+// L3-SCAN6 GPU preamble for guest shader 0x817d9d2f8e73938d.
+// Single invocation (one workgroup of 1): lane-uniform guest work done
+// once, reading device-resident A (binding 0, descriptor starts at the
+// A struct base) and B_pre (binding 1, descriptor starts at the
+// EFFECTIVE row base s8+64, the idxen DWORDX4 index=4 x 16B scaling)
+// live, in guest store order, in place -- so A/B_pre overlap composes
+// exactly as the guest's sequential stores do, with no host images.
+// Binding 2 is a 4-byte status word (see prefixScan.h status codes).
+// All header scalars and merge rows are loaded into registers BEFORE
+// any store, mirroring the guest register captures (e.g. A+236 is
+// consumed for A+128 before the A+224 tail store overwrites it).
+layout(local_size_x = 1) in;
+layout(std430, set = 0, binding = 0) buffer ABuf { uint a_values[]; } ab;
+layout(std430, set = 0, binding = 1) buffer BPreBuf { uint b_values[]; } bb;
+layout(std430, set = 0, binding = 2) buffer StatusBuf { uint status_value; } sb;
+layout(push_constant) uniform Push {
+	uint host_count;
+	uint scan_capacity_elems;
+	uint host_q32_lo;
+	uint host_q32_hi;
+	uint host_q80_lo;
+	uint host_q80_hi;
+	uint predicted_scan_enabled;
+	uint reserved;
+} pc;
+
+const uint kPosInf     = 0x7f800000u;
+const uint kNegInf     = 0xff800000u;
+const uint kNegOneBits = 0xffffffffu;
+
+// Bit-exact host-model float min/max (non-NaN operands; NaN merge rows
+// are gated before any MIN3/MAX3): ordinary compare, +-0 ties resolve
+// to -0 for min and +0 for max exactly as V_MIN_F32/V_MAX_F32 do.
+uint MinF32Bits(uint a, uint b) {
+	float fa = uintBitsToFloat(a);
+	float fb = uintBitsToFloat(b);
+	if (fa < fb) return a;
+	if (fb < fa) return b;
+	if (fa == 0.0) return (((a | b) & 0x80000000u) != 0u) ? 0x80000000u : 0u;
+	return a;
+}
+uint MaxF32Bits(uint a, uint b) {
+	float fa = uintBitsToFloat(a);
+	float fb = uintBitsToFloat(b);
+	if (fa > fb) return a;
+	if (fb > fa) return b;
+	if (fa == 0.0) return ((a & b & 0x80000000u) == 0u) ? 0u : 0x80000000u;
+	return a;
+}
+uint Min3Bits(uint a, uint b, uint c) { return MinF32Bits(MinF32Bits(a, b), c); }
+uint Max3Bits(uint a, uint b, uint c) { return MaxF32Bits(MaxF32Bits(a, b), c); }
+bool IsNaNBits(uint v) { return (v & 0x7f800000u) == 0x7f800000u && (v & 0x007fffffu) != 0u; }
+
+void StoreRow4(uint word_index, uint c0, uint c1, uint c2, uint c3) {
+	bb.b_values[word_index + 0u] = c0;
+	bb.b_values[word_index + 1u] = c1;
+	bb.b_values[word_index + 2u] = c2;
+	bb.b_values[word_index + 3u] = c3;
+}
+
+void main() {
+	// Header loads (guest order: A+24 X2, A+144 X2, A+236 X2, count,
+	// qwords). Everything needed later is captured before any store.
+	uint a24_w0  = ab.a_values[24u / 4u];
+	uint a28     = ab.a_values[28u / 4u];
+	uint a144    = ab.a_values[144u / 4u];
+	uint a148    = ab.a_values[148u / 4u];
+	uint a236_w0 = ab.a_values[236u / 4u];
+	uint a240_w1 = ab.a_values[240u / 4u];
+	uint live_count = ab.a_values[108u / 4u];
+	uint q32_lo = ab.a_values[32u / 4u];
+	uint q32_hi = ab.a_values[36u / 4u];
+	uint q80_lo = ab.a_values[80u / 4u];
+	uint q80_hi = ab.a_values[84u / 4u];
+	bool s2  = (a24_w0 & 16u) != 0u;
+	bool init = int(a24_w0 << 20u) > 0;
+
+	// Hard gates: no A/B_pre store on failure (status only). These
+	// cannot fall back to the guest post-record; see prefixScan.h.
+	if (a236_w0 != a240_w1) {
+		sb.status_value = 1u; // magic fail
+		return;
+	}
+	if (q32_lo != pc.host_q32_lo || q32_hi != pc.host_q32_hi ||
+	    q80_lo != pc.host_q80_lo || q80_hi != pc.host_q80_hi) {
+		sb.status_value = 4u; // live guest pointers != host-identified
+		return;
+	}
+
+	// Soft divergence flags: the preamble stores remain guest-exact
+	// (they do not depend on count); the already-recorded scan length
+	// is the documented residual these bits report.
+	uint status = 0u;
+	if (live_count != pc.host_count || (s2 && live_count > pc.scan_capacity_elems)) {
+		status |= 2u; // count mismatch / exceeds capacity
+	}
+	if (s2 != (pc.predicted_scan_enabled != 0u)) {
+		status |= 16u; // scan-enable mismatch vs host prediction
+	}
+
+	uint phi144_c2 = kPosInf;
+	uint phi144_c3 = kPosInf;
+	uint phi160_0  = kPosInf;
+	uint phi160_1  = kNegInf;
+	uint phi160_2  = kNegInf;
+	uint phi160_3  = kNegInf;
+
+	if (init) {
+		// Guest store order (asm 0x128..0x160), effective-row indices.
+		StoreRow4(0u,  kNegOneBits, kNegOneBits, kNegOneBits, kNegOneBits); // nom0
+		StoreRow4(28u, kNegOneBits, kNegOneBits, kNegOneBits, kNegOneBits); // nom112
+		StoreRow4(4u,  kPosInf, kPosInf, kPosInf, kNegInf);                 // nom16
+		StoreRow4(8u,  kNegInf, kNegInf, kPosInf, kPosInf);                 // nom32
+		StoreRow4(12u, kPosInf, kNegInf, kNegInf, kNegInf);                 // nom48
+		StoreRow4(16u, kPosInf, kPosInf, kPosInf, kNegInf);                 // nom64 = nom16
+		StoreRow4(20u, kNegInf, kNegInf, kPosInf, kPosInf);                 // nom80 = nom32
+		StoreRow4(24u, kPosInf, kNegInf, kNegInf, kNegInf);                 // nom96 = nom48
+	} else {
+		uint r[28];
+		for (uint i = 0u; i < 28u; ++i) r[i] = bb.b_values[i];
+		// Only rows eff+16.. feed MIN3/MAX3; row0 feeds only the mask.
+		for (uint i = 4u; i < 28u; ++i) {
+			if (IsNaNBits(r[i])) {
+				sb.status_value = 3u; // merge NaN: no stores
+				return;
+			}
+		}
+		// Exact guest asm MIN3/MAX3 register flow (0x200-0x28c), the
+		// same mapping as ComputePrefixScanPreamble.
+		uint m_a = Min3Bits(r[12 + 0], kPosInf, r[4 + 2]);
+		uint m_b = Min3Bits(r[8 + 3],  kPosInf, r[4 + 1]);
+		uint m_c = Min3Bits(r[8 + 2],  kPosInf, r[4 + 0]);
+		uint x_a = Max3Bits(r[12 + 3], kNegInf, r[8 + 1]);
+		uint x_b = Max3Bits(r[12 + 2], kNegInf, r[8 + 0]);
+		uint x_c = Max3Bits(r[12 + 1], kNegInf, r[4 + 3]);
+		phi160_0 = Min3Bits(r[24 + 0], m_a, r[16 + 2]);
+		phi144_c3 = Min3Bits(r[20 + 3], m_b, r[16 + 1]);
+		phi144_c2 = Min3Bits(r[20 + 2], m_c, r[16 + 0]);
+		phi160_3 = Max3Bits(r[24 + 3], x_a, r[20 + 1]);
+		phi160_2 = Max3Bits(r[24 + 2], x_b, r[20 + 0]);
+		phi160_1 = Max3Bits(r[24 + 1], x_c, r[16 + 3]);
+		// Guest stores the mask row before loading rows 64/80; all
+		// rows were captured above and the mask row (eff+0) is
+		// disjoint from them, so this order is equivalent.
+		for (uint c = 0u; c < 4u; ++c) {
+			bb.b_values[c] = r[c] != 0u ? r[c] : kNegOneBits;
+		}
+	}
+
+	// Common tail (asm 0x294-0x30c), guest order, register values.
+	ab.a_values[144u / 4u + 0u] = 0u;
+	ab.a_values[144u / 4u + 1u] = a144 + a148;
+	ab.a_values[144u / 4u + 2u] = phi144_c2;
+	ab.a_values[144u / 4u + 3u] = phi144_c3;
+	ab.a_values[24u / 4u + 0u]  = (a24_w0 & 0x9fffffffu) | 0x40000000u;
+	ab.a_values[24u / 4u + 1u]  = a28;
+	ab.a_values[128u / 4u + 0u] = a236_w0 << 2u;
+	ab.a_values[128u / 4u + 1u] = s2 ? 1u : 0u;
+	ab.a_values[128u / 4u + 2u] = s2 ? 1u : 0u;
+	ab.a_values[160u / 4u + 0u] = phi160_0;
+	ab.a_values[160u / 4u + 1u] = phi160_1;
+	ab.a_values[160u / 4u + 2u] = phi160_2;
+	ab.a_values[160u / 4u + 3u] = phi160_3;
+	ab.a_values[240u / 4u]      = 0u;
+	ab.a_values[192u / 4u + 0u] = 0u;
+	ab.a_values[192u / 4u + 1u] = 37u;
+	ab.a_values[192u / 4u + 2u] = 0u;
+	ab.a_values[192u / 4u + 3u] = 0u;
+	ab.a_values[224u / 4u + 0u] = 0u;
+	ab.a_values[224u / 4u + 1u] = 0u;
+	ab.a_values[224u / 4u + 2u] = 0u;
+	ab.a_values[224u / 4u + 3u] = 0u;
+
+	sb.status_value = status;
+}

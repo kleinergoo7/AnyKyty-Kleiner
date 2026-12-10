@@ -101,18 +101,57 @@
 //   -inf}); A+240 {0}; A+192 {0,37,0,0}; A+224 X4 {0,0,0,0} (overwrites
 //   A+236 AFTER A+128 consumed it). No tail store touches A+108.
 //
-// L3-SCAN3 port (option a, host-side): the hook downloads A (256B) and,
-// on merge, the 112B of B_pre rows, computes the full plan host-side
+// L3-SCAN3 port (option a, host-side, RETAINED as the offline/host-test
+// plan model): the hook downloaded A (256B) and, on merge, the 112B of
+// B_pre rows, computed the full plan host-side
 // (ComputePrefixScanPreamble: magic/branch/s2/NaN gates, init sentinels,
-// merge MIN3/MAX3, tail), uploads [A-image|Bpre-image] via one staging
-// StreamUpload, and RecordPrefixScanCombined copies them to the A and
-// B_pre buffers (barriered), then records the existing scan on B_scan.
-// No new shader/SPIR-V and no tiny preamble dispatch are needed because
-// the count/branch validation already forces the A (and merge-row)
-// downloads; the copies are <=384B. Merge float NaN inputs are
-// UNPROVEN (V_MIN3/MAX3 NaN propagation is not replicated) -> fallback.
-// Shadow mode records the combined op into a scratch arena replicating
-// the guest A/B_pre/B_scan span and byte-compares the WHOLE span.
+// merge MIN3/MAX3, tail), uploaded [A-image|Bpre-image] via one staging
+// StreamUpload, and RecordPrefixScanCombined copied them to the A and
+// B_pre buffers (barriered), then recorded the existing scan on B_scan.
+//
+// L3-SCAN6 GPU preamble dispatch (supersedes the host plan in the live
+// hook): the SCAN5 shadow (runs 6767+6773) proved the host plan still
+// mismatched at branch=init region=A off=24 count=1 (guest=0x22022068
+// native=0x42022068, bits 29/30): the guest tail store computes
+// (A24.w0 & 0x9fffffff)|0x40000000 from the LIVE device A24 word at
+// execution time (updated by a same-tick producer), while the host
+// plan used the record-time downloaded snapshot (previous tick's
+// word). The preamble therefore now runs ON GPU from device-resident
+// A/B_pre directly (prefixScanPreamble.comp, single workgroup):
+//   - Host (pre-record, from the one A download): magic pair equal,
+//     downloaded count <= B_scan capacity (when the downloaded word
+//     enables the scan), subgroup==64 for the scan pipeline, the
+//     SCAN4 builder-RA gate (replacement only), and A/B_pre/B_scan
+//     segment identification via the downloaded qwords. Branch and
+//     s2 are NOT host-predicted for the preamble itself: the shader
+//     takes the branch from live A+24.
+//   - GPU preamble: loads every header scalar + merge rows into
+//     registers first, then stores in guest order (init rows /
+//     merge mask+MIN3/MAX3 / common tail) in place, so A/B_pre
+//     overlap composes naturally. A live magic-pair mismatch, a
+//     live qword(A+32/A+80) differing from the host-identified
+//     values, or a merge-row NaN sets the status word and stores
+//     NOTHING to A/B_pre (no fallback is possible post-record).
+//     A live count differing from the host count, exceeding the
+//     B_scan capacity, or a live s2 differing from the host
+//     prediction sets status bits but the (count-independent)
+//     preamble stores still run guest-exactly; the recorded scan
+//     (host count/length) is then divergent -- the documented
+//     replacement-mode residual, mitigated by the always-available
+//     shadow oracle (every 64th dispatch sampled in shadow mode).
+//     Counts were measured stable (1 or 8) across thousands of
+//     binds, and qwords/branch likewise, so these gates are
+//     expected to stay clean; any divergence is visible in the
+//     status word and the shadow compare immediately.
+//   - Shadow mode under SCAN6: arena copies of A/B_pre/B_scan are
+//     made by recorded vkCmdCopyBuffer (executed in-stream, i.e.
+//     live device values) and the GPU preamble+scan run on the
+//     arena, so the common case is byte-exact; A-region mismatches
+//     whose field derives from a live-vs-downloaded gate divergence
+//     (qword/count/s2/magic) are the documented artifact class,
+//     while B_scan-region mismatches are real defects. The
+//     deferred compare additionally reports per-region mismatch
+//     dword counts and the preamble status word.
 
 #include "graphics/native_backend/backend/vulkanBackend.h"
 
@@ -154,6 +193,19 @@ inline constexpr uint32_t kPrefixScanPreambleRowBaseOffsetBytes = 64; // idxen i
 inline constexpr uint32_t kPrefixScanPreambleRowsBytes     = 112;     // 7 rows eff+0..112
 inline constexpr uint32_t kPrefixScanPreambleInitBytes     = 128;     // eff+0..128 (incl. nom112 row)
 inline constexpr uint32_t kPrefixScanPreambleMergeCopyBytes = 16;     // eff+0 mask row only
+// L3-SCAN6 GPU preamble dispatch geometry.
+inline constexpr uint32_t kPrefixScanPreamblePushConstantSize = 32;
+inline constexpr uint32_t kPrefixScanPreambleStatusBytes      = 4;
+// Status word written by the preamble dispatch (binding 2). Hard
+// gates (magic/NaN/pointer) are exclusive values with NO A/B_pre
+// stores; count/scan-enable divergence bits may combine and the
+// preamble stores still run (see header comment).
+inline constexpr uint32_t kPrefixScanPreambleStatusOk               = 0u;
+inline constexpr uint32_t kPrefixScanPreambleStatusMagicFail        = 1u;
+inline constexpr uint32_t kPrefixScanPreambleStatusCountMismatch    = 2u;
+inline constexpr uint32_t kPrefixScanPreambleStatusMergeNaN         = 3u;
+inline constexpr uint32_t kPrefixScanPreambleStatusPointerMismatch  = 4u;
+inline constexpr uint32_t kPrefixScanPreambleStatusScanEnableMismatch = 16u;
 
 [[nodiscard]] constexpr uint32_t PrefixScanChunkCount(uint32_t count) noexcept {
 	return count == 0 ? 0 : (count - 1) / kPrefixScanWorkgroupSize + 1;
@@ -341,6 +393,115 @@ struct PrefixScanCombinedDesc {
                                             const PrefixScanPipeline& pipeline, VkDescriptorSet set,
                                             const PrefixScanCombinedDesc& desc,
                                             PrefixScanReject* reject_out = nullptr) noexcept;
+
+// ---------------------------------------------------------------------------
+// L3-SCAN6 GPU preamble dispatch. Descriptor contract: the integrator
+// builds descriptor set 0 for the preamble pipeline with binding 0 =
+// A buffer (range covering the 256B struct from its base offset),
+// binding 1 = B_pre buffer (range covering 128B from the EFFECTIVE
+// row base s8+64), binding 2 = status buffer (>= 4B). All three are
+// the SAME device allocations the guest shader reaches via its
+// mirror; the shader indexes from binding element 0, so subrange
+// selection is entirely in the descriptor offsets (unlike the scan,
+// there are no element-offset push constants besides the gates).
+// ---------------------------------------------------------------------------
+
+struct PrefixScanPreamblePushConstants {
+	uint32_t host_count               = 0;
+	uint32_t scan_capacity_elems      = 0;
+	uint32_t host_q32_lo              = 0;
+	uint32_t host_q32_hi              = 0;
+	uint32_t host_q80_lo              = 0;
+	uint32_t host_q80_hi              = 0;
+	uint32_t predicted_scan_enabled   = 0;
+	uint32_t reserved                 = 0;
+};
+static_assert(sizeof(PrefixScanPreamblePushConstants) == kPrefixScanPreamblePushConstantSize);
+
+using PrefixScanPreamblePipeline = PrefixScanPipeline;
+
+// Creates the preamble pipeline (own layout: set0 bindings 0/1/2 as
+// above, one 32-byte COMPUTE push range) from the embedded
+// prefixScanPreamble SPIR-V. No subgroup-size requirement (single
+// invocation, lane-uniform work). Destroy with
+// DestroyPrefixScanPipeline.
+[[nodiscard]] PrefixScanPipelineResult CreatePrefixScanPreamblePipeline(
+    VkDevice device, const VulkanDispatch& dispatch,
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE);
+
+struct PrefixScanPreambleDesc {
+	VkBuffer     a_buffer             = VK_NULL_HANDLE;
+	VkDeviceSize a_offset_bytes       = 0;
+	VkDeviceSize a_remaining_bytes    = 0; // from a_offset_bytes; must be >= 256
+	VkBuffer     b_pre_buffer         = VK_NULL_HANDLE;
+	VkDeviceSize b_pre_offset_bytes   = 0; // EFFECTIVE row base (s8 nominal + 64)
+	VkDeviceSize b_pre_remaining_bytes = 0; // from b_pre_offset_bytes; must be >= 128
+	VkBuffer     status_buffer        = VK_NULL_HANDLE;
+	VkDeviceSize status_offset_bytes  = 0;
+	VkDeviceSize status_remaining_bytes = 0; // must be >= 4
+	uint32_t     host_count           = 0; // downloaded A+108 (gate only)
+	uint32_t     scan_capacity_elems  = 0; // B_scan capacity (gate only)
+	uint64_t     host_q32             = 0; // downloaded qword(A+32) (gate only)
+	uint64_t     host_q80             = 0; // downloaded qword(A+80) (gate only)
+	bool         predicted_scan_enabled = false; // downloaded s2 (gate only)
+	bool         barrier_before       = true;
+};
+
+// Validates EVERYTHING (buffers, ranges, alignment, dispatch
+// completeness) before recording anything; false => caller falls
+// back to the guest shader and records nothing. On success records
+// [pre-barrier] bind pipeline/set, push constants, dispatch(1,1,1).
+[[nodiscard]] bool RecordPrefixScanPreamble(VkCommandBuffer cmd, const VulkanDispatch& dispatch,
+                                            const PrefixScanPreamblePipeline& pipeline,
+                                            VkDescriptorSet set, const PrefixScanPreambleDesc& desc,
+                                            PrefixScanReject* reject_out = nullptr) noexcept;
+
+struct PrefixScanGpuCombinedDesc {
+	PrefixScanPreambleDesc preamble{};
+	PrefixScanDesc         scan{};
+	bool                   run_scan = false;
+};
+
+// Combined GPU preamble + scan record: validates BOTH halves before
+// recording anything (a scan rejection leaves nothing partially
+// applied), then records [barrier -> preamble dispatch -> inter-
+// dispatch barrier -> scan dispatch (iff run_scan)]. The scan half
+// uses scan.count as its proven host count (callers set the scan
+// count_source to BufferWord108HostVerified with the downloaded
+// count); scan.barrier_before is superseded by the combined
+// barriers. Either descriptor set may be null only when its half
+// does not run (scan set null iff !run_scan).
+[[nodiscard]] bool RecordPrefixScanGpuCombined(VkCommandBuffer cmd, const VulkanDispatch& dispatch,
+                                               const PrefixScanPreamblePipeline& preamble_pipeline,
+                                               VkDescriptorSet preamble_set,
+                                               const PrefixScanPipeline& scan_pipeline,
+                                               VkDescriptorSet scan_set,
+                                               const PrefixScanGpuCombinedDesc& desc,
+                                               PrefixScanReject* reject_out = nullptr) noexcept;
+
+[[nodiscard]] const char* PrefixScanPreambleStatusName(uint32_t status) noexcept;
+
+// CPU simulation of the preamble SHADER's semantics over a flat word
+// span (the arena/shadow geometry): a_words starts at a_word_offset
+// (the 256B A struct), B_pre effective rows start at
+// a_word_offset + bpre_eff_rel_a_bytes/4 and may overlap the A struct
+// in the same flat array (in-place composition exactly as guest
+// stores to aliased device memory). Returns the status word the
+// shader would write; on magic/pointer/NaN gates nothing in the
+// span is modified. Out-of-span geometry returns
+// kPrefixScanPreambleStatusPointerMismatch and modifies nothing.
+struct PrefixScanPreambleGpuInputs {
+	uint32_t host_count             = 0;
+	uint32_t scan_capacity_elems    = 0;
+	uint64_t host_q32               = 0;
+	uint64_t host_q80               = 0;
+	bool     predicted_scan_enabled = false;
+	int64_t  bpre_eff_rel_a_bytes   = 0;
+};
+
+[[nodiscard]] uint32_t SimulatePrefixScanPreambleGpu(uint32_t* flat_words, uint64_t flat_word_count,
+                                                     uint32_t a_word_offset,
+                                                     const PrefixScanPreambleGpuInputs& inputs) noexcept;
 
 // L3-SCAN4 dispatch-site integration (shared by the DispatchDirect record
 // lambda and the thin-replay sites in renderThin.cpp; implemented in
