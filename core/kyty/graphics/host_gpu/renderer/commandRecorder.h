@@ -7,6 +7,7 @@
 #include "common/spscQueue.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <memory>
@@ -32,7 +33,7 @@ public:
 		size_t     arrays   = 0;
 	};
 
-	enum class RecordKind : uint32_t { Command, Submit, TrimPool };
+	enum class RecordKind : uint32_t { Command, Submit, TrimPool, BindPipeline };
 
 	struct Entry {
 		using Fn = void (*)(vk::CommandBuffer command, const void* payload);
@@ -45,6 +46,31 @@ public:
 		}
 	};
 	static_assert(sizeof(Entry) == 16);
+
+	// Payload of a BindPipeline entry. Unlike the opaque Command lambdas,
+	// the replay loop needs the bind point and handle so it can re-emit the
+	// bind when a submission boundary (Submit/Flush recorded between the
+	// guest-side bind and its draw) puts later entries on a fresh command
+	// buffer: a draw recorded on a buffer that never saw a bind dereferences
+	// a null pipeline in RADV (Class H).
+	struct BindRecord {
+		vk::Pipeline        pipeline {};
+		vk::PipelineBindPoint bind_point {};
+	};
+
+	// Bind/pin state that must survive across chunk replays (one submission
+	// can span several chunks): the last pipeline bound per bind point, for
+	// re-emission on a fresh buffer, and every handle pinned by a bind in
+	// the current segment, released by the scheduler once the segment's
+	// submit has completed.
+	struct ReplayBindState {
+		struct Bound {
+			vk::PipelineBindPoint bind_point {};
+			vk::Pipeline          pipeline {};
+		};
+		std::vector<Bound>        bound;
+		std::vector<vk::Pipeline> segment_pins;
+	};
 
 	static constexpr size_t ChunkCapacity = 64u * 1024u;
 	static constexpr size_t Alignment     = 16;
@@ -137,14 +163,41 @@ public:
 	[[nodiscard]] uint64_t CommandCount() const noexcept { return m_commands; }
 
 	template <typename Acquire, typename Special>
-	static void Replay(const Chunk& chunk, Acquire&& acquire, Special&& special) {
+	static void Replay(const Chunk& chunk, Acquire&& acquire, Special&& special,
+	                   ReplayBindState* bind_state = nullptr) {
+		ReplayBindState  local_state;
+		auto&            state = bind_state != nullptr ? *bind_state : local_state;
 		size_t            offset = 0;
 		vk::CommandBuffer current {};
+		const auto        rebind = [&state](vk::CommandBuffer buffer) {
+			for (const auto& bound : state.bound) {
+				buffer.bindPipeline(bound.bind_point, bound.pipeline);
+			}
+		};
 		while (offset < chunk.used) {
 			const auto* record = reinterpret_cast<const Entry*>(chunk.data + offset);
-			if (record->kind == RecordKind::Command) {
+			if (record->kind == RecordKind::BindPipeline) {
+				const auto* bind = static_cast<const BindRecord*>(record->Payload());
+				if (bind->pipeline != nullptr) {
+					if (current == nullptr) {
+						current = acquire();
+						rebind(current);
+					}
+					current.bindPipeline(bind->bind_point, bind->pipeline);
+					auto found = std::find_if(state.bound.begin(), state.bound.end(), [bind](const auto& bound) {
+						return bound.bind_point == bind->bind_point;
+					});
+					if (found == state.bound.end()) {
+						state.bound.push_back({bind->bind_point, bind->pipeline});
+					} else {
+						found->pipeline = bind->pipeline;
+					}
+					state.segment_pins.push_back(bind->pipeline);
+				}
+			} else if (record->kind == RecordKind::Command) {
 				if (current == nullptr) {
 					current = acquire();
+					rebind(current);
 				}
 				record->fn(current, record->Payload());
 			} else {
@@ -212,6 +265,15 @@ private:
 	Common::SpscQueue<ChunkPtr> m_recycled;
 };
 
+// Lifetime pins for pipelines recorded into a CommandStream by value: a
+// handle stays pinned from stream-record until the scheduler has submitted
+// the segment that bound it. Pipeline-cache destroy paths that run while a
+// stream is unsubmitted (e.g. DrainAbandonedForegroundCompiles destroying a
+// duplicate) must skip pinned handles. Class H round 2.
+void PinStreamPipeline(vk::Pipeline pipeline);
+void UnpinStreamPipeline(vk::Pipeline pipeline);
+[[nodiscard]] bool StreamPipelinePinned(vk::Pipeline pipeline);
+
 class CommandRecorder {
 public:
 	CommandRecorder() = default;
@@ -258,7 +320,17 @@ public:
 			m_direct.bindPipeline(bind_point, pipeline);
 			return;
 		}
-		m_stream->Record([=](vk::CommandBuffer c) { c.bindPipeline(bind_point, pipeline); });
+		// Never record a null bind (RADV dereferences the null pipeline at
+		// the next draw); the e41784254f bind-site guards should already
+		// have skipped the draw, this keeps unguarded callers safe too.
+		if (pipeline == nullptr) {
+			return;
+		}
+		PinStreamPipeline(pipeline);
+		auto* record       = m_stream->RecordSpecial<CommandStream::BindRecord>(
+            CommandStream::RecordKind::BindPipeline);
+		record->pipeline   = pipeline;
+		record->bind_point = bind_point;
 	}
 	void bindDescriptorSets(vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
 	                        uint32_t first_set, uint32_t set_count,

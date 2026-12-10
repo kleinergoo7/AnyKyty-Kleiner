@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -2981,7 +2982,9 @@ PipelineCache::~PipelineCache() {
 		MemoryTelemetry::Destroy(m_graphics.device, optimized.pipeline);
 	}
 	for (const auto retired: m_retired_pipelines) {
-		MemoryTelemetry::Destroy(m_graphics.device, retired);
+		if (!StreamPipelinePinned(retired)) {
+			MemoryTelemetry::Destroy(m_graphics.device, retired);
+		}
 	}
 #endif
 	auto destroy = [this](const auto& pipelines) {
@@ -4884,6 +4887,12 @@ void PipelineCache::NoteSyncBudgetExceeded(uint64_t hash, int64_t waited_ms, con
 void PipelineCache::DrainAbandonedForegroundCompiles() {
 	if (m_foreground_compile.Cancelled() || !m_foreground_compile.HasAbandoned()) return;
 	const auto destroy_partial = [this](Pipeline& pipeline) {
+		// Class H round 2: a handle recorded into an unsubmitted deferred
+		// stream stays pinned until its segment submits; never destroy it
+		// from under the recording thread (skip = leak, bounded and rare).
+		if (pipeline.pipeline != nullptr && StreamPipelinePinned(pipeline.pipeline)) {
+			return;
+		}
 		if (pipeline.mesh_compute_pipeline != nullptr) {
 			m_graphics.device.destroyPipeline(pipeline.mesh_compute_pipeline, nullptr);
 		}
@@ -6186,7 +6195,9 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		StoreNativePipeline(key, stages);
 		return &cached;
 	}
-	if (m_last_graphics_pipeline != nullptr && key == m_last_graphics_key) {
+	if (m_last_graphics_pipeline != nullptr && key == m_last_graphics_key &&
+	    m_last_graphics_pipeline->pipeline != nullptr &&
+	    m_last_graphics_pipeline->pipeline_layout != nullptr) {
 		NoteFloatModes(*m_last_graphics_pipeline, key, command.GetShaders());
 		return m_last_graphics_pipeline;
 	}

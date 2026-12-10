@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <immintrin.h>
+#include <mutex>
+#include <unordered_map>
 
 namespace Libs::Graphics {
 
@@ -75,6 +77,31 @@ namespace {
 
 thread_local uint64_t t_recorded_barriers = 0;
 
+// Refcounts of pipelines bound into not-yet-submitted stream segments.
+std::mutex                          t_pin_mutex;
+std::unordered_map<VkPipeline, uint32_t> t_pinned_pipelines;
+
+} // namespace
+
+void PinStreamPipeline(vk::Pipeline pipeline) {
+	if (pipeline == nullptr) return;
+	std::scoped_lock lock(t_pin_mutex);
+	++t_pinned_pipelines[static_cast<VkPipeline>(pipeline)];
+}
+
+void UnpinStreamPipeline(vk::Pipeline pipeline) {
+	if (pipeline == nullptr) return;
+	std::scoped_lock lock(t_pin_mutex);
+	if (auto found = t_pinned_pipelines.find(static_cast<VkPipeline>(pipeline));
+	    found != t_pinned_pipelines.end() && --found->second == 0) {
+		t_pinned_pipelines.erase(found);
+	}
+}
+
+bool StreamPipelinePinned(vk::Pipeline pipeline) {
+	if (pipeline == nullptr) return false;
+	std::scoped_lock lock(t_pin_mutex);
+	return t_pinned_pipelines.contains(static_cast<VkPipeline>(pipeline));
 }
 
 uint64_t CommandRecorder::RecordedBarriers() noexcept {

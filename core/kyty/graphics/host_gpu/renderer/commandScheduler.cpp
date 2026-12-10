@@ -978,6 +978,10 @@ void CommandScheduler::RecordingThread() {
 		}
 		return buffer;
 	};
+	// Bind state and segment pins persist across chunks: a submission can
+	// span several chunks, and a Flush/Submit recorded between a guest-side
+	// bind and its draw must rebind on the next buffer at replay (Class H).
+	CommandStream::ReplayBindState bind_state;
 	for (;;) {
 		EnterRecord(RecordStage::Commands, m_submitted_tick.load(std::memory_order_relaxed));
 		std::unique_ptr<CommandStream::Chunk> chunk;
@@ -990,15 +994,24 @@ void CommandScheduler::RecordingThread() {
 		}
 		EnterRecord(RecordStage::Replaying, m_submitted_tick.load(std::memory_order_relaxed) + 1);
 		KYTY_FRAME_STAGE(Replay);
-		CommandStream::Replay(*chunk, acquire, [&](const CommandStream::Entry& entry) {
-			if (entry.kind == CommandStream::RecordKind::TrimPool) {
-				m_command_pool.TrimCompleted();
-				return;
-			}
-			EXIT_IF(entry.kind != CommandStream::RecordKind::Submit);
-			SubmitRecorded(buffer, buffer_index,
-			               *static_cast<const RecordedSubmit*>(entry.Payload()));
-		});
+		CommandStream::Replay(
+		    *chunk, acquire,
+		    [&](const CommandStream::Entry& entry) {
+			    if (entry.kind == CommandStream::RecordKind::TrimPool) {
+				    m_command_pool.TrimCompleted();
+				    return;
+			    }
+			    EXIT_IF(entry.kind != CommandStream::RecordKind::Submit);
+			    SubmitRecorded(buffer, buffer_index,
+			                   *static_cast<const RecordedSubmit*>(entry.Payload()));
+			    // The segment is submitted: release the pipeline pins its
+			    // binds took at stream-record time (Class H round 2).
+			    for (const auto pinned : bind_state.segment_pins) {
+				    UnpinStreamPipeline(pinned);
+			    }
+			    bind_state.segment_pins.clear();
+		    },
+		    &bind_state);
 		m_chunk_queue.Recycle(std::move(chunk));
 	}
 	EXIT_IF(buffer != nullptr);

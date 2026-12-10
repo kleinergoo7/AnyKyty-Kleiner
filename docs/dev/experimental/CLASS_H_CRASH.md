@@ -246,3 +246,133 @@ for the owning workstreams, in order:
   §2–§3. The deployed PRX binary matching the crash offsets was not on disk,
   which is why prx #2/#3 are attributed by call-graph elimination (§3) rather
   than by address.
+
+---
+
+## 9. Round 2 (2026-12-10, H2): symbolization resolved, mechanism, fix
+
+Branch `experimental/engine-native-backend` @ `e41784254f` + uncommitted
+H2 changes (owned files only; see §9.3). Third crash examined:
+`input-0x65316434` (SIGSEGV 0x11a, `seconds=194` pressure peak, last guest
+line `GPU: skipped zero-count indirect command 0`), reported prx offsets
+`0x6175db` / `0x619749` (+0x80 vs runs 1–2: `0x61755b` / `0x6196c9`).
+The e41784254f null-handle bind guards did not fire in this run.
+
+### 9.1 Symbolization (supersedes §3)
+
+The crash reporter's prx offsets are **file offsets**, not VMAs: the exec
+LOAD segment has `vaddr - fileoff = 0x1000` (`readelf -lW`), so
+`VMA = reported + 0x1000`. With that correction the deployed PRX
+(sha256 `7039db87…`, `anykyty-runs/2026-12-06-gta6/opt/libs/`, identical to
+`noble-linux-pristine` build) symbolizes exactly:
+
+| reported | VMA | symbol |
+|---|---|---|
+| `0x6175db` (#2) | `0x6185db` | `CommandScheduler::RecordingThread()+0x2bb` — return address after `call *(%r13)` at `0x6185d7` |
+| `0x619749` (#3) | `0x61a749` | `std::__1::__thread_proxy<…RecordingThread…>()+0x29` |
+
+Disassembly of `RecordingThread` (`0x618320`) shows the inlined
+`CommandStream::Replay` loop dispatching on the entry kind at `+0xc`:
+kind 0 → `call *(%r13)` (Entry::fn, payload at `+0x10`) at `0x6185d7`;
+kind 1 → `SubmitRecorded` (call at `0x61851f`); kind 2 → `TrimCompleted`
+(call at `0x618604`). Buffer acquire (`CommitDeferred`, begin via dispatch
+at `0x6185b5`) is inlined at `0x618567`. So the crashing draw is a
+**deferred-stream Command entry replayed on the recording thread** — the
+§6 cause-2/3 family, now proven, not the direct guest-thread draws. Runs
+1–2 map to the same logical site in their builds (VMAs `0x61855b` /
+`0x61a6c9`, −0x80 layout shift).
+
+### 9.2 Mechanism: bind and draw split across a Submit boundary
+
+Two candidate mechanisms were discriminated against the RADV disassembly:
+
+- **Bind of a null handle is excluded.** `radv_CmdBindPipeline`'s graphics
+  path dereferences the pipeline immediately (`mov 0x49c(%r12),%eax` at
+  local `bd9579`): binding `VK_NULL_HANDLE` would fault *inside bind* at
+  0x49c, not in emit at 0x11a with the field at cmd_buffer+0x18e0 == 0.
+- **Dangling (destroyed) handle is excluded for cache pipelines, and does
+  not explain `r13==0`.** Audit of every runtime destroy path: served
+  graphics/native/compute pipelines live in cache maps and are never
+  destroyed at runtime — `m_async_ready` entries are extracted under
+  `m_async_mutex` before serving (`pipelineCache.cpp:6287`),
+  `ReleaseCachedReadyPipelines` (`pipelineManifest.cpp:1212`) only
+  destroys never-served async-ready duplicates, `DrainAbandonedForegroundCompiles`
+  destroys never-served duplicates, optimized swaps retire handles to
+  `m_retired_pipelines` destroyed only in `~PipelineCache`. A dangling
+  bind would also store the dangling pointer (field ≠ 0), not NULL.
+
+Therefore **no bind entry was replayed on the crashing buffer**. The split
+is guest-side: `ExecutePreparedDraw` records `bindPipeline`
+(`renderDraw.cpp:3867`), then `EmitValidatedIndirectDraws` calls
+`BufferCache::ReadMemory` per indirect command, which can `Flush()`
+(`bufferCache.cpp:1042`, via `WaitGuestWrites`, `commandScheduler.cpp:625`)
+when a pending guest-write fence lands on the current tick — recording a
+Submit special between bind and draw. At replay, `SubmitRecorded` ends
+buffer 1 (bind consumed there); the draw entry acquires fresh buffer 2
+and `vkCmdDraw` dereferences its null pipeline field. This fits the
+`skipped zero-count indirect command` line immediately before the crash in
+runs 1 and 3, the memory-pressure timing (readback/flush activity), and
+the e417 guards not firing (handle non-null at record). The tessellation
+loop in `ExecutePreparedDraw` has the same ReadMemory-after-bind shape.
+
+### 9.3 Fix (owned files only: `commandRecorder.{h,cpp}`,
+`commandScheduler.cpp`, `pipeline/pipelineCache.cpp`)
+
+1. **Replay-side rebind (operative fix).** `bindPipeline` in stream mode now
+   records a `RecordKind::BindPipeline` entry (`BindRecord{pipeline,
+   bind_point}`) instead of an opaque lambda. `CommandStream::Replay`
+   tracks the last pipeline per bind point in a `ReplayBindState` that the
+   scheduler owns across chunks (`RecordingThread`), and re-emits those
+   binds whenever a fresh buffer is acquired (after any Submit boundary or
+   chunk switch). A null pipeline is never recorded as a bind.
+2. **Lifetime pin (defence in depth).** Stream-recorded binds pin the
+   handle (`PinStreamPipeline`, refcounted registry in
+   `commandRecorder.cpp`) from record time until the scheduler releases
+   the segment's pins after `SubmitRecorded` completes the submit.
+   Owned destroy paths consult the registry and skip pinned handles:
+   `DrainAbandonedForegroundCompiles` duplicate-destroy and the
+   `~PipelineCache` retired-pipeline destroy.
+3. The `m_last_graphics_pipeline` fast path (`pipelineCache.cpp:6189`) now
+   also checks handle/layout non-null (the e417 check covered only the map
+   path); a poisoned fast-path entry falls through to the map path.
+
+Direct (non-stream) mode is unchanged; e41784254f guards stay.
+
+### 9.4 Residual risks
+
+- `RecordRaw`/`Custom` native bound-replay entries
+  (`DrawBoundReplay` etc.) bind atomically inside one entry, so they are
+  immune to the split; their handles come from the native-backend broker
+  and are **not** pinned by this change (broker lifetime, outside owned
+  files). If a future crash shows the same signature with the bind inside
+  such an entry, audit the broker's release-under-pressure path.
+- `ReleaseCachedReadyPipelines` lives in `pipelineManifest.cpp` (not
+  owned here) and does not consult the pin registry; by construction it
+  only destroys handles that were never served/recorded (extract under
+  `m_async_mutex`), so this is not reachable for stream-recorded handles
+  today. Adding a pin check there is a one-line follow-up for its owner.
+- Pins for a segment that is never submitted (shutdown) leak refcounts
+  until process exit; scheduler shutdown submits outstanding work first.
+- Rebinds are also emitted when a fresh chunk merely continues the same
+  buffer (harmless duplicate binds) and can precede `beginRendering`
+  (legal: pipeline state persists into the render pass).
+
+### 9.5 Verification
+
+- Build (noble flock on `noble-linux-pristine/build.lock`, binds
+  `AnyKyty-Kleiner:/work/src`, `noble-linux-pristine:/work/linux-pristine`,
+  `noble-ccache:/ccache`): `ninja -C /work/linux-pristine/core/kyty
+  kyty_gpu_bundle && ninja -C /work/linux-pristine libs` — **exit 0**
+  (66/66 + 847/847, pre-existing warnings only, none in owned files).
+  Log: `/mnt/hdd/anykyty-test/phase8-20261208/integration/classh-round2-build.log`.
+  Resulting `libSceAgcDriver.prx` sha256 `a7f3b3e6…` (noble-linux-pristine
+  `core/libs/libs/`); `PinStreamPipeline`/`RecordingThread` rebind code
+  confirmed present by `nm`/`objdump`.
+- No GPU/game run by this workstream (per instructions). **Main-session
+  validation**: deploy the new PRX into the run's opt libs and re-run
+  `input-0x65316434` with `KYTY_GPU_BREADCRUMBS=1` under the same profile;
+  expect the run to pass the previous crash point (~194 s) with no
+  SIGSEGV 0x11a. Control: `input-0x65326433` (~310 s) and
+  `input-0x70726f6731` (~299 s) crashed identically pre-fix. A recurrence
+  at the same offsets would refute §9.2 and point at the residual broker
+  path in §9.4.
