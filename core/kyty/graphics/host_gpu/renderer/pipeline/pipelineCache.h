@@ -911,6 +911,12 @@ private:
 	};
 	std::mutex                                 m_sync_budget_mutex;
 	std::unordered_set<uint64_t>               m_sync_budget_logged;
+	// Pipelines whose sync compile already exhausted this frame's budget:
+	// later lookups in the same frame fail fast (no re-wait, no harvest scan)
+	// instead of re-deriving the same miss hundreds of times per frame.
+	// Cleared when the frame key changes in BeginSyncFrameWait.
+	std::unordered_set<uint64_t>               m_sync_frame_exhausted;
+	[[nodiscard]] bool                         SyncFrameExhaustedFor(uint64_t hash, const char* kind);
 	uint64_t                                   m_sync_frame_key = 0;
 	std::chrono::steady_clock::duration        m_sync_frame_waited {};
 	std::chrono::steady_clock::time_point      m_sync_frame_window_start {};

@@ -161,3 +161,19 @@ Runtime (gameplay bench harness as in `CLASS_RG_DIAGNOSIS.md` §3, 300 s):
 - Stream-replay bind pinning (Class H §9) is untouched: abandoned compiles
   harvest through the existing `DrainAbandonedForegroundCompiles`, whose
   destroy path already consults the pin registry.
+
+## Addendum: per-frame negative memoization (2026-12-10)
+
+Validation of the cumulative budget alone (bench-0x67333331, 300 s) still hit
+the guest watchdog: the fatal frame accrued 23 s in pipeline_lookup because
+860 skipped operations each re-derived the same budget-exhausted miss
+(~27 ms per lookup in harvest scan + deadline handling). Fix: once a pipeline
+exhausts the frame budget, `NoteSyncBudgetExceeded` records its key in
+`m_sync_frame_exhausted`; `GetGraphicsPipeline`/`GetComputePipeline` check
+`SyncFrameExhaustedFor` right after opening the frame segment and fail fast
+(with a cheap ready-map re-check so pipelines landed meanwhile still serve).
+The memo clears when the frame key changes in `BeginSyncFrameWait`.
+Re-validation (bench-0x67333332, same 300 s seeded spec): zero watchdog
+traps, zero crashes, skipped operations 860 -> 84, budget-exhausted lines
+13. Remaining >1 s frames near the scene gate are guest wait_label /
+readback-wait bound, not compile waits (compile_wait 4.0 s of 295 s).

@@ -4897,6 +4897,13 @@ std::optional<std::chrono::steady_clock::time_point> EffectiveSyncDeadline(
 	if (!frame) return per_compile;
 	return std::min(*per_compile, *frame);
 }
+uint64_t SyncBudgetKey(uint64_t hash, const char* kind, bool frame_exceeded) {
+	uint64_t kind_hash = 1469598103934665603ull;
+	for (const char* p = kind; *p != '\0'; ++p) {
+		kind_hash = (kind_hash ^ static_cast<uint8_t>(*p)) * 1099511628211ull;
+	}
+	return hash ^ (kind_hash << 1u) ^ (frame_exceeded ? 0x9e3779b97f4a7c15ull : 0ull);
+}
 }  // namespace
 
 PipelineCache::SyncFrameBegin PipelineCache::BeginSyncFrameWait(std::chrono::steady_clock::time_point now) {
@@ -4928,9 +4935,10 @@ PipelineCache::SyncFrameBegin PipelineCache::BeginSyncFrameWait(std::chrono::ste
 		                                     : FallbackTag | ++m_sync_frame_fallback_serial;
 	}
 	if (key != m_sync_frame_key) {
-		m_sync_frame_key         = key;
-		m_sync_frame_waited      = {};
+		m_sync_frame_key          = key;
+		m_sync_frame_waited       = {};
 		m_sync_frame_window_start = now;
+		m_sync_frame_exhausted.clear();
 	}
 	const auto already_ms = static_cast<int64_t>(
 	    std::chrono::duration_cast<std::chrono::milliseconds>(m_sync_frame_waited).count());
@@ -4977,16 +4985,22 @@ bool PipelineCache::SyncFrameWait::FrameExhausted(std::chrono::steady_clock::tim
 	return m_active && FrameWaitedMs(now) >= SyncFrameBudgetMs().count();
 }
 
+bool PipelineCache::SyncFrameExhaustedFor(uint64_t hash, const char* kind) {
+	if (SyncFrameBudgetMs().count() == 0) return false;
+	const uint64_t key = SyncBudgetKey(hash, kind, true);
+	std::scoped_lock lock(m_sync_budget_mutex);
+	return m_sync_frame_exhausted.contains(key);
+}
+
 void PipelineCache::NoteSyncBudgetExceeded(uint64_t hash, int64_t waited_ms, const char* kind,
                                            int64_t frame_waited_ms, bool frame_exceeded) {
-	uint64_t kind_hash = 1469598103934665603ull;
-	for (const char* p = kind; *p != '\0'; ++p) {
-		kind_hash = (kind_hash ^ static_cast<uint8_t>(*p)) * 1099511628211ull;
-	}
-	const uint64_t key = hash ^ (kind_hash << 1u) ^ (frame_exceeded ? 0x9e3779b97f4a7c15ull : 0ull);
+	const uint64_t key = SyncBudgetKey(hash, kind, frame_exceeded);
 	bool           first   = false;
 	{
 		std::scoped_lock lock(m_sync_budget_mutex);
+		if (frame_exceeded) {
+			m_sync_frame_exhausted.insert(SyncBudgetKey(hash, kind, true));
+		}
 		first = m_sync_budget_logged.insert(key).second;
 	}
 	if (!first) return;
@@ -6401,6 +6415,31 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	const std::optional<std::chrono::steady_clock::time_point> sync_deadline = EffectiveSyncDeadline(
 	    sync_budget.count() > 0 ? std::optional {sync_wait_started + sync_budget} : std::nullopt,
 	    frame_wait.Deadline());
+	// Frame-budget memo: this pipeline already exhausted the frame budget, so
+	// re-lookup would only repeat the same miss (wait + harvest scan) hundreds
+	// of times. Fail fast unless it landed in the ready map meanwhile.
+	if (SyncFrameExhaustedFor(budget_hash, "graphics-sync")) {
+		bool known_ready = false;
+		{
+			std::scoped_lock lock(m_async_mutex);
+			known_ready = m_async_ready.contains(key);
+		}
+		if (!known_ready) {
+			if (auto found = m_graphics_pipelines.find(key);
+			    found != m_graphics_pipelines.end() && found->second.pipeline_layout != nullptr &&
+			    found->second.pipeline != nullptr) {
+				m_last_graphics_key      = key;
+				m_last_graphics_pipeline = &found->second;
+				if (!found->second.use_noted) {
+					NoteUse(found->second, stages);
+				}
+				NoteFloatModes(found->second, key, command.GetShaders());
+				return &found->second;
+			}
+			Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, budget_hash);
+			return nullptr;
+		}
+	}
 	if (m_async_handoff || ready_only) {
 #if defined(ANYPS5_KYTY)
 		if (allow_async && m_async_threads.empty()) {
@@ -7167,6 +7206,20 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 	const std::optional<std::chrono::steady_clock::time_point> sync_deadline = EffectiveSyncDeadline(
 	    sync_budget.count() > 0 ? std::optional {sync_wait_started + sync_budget} : std::nullopt,
 	    frame_wait.Deadline());
+	// Frame-budget memo (see graphics path): fail fast on repeat lookups
+	// unless the pipeline landed in the ready map meanwhile. The compute map
+	// was already probed above, so only the ready map needs re-checking.
+	if (SyncFrameExhaustedFor(module.info.shader_hash, "compute-sync")) {
+		bool known_ready = false;
+		{
+			std::scoped_lock lock(m_async_mutex);
+			known_ready = m_async_ready_compute.contains(module.id);
+		}
+		if (!known_ready) {
+			Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, module.info.shader_hash);
+			return nullptr;
+		}
+	}
 	if (m_async_handoff) {
 		std::unique_lock lock(m_async_mutex);
 		for (;;) {
