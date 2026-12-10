@@ -5108,6 +5108,7 @@ PipelineCache::SyncFrameBegin PipelineCache::BeginSyncFrameWait(std::chrono::ste
 		m_sync_frame_waited       = {};
 		m_sync_frame_window_start = now;
 		m_sync_frame_exhausted.clear();
+		m_compute_binary_miss.clear();
 	}
 	const auto already_ms = static_cast<int64_t>(
 	    std::chrono::duration_cast<std::chrono::milliseconds>(m_sync_frame_waited).count());
@@ -5159,6 +5160,19 @@ bool PipelineCache::SyncFrameExhaustedFor(uint64_t hash, const char* kind) {
 	const uint64_t key = SyncBudgetKey(hash, kind, true);
 	std::scoped_lock lock(m_sync_budget_mutex);
 	return m_sync_frame_exhausted.contains(key);
+}
+
+bool PipelineCache::AnySyncBudgetSkipWithinFlips(uint32_t flips) {
+	if (SyncFrameBudgetMs().count() == 0) return false;
+	const uint64_t key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key;
+	if (key == 0) return false;
+	const uint64_t skipped = m_sync_skip_frame_key.load(std::memory_order_relaxed);
+	if ((key >> 63u) == 1u && (skipped >> 63u) == 1u) {
+		const uint64_t now_flip = key & ((uint64_t{1} << 63u) - 1u);
+		const uint64_t skip_flip = skipped & ((uint64_t{1} << 63u) - 1u);
+		return now_flip >= skip_flip && now_flip - skip_flip <= flips;
+	}
+	return skipped == key;
 }
 
 bool PipelineCache::AnySyncBudgetSkipThisFrame() {
@@ -7613,12 +7627,23 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 			return &pipeline;
 		}
 	}
-	if ((module.linked_prepared || PipelineBinariesUsable(m_graphics)) &&
-	    FindComputePipeline(m_graphics, pipeline, module, m_driver_cache)) {
-		NoteInstalledComputeReady(module.id, pipeline);
-		NoteUse(pipeline, stages);
-		complete_manifest(false);
-		return &pipeline;
+	{
+		bool binary_miss = false;
+		{
+			std::scoped_lock lock(m_sync_budget_mutex);
+			binary_miss = m_compute_binary_miss.contains(module.id);
+		}
+		if (!binary_miss && (module.linked_prepared || PipelineBinariesUsable(m_graphics)) &&
+		    FindComputePipeline(m_graphics, pipeline, module, m_driver_cache)) {
+			NoteInstalledComputeReady(module.id, pipeline);
+			NoteUse(pipeline, stages);
+			complete_manifest(false);
+			return &pipeline;
+		}
+		if (!binary_miss) {
+			std::scoped_lock lock(m_sync_budget_mutex);
+			m_compute_binary_miss.insert(module.id);
+		}
 	}
 	if (QueueLateCompute(module)) {
 		Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, module.info.shader_hash);

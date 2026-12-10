@@ -2766,7 +2766,7 @@ void RenderExecutor::EmitValidatedIndirectDraws(CommandRecorder vk_buffer, bool 
 		// caps. Distrust unbounded commands for the rest of the frame (they
 		// re-validate next frame once the producer has run); geometry-bounded
 		// commands keep the path above. Logged per command.
-		if (!geometry_bounded && m_context.GetPipelineCache().AnySyncBudgetSkipThisFrame()) {
+		if (!geometry_bounded && m_context.GetPipelineCache().AnySyncBudgetSkipWithinFlips(8)) {
 			LOGF("GPU: skipped indirect command %u count %u instances %u (unbounded args in a "
 			     "frame with budget-skipped producer compiles; stale/unwritten args?)\n",
 			     i, count, instances);

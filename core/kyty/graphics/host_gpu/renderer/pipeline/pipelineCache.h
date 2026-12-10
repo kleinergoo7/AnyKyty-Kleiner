@@ -916,6 +916,12 @@ private:
 	// instead of re-deriving the same miss hundreds of times per frame.
 	// Cleared when the frame key changes in BeginSyncFrameWait.
 	std::unordered_set<uint64_t>               m_sync_frame_exhausted;
+	// Compute modules whose driver-cache binary probe (FindComputePipeline)
+	// already failed this frame. The probe creates/looks up real pipelines
+	// and dominated flood-frame lookup cost (G7 CompOther); repeating it for
+	// every miss of the same module in one frame is pure waste. Cleared on
+	// frame change alongside m_sync_frame_exhausted.
+	std::unordered_set<uint64_t>               m_compute_binary_miss;
 	[[nodiscard]] bool                         SyncFrameExhaustedFor(uint64_t hash, const char* kind);
 	// Frame key (see BeginSyncFrameWait) of the most recent frame in which a
 	// sync compile was skipped for budget reasons. Indirect-draw arg buffers
@@ -926,6 +932,10 @@ private:
 	std::atomic<uint64_t>                      m_sync_skip_frame_key {0};
 public:
 	[[nodiscard]] bool                         AnySyncBudgetSkipThisFrame();
+	// Wider window (in guest flips) for cross-frame staleness: a producer
+	// skipped in flip F leaves its output buffer unwritten for F..F+n, and
+	// consumers in those flips still read garbage (Class R 673b/673c).
+	[[nodiscard]] bool                         AnySyncBudgetSkipWithinFlips(uint32_t flips);
 private:
 	uint64_t                                   m_sync_frame_key = 0;
 	std::chrono::steady_clock::duration        m_sync_frame_waited {};
