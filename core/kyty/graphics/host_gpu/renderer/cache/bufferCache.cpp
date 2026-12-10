@@ -2716,6 +2716,10 @@ void BufferCache::LogWatchTransition(const char* what, uint64_t address, uint64_
 	}
 }
 
+bool BufferCache::DownloadMemorySync(uint64_t vaddr, uint64_t size) {
+	return DownloadMemory<false>(vaddr, size);
+}
+
 bool BufferCache::HasAuthoritativeGpuModified(uint64_t vaddr, uint64_t size) {
 	std::scoped_lock lock(m_readback_state_mutex);
 	return m_gpu_modified_ranges.Intersects(vaddr, size);

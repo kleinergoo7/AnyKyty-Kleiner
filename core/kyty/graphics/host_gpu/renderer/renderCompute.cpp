@@ -640,23 +640,32 @@ static uint64_t BufferWatchShaderHash() {
 
 // Change-detected peek of the first dwords of a watched range from guest
 // backing: names garbage-count corruption at bind time (Class R F-phase2).
-static void PeekWatchRange(uint64_t address, uint64_t size, uint64_t tick) {
+static void PeekWatchRange(BufferCache& cache, uint64_t address, uint64_t size, uint64_t tick) {
+	uint32_t pre[8] {};
 	uint32_t words[8] {};
 	const auto bytes = std::min<uint64_t>(size, sizeof(words));
-	if (bytes < 4 || !LibKernel::Memory::TryReadBacking(address, words, bytes)) return;
+	if (bytes < 4 || !LibKernel::Memory::TryReadBacking(address, pre, bytes)) return;
+	// Device-truth compare: download first, then re-peek. Divergence between
+	// pre (backing) and post (device) names slot/coherence corruption;
+	// identical sane values point at a legitimately long data-dependent loop.
+	(void)cache.DownloadMemorySync(address, std::min<uint64_t>(size, 4096));
+	if (!LibKernel::Memory::TryReadBacking(address, words, bytes)) return;
 	static std::mutex                                       peek_mutex;
 	static std::unordered_map<uint64_t, std::array<uint32_t, 8>> last_values;
 	std::scoped_lock lock(peek_mutex);
 	auto&            last = last_values[address];
 	bool             changed = false;
+	bool             diverged = false;
 	for (uint32_t i = 0; i < 8; ++i) {
 		changed = changed || words[i] != last[i];
+		diverged = diverged || words[i] != pre[i];
 	}
-	if (!changed) return;
+	if (!changed && !diverged) return;
 	last = *reinterpret_cast<const std::array<uint32_t, 8>*>(words);
-	LOGF("[kyty-watch] peek addr=0x%016" PRIx64 " tick=%llu vals=%08x %08x %08x %08x %08x %08x %08x %08x\n",
-	     address, static_cast<unsigned long long>(tick), words[0], words[1], words[2], words[3], words[4],
-	     words[5], words[6], words[7]);
+	LOGF("[kyty-watch] peek addr=0x%016" PRIx64 " tick=%llu diverged=%d vals=%08x %08x %08x %08x "
+	     "%08x %08x %08x %08x pre=%08x %08x %08x %08x\n",
+	     address, static_cast<unsigned long long>(tick), diverged ? 1 : 0, words[0], words[1],
+	     words[2], words[3], words[4], words[5], words[6], words[7], pre[0], pre[1], pre[2], pre[3]);
 }
 
 static void MaybeRegisterBufferWatch(BufferCache& cache, const PreparedBindings& bindings, uint64_t shader_hash,
@@ -672,10 +681,10 @@ static void MaybeRegisterBufferWatch(BufferCache& cache, const PreparedBindings&
 		     static_cast<unsigned long long>(shader_hash));
 	}
 	for (const auto& src: bindings.buffer_sources) {
-		PeekWatchRange(src.address, src.size, tick);
+		PeekWatchRange(cache, src.address, src.size, tick);
 	}
 	if (args_addr != 0) {
-		PeekWatchRange(args_addr, sizeof(vk::DispatchIndirectCommand), tick);
+		PeekWatchRange(cache, args_addr, sizeof(vk::DispatchIndirectCommand), tick);
 	}
 }
 
