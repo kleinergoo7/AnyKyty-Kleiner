@@ -754,7 +754,7 @@ private:
 	struct UploadBatch;
 	bool                                              m_upload_batching   = false;
 	uint64_t                                          m_upload_batch_tick = 0;
-	std::mutex                                        m_watch_mutex;
+	mutable std::mutex                                  m_watch_mutex;
 	std::vector<std::pair<uint64_t, uint64_t>>        m_watch_ranges;
 	std::atomic<bool>                                 m_has_buffer_watch {false};
 	std::atomic<uint64_t>                             m_fault_drain_ring_next {0};
