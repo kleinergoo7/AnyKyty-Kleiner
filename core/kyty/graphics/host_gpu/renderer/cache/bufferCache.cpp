@@ -3030,7 +3030,12 @@ void BufferCache::CheckMirrorCopies(std::span<const vk::BufferCopy> copies) noex
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr, uint64_t size, bool is_written,
                                                                   bool is_texel_buffer, ObtainFrom from, HeapWriteSource writer) {
-	if (!is_written && size <= CACHING_PAGESIZE && from == ObtainFrom::Any &&
+	bool authoritative_gpu_dirty = false;
+	if (!is_written && size <= CACHING_PAGESIZE && from == ObtainFrom::Any) {
+		std::scoped_lock lock(m_readback_state_mutex);
+		authoritative_gpu_dirty = m_gpu_modified_ranges.Intersects(vaddr, size);
+	}
+	if (!is_written && size <= CACHING_PAGESIZE && from == ObtainFrom::Any && !authoritative_gpu_dirty &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
 		const auto window = m_scheduler.Context().GetRenderExecutor().DrawWindow();
 		auto&      stream = (*m_stream_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % StreamMemoSlots];
@@ -4980,7 +4985,12 @@ void BufferCache::EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction) 
 		return;
 	}
 	for (const auto& [begin, end]: runs) {
-		if (m_memory_tracker.IsRegionGpuModified(begin, end - begin)) {
+		bool gpu_dirty = m_memory_tracker.IsRegionGpuModified(begin, end - begin);
+		if (!gpu_dirty) {
+			std::scoped_lock lock(m_readback_state_mutex);
+			gpu_dirty = m_gpu_modified_ranges.Intersects(begin, end - begin);
+		}
+		if (gpu_dirty) {
 			(void)DownloadMemory<true>(begin, end - begin);
 		}
 	}
