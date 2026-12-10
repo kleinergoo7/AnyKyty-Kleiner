@@ -638,13 +638,44 @@ static uint64_t BufferWatchShaderHash() {
 	return hash;
 }
 
-static void MaybeRegisterBufferWatch(BufferCache& cache, const PreparedBindings& bindings, uint64_t shader_hash) {
+// Change-detected peek of the first dwords of a watched range from guest
+// backing: names garbage-count corruption at bind time (Class R F-phase2).
+static void PeekWatchRange(uint64_t address, uint64_t size, uint64_t tick) {
+	uint32_t words[8] {};
+	const auto bytes = std::min<uint64_t>(size, sizeof(words));
+	if (bytes < 4 || !LibKernel::Memory::TryReadBacking(address, words, bytes)) return;
+	static std::mutex                                       peek_mutex;
+	static std::unordered_map<uint64_t, std::array<uint32_t, 8>> last_values;
+	std::scoped_lock lock(peek_mutex);
+	auto&            last = last_values[address];
+	bool             changed = false;
+	for (uint32_t i = 0; i < 8; ++i) {
+		changed = changed || words[i] != last[i];
+	}
+	if (!changed) return;
+	last = *reinterpret_cast<const std::array<uint32_t, 8>*>(words);
+	LOGF("[kyty-watch] peek addr=0x%016" PRIx64 " tick=%llu vals=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+	     address, static_cast<unsigned long long>(tick), words[0], words[1], words[2], words[3], words[4],
+	     words[5], words[6], words[7]);
+}
+
+static void MaybeRegisterBufferWatch(BufferCache& cache, const PreparedBindings& bindings, uint64_t shader_hash,
+                                     uint64_t tick, uint64_t args_addr = 0) {
 	const uint64_t want = BufferWatchShaderHash();
 	if (want == 0 || shader_hash != want) return;
 	static std::atomic_bool registered {false};
-	if (registered.exchange(true, std::memory_order_relaxed)) return;
+	if (!registered.exchange(true, std::memory_order_relaxed)) {
+		for (const auto& src: bindings.buffer_sources) {
+			cache.AddBufferWatch(src.address, src.size, "watch-shader");
+		}
+		LOGF("[kyty-watch] registered for shader 0x%016" PRIx64 "\n",
+		     static_cast<unsigned long long>(shader_hash));
+	}
 	for (const auto& src: bindings.buffer_sources) {
-		cache.AddBufferWatch(src.address, src.size, "watch-shader");
+		PeekWatchRange(src.address, src.size, tick);
+	}
+	if (args_addr != 0) {
+		PeekWatchRange(args_addr, sizeof(vk::DispatchIndirectCommand), tick);
 	}
 }
 
@@ -893,7 +924,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		PreparedBindings* descriptor_stage = &bindings;
 		CacheComputeDmaBases(input_info.stage);
 		FindBuffers(std::span {&descriptor_stage, 1u});
-		MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash);
+		MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash,
+		                                          m_context.GetCommandScheduler().CurrentTick());
 		const bool indirect_writes = PrepareIndirectWriteTargets(m_context, bindings) |
 		                             PrepareSelfSizedBuffers(m_context, input_info.stage);
 		if (!program.info.uses_dma &&
@@ -1421,7 +1453,8 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;
 	FindBuffers(std::span {&descriptor_stage, 1u});
-	MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash);
+	MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash,
+		                                          m_context.GetCommandScheduler().CurrentTick());
 	const bool self_sized_writes = PrepareSelfSizedBuffers(m_context, input_info.stage);
 	if (!program.info.uses_dma &&
 	    program.bindings.descriptor_counts[static_cast<size_t>(ShaderRecompiler::IR::DescriptorBindingKind::FaultBuffer)] != 0) {
@@ -1667,7 +1700,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		PreparedBindings* descriptor_stage = &bindings;
 		CacheComputeDmaBases(input_info.stage);
 		FindBuffers(std::span {&descriptor_stage, 1u});
-		MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash);
+		MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash,
+		                                          m_context.GetCommandScheduler().CurrentTick(), args_addr);
 		if (BufferWatchShaderHash() == program.shader_hash) {
 			m_context.GetBufferCache().AddBufferWatch(args_addr, sizeof(vk::DispatchIndirectCommand), "watch-args");
 		}
