@@ -141,4 +141,32 @@ struct TemplateStoreExpectations {
 [[nodiscard]] TemplateStoreResult LoadTemplateStore(const std::filesystem::path& path,
                                                     const TemplateStoreExpectations& expected);
 
+// In-memory holder behind the backend wiring (Workstream TPL): an ordered
+// set of CommandTemplates keyed by TemplateKey. This is the object a
+// VulkanBackend is pointed at via SetTemplateStore(); the free functions
+// above remain the on-disk format. Upsert() replaces the template with an
+// equal key (append/replace-by-key) or appends a new one. Find() pointers
+// are invalidated by the next Upsert(), so callers copy what they need.
+// LoadFromDisk() replaces the contents only on a fully successful load
+// (stale stores are never handed back half-valid, matching LoadTemplateStore).
+class TemplateStore {
+public:
+	void Upsert(CommandTemplate tmpl);
+	[[nodiscard]] const CommandTemplate* Find(const TemplateKey& key) const noexcept;
+	[[nodiscard]] CommandTemplate*       Find(const TemplateKey& key) noexcept;
+	[[nodiscard]] size_t                 size() const noexcept { return templates_.size(); }
+	[[nodiscard]] bool                   empty() const noexcept { return templates_.empty(); }
+	[[nodiscard]] const std::vector<CommandTemplate>& templates() const noexcept { return templates_; }
+
+	[[nodiscard]] TemplateStoreResult SaveToDisk(const std::filesystem::path& path,
+	                                             uint64_t recompiler_stamp) const {
+		return SaveTemplateStore(path, templates_, recompiler_stamp);
+	}
+	[[nodiscard]] TemplateStoreResult LoadFromDisk(const std::filesystem::path& path,
+	                                               const TemplateStoreExpectations& expected);
+
+private:
+	std::vector<CommandTemplate> templates_;
+};
+
 } // namespace Libs::Graphics::NativeBackend

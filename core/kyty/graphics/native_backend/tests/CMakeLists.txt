@@ -102,3 +102,15 @@ add_test(NAME native_backend_production COMMAND native_backend_production_tests)
 set_tests_properties(native_backend_production PROPERTIES
     PASS_REGULAR_EXPRESSION "native_backend_production: ok"
     FAIL_REGULAR_EXPRESSION "FAILED")
+
+add_executable(native_backend_template_wiring_tests
+    templateWiringTest.cpp
+    ../backend/nativeBackend.cpp
+    ../backend/vulkanBackend.cpp
+    ../production/templateStore.cpp
+    ../resourceBroker/resourceBroker.cpp
+    ../resourceBroker/commandTemplate.cpp)
+target_include_directories(native_backend_template_wiring_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../.." "${CMAKE_CURRENT_SOURCE_DIR}/../../../3rdparty/Vulkan-Headers/include")
+target_compile_definitions(native_backend_template_wiring_tests PRIVATE NATIVE_BACKEND_TEMPLATE_WIRING_TEST_MAIN=1)
+target_compile_features(native_backend_template_wiring_tests PRIVATE cxx_std_20)
+add_test(NAME native_backend_template_wiring COMMAND native_backend_template_wiring_tests)

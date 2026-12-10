@@ -303,4 +303,35 @@ TemplateStoreResult LoadTemplateStore(const std::filesystem::path& path,
 	return result;
 }
 
+void TemplateStore::Upsert(CommandTemplate tmpl) {
+	for (CommandTemplate& existing : templates_) {
+		if (existing.key == tmpl.key) {
+			existing = std::move(tmpl);
+			return;
+		}
+	}
+	templates_.push_back(std::move(tmpl));
+}
+
+const CommandTemplate* TemplateStore::Find(const TemplateKey& key) const noexcept {
+	for (const CommandTemplate& tmpl : templates_) {
+		if (tmpl.key == key) return &tmpl;
+	}
+	return nullptr;
+}
+
+CommandTemplate* TemplateStore::Find(const TemplateKey& key) noexcept {
+	for (CommandTemplate& tmpl : templates_) {
+		if (tmpl.key == key) return &tmpl;
+	}
+	return nullptr;
+}
+
+TemplateStoreResult TemplateStore::LoadFromDisk(const std::filesystem::path& path,
+                                                const TemplateStoreExpectations& expected) {
+	TemplateStoreResult result = LoadTemplateStore(path, expected);
+	if (result.ok) templates_ = result.templates;
+	return result;
+}
+
 } // namespace Libs::Graphics::NativeBackend

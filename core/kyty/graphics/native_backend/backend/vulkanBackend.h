@@ -8,9 +8,11 @@
 #include "graphics/native_backend/backend/compositeShaders.h"
 #include "graphics/native_backend/backend/computeShaders.h"
 #include "graphics/native_backend/backend/nativeBackend.h"
+#include "graphics/native_backend/production/templateStore.h"
 
 #include <vulkan/vulkan_core.h>
 
+#include <filesystem>
 #include <vector>
 
 namespace Libs::Graphics::NativeBackend {
@@ -80,6 +82,35 @@ public:
 	VulkanBackend(VkDevice device, VulkanDispatch dispatch, ResourceBroker& broker) noexcept;
 	~VulkanBackend() override;
 
+	// Optional validated-template persistence (Workstream TPL; additive, no
+	// interface change, concrete-class only). Passing nullptr (or never
+	// calling) preserves the old behavior exactly. When `store` is set:
+	//   * CreateCompositePipeline/CreateComputePipeline success upserts the
+	//     schema template for the pipeline key (Make*CommandTemplate from
+	//     the desc; a pre-seeded concrete expected_handle/format/version
+	//     for the same key is preserved) and, if `path` is non-empty,
+	//     rewrites the whole store to `path` under `recompiler_stamp`
+	//     (a disk failure does not fail pipeline creation; inspect
+	//     LastTemplateStoreSave()).
+	//   * RecordCompositeDraw/RecordComputeFill (host record paths)
+	//     validate the stored template against the broker using the
+	//     active pass's usages before recording anything; a mismatch is
+	//     BrokerFailure and records nothing. The *-Replay twins do not
+	//     re-validate (validation belongs at host record time).
+	//   * DrawBoundReplay/DrawIndexedBoundReplay validate a concrete
+	//     stored template for a backend-owned pipeline (registry truth at
+	//     host record time); other pipelines keep the old behavior.
+	// `store` is borrowed: it must outlive this backend's
+	// SetTemplateStore-enabled lifetime and must not be mutated
+	// concurrently. `recompiler_stamp` is the same stamp handed to
+	// SaveTemplateStore/ShaderStoreBuildStamp by the integrator.
+	void SetTemplateStore(TemplateStore* store, std::filesystem::path path, uint64_t recompiler_stamp = 0);
+	[[nodiscard]] bool HasTemplateStore() const noexcept { return template_store_ != nullptr; }
+	[[nodiscard]] TemplateStore* GetTemplateStore() noexcept { return template_store_; }
+	[[nodiscard]] const TemplateStoreResult& LastTemplateStoreSave() const noexcept {
+		return last_template_save_;
+	}
+
 	BackendStatus BeginPass(const PassDesc& desc) override;
 	BackendStatus EndPass() override;
 	[[nodiscard]] bool      InPass() const noexcept override { return in_pass_; }
@@ -110,6 +141,9 @@ public:
 	BackendStatus DrawBoundReplay(VkCommandBuffer cmd, VkPipeline pipeline, VkPipelineLayout layout,
 	                              uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
 	                              uint32_t first_instance) override;
+	BackendStatus DrawIndexedBoundReplay(VkCommandBuffer cmd, VkPipeline pipeline, VkPipelineLayout layout,
+	                                     uint32_t index_count, uint32_t instance_count, uint32_t first_index,
+	                                     int32_t vertex_offset, uint32_t first_instance) override;
 	GraphicsPipelineResult AdoptGraphicsPipeline(const GraphicsPipelineDesc& desc) override;
 	void                   ReleaseGraphicsPipeline(GraphicsPipeline& pipeline) noexcept override;
 	BackendStatus DrawIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, uint32_t count,
@@ -156,6 +190,15 @@ private:
 	[[nodiscard]] BackendStatus RequireComputeDispatch() const noexcept;
 	[[nodiscard]] BackendStatus RequireDrawDispatch() const noexcept;
 	void                        ReleasePassTokensLocked() noexcept;
+	// TPL helpers. PersistPipelineTemplate upserts `tmpl` into the
+	// configured store (preserving a pre-seeded concrete binding for the
+	// same key) and rewrites the disk store when a path is configured.
+	// ValidateStoredTemplate is the pass-scoped host-record gate;
+	// ValidateBoundReplayTemplate is the DrawBoundReplay registry gate.
+	void                        PersistPipelineTemplate(CommandTemplate tmpl);
+	[[nodiscard]] BackendStatus ValidateStoredTemplate(const char* op, const TemplateKey& current_key,
+	                                                   PipelineStageAbstract binding_stage) const;
+	[[nodiscard]] BackendStatus ValidateBoundReplayTemplate(const char* op, VkPipeline pipeline) const;
 
 	VkDevice                  device_;
 	VulkanDispatch            dispatch_;
@@ -170,6 +213,15 @@ private:
 	// active pass; consumed by the pipeline-less Dispatch/DispatchIndirect.
 	// Cleared on BeginPass/EndPass and when that pipeline is destroyed.
 	ComputePipeline bound_compute_pipeline_{};
+	// Copy of the active pass's usage declarations (BeginPass stores,
+	// EndPass/rollback clears); used to build DynamicBindings for
+	// record-time template validation. Empty outside a pass.
+	std::vector<UsageDeclaration> pass_usages_;
+	// Optional TPL template persistence (borrowed store, see SetTemplateStore).
+	TemplateStore*       template_store_ = nullptr;
+	std::filesystem::path template_store_path_;
+	uint64_t             template_store_stamp_ = 0;
+	TemplateStoreResult  last_template_save_{};
 };
 
 } // namespace Libs::Graphics::NativeBackend

@@ -319,10 +319,19 @@ public:
 	// draws, nothing else. Descriptors/viewport/scissor are owned by the
 	// frozen preparation that already recorded them; pass state is not
 	// re-required (stream replay). Inputs are POD so the whole call is
-	// trivially copyable into a CommandStream record.
+	// trivially copyable into a CommandStream record. When a TemplateStore
+	// is configured, a concrete template registered for this (backend-owned)
+	// pipeline is re-validated against the broker at this host record time
+	// (registry truth only: generation/owner-from-pass are not re-checked);
+	// pipelines with no stored concrete template keep the old behavior.
 	virtual BackendStatus DrawBoundReplay(VkCommandBuffer cmd, VkPipeline pipeline, VkPipelineLayout layout,
 	                                      uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
 	                                      uint32_t first_instance) = 0;
+	// Indexed bound replay: same contract, draws with the index buffer the
+	// caller already bound (type/offset are frozen-owned dynamic state).
+	virtual BackendStatus DrawIndexedBoundReplay(VkCommandBuffer cmd, VkPipeline pipeline, VkPipelineLayout layout,
+	                                             uint32_t index_count, uint32_t instance_count, uint32_t first_index,
+	                                             int32_t vertex_offset, uint32_t first_instance) = 0;
 	// Wrap caller-owned handles without ownership (no registration, no
 	// destroy, no dispatch/device requirement): validates pipeline+layout
 	// and a nonzero caller pipeline_state_hash, carries the template key
@@ -357,7 +366,11 @@ public:
 	virtual BackendStatus RecordComputeFill(VkCommandBuffer cmd, const ComputePipeline& pipeline,
 	                                        VkDescriptorSet set, uint32_t elements, uint32_t value) = 0;
 	// Stream-replay variant: pass was begun/ended at record time; replay must
-	// not re-check pass state. All other validation identical.
+	// not re-check pass state. All other validation identical. Template
+	// validation (when a TemplateStore is configured on VulkanBackend) runs
+	// in RecordComputeFill at host record time only, never here: the stream
+	// record is trusted because validation already happened before it was
+	// captured (see docs/dev/experimental/TEMPLATE_WIRING.md).
 	virtual BackendStatus RecordComputeFillReplay(VkCommandBuffer cmd, const ComputePipeline& pipeline,
 	                                              VkDescriptorSet set, uint32_t elements, uint32_t value) = 0;
 	virtual BackendStatus Barrier(VkCommandBuffer cmd, const ImageBarrierDesc& barrier) = 0;
@@ -405,5 +418,36 @@ protected:
 // pass_signature_hash resolves to a fixed adopted-graphics stamp, hashed
 // identically every time; all other fields are copied as supplied).
 [[nodiscard]] TemplateKey MakeGraphicsTemplateKey(const GraphicsPipelineDesc& desc);
+
+// --- Template binding requirements (Workstream TPL) -----------------------
+// Expected set-0/binding-0 requirements for the two backend-owned pipeline
+// kinds. BindingRequirement has no stage field (stages live in the key's
+// binding_schema_hash and in UsageDeclaration), so the stage each helper
+// assumes is exposed as a constant alongside: pass usages for the binding
+// must be declared at that stage for record-time validation to find them.
+//   Composite: combined sampled image, FRAGMENT stage, AccessMode::Read,
+//              required_owner SharedRead (BeginPass read-acquires it).
+//   Compute:   storage buffer, COMPUTE stage, AccessMode::ReadWrite,
+//              required_owner Native (the fill's exclusive owner).
+// `expected_handle` defaults to invalid = schema-only template (no concrete
+// resource pinned). A concrete handle (from a validated pass/record) pins
+// backing_id+generation; the caller seeding one must also set format_tag to
+// the backing resource's format (the descriptor-kind tag here is a schema
+// tag, not a resource format). Offset is 0 and view_id is 0 (no view) for
+// both embedded layouts.
+inline constexpr PipelineStageAbstract kCompositeBindingStage = PipelineStageAbstract::FragmentShader;
+inline constexpr PipelineStageAbstract kComputeBindingStage   = PipelineStageAbstract::ComputeShader;
+inline constexpr const char*           kCompositeBindingName  = "set0.binding0.sampled_image";
+inline constexpr const char*           kComputeBindingName    = "set0.binding0.storage_buffer";
+[[nodiscard]] BindingRequirement MakeCompositeBindingRequirement(
+    const CompositePipelineDesc& desc, ResourceHandle expected_handle = {}) noexcept;
+[[nodiscard]] BindingRequirement MakeComputeBindingRequirement(const ComputePipelineDesc& desc,
+                                                               ResourceHandle expected_handle = {}) noexcept;
+// Full templates: key from Make*TemplateKey(desc), template_version 1, the
+// single set0/binding0 requirement above.
+[[nodiscard]] CommandTemplate MakeCompositeCommandTemplate(const CompositePipelineDesc& desc,
+                                                           ResourceHandle expected_handle = {});
+[[nodiscard]] CommandTemplate MakeComputeCommandTemplate(const ComputePipelineDesc& desc,
+                                                         ResourceHandle expected_handle = {});
 
 } // namespace Libs::Graphics::NativeBackend

@@ -135,4 +135,48 @@ TemplateKey MakeGraphicsTemplateKey(const GraphicsPipelineDesc& desc) {
 	return key;
 }
 
+BindingRequirement MakeCompositeBindingRequirement(const CompositePipelineDesc& desc,
+                                                   ResourceHandle expected_handle) noexcept {
+	(void)desc; // color format is the render target, not the sampled source
+	BindingRequirement requirement;
+	requirement.name            = kCompositeBindingName;
+	requirement.expected_handle = expected_handle;
+	requirement.offset          = 0;
+	requirement.format_tag      = "combined_image_sampler";
+	requirement.view_id         = 0;
+	requirement.access          = AccessMode::Read;
+	requirement.required_owner  = BackendOwner::SharedRead;
+	return requirement;
+}
+
+BindingRequirement MakeComputeBindingRequirement(const ComputePipelineDesc& desc,
+                                                 ResourceHandle expected_handle) noexcept {
+	(void)desc; // push-constant schema is hashed into the key, not the binding
+	BindingRequirement requirement;
+	requirement.name            = kComputeBindingName;
+	requirement.expected_handle = expected_handle;
+	requirement.offset          = 0;
+	requirement.format_tag      = "storage_buffer";
+	requirement.view_id         = 0;
+	requirement.access          = AccessMode::ReadWrite;
+	requirement.required_owner  = BackendOwner::Native;
+	return requirement;
+}
+
+CommandTemplate MakeCompositeCommandTemplate(const CompositePipelineDesc& desc, ResourceHandle expected_handle) {
+	CommandTemplate tmpl;
+	tmpl.key              = MakeCompositeTemplateKey(desc);
+	tmpl.template_version = 1;
+	tmpl.bindings.push_back(MakeCompositeBindingRequirement(desc, expected_handle));
+	return tmpl;
+}
+
+CommandTemplate MakeComputeCommandTemplate(const ComputePipelineDesc& desc, ResourceHandle expected_handle) {
+	CommandTemplate tmpl;
+	tmpl.key              = MakeComputeTemplateKey(desc);
+	tmpl.template_version = 1;
+	tmpl.bindings.push_back(MakeComputeBindingRequirement(desc, expected_handle));
+	return tmpl;
+}
+
 } // namespace Libs::Graphics::NativeBackend

@@ -130,6 +130,160 @@ void VulkanBackend::ReleasePassTokensLocked() noexcept {
 	tokens_.clear();
 }
 
+void VulkanBackend::SetTemplateStore(TemplateStore* store, std::filesystem::path path,
+                                     uint64_t recompiler_stamp) {
+	template_store_       = store;
+	template_store_path_  = store != nullptr ? std::move(path) : std::filesystem::path{};
+	template_store_stamp_ = store != nullptr ? recompiler_stamp : 0;
+	last_template_save_   = TemplateStoreResult{};
+}
+
+void VulkanBackend::PersistPipelineTemplate(CommandTemplate tmpl) {
+	if (template_store_ == nullptr) return;
+	// Preserve a pre-seeded concrete binding (valid handle + its
+	// format/offset/view/access/owner and template_version) for the same
+	// key: the schema template built from the desc has no resource pinned,
+	// and replacing it would silently drop the generation expectation.
+	if (const CommandTemplate* existing_ptr = template_store_->Find(tmpl.key)) {
+		const CommandTemplate existing = *existing_ptr; // copy: Upsert invalidates
+		bool                     preserved = false;
+		for (BindingRequirement& binding : tmpl.bindings) {
+			if (binding.expected_handle.valid()) continue;
+			for (const BindingRequirement& seeded : existing.bindings) {
+				if (seeded.name == binding.name && seeded.expected_handle.valid()) {
+					binding.expected_handle = seeded.expected_handle;
+					binding.offset          = seeded.offset;
+					binding.format_tag      = seeded.format_tag;
+					binding.view_id         = seeded.view_id;
+					binding.access          = seeded.access;
+					binding.required_owner  = seeded.required_owner;
+					preserved               = true;
+				}
+			}
+		}
+		if (preserved) tmpl.template_version = existing.template_version;
+	}
+	template_store_->Upsert(std::move(tmpl));
+	if (!template_store_path_.empty()) {
+		last_template_save_ = template_store_->SaveToDisk(template_store_path_, template_store_stamp_);
+	}
+}
+
+BackendStatus VulkanBackend::ValidateStoredTemplate(const char* op, const TemplateKey& current_key,
+                                                    PipelineStageAbstract binding_stage) const {
+	if (template_store_ == nullptr) return BackendStatus::Success();
+	const std::string prefix = std::string(op) + ": ";
+	const CommandTemplate* stored_ptr = template_store_->Find(current_key);
+	if (stored_ptr == nullptr) {
+		return BackendStatus::Failure(BackendError::BrokerFailure,
+		                              prefix + "template validation failed: no stored template for pipeline key "
+		                                       "(configure the store before creating the pipeline or seed it)");
+	}
+	CommandTemplate tmpl = *stored_ptr; // copy: Find() is invalidated by Upsert()
+	std::vector<DynamicBinding> dynamics;
+	dynamics.reserve(tmpl.bindings.size());
+	for (size_t i = 0; i < tmpl.bindings.size(); ++i) {
+		BindingRequirement& req = tmpl.bindings[i];
+		// The pass usage feeding this binding: prefer exact stage+access,
+		// then stage alone (an access difference is then reported by
+		// ValidateTemplate as AccessMismatch, not silently re-targeted).
+		const UsageDeclaration* chosen = nullptr;
+		for (const UsageDeclaration& usage : pass_usages_) {
+			if (usage.stage == binding_stage && usage.access == req.access) {
+				chosen = &usage;
+				break;
+			}
+		}
+		if (chosen == nullptr) {
+			for (const UsageDeclaration& usage : pass_usages_) {
+				if (usage.stage == binding_stage) {
+					chosen = &usage;
+					break;
+				}
+			}
+		}
+		if (chosen == nullptr) {
+			BindingMismatch missing;
+			missing.binding_index = i;
+			missing.binding_name  = req.name;
+			missing.reason        = MismatchReason::MissingBinding;
+			missing.expected      = std::to_string(req.expected_handle.backing_id) + ":" +
+			                  std::to_string(req.expected_handle.generation);
+			missing.actual = "<no pass usage at expected stage>";
+			return BackendStatus::Failure(BackendError::BrokerFailure,
+			                              prefix + "template validation failed: " + DescribeMismatch(missing));
+		}
+		std::string backing_format;
+		if (const auto info = broker_.backing_store().QueryResource(chosen->handle.backing_id)) {
+			backing_format = info->format_tag;
+		}
+		if (!req.expected_handle.valid()) {
+			// Schema-only template: instantiate the expectation from the
+			// current pass usage. Key fields, access and required_owner
+			// still come from the stored template, and ValidateTemplate
+			// re-checks the handle against the broker registry (attached?
+			// backing alive? owner as required?).
+			req.expected_handle = chosen->handle;
+			if (!backing_format.empty()) req.format_tag = backing_format;
+		}
+		DynamicBinding dynamic;
+		dynamic.name       = req.name;
+		dynamic.handle     = chosen->handle;
+		dynamic.offset     = req.offset;
+		dynamic.format_tag = !backing_format.empty() ? backing_format : req.format_tag;
+		dynamic.view_id    = req.view_id;
+		dynamic.access     = chosen->access;
+		dynamics.push_back(std::move(dynamic));
+	}
+	const ValidationResult validation = broker_.ValidateTemplate(tmpl, current_key, dynamics);
+	if (validation.valid()) return BackendStatus::Success();
+	std::string message = prefix + "template validation failed: " + DescribeMismatch(validation.mismatches.front());
+	if (validation.mismatches.size() > 1) {
+		message += " (+" + std::to_string(validation.mismatches.size() - 1) + " more)";
+	}
+	return BackendStatus::Failure(BackendError::BrokerFailure, std::move(message));
+}
+
+BackendStatus VulkanBackend::ValidateBoundReplayTemplate(const char* op, VkPipeline pipeline) const {
+	if (template_store_ == nullptr) return BackendStatus::Success();
+	const CompositePipeline* owned = nullptr;
+	for (const CompositePipeline& candidate : owned_pipelines_) {
+		if (candidate.pipeline == pipeline) {
+			owned = &candidate;
+			break;
+		}
+	}
+	if (owned == nullptr) return BackendStatus::Success(); // guest pipeline: not wired, old behavior
+	const CommandTemplate* stored_ptr = template_store_->Find(owned->template_key);
+	if (stored_ptr == nullptr) return BackendStatus::Success(); // no template opted in for this pipeline
+	CommandTemplate tmpl = *stored_ptr;
+	bool            concrete = false;
+	for (const BindingRequirement& binding : tmpl.bindings) concrete = concrete || binding.expected_handle.valid();
+	if (!concrete) return BackendStatus::Success(); // schema-only: nothing pinnable at replay time
+	// Registry-truth check at host record time: dynamics are the template's
+	// own expectations, so ValidateTemplate's classification reports a
+	// bumped/vanished generation as StaleGeneration/UnknownResource.
+	// required_owner is dropped: ownership was checked against the active
+	// pass at host record time (RecordCompositeDraw); at stream replay the
+	// pass has ended and no owner is held.
+	std::vector<DynamicBinding> dynamics;
+	dynamics.reserve(tmpl.bindings.size());
+	for (BindingRequirement& req : tmpl.bindings) {
+		req.required_owner = BackendOwner::Unowned;
+		dynamics.push_back(DynamicBinding{req.name, req.expected_handle, req.offset, req.format_tag, req.view_id,
+		                                  req.access});
+	}
+	const ValidationResult validation = broker_.ValidateTemplate(tmpl, owned->template_key, dynamics);
+	if (validation.valid()) return BackendStatus::Success();
+	const std::string prefix = std::string(op) + ": ";
+	std::string         message =
+	    prefix + "template validation failed: " + DescribeMismatch(validation.mismatches.front());
+	if (validation.mismatches.size() > 1) {
+		message += " (+" + std::to_string(validation.mismatches.size() - 1) + " more)";
+	}
+	return BackendStatus::Failure(BackendError::BrokerFailure, std::move(message));
+}
+
 BackendStatus VulkanBackend::BeginPass(const PassDesc& desc) {
 	if (in_pass_) return BackendStatus::Failure(BackendError::AlreadyInPass, "BeginPass: pass already active");
 	if (!desc.id.valid()) return BackendStatus::Failure(BackendError::InvalidArgument, "BeginPass: invalid PassId");
@@ -155,6 +309,7 @@ BackendStatus VulkanBackend::BeginPass(const PassDesc& desc) {
 		const auto         acquired = broker_.Acquire(desc.id, usage.handle, owner);
 		if (!acquired) {
 			ReleasePassTokensLocked();
+			pass_usages_.clear();
 			(void)broker_.ClearPassUsage(desc.id);
 			return BackendStatus::Failure(BackendError::BrokerFailure,
 			                               "BeginPass: Acquire failed: " + acquired.message);
@@ -162,6 +317,7 @@ BackendStatus VulkanBackend::BeginPass(const PassDesc& desc) {
 		tokens_.push_back(acquired.value);
 	}
 	pass_id_                = desc.id;
+	pass_usages_            = desc.usages;
 	bound_compute_pipeline_ = {};
 	in_pass_                = true;
 	return BackendStatus::Success();
@@ -174,6 +330,7 @@ BackendStatus VulkanBackend::EndPass() {
 		if (!broker_.Release(*it)) all_released = false;
 	}
 	tokens_.clear();
+	pass_usages_.clear();
 	(void)broker_.ClearPassUsage(pass_id_);
 	last_sync_point_        = broker_.SignalTimeline();
 	bound_compute_pipeline_ = {};
@@ -304,8 +461,35 @@ BackendStatus VulkanBackend::DrawBoundReplay(VkCommandBuffer cmd, VkPipeline pip
 		return BackendStatus::Failure(BackendError::MissingDispatch,
 		                              "DrawBoundReplay: incomplete Vulkan draw dispatch (bind-pipeline/draw)");
 	}
+	const BackendStatus template_status = ValidateBoundReplayTemplate("DrawBoundReplay", pipeline);
+	if (!template_status) return template_status;
 	dispatch_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 	dispatch_.cmd_draw(cmd, vertex_count, instance_count, first_vertex, first_instance);
+	return BackendStatus::Success();
+}
+
+BackendStatus VulkanBackend::DrawIndexedBoundReplay(VkCommandBuffer cmd, VkPipeline pipeline, VkPipelineLayout layout,
+                                                    uint32_t index_count, uint32_t instance_count, uint32_t first_index,
+                                                    int32_t vertex_offset, uint32_t first_instance) {
+	if (cmd == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::InvalidArgument, "DrawIndexedBoundReplay: null command buffer");
+	}
+	if (pipeline == VK_NULL_HANDLE || layout == VK_NULL_HANDLE) {
+		return BackendStatus::Failure(BackendError::PipelineInvalid, "DrawIndexedBoundReplay: invalid pipeline/layout");
+	}
+	if (index_count == 0 || instance_count == 0) {
+		return BackendStatus::Failure(BackendError::InvalidArgument,
+		                              "DrawIndexedBoundReplay: index/instance count must be nonzero");
+	}
+	if (dispatch_.cmd_bind_pipeline == nullptr || dispatch_.cmd_draw == nullptr ||
+	    dispatch_.cmd_draw_indexed == nullptr) {
+		return BackendStatus::Failure(BackendError::MissingDispatch,
+		                              "DrawIndexedBoundReplay: incomplete Vulkan draw dispatch (bind-pipeline/draw-indexed)");
+	}
+	const BackendStatus template_status = ValidateBoundReplayTemplate("DrawIndexedBoundReplay", pipeline);
+	if (!template_status) return template_status;
+	dispatch_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+	dispatch_.cmd_draw_indexed(cmd, index_count, instance_count, first_index, vertex_offset, first_instance);
 	return BackendStatus::Success();
 }
 
@@ -552,6 +736,14 @@ BackendStatus VulkanBackend::RecordComputeFillImpl(VkCommandBuffer cmd, const Co
 		return BackendStatus::Failure(BackendError::MissingDispatch,
 		                              "RecordComputeFill: incomplete Vulkan compute dispatch (bind-resources/push-constants)");
 	}
+	// Template validation is a host record-time gate: it runs here (the
+	// pass-scoped twin) against the active pass's usages, never in the
+	// stream-replay twin (require_pass==false), which runs after EndPass.
+	if (require_pass) {
+		const BackendStatus template_status =
+		    ValidateStoredTemplate("RecordComputeFill", pipeline.template_key, kComputeBindingStage);
+		if (!template_status) return template_status;
+	}
 	dispatch_.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline);
 	bound_compute_pipeline_ = pipeline;
 	dispatch_.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout, 0, 1, &set, 0, nullptr);
@@ -731,6 +923,7 @@ CompositePipelineResult VulkanBackend::CreateCompositePipeline(const CompositePi
 	}
 
 	owned_pipelines_.push_back(created);
+	PersistPipelineTemplate(MakeCompositeCommandTemplate(desc));
 	CompositePipelineResult out;
 	out.ok    = true;
 	out.value = created;
@@ -776,6 +969,10 @@ BackendStatus VulkanBackend::RecordCompositeDraw(VkCommandBuffer cmd, const Comp
 	}
 	const BackendStatus dispatch_status = RequireDispatch();
 	if (!dispatch_status) return dispatch_status;
+
+	const BackendStatus template_status =
+	    ValidateStoredTemplate("RecordCompositeDraw", pipeline.template_key, kCompositeBindingStage);
+	if (!template_status) return template_status;
 
 	const BackendStatus entry = Barrier(cmd, ImageBarrierDesc{draw.target_image, draw.target_layout_before,
 	                                                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -898,6 +1095,7 @@ ComputePipelineResult VulkanBackend::CreateComputePipeline(const ComputePipeline
 	}
 
 	owned_compute_pipelines_.push_back(created);
+	PersistPipelineTemplate(MakeComputeCommandTemplate(desc));
 	ComputePipelineResult out;
 	out.ok    = true;
 	out.value = created;
