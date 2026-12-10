@@ -5,8 +5,10 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/timer.h"
+#include "graphics/guest_gpu/command_processor/computeDispatchOrigin.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/native_backend/prefixScan.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -377,6 +379,69 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 					}
 				}
 			}
+			// L3-SCAN4: 817d shadow/replacement at the thin-bound site
+			// (thin replay bypasses the DispatchDirect record lambda).
+			// Direct dispatches are exempt from dep-blocking (B3), so
+			// this runs before the SkippedProducerIntersects decline
+			// below; the shared site still gates on the op-ts suspect
+			// window, and replacement additionally requires the ENC2
+			// builder RA (hash AND RA). Shadow needs no RA. On
+			// replacement the native op is already recorded: mark
+			// served/native and return without CommitThinDispatch.
+			if (thin_hash == NativeBackend::kPrefixScanGuestShaderHash && args_addr == 0 &&
+			    NativeBackend::PrefixScanIntegrationEnabled() &&
+			    !m_context.GetPipelineCache().AnySyncBudgetSkipThisFrame()) {
+				auto& scan_cache = m_context.GetBufferCache();
+				std::vector<NativeBackend::PrefixScanSiteSegment> scan_segments;
+				scan_segments.reserve(bound.buffers.size());
+				for (const auto& buf: bound.buffers) {
+					NativeBackend::PrefixScanSiteSegment seg {};
+					seg.address = buf.address;
+					seg.size    = buf.size;
+					seg.written = buf.written;
+					if (buf.address != 0 && buf.size != 0) {
+						const auto [obtained, offset] = scan_cache.ObtainRange(
+						    buf.address, buf.size, buf.written, buf.formatted, ObtainFrom::Any,
+						    HeapWriteSource::Shader);
+						if (obtained != nullptr) {
+							seg.buffer      = static_cast<VkBuffer>(obtained->Handle());
+							seg.host_offset = offset;
+						}
+					}
+					scan_segments.push_back(seg);
+				}
+				NativeBackend::PrefixScanSiteInput scan_input {};
+				scan_input.command_buffer = &buffer;
+				scan_input.graphics       = &m_context.GetGraphics();
+				scan_input.buffer_cache   = &scan_cache;
+				scan_input.scheduler      = &m_context.GetCommandScheduler();
+				scan_input.subgroup_size  = m_context.GetGraphics().ComputeHostSubgroupSize();
+				scan_input.groups[0]      = group_counts[0];
+				scan_input.groups[1]      = group_counts[1];
+				scan_input.groups[2]      = group_counts[2];
+				scan_input.builder_ra     = ComputeDispatchTrace::current.caller_return;
+				scan_input.segments       = scan_segments;
+				buffer.EndRendering();
+				m_context.GetOcclusionQueries().WriteForReaders();
+				if (NativeBackend::TryPrefixScanAtDispatchSite(scan_input) ==
+				    NativeBackend::PrefixScanSiteOutcome::Replaced) {
+					(void)std::exchange(m_dispatch_chained, false);
+					auto& scheduler = m_context.GetCommandScheduler();
+					scheduler.NoteNativeDispatch();
+#if defined(ANYPS5_KYTY)
+					scheduler.GetMasterSemaphore().NoteWork(scheduler.CurrentTick(), thin_hash);
+#endif
+					if (GpuBreadcrumbs::PerOperation() && bound.module != nullptr) {
+						GpuBreadcrumbs::NoteProgram(*bound.module);
+					}
+					if (bound.last_use != nullptr) *bound.last_use = PipelineCache::UseClock();
+					Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+					m_deferred_barrier       = true;
+					m_deferred_barrier_queue = m_guest_queue;
+					op->m_served             = true;
+					return true;
+				}
+			}
 			if (!dep_ranges.empty() &&
 			    m_context.GetPipelineCache().SkippedProducerIntersects(dep_ranges)) {
 				static std::atomic<uint32_t> thin_bound_dep_logged {0};
@@ -397,6 +462,19 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 	if (op->m_kind != Thin::OperationKind::Direct) {
 		op->m_refusals = Thin::Bit(Thin::Refusal::IndirectArgs);
 		return false;
+	}
+	// L3-SCAN4: the plain thin plan carries no bound guest buffers, so the
+	// 817d shadow/replacement cannot run here; decline to the resolved /
+	// record paths (which implement it) while integration envs are on.
+	if (op->m_kind == Thin::OperationKind::Direct && args_addr == 0) {
+		const uint64_t plan_hash = entry->plan.module != nullptr
+		                               ? entry->plan.module->info.shader_hash
+		                               : entry->plan.shader_hash;
+		if (plan_hash == NativeBackend::kPrefixScanGuestShaderHash &&
+		    NativeBackend::PrefixScanIntegrationEnabled()) {
+			op->m_learning = true;
+			return false;
+		}
 	}
 	const auto& plan = entry->plan;
 	buffer.EndRendering();
@@ -832,6 +910,69 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 	}
 	for (const auto& [addr, sz]: written_ranges) {
 		texture_cache.InvalidateMemoryFromGPU(addr, sz);
+	}
+	// L3-SCAN4: 817d shadow/replacement at the thin-resolved site, before
+	// CommitThinDispatch (segments from the freshly prepared stage
+	// buffers). Same gating as the record path: op-ts suspect blocks,
+	// replacement requires hash AND the ENC2 builder RA, shadow does not.
+	// If replacement fires, the native op is recorded and thin replay is
+	// suppressed (return true without CommitThinDispatch).
+	if (program.shader_hash == NativeBackend::kPrefixScanGuestShaderHash && args_addr == 0 &&
+	    NativeBackend::PrefixScanIntegrationEnabled() &&
+	    !m_context.GetPipelineCache().AnySyncBudgetSkipThisFrame()) {
+		std::vector<NativeBackend::PrefixScanSiteSegment> scan_segments;
+		for (uint32_t r = 0; r < program.info.buffers.size() && r < snapshot.buffers.size(); ++r) {
+			const auto& resource = program.info.buffers[r];
+			const auto  slot     = resource.descriptor_index;
+			if (slot == UINT32_MAX || slot >= stage_buffers.size()) {
+				continue;
+			}
+			const auto   descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[r]);
+			NativeBackend::PrefixScanSiteSegment seg {};
+			seg.address = descriptor.Base48();
+			auto size   = descriptor.GetSize();
+			if (size != 0 && descriptor.Stride() == 0 && descriptor.OutOfBounds() == 2 && !resource.scalar) {
+				size = std::max(size, uint64_t {resource.max_byte_extent});
+			}
+			seg.size    = size;
+			seg.written = resource.written;
+			if (stage_buffers[slot].buffer != nullptr) {
+				seg.buffer      = static_cast<VkBuffer>(stage_buffers[slot].buffer);
+				seg.host_offset = stage_buffers[slot].offset;
+			}
+			scan_segments.push_back(seg);
+		}
+		NativeBackend::PrefixScanSiteInput scan_input {};
+		scan_input.command_buffer = &buffer;
+		scan_input.graphics       = &m_context.GetGraphics();
+		scan_input.buffer_cache   = &m_context.GetBufferCache();
+		scan_input.scheduler      = &m_context.GetCommandScheduler();
+		scan_input.subgroup_size  = input_info.host_subgroup_size;
+		scan_input.groups[0]      = input_info.workgroup_counts[0];
+		scan_input.groups[1]      = input_info.workgroup_counts[1];
+		scan_input.groups[2]      = input_info.workgroup_counts[2];
+		scan_input.builder_ra     = ComputeDispatchTrace::current.caller_return;
+		scan_input.segments       = scan_segments;
+		buffer.EndRendering();
+		m_context.GetOcclusionQueries().WriteForReaders();
+		if (NativeBackend::TryPrefixScanAtDispatchSite(scan_input) ==
+		    NativeBackend::PrefixScanSiteOutcome::Replaced) {
+			(void)std::exchange(m_dispatch_chained, false);
+			auto& scheduler = m_context.GetCommandScheduler();
+			scheduler.NoteNativeDispatch();
+#if defined(ANYPS5_KYTY)
+			scheduler.GetMasterSemaphore().NoteWork(scheduler.CurrentTick(), program.shader_hash);
+#endif
+			if (GpuBreadcrumbs::PerOperation() && bound.module != nullptr) {
+				GpuBreadcrumbs::NoteProgram(*bound.module);
+			}
+			if (bound.last_use != nullptr) *bound.last_use = PipelineCache::UseClock();
+			Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+			m_deferred_barrier       = true;
+			m_deferred_barrier_queue = m_guest_queue;
+			op->m_served             = true;
+			return true;
+		}
 	}
 	CommitThinDispatch(buffer, bound, cs_regs, groups, args_addr, cpu_args, indirect_args, local_shader_data,
 	                   snapshot.flattened_srt, stage_buffers, stage_uniforms);

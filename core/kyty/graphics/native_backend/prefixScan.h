@@ -110,12 +110,31 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 #include <string>
+#include <string_view>
+
+namespace Libs::Graphics {
+
+class CommandBuffer;
+struct GraphicContext;
+class BufferCache;
+class CommandScheduler;
+
+} // namespace Libs::Graphics
 
 namespace Libs::Graphics::NativeBackend {
 
 inline constexpr uint64_t kPrefixScanGuestShaderHash       = 0x817d9d2f8e73938dull;
+// L3-SCAN4 / ENCLOSING_ROUTINES_2 §6.1: dominant builder return address for
+// the 817d stub30 dispatch site (99% purity over the 6768 builder trace,
+// ENC2 §1). Replacement requires hash AND this RA conjunctively: the same
+// RA also fires for >=10 other shaders from the enclosing translator, so RA
+// alone is not a safe gate, and the hash alone does not prove this dispatch
+// came from the attributed enclosing routine. Guest VA kept in-tree per the
+// existing in-tree guest-VA constant precedent (e.g. watchdog stub).
+inline constexpr uint64_t kPrefixScanDominantBuilderRa     = 0x9330eb6ull;
 inline constexpr uint32_t kPrefixScanCountWordOffsetBytes  = 108;
 inline constexpr uint32_t kPrefixScanWorkgroupSize         = 64;
 inline constexpr uint32_t kPrefixScanLdsBytes              = 64 * sizeof(uint32_t);
@@ -299,6 +318,68 @@ struct PrefixScanCombinedDesc {
                                             const PrefixScanPipeline& pipeline, VkDescriptorSet set,
                                             const PrefixScanCombinedDesc& desc,
                                             PrefixScanReject* reject_out = nullptr) noexcept;
+
+// L3-SCAN4 dispatch-site integration (shared by the DispatchDirect record
+// lambda and the thin-replay sites in renderThin.cpp; implemented in
+// renderCompute.cpp, which owns the renderer-side state). Env gates mirror
+// the record path: KYTY_PREFIXSCAN_SHADOW=1 samples every 64th 817d
+// dispatch into a scratch arena with a deferred full-span compare (no RA
+// required); KYTY_PREFIXSCAN_REPLACE=1 replaces non-sampled dispatches
+// only when hash (caller-checked) AND builder_ra ==
+// kPrefixScanDominantBuilderRa AND every existing proof gate passes.
+// A segment is one bound buffer: guest address/size plus its current host
+// buffer/offset (null buffer = unusable for segment resolution).
+struct PrefixScanSiteSegment {
+	uint64_t     address     = 0;
+	uint64_t     size        = 0;
+	VkBuffer     buffer      = VK_NULL_HANDLE;
+	VkDeviceSize host_offset = 0;
+	bool         written     = false;
+};
+
+struct PrefixScanSiteInput {
+	CommandBuffer*    command_buffer = nullptr;
+	GraphicContext*   graphics       = nullptr;
+	BufferCache*      buffer_cache   = nullptr;
+	CommandScheduler* scheduler      = nullptr;
+	uint32_t          subgroup_size  = 0;
+	uint32_t          groups[3]      = {0, 0, 0};
+	// Builder guest RA for THIS dispatch (ComputeDispatchTrace current
+	// scope); 0 = unknown/unavailable (replacement must not fire).
+	uint64_t builder_ra = 0;
+	// op-ts suspect window (record-path: AnySyncBudgetSkipThisFrame);
+	// blocks both shadow and replacement, matching the record gate.
+	bool suspect = false;
+	std::span<const PrefixScanSiteSegment> segments;
+};
+
+enum class PrefixScanSiteOutcome : uint8_t {
+	Guest = 0,          // run the guest dispatch (thin replay or record path)
+	ShadowRecorded,     // native op recorded to arena; guest still runs
+	Replaced,           // native op recorded to real buffers; guest suppressed
+};
+
+inline bool PrefixScanShadowEnabled() {
+	static const bool enabled = [] {
+		const char* setting = std::getenv("KYTY_PREFIXSCAN_SHADOW");
+		return setting != nullptr && std::string_view(setting) == "1";
+	}();
+	return enabled;
+}
+
+inline bool PrefixScanReplaceEnabled() {
+	static const bool enabled = [] {
+		const char* setting = std::getenv("KYTY_PREFIXSCAN_REPLACE");
+		return setting != nullptr && std::string_view(setting) == "1";
+	}();
+	return enabled;
+}
+
+inline bool PrefixScanIntegrationEnabled() {
+	return PrefixScanShadowEnabled() || PrefixScanReplaceEnabled();
+}
+
+[[nodiscard]] PrefixScanSiteOutcome TryPrefixScanAtDispatchSite(const PrefixScanSiteInput& input);
 
 // Host-side models (no Vulkan), used by the offline correctness proof
 // and available to the integrator for differential checks. The serial
