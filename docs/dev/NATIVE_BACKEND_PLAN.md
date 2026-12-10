@@ -1259,3 +1259,154 @@ REPLAY-3) — replay *code* landing does not open the env gate.
     fb3c device-side corruption + frozen scene; 900 s gate +
     gameplay/G1 still NOT achieved (actual 3D ≈0.2 FPS).
 
+## 20. Wave-5 checkpoint — post-§19, runs 6792–6794 (2026-12-10, HEAD `68d8b32f34`)
+
+Append-only checkpoint. DOCS ONLY: no code, build, or game/GPU run by
+this sync. Snapshot verified in-tree at **2026-12-10T23:25+01:00**:
+`git log --oneline -8` HEAD = **`68d8b32f34`** on
+`experimental/engine-native-backend`; `git status` clean except
+`3rdparty/jxrlib` + `3rdparty/tracy` submodule pointer entries
+(0-line diffs per §17.1 convention). Items from workstream briefs are
+marked *(brief)* and were NOT re-run/re-verified here unless marked
+*(verified)*. Seed state in §20.5 was checked directly at write time.
+
+### 20.1 Commits since §19 + build chain
+
+Verified `git log --oneline -8` (newest first) and `git show --stat`:
+
+| Commit | Subject (verified) | Scope note |
+|---|---|---|
+| `3140da39a8` | defer: B3 readiness rework + latch invalidation completion + deferred-download guard | 4 files, +275/−16 *(verified stat)* |
+| `a204f761f0` | shim/guest_gpu: token counters first-mint emission + watchdog snapshot export | 3 files, +109/−63 *(verified stat)* |
+| `31546ed751` | bufferCache: deferred-context download guards completion + pending-writes lock domain | 3 files, +390/−40 *(verified stat)* |
+| `3c0eef53ff` | bufferCache: peek-collect completeness + pending-writes lock domain completion | 2 files, +101/−19 *(verified stat)* |
+| `68d8b32f34` | token: scan-pop matching consume + first-mint emission + record-all mint | 3 files, +265/−38 *(verified stat)*; brief also attributes a candidate-cap change to this commit — cap is not named in the verified subject, treat as *(brief)* |
+
+Builds *(brief; no build was run by this sync)*: `wave3-build3`
+**rc=1** (`-fno-exceptions` vs try/catch + private-access error + 2
+`renderCompute` errors); builds **4/6/7/8/9** chained fixes to **rc=0**.
+PRX shas *(brief)*: `ed660951` (runs 6792/6793) → `7e267ed2` →
+`d67d830d` → `6fc703f4`. **Build9 / final PRX state is pending at
+write time per the brief — its rc=0 and PRX sha are unverified here**
+(see §20.8.2); do not cite `6fc703f4` as deployed until the artifact
+is checked.
+
+### 20.2 Run findings 6792–6794 *(brief unless noted)*
+
+- **6792** (PRX `ed660951`): host assert crash root-caused to the
+  deferred shadow-compare `DownloadMemorySync`. Token mint=0
+  root-caused to a **stale Dec-9 `libSceAgc.prx` in the runtime** —
+  the deploy step now copies **ALL PRXs**, not a subset.
+- **6793** (PRX `ed660951`): watchdog-stub SIGSEGV; defer producer
+  replay executed **6 / confirmed 3 / 0 validation drops**; VIS
+  **no-plausible-layout**; label waits complete through **c45**.
+- **6794**: mint works — CP registry `minted=4096 stamped=893`,
+  head-of-line blocked `matched=0` (scan-pop implemented **after**
+  6794, in `68d8b32f34`); watchdog snapshot `valid=0` pre-export-fix
+  (`a204f761f0`); defer captures saturate the **512-range cap**;
+  termination watchdog-stub SIGSEGV at frame **~3138**.
+
+### 20.3 Review ledger additions since §19 *(brief)*
+
+| Review | Outcome |
+|---|---|
+| TOKEN-CHAIN-REVIEW | 2 BLOCKERs: stale-head → **K=16 drop landed**; RA contradiction **OPEN** — but 6794 suppress summaries show `stamped=893`, so the RA conjunct appears satisfiable in practice. Note carefully: empirical evidence weakens the contradiction premise; it does **not** by itself close the blocker (formal re-review / 6795 `matched>0` still required, §20.6) |
+| TOKEN-GROUP-REVIEW | **BLOCKER-1** (dims domain) — fixed by SCANPOP raw-dims (`68d8b32f34`) |
+| DEFER2-FIX-REVIEW | B3 MAJORs → DEFER2-FIX2; **producer-only replay cleared to enable** (consumer execution still env-off pending validation, §20.6) |
+| DEFER3-FIX-REVIEW | B1 latch stale-confirm → FIX2 invalidation; **MAJOR-1/2 closed by FIX2 review PASS** |
+| BUFFER-GUARD chain | Conditional pass → GUARD2/3/4 + PENDING-LOCK/2/3/4 (`31546ed751`, `3c0eef53ff`) |
+| LIFETIME reviews | **All PASS** (supersedes §19.1 “FIX-3 review in flight”) |
+| PM4-D2-REVIEW | **Approve**; sampled-undercount documented (D2 caveat stands alongside D1/D3, §18.2) |
+
+### 20.4 Test ledger *(brief)*
+
+- **In-tree ctest: 13/13 pass** *(brief — the cited CTEST-INVENTORY
+  artifact was not located in-tree by this sync; per-suite counts are
+  therefore unverified here and deliberately not fabricated)*.
+- Settings checker: **216 registered, exit 0** *(brief; count carried
+  from §19.3, unchanged)*.
+- No test was re-run by this docs-only sync.
+
+### 20.5 Seed state — verified at write time
+
+- `seed-base-10/PPSA38500_01.002.001.kpm`: **6487 newline-terminated
+  lines** (3,647,294 bytes), mtime **2026-12-10 22:01:31 +01:00**
+  *(verified by direct count/stat in this sync)*; `.code` mtime
+  22:01:28; seed dir mtime 22:22:05, `linked-v1/` subdir touched
+  22:31 (content unverified here).
+- 6791 was merged + swapped manually after the wrapper-kill
+  *(brief; §19.4 provenance stands)*.
+- **6793 auto-merge outcome: no kpm change observed** — the kpm
+  line count (6487) and mtime (22:01:31) at write time (23:25) show
+  no post-6791-swap merge persisted into `seed-base-10`. This is an
+  inference from count+mtime *(verified)*, not proof of whether a
+  merge was attempted/quarantined; mark 6793 auto-merge **unverified**
+  beyond this observation.
+
+### 20.6 Blockers / open items
+
+1. **Token `matched>0` pending run 6795** — scan-pop (`68d8b32f34`)
+   has not yet had its first run; 6794 `matched=0` was head-of-line
+   blocking pre-scan-pop. TOKEN BLOCKER-2 (RA) formally OPEN (§20.3).
+2. **VIS layout** — no plausible layout in 6793/6794 regimes;
+   `fb3c` dispatch absent in 6794. VIS replacement remains
+   fail-closed (§19.2 stands).
+3. **DEFER consumer execution** — env off; latch fixes landed
+   (`3140da39a8`, DEFER3-FIX2), but runtime validation is pending
+   **producer-only first** (cleared per DEFER2-FIX-REVIEW, §20.3);
+   consumer enable requires that validation, not code presence.
+4. **Frozen scene H-E** — label waits complete, then stall
+   downstream; watchdog snapshot validity pending export-fix
+   verification in 6795 (`valid=0` in 6794 was pre-`a204f761f0`).
+5. **G1 not met** — actual 3D ≈0.2 FPS; 900 s gate not achieved
+   (§0/§19.6.15 unchanged).
+
+### 20.7 Ordered next gates
+
+build9 → redeploy-all (ALL PRXs, §20.2) → **6795** (token chain
+`matched>0` + producer replay + watchdog `valid` check) → flips per
+evidence (**prefix first**, each on clean shadow + counters moving,
+SHADOW+REPLACE together per D3 §18.6.8) → 900 s gate per
+`GATE_900S.md` → four-toolchain + two reviews → G1 assessment
+unchanged.
+
+### 20.8 Contradictions / superseded §19 claims
+
+1. **§19.4 “nothing committed; build NOT run; 79 dirty files”:
+   superseded** — HEAD is now `68d8b32f34`, tree clean except
+   submodule pointers *(verified)*; builds ran (§20.1).
+2. **Build9 rc/PRX ambiguity (new, flagged not resolved)**: brief
+   states the build4/6/7/8/9 chain reached rc=0 *and* that build9 is
+   pending at write time. Recorded as: rc=0 verified-by-brief through
+   build8; **build9 + PRX `6fc703f4` unverified/pending** until
+   artifacts are checked (§20.1).
+3. **TOKEN BLOCKER-2 (§19.1 “unresolved by design; 6792
+   discriminates”): updated, not closed** — 6792 mint=0 was a stale
+   PRX deploy defect, not RA evidence; 6794 `stamped=893` shows the
+   RA conjunct satisfiable in practice (§20.3). Blocker stays OPEN
+   pending formal re-review + 6795.
+4. **DEFER2 (§19.1/§19.5 “FIX queued; replay env-off until it
+   lands”): superseded in part** — DEFER2-FIX2 exists and
+   producer-only replay is cleared to enable *(brief)*; consumer
+   execution remains env-off pending runtime validation (§20.6.3).
+5. **LIFETIME (§19.1 “FIX-3 review in flight, not closed”):
+   superseded** — all LIFETIME reviews PASS *(brief, §20.3)*.
+6. **Gate order (§19.5 build→…→6792→DEFER2-FIX validation→flips):
+   superseded** by §20.7 (build9→redeploy-all→6795→flips prefix
+   first→900 s).
+7. **Seed (§19.4 “manual6791 merge running”): superseded** —
+   merged+swapped; kpm verified 6487 lines @22:01:31; 6793
+   auto-merge left no kpm trace (§20.5).
+8. **Test ledger (§19.3 “ctest still pending”): superseded in
+   part** — 13/13 ctest PASS per brief, but CTEST-INVENTORY counts
+   unverified here (§20.4). Settings 216/exit 0 unchanged.
+9. **VIS (§19.2 “VIS-REWORK in flight”): updated** — 6793/6794 show
+   no plausible layout and no `fb3c` dispatch in 6794; fail-closed
+   stands (§20.6.2).
+10. **Candidate cap attribution**: brief attributes a candidate cap
+    to `68d8b32f34`; verified subject/stat do not name it *(brief
+    only, §20.1)* — confirm from diff/artifact before citing as landed.
+11. **Carried, NOT superseded**: 6791 FPS discrepancy (§19.6.15);
+    fb3c device-side corruption class + frozen scene; 900 s gate +
+    gameplay/G1 still NOT achieved.
+
