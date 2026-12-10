@@ -625,6 +625,29 @@ static DispatchGuard::Limits SafeWorkGroups(const GraphicContext& graphics) {
 	return DispatchGuard::MakeLimits(raw);
 }
 
+// Buffer-watch registration for one shader hash (KYTY_BUFFER_WATCH_SHADER,
+// hex). Registers the prepared bindings' guest ranges once per run.
+static uint64_t BufferWatchShaderHash() {
+	static const uint64_t hash = [] -> uint64_t {
+		const char* value = std::getenv("KYTY_BUFFER_WATCH_SHADER");
+		if (value == nullptr || value[0] == '\0') return uint64_t {0};
+		char*      end    = nullptr;
+		const auto parsed = std::strtoull(value, &end, 16);
+		return end != value ? parsed : uint64_t {0};
+	}();
+	return hash;
+}
+
+static void MaybeRegisterBufferWatch(BufferCache& cache, const PreparedBindings& bindings, uint64_t shader_hash) {
+	const uint64_t want = BufferWatchShaderHash();
+	if (want == 0 || shader_hash != want) return;
+	static std::atomic_bool registered {false};
+	if (registered.exchange(true, std::memory_order_relaxed)) return;
+	for (const auto& src: bindings.buffer_sources) {
+		cache.AddBufferWatch(src.address, src.size, "watch-shader");
+	}
+}
+
 static std::array<uint32_t, 3> SafeWorkGroupArray(const GraphicContext& graphics) {
 	const auto limits = SafeWorkGroups(graphics);
 	return {limits.axis[0], limits.axis[1], limits.axis[2]};
@@ -870,6 +893,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		PreparedBindings* descriptor_stage = &bindings;
 		CacheComputeDmaBases(input_info.stage);
 		FindBuffers(std::span {&descriptor_stage, 1u});
+		MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash);
 		const bool indirect_writes = PrepareIndirectWriteTargets(m_context, bindings) |
 		                             PrepareSelfSizedBuffers(m_context, input_info.stage);
 		if (!program.info.uses_dma &&
@@ -1397,6 +1421,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;
 	FindBuffers(std::span {&descriptor_stage, 1u});
+	MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash);
 	const bool self_sized_writes = PrepareSelfSizedBuffers(m_context, input_info.stage);
 	if (!program.info.uses_dma &&
 	    program.bindings.descriptor_counts[static_cast<size_t>(ShaderRecompiler::IR::DescriptorBindingKind::FaultBuffer)] != 0) {
@@ -1642,6 +1667,10 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		PreparedBindings* descriptor_stage = &bindings;
 		CacheComputeDmaBases(input_info.stage);
 		FindBuffers(std::span {&descriptor_stage, 1u});
+		MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash);
+		if (BufferWatchShaderHash() == program.shader_hash) {
+			m_context.GetBufferCache().AddBufferWatch(args_addr, sizeof(vk::DispatchIndirectCommand), "watch-args");
+		}
 		const bool indirect_writes = PrepareIndirectWriteTargets(m_context, bindings) |
 		                             PrepareSelfSizedBuffers(m_context, input_info.stage);
 		if (!program.info.uses_dma &&

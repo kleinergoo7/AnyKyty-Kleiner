@@ -255,6 +255,7 @@ public:
 	void               ProcessFaultBuffer();
 	// Any unexpired refault-ring entries (cheap gate for inline fault drains).
 	[[nodiscard]] bool HasRefaultedBlocks() const;
+	void               AddBufferWatch(uint64_t address, uint64_t size, const char* tag);
 	// F1 arbitration pre-check: does [vaddr,size) intersect the authoritative
 	// GPU-modified set? (Dual-dirty overlap with a pending CPU upload is the
 	// only case where download-before-upload matters.)
@@ -732,6 +733,9 @@ private:
 	struct UploadBatch;
 	bool                                              m_upload_batching   = false;
 	uint64_t                                          m_upload_batch_tick = 0;
+	std::mutex                                        m_watch_mutex;
+	std::vector<std::pair<uint64_t, uint64_t>>        m_watch_ranges;
+	std::atomic<bool>                                 m_has_buffer_watch {false};
 	std::atomic<uint64_t>                             m_fault_drain_tick {0};
 	std::vector<uint32_t>                             m_upload_batch_counts;
 	std::vector<vk::BufferCopy>                       m_upload_batch_copies;
@@ -788,7 +792,14 @@ private:
 	std::vector<uint64_t>                      m_buffer_region_bits;
 	std::vector<uint64_t>                      m_forced_region_bits;
 	std::vector<uint64_t>                      m_region_forces;
+	// Buffer watchpoints (KYTY_BUFFER_WATCH_SHADER, Class R F-experiment):
+	// ranges registered at shader bind; upload/download/evict/forget
+	// transitions intersecting them are logged with scheduler tick.
+	void LogWatchTransition(const char* what, uint64_t address, uint64_t bytes);
 	void NoteUpload(uint64_t address, uint64_t bytes) noexcept {
+		if (m_has_buffer_watch.load(std::memory_order_relaxed)) {
+			LogWatchTransition("upload", address, bytes);
+		}
 		if (m_copy_feedback_entries != 0) InvalidateCopyFeedback(address, bytes);
 	}
 	std::vector<uint64_t>                      m_synced_region_epochs;

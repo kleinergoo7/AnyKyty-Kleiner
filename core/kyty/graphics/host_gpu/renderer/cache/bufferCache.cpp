@@ -634,6 +634,11 @@ void BufferCache::CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vect
 		for (const auto& [address, bytes]: extras) {
 			emit_copies(address, bytes);
 		}
+		if (m_has_buffer_watch.load(std::memory_order_relaxed)) {
+			for (const auto& copy: copies) {
+				LogWatchTransition("download", FlatGuestAddress(copy.dstOffset), copy.size);
+			}
+		}
 		if (reserve_inflight != nullptr && !copies.empty()) {
 			m_inflight_readbacks.push_back(*reserve_inflight);
 		}
@@ -2680,6 +2685,35 @@ void BufferCache::NoteBlockRegions(uint64_t begin, uint64_t end, bool insert) {
 
 bool BufferCache::NoImageStartsAt(uint64_t vaddr) const noexcept {
 	return GuestRange {vaddr, 1}.Valid() && !m_texture_cache.MayHoldRegisteredPages(vaddr, 1);
+}
+
+void BufferCache::AddBufferWatch(uint64_t address, uint64_t size, const char* tag) {
+	if (size == 0 || address > UINT64_MAX - size) return;
+	std::scoped_lock lock(m_watch_mutex);
+	for (const auto& [begin, bytes]: m_watch_ranges) {
+		if (begin == address && bytes == size) return;
+	}
+	m_watch_ranges.emplace_back(address, size);
+	m_has_buffer_watch.store(true, std::memory_order_relaxed);
+	LOGF("[kyty-watch] watching addr=0x%016" PRIx64 " size=0x%016" PRIx64 " tag=%s tick=%llu\n", address,
+	     static_cast<uint64_t>(size), tag,
+	     static_cast<unsigned long long>(m_scheduler.CurrentTick()));
+}
+
+void BufferCache::LogWatchTransition(const char* what, uint64_t address, uint64_t bytes) {
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	{
+		std::scoped_lock lock(m_watch_mutex);
+		ranges = m_watch_ranges;
+	}
+	for (const auto& [begin, wsize]: ranges) {
+		if (address < begin + wsize && begin < address + bytes) {
+			LOGF("[kyty-watch] %s addr=0x%016" PRIx64 " size=0x%016" PRIx64 " watch=0x%016" PRIx64
+			     " tick=%llu\n",
+			     what, address, static_cast<uint64_t>(bytes), begin,
+			     static_cast<unsigned long long>(m_scheduler.CurrentTick()));
+		}
+	}
 }
 
 bool BufferCache::HasAuthoritativeGpuModified(uint64_t vaddr, uint64_t size) {
@@ -5006,6 +5040,11 @@ void BufferCache::ReleaseWindowBlocks(std::span<const uint64_t> windows) {
 
 void BufferCache::EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction) {
 	KYTY_FRAME_STAGE(Evict);
+	if (m_has_buffer_watch.load(std::memory_order_relaxed)) {
+		for (const auto& [begin, end]: runs) {
+			LogWatchTransition("evict", begin, end - begin);
+		}
+	}
 	if (runs.empty()) {
 		return;
 	}
@@ -5029,6 +5068,9 @@ void BufferCache::EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction) 
 void BufferCache::ForgetBlocks(const GuestMirror::Runs& runs, bool age_eviction) {
 	if (runs.empty()) return;
 	for (const auto& [begin, end]: runs) {
+		if (m_has_buffer_watch.load(std::memory_order_relaxed)) {
+			LogWatchTransition("forget-cpu-mark", begin, end - begin);
+		}
 		{
 			std::lock_guard readback_lock(m_readback_state_mutex);
 			UnmarkGpuModified(begin, end - begin);
