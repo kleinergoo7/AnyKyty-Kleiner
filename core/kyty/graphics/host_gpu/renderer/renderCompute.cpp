@@ -1668,7 +1668,20 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 		if (rt_pass == 5 || rt_pass == 6) m_generic_check->Timestamp(vk_buffer, rt_pass == 5 ? 0 : 2);
 		m_context.NoteFirstGuestCommand(true);
-		vk_buffer.dispatchIndirect(dispatch_buffer, dispatch_offset);
+		// Class R (673b wedge): GPU-side indirect args (cpu_args == false) are
+		// never host-validated; when the producer dispatch was budget-skipped
+		// this frame the buffer holds stale garbage and the GPU can grind on
+		// an enormous grid until the ring watchdog fires. Distrust them for
+		// the rest of such a frame (same policy as unbounded indirect draws).
+		if (!cpu_args && m_context.GetPipelineCache().AnySyncBudgetSkipThisFrame()) {
+			LOGF("GPU: skipped indirect dispatch shader 0x%016llx (GPU-side args in a frame with "
+			     "budget-skipped producer compiles; stale/unwritten args?)\n",
+			     static_cast<unsigned long long>(program.shader_hash));
+			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
+			                      program.shader_hash);
+		} else {
+			vk_buffer.dispatchIndirect(dispatch_buffer, dispatch_offset);
+		}
 		if (GpuBreadcrumbs::Enabled()) {
 			GpuBreadcrumbs::Entry entry {};
 			entry.kind       = GpuBreadcrumbs::Kind::Dispatch;

@@ -864,10 +864,10 @@ private:
 	};
 	ForegroundCompile<ForegroundPipeline> m_foreground_compile;
 	// Per-compile budget for synchronous pipeline waits on the execute
-	// thread (KYTY_SYNC_COMPILE_BUDGET_MS, default 2000, 0 = unlimited).
+	// thread (KYTY_SYNC_COMPILE_BUDGET_MS, default 4000, 0 = unlimited).
 	// NoteSyncBudgetExceeded logs once per (kind, pipeline hash, expiry class).
 	[[nodiscard]] static std::chrono::milliseconds SyncCompileBudgetMs();
-	// Cumulative per-frame budget (KYTY_SYNC_FRAME_BUDGET_MS, default 2000,
+	// Cumulative per-frame budget (KYTY_SYNC_FRAME_BUDGET_MS, default 8000,
 	// 0 = disabled): accumulated sync wait within one frame (identity =
 	// RenderContext flip number, FrameProfile open frame, or a window
 	// anchored at the first sync wait when neither is available). The

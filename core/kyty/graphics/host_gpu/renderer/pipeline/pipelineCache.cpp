@@ -218,6 +218,147 @@ bool CacheSwitch(const char* name) {
 	return value != nullptr && std::strcmp(value, "1") == 0;
 }
 
+// G7 (instrumentation only): env-gated lookup segment timers. When
+// KYTY_PROFILE_LOOKUP_SEGMENTS=1, each GetGraphicsPipeline/GetComputePipeline
+// partitions its wall time into segments (drain, keybuild/fastprobe,
+// released/library probes, async wait, foreground compile, other; compute:
+// drain, async loop minus naps, nap, ease, foreground, other). Totals are
+// accumulated in ns in relaxed atomics (printed as ms) and logged+reset every
+// 2000 completed lookups. When disabled, every timer is a nullptr-equivalent
+// single branch and no clock is read. Sub-timers (drain total, take-queue
+// scan, compute qscan) overlap their partition segment on purpose.
+bool LookupSegmentsEnabled() {
+	static const bool enabled = CacheSwitch("KYTY_PROFILE_LOOKUP_SEGMENTS");
+	return enabled;
+}
+
+enum class LookupSeg : size_t {
+	GfxDrain,
+	GfxKeyFast,
+	GfxReleasedLib,
+	GfxAsyncWait,
+	GfxForeground,
+	GfxOther,
+	CompDrain,
+	CompAsyncLoop,
+	CompNap,
+	CompEase,
+	CompForeground,
+	CompOther,
+	CompQueueScan,	 // subsegment of CompAsyncLoop (take-queue + liveness)
+	DrainTotal,		 // subsegment: whole DrainAbandonedForegroundCompiles bodies
+	TakeQueueTime,	 // subsegment: whole TakeQueuedAsyncPipeline bodies
+	Count
+};
+
+struct LookupProfileCounters {
+	std::array<std::atomic<uint64_t>, static_cast<size_t>(LookupSeg::Count)> segment_ns {};
+	std::atomic<uint64_t> completed {0};
+	std::atomic<uint64_t> drain_calls {0};
+	std::atomic<uint64_t> drain_items {0};
+	std::atomic<uint64_t> take_calls {0};
+	std::atomic<uint64_t> take_items {0};
+	std::atomic<uint64_t> take_hits {0};
+};
+
+LookupProfileCounters& LookupProfileCountersInst() {
+	static LookupProfileCounters counters;
+	return counters;
+}
+
+void AddLookupSegment(LookupSeg seg, std::chrono::steady_clock::duration elapsed) {
+	if (elapsed.count() <= 0) return;
+	LookupProfileCountersInst().segment_ns[static_cast<size_t>(seg)].fetch_add(
+	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()),
+	    std::memory_order_relaxed);
+}
+
+void NoteLookupCompleted() {
+	auto& counters = LookupProfileCountersInst();
+	const uint64_t done = counters.completed.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (done % 2000 != 0) return;
+	const auto to_ms = [](uint64_t ns) { return static_cast<double>(ns) / 1000000.0; };
+	const auto take_ns = [&counters](LookupSeg seg) {
+		return counters.segment_ns[static_cast<size_t>(seg)].exchange(0, std::memory_order_relaxed);
+	};
+	const double gfx_drain = to_ms(take_ns(LookupSeg::GfxDrain));
+	const double gfx_keyfast = to_ms(take_ns(LookupSeg::GfxKeyFast));
+	const double gfx_released_lib = to_ms(take_ns(LookupSeg::GfxReleasedLib));
+	const double gfx_async = to_ms(take_ns(LookupSeg::GfxAsyncWait));
+	const double gfx_fore = to_ms(take_ns(LookupSeg::GfxForeground));
+	const double gfx_other = to_ms(take_ns(LookupSeg::GfxOther));
+	const double comp_drain = to_ms(take_ns(LookupSeg::CompDrain));
+	const double comp_async = to_ms(take_ns(LookupSeg::CompAsyncLoop));
+	const double comp_nap = to_ms(take_ns(LookupSeg::CompNap));
+	const double comp_ease = to_ms(take_ns(LookupSeg::CompEase));
+	const double comp_fore = to_ms(take_ns(LookupSeg::CompForeground));
+	const double comp_other = to_ms(take_ns(LookupSeg::CompOther));
+	const double comp_qscan = to_ms(take_ns(LookupSeg::CompQueueScan));
+	const double drain_ms = to_ms(take_ns(LookupSeg::DrainTotal));
+	const double take_ms = to_ms(take_ns(LookupSeg::TakeQueueTime));
+	const uint64_t drain_calls = counters.drain_calls.exchange(0, std::memory_order_relaxed);
+	const uint64_t drain_items = counters.drain_items.exchange(0, std::memory_order_relaxed);
+	const uint64_t take_calls = counters.take_calls.exchange(0, std::memory_order_relaxed);
+	const uint64_t take_items = counters.take_items.exchange(0, std::memory_order_relaxed);
+	const uint64_t take_hits = counters.take_hits.exchange(0, std::memory_order_relaxed);
+	PipelineCacheLog(
+	    "[kyty-lookup-segments] window=2000 gfx[drain_ms={:.1f} keyfast_ms={:.1f} released_lib_ms={:.1f} "
+	    "async_ms={:.1f} fore_ms={:.1f} other_ms={:.1f} total_ms={:.1f}] "
+	    "comp[drain_ms={:.1f} async_loop_ms={:.1f} nap_ms={:.1f} ease_ms={:.1f} fore_ms={:.1f} other_ms={:.1f} "
+	    "qscan_sub_ms={:.1f} total_ms={:.1f}] "
+	    "drain_total[calls={} ms={:.1f} items={}] takequeue[calls={} ms={:.1f} items_scanned={} hits={}]",
+	    gfx_drain, gfx_keyfast, gfx_released_lib, gfx_async, gfx_fore, gfx_other,
+	    gfx_drain + gfx_keyfast + gfx_released_lib + gfx_async + gfx_fore + gfx_other, comp_drain, comp_async,
+	    comp_nap, comp_ease, comp_fore, comp_other, comp_qscan,
+	    comp_drain + comp_async + comp_nap + comp_ease + comp_fore + comp_other, drain_calls, drain_ms, drain_items,
+	    take_calls, take_ms, take_items, take_hits);
+}
+
+class LookupSubTimer {
+public:
+	LookupSubTimer(bool enabled, LookupSeg seg)
+	    : m_enabled(enabled),
+	      m_seg(seg),
+	      m_started(enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {}) {}
+	~LookupSubTimer() {
+		if (m_enabled) AddLookupSegment(m_seg, std::chrono::steady_clock::now() - m_started);
+	}
+	LookupSubTimer(const LookupSubTimer&) = delete;
+	LookupSubTimer& operator=(const LookupSubTimer&) = delete;
+
+private:
+	bool m_enabled = false;
+	LookupSeg m_seg = LookupSeg::GfxOther;
+	std::chrono::steady_clock::time_point m_started {};
+};
+
+class LookupProfileGuard {
+public:
+	LookupProfileGuard(bool enabled, LookupSeg seg)
+	    : m_enabled(enabled),
+	      m_seg(seg),
+	      m_started(enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {}) {}
+	~LookupProfileGuard() {
+		if (!m_enabled) return;
+		AddLookupSegment(m_seg, std::chrono::steady_clock::now() - m_started);
+		NoteLookupCompleted();
+	}
+	LookupProfileGuard(const LookupProfileGuard&) = delete;
+	LookupProfileGuard& operator=(const LookupProfileGuard&) = delete;
+	void Switch(LookupSeg next) {
+		if (!m_enabled || next == m_seg) return;
+		const auto now = std::chrono::steady_clock::now();
+		AddLookupSegment(m_seg, now - m_started);
+		m_seg = next;
+		m_started = now;
+	}
+
+private:
+	bool m_enabled = false;
+	LookupSeg m_seg = LookupSeg::GfxOther;
+	std::chrono::steady_clock::time_point m_started {};
+};
+
 // Upstream streams the cache file in 1 GiB chunks, but a single serialized
 // payload is still bounded by the Vulkan driver's uint32_t size field. The
 // configured budget cannot exceed that driver cap.
@@ -4794,18 +4935,32 @@ void PipelineCache::QueueAsyncPipeline(const AsyncPipelineJob& job) {
 
 template <typename Matches>
 bool PipelineCache::TakeQueuedAsyncPipeline(Matches&& matches, AsyncPipelineJob* taken) {
+	const bool profile_enabled = LookupSegmentsEnabled();
+	const LookupSubTimer timer {profile_enabled, LookupSeg::TakeQueueTime};
+	auto& counters = LookupProfileCountersInst();
+	if (profile_enabled) counters.take_calls.fetch_add(1, std::memory_order_relaxed);
+	uint64_t examined = 0;
+	const auto counting = [&](const AsyncPipelineJob& job) {
+		if (profile_enabled) ++examined;
+		return matches(job);
+	};
 #if defined(ANYPS5_KYTY)
 	for (auto* jobs: {&m_rehydrate_jobs, &m_async_jobs, &m_async_sibling_jobs}) {
 #else
 	for (auto* jobs: {&m_async_jobs, &m_async_sibling_jobs}) {
 #endif
-		const auto job = std::ranges::find_if(*jobs, matches);
+		const auto job = std::ranges::find_if(*jobs, counting);
 		if (job != jobs->end()) {
 			if (taken != nullptr) *taken = *job;
 			jobs->erase(job);
+			if (profile_enabled) {
+				counters.take_items.fetch_add(examined, std::memory_order_relaxed);
+				counters.take_hits.fetch_add(1, std::memory_order_relaxed);
+			}
 			return true;
 		}
 	}
+	if (profile_enabled) counters.take_items.fetch_add(examined, std::memory_order_relaxed);
 	return false;
 }
 
@@ -4859,19 +5014,20 @@ void PipelineCache::EaseMemoryWhileWaiting(std::unique_lock<std::mutex>& lock) {
 }
 
 std::chrono::milliseconds PipelineCache::SyncCompileBudgetMs() {
-	// Parsed once: KYTY_SYNC_COMPILE_BUDGET_MS (default 2000; 0 = unlimited,
-	// preserving the previous unbounded waits).
+	// Parsed once: KYTY_SYNC_COMPILE_BUDGET_MS (default 4000; 0 = unlimited).
+	// Raised from 2000 after the 2026-12-10 budget experiments: tighter
+	// budgets skip producer dispatches whose stale outputs wedge the GPU.
 	static const std::chrono::milliseconds budget = [] {
 		const char* value = std::getenv("KYTY_SYNC_COMPILE_BUDGET_MS");
-		if (value == nullptr || value[0] == '\0') return std::chrono::milliseconds {2000};
+		if (value == nullptr || value[0] == '\0') return std::chrono::milliseconds {4000};
 		char*                 end      = nullptr;
 		const long long       parsed   = std::strtoll(value, &end, 10);
 		constexpr long long   maxValue = 3600000;
 		if (end == value || *end != '\0' || parsed < 0 || parsed > maxValue) {
 			PipelineCacheLog("sync pipeline budget: ignoring KYTY_SYNC_COMPILE_BUDGET_MS={} "
-			                 "(expected 0..{} ms), using 2000 ms",
+			                 "(expected 0..{} ms), using 4000 ms",
 			                 value, maxValue);
-			return std::chrono::milliseconds {2000};
+			return std::chrono::milliseconds {4000};
 		}
 		return std::chrono::milliseconds {parsed};
 	}();
@@ -4879,19 +5035,21 @@ std::chrono::milliseconds PipelineCache::SyncCompileBudgetMs() {
 }
 
 std::chrono::milliseconds PipelineCache::SyncFrameBudgetMs() {
-	// Parsed once: KYTY_SYNC_FRAME_BUDGET_MS (default 2000; 0 = disabled,
-	// i.e. no cumulative cap beyond the per-compile budget).
+	// Parsed once: KYTY_SYNC_FRAME_BUDGET_MS (default 8000; 0 = disabled,
+	// i.e. no cumulative cap beyond the per-compile budget). Raised from
+	// 2000 after the 2026-12-10 experiments (same rationale as the
+	// per-compile budget above; lookup-grind work is CLASS_G_LOOKUP).
 	static const std::chrono::milliseconds budget = [] {
 		const char* value = std::getenv("KYTY_SYNC_FRAME_BUDGET_MS");
-		if (value == nullptr || value[0] == '\0') return std::chrono::milliseconds {2000};
+		if (value == nullptr || value[0] == '\0') return std::chrono::milliseconds {8000};
 		char*                 end      = nullptr;
 		const long long       parsed   = std::strtoll(value, &end, 10);
 		constexpr long long   maxValue = 3600000;
 		if (end == value || *end != '\0' || parsed < 0 || parsed > maxValue) {
 			PipelineCacheLog("sync pipeline frame budget: ignoring KYTY_SYNC_FRAME_BUDGET_MS={} "
-			                 "(expected 0..{} ms), using 2000 ms",
+			                 "(expected 0..{} ms), using 8000 ms",
 			                 value, maxValue);
-			return std::chrono::milliseconds {2000};
+			return std::chrono::milliseconds {8000};
 		}
 		return std::chrono::milliseconds {parsed};
 	}();
@@ -5041,6 +5199,9 @@ void PipelineCache::NoteSyncBudgetExceeded(uint64_t hash, int64_t waited_ms, con
 }
 
 void PipelineCache::DrainAbandonedForegroundCompiles() {
+	const bool profile_enabled = LookupSegmentsEnabled();
+	const LookupSubTimer timer {profile_enabled, LookupSeg::DrainTotal};
+	if (profile_enabled) LookupProfileCountersInst().drain_calls.fetch_add(1, std::memory_order_relaxed);
 	if (m_foreground_compile.Cancelled() || !m_foreground_compile.HasAbandoned()) return;
 	// Harvesting destroys/creates driver objects; while this frame's sync
 	// budget is already exhausted that cost only deepens the stall that
@@ -5070,6 +5231,7 @@ void PipelineCache::DrainAbandonedForegroundCompiles() {
 		pipeline = {};
 	};
 	for (auto& abandoned: m_foreground_compile.TakeAbandoned()) {
+		if (profile_enabled) LookupProfileCountersInst().drain_items.fetch_add(1, std::memory_order_relaxed);
 		auto& pipeline = abandoned.pipeline;
 		if (!abandoned.harvestable || pipeline.pipeline == nullptr || pipeline.pipeline_layout == nullptr) {
 			destroy_partial(pipeline);
@@ -6103,6 +6265,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
                                                             bool                   native_bindings, bool ready_only,
                                                             MeshLayerWindow        layer_window) {
 	KYTY_FRAME_STAGE(PipelineLookup);
+	LookupProfileGuard lookup_profile {LookupSegmentsEnabled(), LookupSeg::GfxOther};
 	if (m_foreground_compile.Cancelled()) {
 		const auto* module = state.ps_active ? state.ps_input_info.stage.module : state.vertex_info[0].stage.module;
 		Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, module != nullptr ? module->info.shader_hash : 0);
@@ -6111,7 +6274,9 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	// A sync compile abandoned at the budget on an earlier frame kept
 	// running in the background; harvest it so this lookup hits the ready
 	// path instead of compiling a second copy.
+	lookup_profile.Switch(LookupSeg::GfxDrain);
 	DrainAbandonedForegroundCompiles();
+	lookup_profile.Switch(LookupSeg::GfxKeyFast);
 	const auto* colors        = targets.colors;
 	const auto& depth         = targets.depth;
 	const auto  vertex_info   = state.VertexStages();
@@ -6361,6 +6526,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 #if defined(ANYPS5_KYTY)
 		LogRuntimePipelineMiss("native_graphics", "sync", GraphicsPipelineKeyHash {}(key), stages[0]->info.shader_hash);
 #endif
+		lookup_profile.Switch(LookupSeg::GfxForeground);
 		const GuestClockHold clock_hold;
 		auto&                cached = m_native_graphics_pipelines[key];
 		cached.native_bindings      = true;
@@ -6392,6 +6558,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 			return &found->second;
 		}
 	}
+	lookup_profile.Switch(LookupSeg::GfxReleasedLib);
 	// Frame-budget memo (early): fail fast before released/library probes.
 	// Re-check the ready map first: the pipeline may have landed meanwhile.
 	if (SyncFrameExhaustedFor(budget_hash, "graphics-sync")) {
@@ -6467,6 +6634,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	const std::optional<std::chrono::steady_clock::time_point> sync_deadline = EffectiveSyncDeadline(
 	    sync_budget.count() > 0 ? std::optional {sync_wait_started + sync_budget} : std::nullopt,
 	    frame_wait.Deadline());
+	lookup_profile.Switch(LookupSeg::GfxAsyncWait);
 	if (m_async_handoff || ready_only) {
 #if defined(ANYPS5_KYTY)
 		if (allow_async && m_async_threads.empty()) {
@@ -6725,6 +6893,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		}
 	}
 
+	lookup_profile.Switch(LookupSeg::GfxForeground);
 	const auto started = std::chrono::steady_clock::now();
 	{
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
@@ -6751,6 +6920,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		                       GraphicsPipelineKeyHash {}(key), stall_hash);
 #endif
 	}
+	lookup_profile.Switch(LookupSeg::GfxOther);
 #if defined(ANYPS5_KYTY)
 	CaptureQueuedPipeline(key, command.GetShaders());
 #endif
@@ -7192,13 +7362,16 @@ PipelineCache::Pipeline* PipelineCache::TryGetComputePipeline(const ShaderComput
 PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info) {
 	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Compute)", profiler::colors::RedA100);
 	KYTY_FRAME_STAGE(PipelineLookup);
+	LookupProfileGuard lookup_profile {LookupSegmentsEnabled(), LookupSeg::CompOther};
 
 	if (m_foreground_compile.Cancelled()) {
 		const auto* module = input_info.stage.module;
 		Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, module != nullptr ? module->info.shader_hash : 0);
 		return nullptr;
 	}
+	lookup_profile.Switch(LookupSeg::CompDrain);
 	DrainAbandonedForegroundCompiles();
+	lookup_profile.Switch(LookupSeg::CompOther);
 	const auto& module = *input_info.stage.module;
 
 	const ShaderModule* const stages[] = {&module};
@@ -7247,6 +7420,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 			return nullptr;
 		}
 	}
+	lookup_profile.Switch(LookupSeg::CompAsyncLoop);
 	if (m_async_handoff) {
 		std::unique_lock lock(m_async_mutex);
 		for (;;) {
@@ -7290,11 +7464,16 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 			}
 			const auto drop_queued = [&] {
 				AsyncPipelineJob dropped {};
-				if (TakeQueuedAsyncPipeline(
-				        [&](const AsyncPipelineJob& job) {
-					        return job.compute && job.module != nullptr && job.module->id == module.id;
-				        },
-				        &dropped)) {
+				bool           taken = false;
+				{
+					const LookupSubTimer queue_timer {LookupSegmentsEnabled(), LookupSeg::CompQueueScan};
+					taken = TakeQueuedAsyncPipeline(
+					    [&](const AsyncPipelineJob& job) {
+						    return job.compute && job.module != nullptr && job.module->id == module.id;
+					    },
+					    &dropped);
+				}
+				if (taken) {
 #if defined(ANYPS5_KYTY)
 					if (dropped.released) {
 						m_rehydrating_compute.erase(module.id);
@@ -7326,11 +7505,14 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 				break;
 			}
 			AsyncPipelineJob stolen {};
-			if (TakeQueuedAsyncPipeline(
-			        [&](const AsyncPipelineJob& job) {
-				        return job.compute && job.module->id == module.id;
-			        },
-			        &stolen)) {
+			bool           taken = false;
+			{
+				const LookupSubTimer queue_timer {LookupSegmentsEnabled(), LookupSeg::CompQueueScan};
+				taken = TakeQueuedAsyncPipeline(
+				    [&](const AsyncPipelineJob& job) { return job.compute && job.module->id == module.id; },
+				    &stolen);
+			}
+			if (taken) {
 				m_async_pending_compute.erase(module.id);
 #if defined(ANYPS5_KYTY)
 				if (stolen.released) {
@@ -7348,7 +7530,11 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 				m_async_finished.notify_all();
 				break;
 			}
-			const auto liveness = ComputeDemandState(module.id);
+			ComputeDemandLiveness liveness {};
+			{
+				const LookupSubTimer queue_timer {LookupSegmentsEnabled(), LookupSeg::CompQueueScan};
+				liveness = ComputeDemandState(module.id);
+			}
 			if (ComputeDemandNext(liveness) == ComputeDemandAction::CompileFallback) {
 				// The demanded job vanished, errored, or has no worker left that
 				// can take it. Release our pending entry and queue copies, then
@@ -7397,16 +7583,20 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 			// One bounded nap, then re-evaluate the owner liveness above. A
 			// vanished job keeps m_async_pending_compute set, so waiting only
 			// for that flag would still wedge the render thread.
+			lookup_profile.Switch(LookupSeg::CompNap);
 			const auto wake_by = sync_deadline ? std::min(std::chrono::steady_clock::now() + WaitEasePeriod,
 			                                              *sync_deadline)
 			                                   : std::chrono::steady_clock::now() + WaitEasePeriod;
 			if (!m_async_finished.wait_until(lock, wake_by, [&] {
 				    return m_foreground_compile.Cancelled() || m_async_stopping || !m_async_pending_compute.contains(module.id);
 			    })) {
+				lookup_profile.Switch(LookupSeg::CompEase);
 				EaseMemoryWhileWaiting(lock);
 			}
+			lookup_profile.Switch(LookupSeg::CompAsyncLoop);
 		}
 	}
+	lookup_profile.Switch(LookupSeg::CompOther);
 	auto& pipeline = m_compute_pipelines[module.id];
 #if defined(ANYPS5_KYTY)
 	if (TakeReleasedCompute(module.id)) {
@@ -7444,6 +7634,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 		ShaderDbgDumpInputInfo(input_info);
 	}
 
+	lookup_profile.Switch(LookupSeg::CompForeground);
 	const auto started = std::chrono::steady_clock::now();
 	// Close the async-wait segment; the foreground segment below opens (and
 	// debits) its own, so the frame total is not double counted.
@@ -7525,6 +7716,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 		NoteDriverCacheWritten(compiled->driver_cache_written);
 		pipeline = std::move(compiled->pipeline);
 	}
+	lookup_profile.Switch(LookupSeg::CompOther);
 #if defined(ANYPS5_KYTY)
 	NoteInstalledComputeReady(module.id, pipeline);
 #endif
