@@ -1459,7 +1459,19 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		                                          input_info.workgroup_counts[0], input_info.workgroup_counts[1],
 		                                          input_info.workgroup_counts[2]);
 		OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, false);
-		vk_buffer.dispatchIndirect(scratch_buffer->Handle(), scratch_offset);
+		// Class R gate (same policy as DispatchIndirect): the pass clamps the
+		// grid, but the shader loops over buffer data the producer may not
+		// have written this frame (op-ts capture: fb3ca6c727da6121 wedged
+		// here). Skip in suspect frames; the guest re-issues next frame.
+		if (m_context.GetPipelineCache().AnySyncBudgetSkipWithinFlips(64)) {
+			LOGF("GPU: skipped indirect-threads dispatch shader 0x%016llx (suspect args window; "
+			     "stale/unwritten producer data?)\n",
+			     static_cast<unsigned long long>(program.shader_hash));
+			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
+			                      program.shader_hash);
+		} else {
+			vk_buffer.dispatchIndirect(scratch_buffer->Handle(), scratch_offset);
+		}
 		OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, true);
 	}
 	if (GpuBreadcrumbs::Enabled()) {
