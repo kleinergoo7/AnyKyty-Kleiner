@@ -638,3 +638,624 @@ independently (differential tests, focused experiments) in parallel.
 - Master plan §15 merged at next checkpoint; STATUS.md updated per run.
 - Safety unchanged: one ring timeout stops the test; evidence preserved.
 
+## 16. Wave-2 documentation sync (2026-12-10, HEAD `34a0044774`)
+
+Append-only sync against `git log` on `experimental/engine-native-backend`
+(HEAD `34a00447743d14973b1150be4c982e6b668028f5`) and the run ledger in
+`phase8-20261208/STATUS.md` (tail through run 6782; runs 6783–6791 verified
+from their evidence dirs). Corrections to earlier sync notes are recorded
+in §16.5. Effort split unchanged (§14/§15): ~70% L3 / 20% L2 / 10% stability.
+
+### 16.1 Wave-2 landed (committed)
+
+- **Visibility shadow hookup** (`813abf4be0`, refined `79b50c4843`,
+  `34a0044774`): integrated in `RenderExecutor::DispatchIndirectThreads`.
+  `KYTY_VISIBILITY_SHADOW=1` shadows every 64th fb3c
+  (`fb3ca6c727da6121`) dispatch against the guest result (sampled dispatches
+  stay shadow+guest even in replace mode, as a live oracle).
+  `KYTY_VISIBILITY_REPLACE=1` is evidence-gated replacement: non-sampled
+  dispatches may replace only with the ENC2 builder-RA conjunction and
+  `>=64` prior shadow comparisons (`kVisEvidenceMin = 64`); descriptor/
+  capacity/readback failures fall back with counted buckets, never silently.
+- **L3 builder-token shadow, pre-PM4 seam phase 1** (`813abf4be0`):
+  `sceAgcCbDispatch` mints a shadow token *after* the PM4 packet is emitted
+  (the packet is always emitted; nothing is suppressed in phase 1). Minting
+  originally required 1x1x1 geometry + builder RA `0x9330eb6`; `79b50c4843`
+  ungates the RA (that gate produced zero tokens — the RA in this TU is the
+  CP-side caller class, e.g. `0x2f91f70`) so every 1x1x1 dispatch mints and
+  the CP-side token match (token RA, derived `data_addr`, and re-proven
+  `shader_hash == 817d…`) is the discriminator. Token sink:
+  `AgcDriverL3BuilderShadowRecord_nid_no_patch` in KytyShim `EntryGpu.cpp`.
+- **Strong-symbol fix** (`34a0044774`): the token declaration changes from
+  weak to strong — a weak undefined symbol stays null across the PRX/NID
+  loader boundary and the mint never fires. Same commit adds the VIS
+  S-layout dump (first 48 words of the staging buffer).
+- **L3 modules** (`deee313abc`): visibility compaction, meshlet decode, and
+  native render graph landed as host-differential-tested standalone modules
+  (enable/host tests per STATUS: visibility 396/0, meshlet 2591/0,
+  render graph 21/21 before later expansions). Prefix-scan preamble/shadow
+  groundwork: `18c0d83354`, `b257127c0b` (GPU preamble dispatch, live-A
+  reads, status word); args-gen hookup at `d812658a`: `cf3d4e0a41`
+  (shadow + env-gated replacement, fallback-safe).
+
+**Not committed at HEAD (dirty tree at sync time — do not cite as landed):**
+meshlet shadow classification (`KYTY_MESHLET_SHADOW=1`, default off,
+`ValidateMeshletDesc`-only bucket counters in `renderDraw.cpp`) and the
+render-graph record+match production wiring (`RenderGraphRecorder::
+RecordSubmit` expansions in `renderGraph.cpp/.h` plus the `RecordSubmit`
+call in KytyShim `EntryGpu.cpp`) exist only as uncommitted working-tree
+changes on top of `34a0044774`. They require a commit + build before any
+evidence claim. The standalone render-graph seam
+(`RegisterRenderGraphRecorderSeam`/`MakeRenderGraphRecorderSeam`) is in
+HEAD via `deee313abc`; production recording is not.
+
+### 16.2 Stale-replay harness bug (runs 6788/6790) — fixed, private harness
+
+Evidence: runs 6788 and 6790 both “completed” in ~13 s wall
+(21:12:37–21:12:50 and 21:13:01–21:13:14) yet carry a `game.log` byte-
+identical (same MD5) to run 6787’s and a frame profile identical to
+6787’s (3169 frames / 294.888 s). Root cause, verified in the private
+harness (not repo code):
+
+- `run_session.py` scanned the previous session’s `game-*.log` tail, so a
+  prior run’s ring/device-lost lines matched the new session’s fatal
+  patterns and aborted it instantly (false abort).
+- `run_bench_cache.sh` copied the newest game log / FrameProfile without a
+  freshness check, silently replaying the previous run’s evidence as the
+  new run’s.
+
+Fixes applied to the private harness: `run_session.py` records baseline
+log sizes at spawn and only scans growth beyond baseline in a log created
+after session start (comment in-tree cites runs 6788/6790);
+`run_bench_cache.sh` copies only a game log / FrameProfile with mtime
+after run start (−5 s skew) and warns otherwise. Post-fix run 6791
+produced a distinct fresh log/profile (389.739 s profiled), validating
+the guard. **Rule: freshness-guard every future evidence copy** (log,
+profile, kernel window, screenshots) against the run’s start epoch;
+a copy that fails the guard is absent evidence, never replayed evidence.
+
+### 16.3 Current blockers (ranked) and ordered gates to G1
+
+1. **fb3c device-side corruption** — still wedging (6791: op-ts candidate
+   `fb3ca6c7` tick 57131, ring gfx timeout soft-recovered, device lost).
+   Host transition logs show zero upload/download/evict/forget transitions
+   on watched SRT targets before wedges (6782); the corrupting transition
+   is device-side only (deferred-replay window move / BDA slot divergence
+   class), invisible to host logs. SRT layout corrected along the way:
+   `+88 = 0`, `+96 = 1.0f` — D/E pointers are descriptor-encoded
+   (Base48 in ShaderBufferResource qword pairs), not raw heap qwords.
+2. **Prefix-scan replacement-flip evidence (L3-C1)** — shadow B-scan clean
+   (`dwordsBscan=0`, prestatus ok; A-region off=24 mismatch is a
+   compare-time overwrite artifact), but `replaced>0` not yet observed:
+   817d binds are rare pre-fb3c-death, and 6791’s token queue was empty
+   (`empty=7 matched=0`). Flip requires a bind-rich run with both
+   init and merge branches exercised.
+3. **Flood compile storms / watchdog terminations** — long frames remain
+   compile-wait bound (6791: 116.8 s first frame, 20.4 s max post-startup
+   frame, 8494 skipped ops); several zero-ring 600 s runs still end via
+   watchdog/guest termination instead of completing.
+4. **Frozen scene frame** — scene frames present but frozen/corrupt;
+   actual rendered 3D ≈ 0.2 FPS. Player-controlled gameplay (G1) not
+   demonstrated. No loading/presentation throughput figure is gameplay
+   evidence (§0, §16.4).
+
+Ordered gate list toward G1: (1) **name the fb3c corrupting transition**
+(device-vs-backing D/E peek at bind joined by tick; descriptor-decoded
+SRT watch targets) → (2) **flip prefix-scan L3-C1** (clean shadow, both
+branches, RA∧hash, `replaced>0`, PM4-elimination counters moving) →
+(3) **argsgen/visibility evidence** (shadow compares at/above evidence
+thresholds with mismatches → 0; replacement counters, fallback buckets
+accounted) → (4) **builder-token suppression phase 2** (suppress the PM4
+packet at the pre-PM4 seam only after token matches are proven non-empty;
+fallback-safe) → (5) **900 s gate run** (zero ring; one timeout stops
+the run) → (6) **four-toolchain rebuilds + two independent reviews**,
+then G1 assessment (3–5 actual rendered FPS, player-controlled).
+
+### 16.4 Evidence hygiene (binding)
+
+- Report **cold / warm / steady-state separately**; actual rendered FPS
+  with frame times, compile counts, skip counts. Never present
+  loading/presentation FPS as gameplay FPS or as evidence of a rendering
+  improvement (6791’s profile states this explicitly: “rendering: failed
+  … FPS does not demonstrate a rendering improvement” — its 10.89 fps
+  profile figure is not a gameplay claim).
+- **Ring-timeout stop rule:** one ring timeout ends the individual test
+  run for investigation; evidence is preserved at the stop, no repeated
+  stress loops against a wedged GPU (§13 Amendment 7).
+- Freshness-guard all evidence copies (§16.2); every skip counted and
+  logged; no fabricated counters/frames.
+
+### 16.5 Corrections to prior sync notes
+
+- Strong-symbol fix hash is **`34a0044774`** (HEAD), not `934a0044…` as
+  stated in the originating sync brief; `git log` shows no such commit.
+- §0 header branch (`experimental/native-backend-backend`) is stale;
+  actual branch is `experimental/engine-native-backend`. Noted here
+  rather than rewritten (append-only §16).
+- STATUS.md tail ended at HEAD `06cf8fd4+` / run 6782; commits
+  `813abf4be0`…`34a0044774` and runs 6783–6791 postdate it. The appended
+  STATUS entry (2026-12-10) supersedes those tail lines.
+- Meshlet shadow classification and render-graph record+match wiring are
+  uncommitted working-tree changes at HEAD (§16.1), not landed commits.
+
+## 17. Wave-2 uncommitted batch sync + run 6791 verdict (2026-12-10, HEAD `34a0044774`)
+
+Append-only sync. HEAD remains `34a0044774` on
+`experimental/engine-native-backend`; **no wave-2 batch item below is
+committed**. Verified here against `git status --porcelain` (42 tracked
+files modified, +6664/−356, plus 7 untracked: 5 native-backend test files,
+`scripts/test_tool_freshness.py`, `docs/dev/experimental/GATE_900S.md`),
+`git log --oneline -5`, and `df`. Items sourced only from the originating
+workstream briefs (EVIDENCE-6791 / main-session reports) are marked
+*(brief)* and were not independently re-run in this docs-only sync.
+
+### 17.1 Wave-2 uncommitted batch inventory (grouped, all uncommitted)
+
+| Group | Files (working tree) | State |
+|---|---|---|
+| L3 module evidence APIs | `visibility.cpp/.h`, `prefixScan.cpp/.h`, `argsGen.cpp/.h` (+351/+233 argsGen, +198/+136 visibility, +162/+208 prefixScan) | Expanded evidence APIs; see §17.4 host counts *(brief)* |
+| Consumer wirings | VIS-WIRE / PREFIX-WIRE / ARGSGEN-WIRE in `renderCompute.cpp` (+385/−73), `renderDraw.cpp` (+152), `EntryGpu.cpp` (+773/−10), `Settings.cpp` (+73; `KYTY_VISIBILITY_{SHADOW,REPLACE}`, `KYTY_PREFIXSCAN_{SHADOW,REPLACE,PROBE}`, `KYTY_ARGSGEN_{SHADOW,REPLACE}`, `KYTY_MESHLET_SHADOW`, `KYTY_RENDER_GRAPH_FILE`, `KYTY_DEFERRED_*` registered — verified by grep) | Env-gated shadow/replace wiring; flips pending evidence (§17.5) |
+| Gating fixes pending | GATE-FIX-ALL B1/B2/B3 in `pipelineCache.cpp/.h` (+519/+230), `pipelineManifest.cpp`, `bufferCache.cpp/.h`, `faultManager.cpp/.h`, `renderContext.cpp` | In flight *(brief)*; corresponds to GATING-REVIEW ledger §17.3 |
+| ENC phase-1 token + phase-2 plumbing | `EntryGpu.cpp` L3 shadow token (`L3ShadowToken`, CP ack registry 8192 slots, `kL3MaxSuppressCandidatesPerWalk=64`), `Dispatch.cpp` (+8) | Phase 1 mint-after-emit (landed `813abf4be0`/`79b50c4843`/`34a0044774`); phase-2 = would-suppress *decision logging only* — verified in-tree comment: "no env combination suppresses a packet", nothing excised/substituted |
+| ENC-FIX pending | (same `EntryGpu.cpp`) | Fix in flight for ENC-REVIEW MAJOR-1/2/3 *(brief)* |
+| Render-graph record/match + RG-FIXES | `renderGraph.cpp/.h` (+388/+215) | Production `RecordSubmit` wiring still uncommitted (§16.1 stands); mutable-compile bug fixed+verified *(brief)*, §17.3 |
+| Meshlet shadow | `renderDraw.cpp` (`KYTY_MESHLET_SHADOW`) | Classification only, default off; uncommitted |
+| DEFER queue+drain+manifest+B1-fix | `pipelineCache.cpp/.h`, `pipelineManifest.cpp` (`KYTY_DEFERRED_DRAIN_BUDGET`, `..._MAX_ENTRIES`, `..._MAX_TICKS`) | DEFER-REVIEW B1 fixed *(brief)*; queue/drain/manifest present in tree |
+| BDA G1/G2 registration fixes + BDA-S3 drain-before-evict | `bufferCache.cpp/.h`, `faultManager.cpp/.h` | S3 in tree *(brief)*; **BDA-S4 spec'd only, not implemented** |
+| Broker F1–F7 | `resourceBroker.cpp/.h`, `commandTemplate.cpp`, `productionBroker.h`, `templateStore.cpp/.h` | In tree *(brief)* |
+| Template store caps/durability | `production/templateStore.cpp/.h` (+156/+5) | Caps + atomic durability in tree *(brief)* |
+| Tool freshness | `scripts/seed_merge.py` (+167/−26), `tools/frame-profile.py` (+66/−3), untracked `scripts/test_tool_freshness.py` (471 lines, 2 test functions) | Harness wiring landed in private harness (§16.2); reported 26/26 tests *(brief, count unverified here — see §17.6)* |
+| CI guard rewrite + workflow wiring pending | `scripts/ci/check-shipped-spirv.sh` (+257/−72), `package.sh`, `package-windows.sh` | Script rewritten in tree; workflow wiring pending at first check (no `.github/workflows/` change), but by end of this sync concurrent work had modified `.github/workflows/manual-windows.yml` + `release.yml` and `KytyShim/src/Config.cpp` (not this sync) — wiring in flight, uncommitted |
+| Env-registry fix pending | `Settings.cpp` | Fix pending *(brief)*; stale-warning hygiene §17.6 |
+| Label-diag pending | (no dedicated file in `git status`) | Pending *(brief)*; unverified in tree |
+| Docs (other owners, not this sync) | `CLASS_R_DEEPDIVE.md`, `POLARIS_KERNELS.md`, `PROGRESSION_ANALYSIS.md`, `l3/{ENCLOSING_ROUTINES_2,MESHLET,RENDER_GRAPH}.md`, untracked `GATE_900S.md` (437 lines; header verified: gate = ≥3 actual FPS, ≥900 s steady player-controlled, zero ring/device-loss/watchdog/skips) | In tree, uncommitted |
+| Disk reclamation | — | `noble-linux-instr` absent under `/mnt/hdd` (verified); `/` 11G free (verified, matches brief); **`/mnt/hdd` now 166G available per `df` — contradicts brief's 79G** (see §17.6) |
+
+Submodule entries `3rdparty/jxrlib`, `3rdparty/tracy` show modified with
+0-line diffs (pointer-only; do not cite as content changes).
+
+### 17.2 Run 6791 verdict (fresh; per EVIDENCE-6791 + main, corroborated by §16/STATUS)
+
+- **Freshness:** post-fix fresh log/profile (389.739 s profiled), not a
+  6788/6790-style replay (§16.2). Guard validated.
+- **Wedge:** fb3c still wedges — op-ts candidate `fb3ca6c7` tick **57131**,
+  ring gfx timeout soft-recovered 21:20:44 *(time per brief; tick/wedge
+  corroborated by §16.3)*, device lost.
+- **Builder token:** queue **empty 7/7** (`empty=7 matched=0`); token mint
+  still **undemonstrated** end-to-end. Builder rows at tick 53108 vs CP
+  checks **+175** lag *(brief)*.
+- **Expected-data default stale:** in-tree default is `0xa8f5600`
+  ("run-6768 817d cluster", verified `EntryGpu.cpp:970`) vs deterministic
+  `0xa957a00` *(brief)*. Override exists and is verified in-tree:
+  `KYTY_L3_BUILDER_SHADOW_DATA_ADDR` parsed via `strtoull(...,0)`.
+  Run 6792 must pass the override explicitly (§17.5).
+- **VIS identification:** ident + S-layout dump fired; `word0=0x34333231`
+  ("1234" LE pattern) *(brief; dump mechanism landed `34a0044774`)*.
+  **48B slot hypothesis unproven**; s-dump retained for follow-up.
+- **Prefix shadow:** A-artifact only (B-scan clean, A-region off=24
+  compare-time overwrite — §16.3); no clean both-branch shadow yet.
+- **Writer-candidates:** 0 — watch armed only 1 tick pre-wedge *(brief)*;
+  too late to attribute. Early-watch arming required in 6792.
+- **Skips:** 8494 skipped ops (corroborated §16.3).
+- **FPS:** presentation figure is **not** gameplay. Brief cites **16.02 fps
+  presentation** vs §16.4's **10.89 fps profile figure** — both loading/
+  presentation throughput; actual 3D ≈ **0.2 fps**, scene frozen per
+  FROZEN-FRAME H-E *(brief)*. Figure discrepancy flagged in §17.6; neither
+  number is a gameplay claim (§0 binding).
+
+### 17.3 Review findings ledger
+
+| Finding | State |
+|---|---|
+| DEFER-REVIEW B1 | Fixed *(brief)* — in-tree with DEFER batch §17.1 |
+| GATING-REVIEW B1/B2/B3 | Fix in flight (GATE-FIX-ALL, §17.1) *(brief)* |
+| RG-MESH-REVIEW | Fixed *(brief)* |
+| ENC-REVIEW MAJOR-1/2/3 | Fix in flight (ENC-FIX, §17.1) *(brief)* |
+| renderGraph mutable-compile bug | Fixed + verified *(brief)* |
+
+No review artifacts were located under `docs/dev/` by grep for these IDs
+in this sync (only historical F1/F5/F6 references); states above rest on
+the workstream briefs and are marked *(brief)* accordingly.
+
+### 17.4 Host-test status (all pre-main-build, standalone g++)
+
+Reported *(brief; not re-run in this docs-only sync)*: prefixScan **100**,
+argsGen **246424**, visibility **432**, meshlet **2591**, renderGraph
+**ALL PASS** (standalone g++); freshness tools **26/26**. Untracked test
+files present in tree: `prefixScanTest.cpp` (580 lines), `argsGenTest.cpp`
+(737), `visibilityTest.cpp` (298), `meshletTest.cpp` (365),
+`renderGraphTest.cpp` (455); `tests/CMakeLists.txt` +53 wires them.
+**In-tree ctest suite pending main build** — no count here is a built-tree
+result. Note visibility 432 supersedes §16.1/STATUS's 396 (expanded
+uncommitted test; §17.6).
+
+### 17.5 Blockers ranked + ordered next gates
+
+1. **fb3c device-side corruption** (6791 tick 57131; zero host transitions
+   6782; D/E descriptor-encoded, SRT +88=0/+96=1.0f) — token mint also
+   undemonstrated (empty 7/7), so ENC phase-2 cannot be evaluated yet.
+2. **GATE-FIX-ALL / ENC-FIX fixes in flight** — gating correctness blocks
+   trustworthy flips; ENC MAJORs block token-suppression arguments.
+3. **Prefix/argsgen/visibility flip evidence** — shadow A-artifact only;
+   `replaced>0` unobserved; both-branch shadow not yet clean.
+4. **Flood compile storms / watchdog terminations** (8494 skips in 6791;
+   §16.3) and **frozen scene** (~0.2 actual FPS; G1 not demonstrated).
+
+Ordered gates: (1) **main build of the wave-2 batch** (ctest suite §17.4)
+→ (2) **commit batch** (per-group, this inventory) → (3) **evidence run
+6792** with `KYTY_L3_BUILDER_SHADOW_DATA_ADDR` override (§17.2), VIS probe
+(S-dump analysis), and **early watch arming** (≫1 tick pre-wedge) →
+(4) **flips** (prefix L3-C1, then argsgen/visibility, each on clean
+both-branch shadow + RA∧hash + counters moving) → (5) **BDA-S4**
+implementation (S3 done, S4 spec'd) → (6) **900 s gate** per
+`GATE_900S.md` (≥900 s steady player-controlled ≥3 actual FPS, zero ring/
+device-loss/watchdog/skips; one ring stops the run) → four-toolchain +
+two reviews → G1 assessment unchanged (§16.3 tail).
+
+### 17.6 Evidence hygiene + contradictions found in this sync
+
+- **PRX identity not logged in artifacts** — PRX-LOG logging pending
+  *(brief)*; run verdicts must not cite an assumed PRX hash.
+- **Env-registry stale warnings** — fix pending *(brief)*; warnings in
+  existing logs are not evidence of env misconfiguration until fixed.
+- **Freshness guards now in harness + tools** — private harness guards
+  (§16.2) plus in-tree `seed_merge.py`/`frame-profile.py` freshness
+  handling and `test_tool_freshness.py`; rule unchanged: freshness-guard
+  every evidence copy vs run-start epoch.
+- **Contradictions flagged (not silently resolved):**
+  1. Disk: brief "79G free on /mnt/hdd" vs `df` **166G available** at sync
+     time (`/` 11G matches brief). Reclamation may have freed more after
+     the brief; use 166G as current, re-check before citing either.
+  2. Run 6791 FPS: brief **16.02 presentation fps** vs §16.4 **10.89 fps
+     profile figure**. Different counters presumed; both non-gameplay.
+     Reconcile from the 6791 profile before citing either in future.
+  3. Visibility host count: §16.1/STATUS **396** vs brief **432**
+     (uncommitted expanded test). 432 is the later figure; unverified here.
+  4. Freshness "26/26": untracked test file has 2 top-level test functions;
+     26 presumably counts internal cases *(brief)* — unverified here.
+  5. §0 header branch (`experimental/native-backend-backend`) remains
+     stale vs actual `experimental/engine-native-backend` (already noted
+     §16.5; not rewritten, append-only).
+  6. §16.1 “meshlet shadow + render-graph RecordSubmit uncommitted” —
+     **still true** at this sync (files `M`, no new commit); not a
+     contradiction, recorded so §16 is not misread as landed.
+
+## 18. Wave-3 checkpoint — post-6791 (2026-12-10, HEAD `34a0044774`)
+
+Append-only checkpoint. DOCS ONLY: no code, build, or game/GPU run by
+this sync. HEAD remains `34a0044774` on
+`experimental/engine-native-backend`; **nothing in wave-3 below is
+committed and the main build has NOT run** (§18.4). Snapshot taken
+2026-12-10 21:54 CET: `git status --porcelain | wc -l` = **75**
+(67 tracked modified + 8 untracked: 6 native-backend `*Test.cpp`
+incl. `productionTestStubs.cpp`, `scripts/test_tool_freshness.py`,
+`docs/dev/experimental/GATE_900S.md`); `git diff --stat` tail
+**67 files changed, 12314 insertions(+), 646 deletions(-)**.
+Insertion/deletion totals were still moving during this sync
+(12201/644 → 12314/646 — concurrent editors active); re-verify at
+land/commit time and do not cite §17.1 per-file +/- figures as
+current. `df`: `/` **11G free** (98% full), `/mnt/hdd` **168G
+available** (supersedes §17.6's 166G; §18.6.7). Items sourced from
+workstream reports are marked *(brief)*; items checked in-tree in
+this sync are marked *(verified)*. In-flight items are labelled as
+such — nothing below marked in-flight is landed evidence.
+
+### 18.1 Wave-3 inventory grouped (post-6791, all uncommitted)
+
+- **GATE-FIX-1/2** *(brief)*: gating fixes over the §17.1
+  GATE-FIX-ALL B1/B2/B3 groundwork. Gate fallbacks counter-clean per
+  PM4-AUDIT-2 *(verified, `PM4_COUNTERS.md` §7.2)*.
+- **ENC chain** *(brief; TOKEN-DERIVE verified in-tree)*:
+  M1 peek/pop; **TOKEN-DERIVE record-all** mint (every 1x1x1 stub30
+  dispatch recorded with RA + builder-derived `data_addr` as-is,
+  `EntryGpu.cpp:1171ff` *(verified)*); KIND2-WIRE;
+  **TOKEN-FIX-6792 stale-drop** (in flight; see TOKEN-CHAIN-REVIEW,
+  §18.2 — 6792 run must discriminate staleness by evidence, not
+  pre-filter).
+- **BDA-S4 + FIX** *(brief)*: S4 now implemented + fix in tree
+  (supersedes §17.1 “spec'd only”, §18.6.3). Builds on
+  BDA-S3 drain-before-evict (§17.1).
+- **DEFER** *(brief)*: queue/drain/fix in tree; **REPLAY-1 capture**
+  done; **REPLAY-2 in flight**; **DEFER1-REVIEW BLOCKER B1** open —
+  deque-erase self-pointer corruption; fix queued (shared_ptr
+  indirection + sig coverage M1-parts, est. M2). Distinct from the
+  §17.3 DEFER-REVIEW B1 (fixed); do not conflate (§18.6.9).
+  `DEFERRED_REPLAY_BUDGET` / `DEFERRED_REPLAY_MAX_AGE` settings
+  pending DEFER-REPLAY-2 *(verified absent by grep;
+  `KYTY_DEFERRED_DRAIN_BUDGET` is registered, `Settings.cpp:52`)*.
+- **Broker/template lifetimes** *(brief)*: S1/S2/S3/S6, DRAW-UNIFY,
+  SWAP-TEMPLATE / COMPUTE-TEMPLATE / TEMPLATE-PATH, FIND-COPY,
+  thread-safety hardening. LIFETIME-REVIEW found no reachable
+  blocker; its M1–M4 fixes are **in flight** (§18.2).
+- **Label diagnostics** *(brief)*: LABEL-DIAG / MEMSEMA / WATCHDOG
+  (supersedes §17.1 “pending, unverified in tree”, §18.6.5).
+- **CI W1-W7 complete** *(brief; 6 `.github/workflows/*.yml` files
+  modified in current `git status` — verified)*: supersedes §17.1
+  “workflow wiring pending” (§18.6.4).
+- **Settings registry** *(brief)*: **214 green**, settings checker
+  exit 0 (§18.3); except the two DEFER-REPLAY-2 settings above.
+  Supersedes §17.1/§17.6 “env-registry fix pending” (§18.6.4).
+- **Harness**: env forwarding + freshness guards (§16.2/§17.6
+  stand; `seed_merge.py`/`frame-profile.py` + private harness).
+- **Seed sweep** *(brief)*: seed re-sweep in wave; auto-merge
+  contract unchanged (§14).
+- **Disk state** *(verified)*: `/` 11G free; `/mnt/hdd` 168G
+  available at snapshot.
+
+### 18.2 Review ledger update
+
+| Review | Outcome (this checkpoint) |
+|---|---|
+| BDA-S4-REVIEW | B1 blocker **fixed** *(brief)* |
+| GATE-FIX-REVIEW-2 | **Verified**; MAJOR-1/2 fixed by GATE-FIX-2 *(brief)* |
+| DEFER-REVIEW | **Fixed** *(brief)* — this is the §17.3 B1; separate from DEFER1-REVIEW below |
+| TOKEN-CHAIN-REVIEW | **2 BLOCKERS**: stale-head wedge → TOKEN-FIX-6792; RA contradiction → 6792 discriminates, **DO NOT pre-filter** *(brief)* |
+| TEMPLATE-WIRE-REVIEW | M1/M2/M3 → FIX-A/B **in flight** *(brief)* |
+| LIFETIME-REVIEW | **No reachable blocker**; M1–M4 fixes **in flight** *(brief)* |
+| DEFER1-REVIEW | **BLOCKER B1** (deque erase self-pointer corruption); fix queued: shared_ptr indirection + sig coverage M1, est. M2 *(brief)* |
+| PM4-AUDIT-2 | **Clean**; D1/D3 implications for gate runs *(verified in-tree, `PM4_COUNTERS.md` §7)*: D1 = thin/fill denominator holes inflate `native_pct` (§7.5); D3 = prefix/argsgen gates need SHADOW+REPLACE together (§7.5, §18.5/§18.6.8) |
+
+### 18.3 Host-test status (standalone, pre-main-build)
+
+Reported in workstream summaries *(brief; NOT re-run in this
+docs-only sync — no build was run)*:
+
+| Suite | Count |
+|---|---|
+| prefixScan | 396 |
+| argsGen | 606463 |
+| visibility | 432 |
+| meshlet | 2591 |
+| renderGraph | 70 |
+| adapter | 46 |
+| production | 101 stock / 114 ANYPS5 variant |
+| freshness tools | 26/26 |
+| settings checker | exit 0 (214 registered) |
+
+Supersedes §17.4 figures (prefix 100, argsGen 246424, renderGraph
+“ALL PASS”) — §18.6.2. Visibility 432 stands (§17.4). **In-tree
+ctest suite still pending the first main build (§18.4)** — no count
+here is a built-tree result.
+
+### 18.4 Pre-build state
+
+**BUILD-PREP PASS** *(brief)*: no compile blockers found statically.
+Caveats: the settings checker was red at sweep time and is now green
+(214, §18.3); one POLARIS blank-line nit outstanding *(brief)*.
+**The build has NOT yet run — the first compile of the wave-2/3
+batch is the next milestone** (§18.5 step 2). Do not cite any
+host count in §18.3 as ctest evidence.
+
+### 18.5 Ordered next gates (backbone unchanged, order updated)
+
+1. **Land editors** — all in-flight items above reach a stable tree
+   (incl. TOKEN-FIX-6792, FIX-A/B, LIFETIME M1–M4, DEFER1-B1 fix,
+   DEFER-REPLAY-2 settings).
+2. **Serialized build** (single build lock; first compile, §18.4).
+3. **Fix-up** — compile/link fallout only, no scope additions.
+4. **ctest** — in-tree suite (§18.3 counts are the expectation,
+   not the result).
+5. **Commit batch** — per-group commits; **split `EntryGpu.cpp`
+   ENC/RG hunks** into separate commits (ENC chain vs
+   render-graph RecordSubmit wiring).
+6. **Deploy** (PRX set to the test harness).
+7. **6792 evidence run** — envs **SHADOW+TRACE+ORIGINS mandatory**
+   for the token chain; **token addr override no longer needed**
+   post-TOKEN-DERIVE telemetry *(verified, `EntryGpu.cpp:981ff,
+   1171ff`)*; do not pre-filter (TOKEN-CHAIN-REVIEW, §18.2); VIS
+   probe layouts from **VIS-LAYOUT-RE**; early watch arming (§17.2).
+8. **Flips per evidence** — prefix (L3-C1), then argsgen/visibility;
+   each on clean shadow + RA∧hash + PM4 counters moving, with
+   **SHADOW+REPLACE together** (D3, §7.5).
+9. **DEFER-REPLAY-2/3 validation** (incl. the two pending settings).
+10. **900 s gate** per `GATE_900S.md` (≥900 s steady
+    player-controlled ≥3 actual FPS, zero ring/device-loss/
+    watchdog/skips; one ring stops the run) — noting D1/D3 caveats
+    (§18.2) → four-toolchain + two reviews → G1 unchanged (§16.3).
+
+### 18.6 Contradictions / superseded §17 claims
+
+1. **Token override (§17.2, §17.5): superseded.** §17 required
+   `KYTY_L3_BUILDER_SHADOW_DATA_ADDR` explicitly for 6792 because
+   the expected-data default was stale. Post-TOKEN-DERIVE the mint
+   records RA + builder-derived `data_addr` as-is and the expected
+   address is telemetry-baseline only *(verified,
+   `EntryGpu.cpp:981ff, 1171ff`)* — override no longer needed, and
+   pre-filtering by it is prohibited by TOKEN-CHAIN-REVIEW (§18.2).
+2. **Host counts (§17.4): superseded** — prefix 100→396, argsGen
+   246424→606463, renderGraph “ALL PASS”→70; adapter (46),
+   production (101/114), settings checker (214) are new rows.
+   Visibility 432 unchanged.
+3. **BDA-S4 (§17.1 “spec'd only, not implemented”): superseded** —
+   BDA-S4 + FIX in tree *(brief)*.
+4. **CI wiring + env-registry (§17.1 “pending”): superseded** — CI
+   W1-W7 complete, settings 214 green (§18.1).
+5. **Label-diag (§17.1 “pending, unverified”): superseded** —
+   LABEL-DIAG/MEMSEMA/WATCHDOG in wave-3 inventory *(brief)*.
+6. **Gate order (§17.5 build→commit→6792→…→BDA-S4): superseded**
+   by §18.5 (editors land first, BDA-S4 before build, DEFER-
+   REPLAY-2/3 before the 900 s gate, EntryGpu split commit).
+7. **Disk (§17.6): partially superseded** — `/mnt/hdd` 166G→**168G**
+   at this snapshot (churn; re-check before citing). `/` 11G
+   unchanged. The §17.6 flag (brief's 79G vs df) remains unresolved
+   history; cite df, not the brief.
+8. **GATE_900S env nuance (already corrected upstream)**: §17.5
+   cited the 900 s gate without the D3 caveat. `PM4_COUNTERS.md`
+   §7.5 D3 *(verified)* corrects `GATE_900S.md` §1.7's former
+   “no in-code shadow-evidence minimum” for prefix-scan/argsgen:
+   replace gates require **SHADOW=1 together with REPLACE=1**
+   (≥64 ok compares, 0 mismatches); replace-only never opens. D1
+   (§7.5) likewise qualifies any `native_pct` read in gate runs.
+   Recorded here so §17.5 is not read standalone.
+9. **DEFER B1 naming collision**: §17.3 DEFER-REVIEW B1 (fixed) ≠
+   DEFER1-REVIEW BLOCKER B1 (open, deque self-pointer, §18.2).
+10. **Diffstat churn**: §17.1 “+6664/−356” and this sync's opening
+    snapshot are both stale within minutes under concurrent
+    editors (12201/644 → 12314/646 during §18 drafting). Porcelain
+    count (75) was stable; +/- totals are a moving target until
+    editors land (§18.5 step 1).
+11. **Carried, NOT superseded**: 6791 FPS figure discrepancy
+    (16.02 presentation vs 10.89 profile, §17.6.2) still
+    unreconciled — both non-gameplay; fb3c device-side corruption
+    and frozen-scene blockers (§17.5) unchanged; actual 3D ≈0.2 FPS,
+    G1 not demonstrated.
+
+## 19. Review-fix ledger checkpoint — post-§18 (2026-12-10, HEAD `34a0044774`)
+
+Append-only checkpoint. DOCS ONLY: no code, build, or game/GPU run by
+this sync. HEAD remains `34a0044774` on
+`experimental/engine-native-backend`; **nothing in §19 below is
+committed and the main build has NOT run** (§19.4). Snapshot verified
+in-tree at **2026-12-10T22:01:44+01:00**: `git status --porcelain |
+wc -l` = **79** (71 tracked-modified porcelain entries + 8 untracked:
+6 native-backend `*Test.cpp` incl. `productionTestStubs.cpp`,
+`scripts/test_tool_freshness.py`,
+`docs/dev/experimental/GATE_900S.md`); `git diff --stat | tail -1` =
+**71 files changed, 13823 insertions(+), 706 deletions(-)**.
+Tree was still moving at snapshot (newest mtimes: `renderCompute.cpp`
+22:01:26, `EntryGpu.cpp` 22:00:27, `POLARIS_KERNELS.md` 21:59:07 —
+*verified*); re-verify counts at land/commit time (§19.6.13).
+Items from workstream briefs are marked *(brief)* and were NOT
+re-verified here unless marked *(verified)*.
+
+### 19.1 Review-fix ledger (finding → fix workstream → status)
+
+| Finding | Fix workstream | Status |
+|---|---|---|
+| DEFER-REVIEW B1 (the §17.3 item; ≠ DEFER1-REVIEW B1, §18.6.9) | DEFER-FIX | **Fixed** *(brief)* |
+| BDA-S4-REVIEW B1 + M1–M3 | BDA-S4-FIX | **All fixed** *(brief; §18.2 recorded B1 only — §19.6.6)* |
+| GATE-FIX-REVIEW-2: B1 partial / B2 / B3 | GATE-FIX-2 | **Verified** *(brief)*; GATE-FIX-2 closed **MAJOR-1 race** + **MAJOR-2 ticket vacuity**; **GATE-FIX2-REVIEW confirms both CLOSED**; remaining **MINOR-1 observability → VIS-REWORK counters** (open, §19.2) *(brief)* |
+| TOKEN-CHAIN-REVIEW **BLOCKER-1** stale-head wedge | TOKEN-FIX-6792 (**K=16 drop**) + TOKEN-FIX2 (**dims gate / `drop_no_symbol`**) | **Both reviewed PASS** *(brief)* |
+| TOKEN-CHAIN-REVIEW **BLOCKER-2** RA contradiction | — (by design) | **UNRESOLVED by design**: 6792 discriminates via `stamped`/`ra_vs_expected` counters; **do not pre-filter** *(brief)* |
+| TEMPLATE-WIRE-REVIEW M1/M2/M3 | FIX-A / FIX-B / FIX-B2 | **Landed** *(brief)*; FIX-A-REVIEW: no blocker/major; FIX-B-REVIEW minors → FIX-B2 |
+| LIFETIME-REVIEW M1–M4 (review itself: no reachable blocker) | FIX-1/2/3 | **Landed** *(brief)*; FIX-REVIEW: **MAJOR-1/2 addressed by FIX-3, review of FIX-3 in flight** — not yet closed |
+| DEFER1-REVIEW **BLOCKER B1** deque corruption | DEFER1-FIX (**shared_ptr** indirection) | Fix landed *(brief)*; **review in flight** (§19.4) — not closed. M1 sig unified; M2 est.; M3 sentinel docs *(brief)* |
+| DEFER2-REVIEW: BLOCKERS B1 cpu-args live re-read, B2 validation coverage, B3 missing dep-check/taint in tails; MAJORs M1–M8 (below) | DEFER2-FIX | **QUEUED after REPLAY-3** *(brief)*; **DEFER-REPLAY execution must stay env-off until DEFER2-FIX lands** (§19.5) |
+| PM4-AUDIT-2 | — (audit) | **Clean** *(brief)*; D1/D2/D3 noted; **D2 check-pass double-count fix queued** |
+
+DEFER2-REVIEW MAJORs *(brief)*: M1 confirmation-after-drop; M2 budget
+counts grants not records; M3 thin live-match miss; M4 live-match
+`cs_regs` vacuity (**REPLAY-3 widening in flight**); M5 index
+stability; M6 CoversMeta indexing; M7 EXIT_IF paths; M8
+guard-refused-as-success.
+
+### 19.2 VIS wrong-buffer finding (VIS-LAYOUT-RE, VISIBILITY.md §7)
+
+**Verified in-tree** (`VISIBILITY.md` §7.1, §7.4-H1): the compaction
+records live in the **SRT buffer** (`s48` = SRT buffer at index `v13`);
+**q72 = index source** (`v13` comes from q72-buffer words) — the hook
+slot-scans the q72 buffer, i.e. the **wrong buffer**. The
+terminator-as-count **heuristic has no guest counterpart** (absence of
+a terminator falsifies terminator-as-count, not a stride).
+**VIS-REWORK in flight** *(brief)*: SRT-buffer scan + layout
+candidates + ticket counters (absorbs GATE-FIX2-REVIEW MINOR-1,
+§19.1) + **s-dump 46-arg bug fix**. **VIS replacement remains
+fail-closed** until VIS-REWORK lands — no q72-buffer evidence can open
+the replace gate (§19.6.8).
+
+### 19.3 Test ledger update (standalone, pre-main-build)
+
+Reported *(brief; NOT re-run in this docs-only sync — no build)*:
+
+| Suite | §18.3 | Now |
+|---|---|---|
+| adapter | 46 | **55** |
+| production | 101 stock / 114 ANYPS5 variant | **101/114** (unchanged) |
+| templateWiring | — (no row) | **89** (new row) |
+| renderGraph | 70 | **70** (unchanged) |
+| freshness tools | 26/26 | **26/26** (unchanged) |
+| settings checker | exit 0 (214 registered) | **exit 0 (216 registered)** |
+
+Rows not restated by the brief (prefixScan, argsGen, visibility,
+meshlet) are carried from §18.3 as **unverified here**. The +2
+settings delta is *consistent with* the two DEFER-REPLAY settings
+§18.1 found absent — now **present** *(verified)*:
+`KYTY_DEFERRED_REPLAY_BUDGET` / `KYTY_DEFERRED_REPLAY_MAX_AGE_FRAMES`
+(`Settings.cpp:56,58`); the 216 count itself is *(brief)*.
+**In-tree ctest still pending the first main build (§19.4)** — no
+count here is a built-tree result.
+
+### 19.4 Pre-build state
+
+- **Final editors in flight — build NOT yet started** *(brief)*:
+  DEFER-REPLAY-3, DEFER1-FIX-REVIEW, LIFETIME-FIX3-REVIEW + reviews
+  (VIS-REWORK §19.2 also in flight; DEFER2-FIX queued, not yet an
+  editor). Discernible in-tree *(verified)*: mtimes minutes-to-seconds
+  before the §19 snapshot (renderCompute 22:01:26, EntryGpu 22:00:27);
+  a per-editor list beyond the brief's is **unverified**.
+- **BUILD-PREP PASS earlier** *(brief; carried from §18.4)*: no compile
+  blockers found statically. Settings checker green (§19.3); **POLARIS
+  nit fixed** *(brief; `POLARIS_KERNELS.md` touched 21:59:07 —
+  verified mtime only, nit content unverified here)*.
+- **Seed merge manual6791 running** *(verified process)*: `seed_merge.py`
+  merging bench-0x70726f6791 PipelineCache.run into
+  `seed-base-10.next.manual6791` (started 21:49, still running at
+  snapshot); started after the **wrapper-killed auto-merge** *(brief
+  provenance; kill itself unverified here)*.
+
+### 19.5 Ordered next gates
+
+build → fix-up → ctest → commit (split `EntryGpu.cpp` ENC/RG hunks)
+→ deploy → **6792** → **DEFER2-FIX validation** → flips → 900 s gate
+(per `GATE_900S.md`, → four-toolchain + two reviews carried from
+§18.5 step 10). Notes: 6792 must discriminate TOKEN BLOCKER-2 by
+counters, never pre-filter (§19.1); VIS evidence now comes via
+VIS-REWORK (fail-closed until then, §19.2); **DEFER-REPLAY execution
+stays env-off by default until DEFER2-FIX lands** (queued after
+REPLAY-3) — replay *code* landing does not open the env gate.
+
+### 19.6 Contradictions / superseded §18 claims
+
+1. **TOKEN-FIX-6792 (§18.2 “in flight”): superseded** — landed
+   (K=16 drop) + TOKEN-FIX2 (dims gate/`drop_no_symbol`), both
+   reviewed PASS *(brief)*. BLOCKER-2 RA contradiction remains
+   unresolved by design; “DO NOT pre-filter” (§18.2) stands.
+2. **TEMPLATE-WIRE FIX-A/B (§18.2 “in flight”): superseded** —
+   FIX-A/B/B2 landed; FIX-A-REVIEW no blocker/major; FIX-B-REVIEW
+   minors → B2 *(brief)*.
+3. **LIFETIME M1–M4 fixes (§18.2 “in flight”): superseded** —
+   FIX-1/2/3 landed; MAJOR-1/2 addressed by FIX-3; FIX-3 review in
+   flight, so LIFETIME is **not closed** *(brief)*.
+4. **DEFER1-REVIEW B1 (§18.2 “open; fix queued”): superseded in
+   part** — DEFER1-FIX (shared_ptr; M1 unified, M2 est., M3 sentinel
+   docs) landed per brief, but DEFER1-FIX-REVIEW is in flight (§19.4):
+   treat as **unclosed until reviewed**. The §18.6.9 naming collision
+   (DEFER-REVIEW B1 ≠ DEFER1-REVIEW B1) still stands.
+5. **GATE-FIX-REVIEW-2 (§18.2 “Verified; MAJOR-1/2 fixed”):
+   expanded, not contradicted** — B1 partial/B2/B3 verified;
+   GATE-FIX2-REVIEW confirms MAJOR-1/2 CLOSED; new MINOR-1
+   observability → VIS-REWORK counters *(brief)*.
+6. **BDA-S4-REVIEW (§18.2 “B1 fixed”): expanded** — B1+M1–M3 all
+   fixed by BDA-S4-FIX *(brief)*.
+7. **PM4-AUDIT-2 (§18.2 “D1/D3 implications”): expanded** — D1/D2/D3
+   noted; D2 check-pass double-count fix queued *(brief)*.
+8. **VIS probe assumptions (§18.5 steps 7–8): superseded** — §19.2
+   wrong-buffer finding (records in SRT buffer, q72 = index source;
+   terminator heuristic has no guest counterpart; *verified*,
+   `VISIBILITY.md` §7) removes q72-layout probing as VIS evidence;
+   VIS-REWORK (SRT scan + candidates + counters + s-dump fix) is in
+   flight and replacement stays fail-closed.
+9. **DEFER-REPLAY settings (§18.1 “pending; verified absent”):
+   superseded** — `KYTY_DEFERRED_REPLAY_BUDGET` /
+   `_MAX_AGE_FRAMES` present *(verified, `Settings.cpp:56,58`)*;
+   settings count 214→216 *(brief)*. REPLAY-2 (§18.1 “in flight”) is
+   succeeded by REPLAY-3 widening for DEFER2 M4 *(brief)*.
+10. **Host counts (§18.3): partially superseded** — adapter 46→55,
+    settings 214→216, templateWiring 89 new row; production 101/114,
+    renderGraph 70, freshness 26/26 unchanged (§19.3). All *(brief)*,
+    none re-run here.
+11. **POLARIS nit (§18.4 “outstanding”): superseded** — fixed
+    *(brief)*; only the 21:59:07 mtime is verified here.
+12. **Gate order (§18.5: flips step 8 → DEFER-REPLAY validation
+    step 9): superseded** by §19.5 (6792 → DEFER2-FIX validation →
+    flips → 900 s; replay execution env-off until DEFER2-FIX lands).
+13. **Diffstat churn (§18.6.10, recurs):** §18 snapshot 75 porcelain /
+    67 files 12314/646 (21:54) → §19 snapshot **79 / 71 files
+    13823/706 (22:01:44)**, with mtimes seconds before snapshot —
+    counts are a moving target until editors land (§19.4).
+14. **New, no §18 counterpart:** DEFER2-REVIEW blocker/major set and
+    VIS §7 wrong-buffer finding (§19.1/§19.2) postdate §18.
+15. **Carried, NOT superseded**: 6791 FPS discrepancy (§18.6.11);
+    fb3c device-side corruption + frozen scene; 900 s gate +
+    gameplay/G1 still NOT achieved (actual 3D ≈0.2 FPS).
+

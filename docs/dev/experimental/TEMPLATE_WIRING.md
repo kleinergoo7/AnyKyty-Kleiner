@@ -165,9 +165,18 @@ limitation; the backend has no other format source for a descriptor set).
 - **No load at backend construction**: `SetTemplateStore` does not read
   the disk file. Loading (with stamp expectations) is the integrator's
   step via `TemplateStore::LoadFromDisk` before seeding/creating.
-- **No thread synchronization** in `TemplateStore` or the backend fields:
-  same single-threaded record-time assumption as the rest of the backend.
-  Do not call `SetTemplateStore`/`Upsert` concurrently with recording.
+- **Thread synchronization split.** `TemplateStore` is synchronized
+  internally (mutex): `Upsert`/`FindCopy`/`SaveToDisk`/`LoadFromDisk` and
+  the `templates()` snapshot may be called concurrently from any threads.
+  The one escape is `Find()`: its pointer is valid only until the next
+  `Upsert()`/`LoadFromDisk()` on any thread — copy the pointee immediately,
+  or prefer `FindCopy()` across threads. The backend fields are still
+  single-threaded-init: `template_store_`/`template_store_path_`/
+  `template_store_stamp_` (and `last_template_save_`) are unsynchronized,
+  so call `SetTemplateStore` once at backend construction, before any
+  pipeline creation or recording on any thread, and do not reconfigure
+  them concurrently with recording. Mutating the store itself via
+  `Upsert` concurrently with recording is safe.
 - Disk save failures are surfaced only via `LastTemplateStoreSave()`;
   the backend itself logs nothing.
 

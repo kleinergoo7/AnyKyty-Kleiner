@@ -240,3 +240,208 @@ submit-level graph counter is needed. Log line suggestion: emit
   shadow mode on a seeded run — expect `templates_matched > 0` with
   `pass_native = 0`, then per-template hook sign-off before enabling
   replay for that template.
+
+## 7. Production wiring (RG-INTEGRATE): record + match-log only
+
+Status: **record and match-log only. No suppression, no replay execution**
+(`suppressed` is 0 by construction this phase). Compile correctness is by
+inspection only — no build was run for this workstream (main builds
+serially); no GPU/game run was performed.
+
+### 7.1 Wiring (seam used)
+
+- **Seam:** `SubmitDescriptor` in
+  `core/libs/prx/libSceAgcDriver/KytyShim/src/EntryGpu.cpp`, after
+  `TapSubmit`/`TraceBuilderDispatches` and before the guest submit is
+  accepted. This is the TapSubmit submit-drain point owned by this TU: the
+  guest buffer is validated/live, and nothing has been emitted yet. The
+  call is `RecordRenderGraphSubmit(descriptor, queue)`.
+- **Walk:** a bounded PM4 walk local to a thread on the stack (same shape
+  as the L3 builder-trace walk in the same file: depth ≤ 4, 4M-dword
+  budget, mapped-only indirect dereference, cycle set, malformed/REWIND
+  stops the walk, exceptions swallowed). One `PassNodeDesc` per guest op:
+  `DISPATCH_DIRECT` → `Compute` (dims from the packet body),
+  `DISPATCH_INDIRECT` → `ComputeIndirect` (dims 0 — args live in guest
+  memory and are not dereferenced), `DRAW_INDEX_AUTO` → `Draw`,
+  `DRAW_INDEX_2`/`DRAW_INDEX_OFFSET_2`/`DRAW_INDEX_MULTI_INST` →
+  `DrawIndexed` (index count from the body, mirroring the breadcrumb
+  `dim[0]=index_count`), indirect draws → `Draw`/`DrawIndexed` with the
+  indirect flag. `NUM_INSTANCES` within the submit is tracked.
+- **Shader identity — the honest limit of this seam.** Breadcrumb/op-ts
+  records (`gpuBreadcrumbs.*`, `renderDraw.cpp`/`renderCompute.cpp`) carry
+  the *host* module `shader_hash` (breadcrumb sh0), which is minted
+  CP-side after pipeline lookup and **does not exist at the guest submit
+  seam**. So seam records carry `shader_hash = 0` and instead key on the
+  guest binding: `guest_shader_addr` = CS `data_addr` for compute,
+  ES/VS `data_addr` for draws, `guest_shader2_addr` = PS `data_addr`
+  (new `PassNode`/`PassNodeDesc` fields), reconstructed from `SET_SH_REG`
+  PGM_LO/HI writes *within this submit* with the CP handlers' exact masks.
+  Bindings written by earlier submits read as 0 (same known limitation as
+  `BuilderTraceWalk`). Consequences: (a) fingerprints (below) key on the
+  guest binding, so observed-ring repeats are the primary hit signal;
+  (b) catalog templates pinning host hashes (`renderGraphPasses.h`)
+  structurally match seam segments only where a step leaves the hash
+  unpinned (e.g. the mesh pair) — a `pin_guest_shader_addr` step pin was
+  added for future guest-keyed catalog entries, which main may populate
+  once a guest→host hash join exists. `flags` at this seam are synthetic
+  PM4-derived bits (indirect/thread-dims/indexed), *not* the breadcrumb
+  host flag word. `guest_pc` reuses the existing exact-match rings:
+  `CaptureBuilderOrigin` for compute packets, `CaptureDrawOrigin` for
+  draw packets (0 = no match, never guessed).
+- **Recorder:** `NativeBackend::RenderGraphRecorder::RecordSubmit`
+  (`renderGraph.{h,cpp}`) fingerprints the exact step sequence
+  (`TemplateFingerprint`, FNV-1a over count + every `StepKey` field;
+  `StepKeyOf` from `PassNode`/`PassNodeDesc`), classifies it, and logs.
+  The recorder is fed a process-lifetime `RenderGraph` (in `EntryGpu`,
+  heap-allocated, `SetNativeReplayEnabled(false)`,
+  `RegisterObservedTemplates` applied). The tick-window seam
+  (`RegisterRenderGraphRecorderSeam`/`Notify*`) is deliberately **not**
+  registered this phase: seam-fed ops would interleave with the
+  per-submit classification window and make ownership of `EndTick`
+  ambiguous. A CP-side phase that emits at the breadcrumb arms should
+  register the seam *instead of* (not in addition to) this path, or gate
+  the two by queue.
+- **Catalog:** exact structural match via the existing backtracking
+  matcher, exposed as `RenderGraph::MatchNodes` (no tick state, executes
+  nothing, increments `templates_matched`).
+
+### 7.2 Template catalog persistence
+
+- **In-memory ring:** bounded FIFO of 2,048 `ObservedTemplate` entries
+  keyed by fingerprint (hash map + slots, oldest evicted). Each entry
+  stores the first-seen step list (capped at 256 stored steps;
+  `steps_truncated` marks longer segments), observed count, and
+  first/last (submit serial, tick). A repeat hit requires **exact**
+  step-sequence equality (for truncated entries: full-sequence
+  fingerprint + stored prefix). A 64-bit fingerprint collision is never
+  a hit and never overwrites the existing entry (counted as dropped).
+- **File export:** newly observed templates are appended as JSONL to
+  `KYTY_RENDER_GRAPH_FILE` (opened once, lazily, at first new template;
+  unset/empty = no export; write failures are silent and counted).
+  Line shape: `{"type":"render-graph-template","fingerprint":"0x…",
+  "observed_id":N,"first_submit":S,"tick":T,"steps":N,"stored_steps":N,
+  "truncated":0|1,"catalog_template":ID,"ops":[{"kind":…,
+  "shader_hash":"0x…","guest_shader":"0x…","guest_shader2":"0x…",
+  "flags":N,"dim":[x,y,z],"vert":N,"idx":N,"inst":N},…]}` (stored steps
+  only). Repeats are not re-exported; counts live in the log counters.
+
+### 7.3 Envs and expected log lines
+
+| Env | Meaning |
+|---|---|
+| `KYTY_NATIVE_BACKEND_RENDER_GRAPH=1` | Enable (default OFF; also `KYTY_RAGE_NATIVE_RENDER_GRAPH=1`, existing `RenderGraphEnabledFromEnv` rule). Cached once in the seam. |
+| `KYTY_RENDER_GRAPH_FILE=<path>` | Optional JSONL export of new observed templates (append). |
+| `KYTY_NATIVE_BACKEND_RENDER_GRAPH_REPLAY=1` | Arms the replay *gate* only — no hook is registered this phase, so replay still always falls back (see §7.5). |
+
+Expected stderr lines (throttled; the guest path is never blocked on
+logging beyond one bounded line):
+
+```
+[render-graph] production recorder enabled (record+match-log only; suppressed=0)
+[render-graph] template-hit candidate observed=<id> catalog=<id|0> fingerprint=0x… steps=<n> submit=<serial> tick=<tick> reason=<catalog-match|observed-repeat>
+[render-graph] submitted=… recorded_seg=… recorded_ops=… matched=… mismatched=… catalog=… new=… dropped=… overflow_ops=… suppressed=0
+```
+
+Hit lines log the first 64 hits, then every 256th. The counter summary
+prints every 4,096 submitted segments (and is available via
+`RenderGraphRecorder::Snapshot()` / `FormatRenderGraphProductionCounters`
+for a future summary-path hook). Counter definitions: `submitted` =
+`RecordSubmit` calls while enabled (incl. empty submits); `recorded_seg`/
+`recorded_ops` = classified non-empty segments/ops; `matched` =
+observed-ring exact repeat **or** catalog structural hit; `mismatched` =
+neither (incl. first sight); `catalog` ⊆ matched; `new` = first sights
+inserted; `dropped` = lock contention + oversized segments + fingerprint
+collisions + export write failures; `overflow_ops` = ops past the
+per-segment cap dropped by the walk; `suppressed` = **0 always** (this
+phase).
+
+### 7.4 Threading / bounded work
+
+Submits may come from many guest threads. The walk is thread-local. The
+recorder is mutex-guarded with `try_lock` only: contention drops the
+segment (counted) instead of blocking the guest thread. Per-submit work
+is bounded by the walk budget (4M dwords, ≤1024 recorded ops/segment —
+larger segments are `TooLarge`, counted) and one catalog scan over the
+registered templates. Lock order is recorder → graph; `MatchNodes` never
+calls back into the recorder. All state is process-lifetime heap
+statements in `EntryGpu` (leaked-singleton precedent, cf. `state()`).
+
+### 7.5 Replay execution contract (stub, not armed)
+
+`RenderGraphRecorder::TryReplaySegment(const RenderGraphReplayRequest&)`
+is the documented, gated stub: it returns `false` (= caller runs the
+frozen per-op guest path) unless **all** hold: `KYTY_NATIVE_BACKEND_
+RENDER_GRAPH_REPLAY` enabled, a hook registered via `SetReplayHook`, and
+a non-empty request. `RecordSubmit` never calls it this phase. Before a
+future phase may suppress/replay a segment, the integrator must satisfy,
+per template, in addition to the existing §3 validation (hooks present,
+broker resolve/validate, per-node declare/acquire):
+
+1. **Exact match:** the segment's fingerprint and full `StepKey` sequence
+   equal the validated template's (no wildcard/dim-clamped hits — the
+   `observed-repeat`/`catalog-hit` classifications here are exact already,
+   but the hook must re-verify against the *signed-off* template, not
+   merely against the observed ring).
+2. **Pre-emission seam:** replay runs at a point where the segment's ops
+   have not yet been emitted (the TapSubmit point qualifies; CP-side
+   seams must be complete-but-unemitted per §5.4). Partial execution
+   honesty of §3 applies unchanged: a hook returning `false` mid-segment
+   means the remainder — and only the remainder — goes through the frozen
+   per-op path, and hooks must validate before recording GPU work.
+3. **Hook returns false ⇒ nothing recorded** for that op (the stub
+   contract); `suppressed` may only move when a hook returns `true` for
+   ops that were therefore not emitted via the guest path.
+4. Per-template sign-off (differential equivalence vs the frozen path on
+   a seeded run) before arming that template's hook; env
+   `..._REPLAY` is the global kill switch back to record-only.
+
+### 7.6 Validation recipe (for main, at build/run time)
+
+1. Build `kyty_gpu` + `libSceAgcDriver` (serial, main-owned). Confirm no
+   new warnings in `renderGraph.cpp` / `EntryGpu.cpp` render-graph block.
+2. Disabled default: run a seeded guest replay **without** the env;
+   expect zero `[render-graph]` lines and byte-identical breadcrumb/op-ts
+   output vs baseline.
+3. Record-only: rerun with `KYTY_NATIVE_BACKEND_RENDER_GRAPH=1` and
+   `KYTY_RENDER_GRAPH_FILE=<tmp>/render-graph-templates.jsonl`.
+   Expect: one `production recorder enabled` line, throttled
+   `template-hit candidate` lines, periodic counter summary with
+   `suppressed=0`, `matched+ mismatched == recorded_seg`, and guest
+   output identical to step 2 (PM4 counts unchanged — nothing suppressed).
+   Cross-check a T2-shaped segment (`7774 af4a 820a` from §2) if the run
+   reaches it: as a *repeat* it should appear as `observed-repeat`
+   (host-hash catalog pinning cannot match at this seam, §7.1); a
+   first-sight line goes to the JSONL export instead.
+4. Export sanity: `jq -e '.type=="render-graph-template"'` over the file;
+   `steps >= stored_steps`, `truncated` only on >256-op segments.
+5. Contention sanity (optional): multi-queue compute load; expect
+   `dropped` may rise but no guest-thread stalls/hangs and counters stay
+   self-consistent (`submitted ≈ recorded_seg + empty + dropped`).
+
+### 7.7 Risks / open items
+
+- **Guest-address fingerprints are run-relative.** `guest_shader_addr`
+  values are guest VAs of one run's load layout; a catalog exported from
+  one run does not transplant to another without a guest→host hash join
+  (a main/integrator task — the join point is CP-side, outside this
+  workstream's file ownership). Within-run repeats are sound.
+- **Cross-submit register state is invisible** (bindings/`NUM_INSTANCES`
+  set by earlier submits read as 0/1), so segments whose setup lives in a
+  prior submit fingerprint “noisier” than breadcrumb segments (which see
+  full CP state). Expect more `new` templates and fewer catalog hits
+  than offline §2 suggests; treat first-run numbers as a floor.
+- **Limits by construction:** mesh (`MeshDispatch`/`MeshReadback`) and
+  composite-present ops are host-side constructs with no single PM4
+  packet at this seam, so they are not recorded here; `DISPATCH_DRAW`
+  (0x8D) has no CP handler in this tree and is skipped. Indirect draws/
+  dispatches record dims 0 (args not dereferenced) — two different
+  indirect draws with the same binding collide into one template.
+- **Cost when enabled:** one extra bounded PM4 walk per submit (the
+  builder-trace walk already pays a similar one when its env is on; the
+  two walks are independent this phase — merging them is a future
+  optimization for main). Keep the env off for perf-sensitive runs.
+- **Recorder object size** (~2048 ring slots): allocate on heap/static
+  (the `EntryGpu` wiring does); do not stack-allocate in tests.
+- The recorder's hit-line throttle counter is a function-local static
+  (process-wide across recorder instances); harmless with the single
+  production instance, note for multi-instance tests.

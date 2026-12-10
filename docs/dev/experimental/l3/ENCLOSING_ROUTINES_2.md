@@ -668,11 +668,370 @@ Single gameplay run, then check:
   libSceAgc unit tests without editing unowned files);
   (ii) `PRIx64` format concatenation in the new LOGF lines (same pattern
   already used at the 817d probe in this function);
-  (iii) the private RA const now exists in three places
+  (iii) the private RA const then existed in three places
   (`prefixScan.h kPrefixScanDominantBuilderRa`, EntryGpu
   `L3ShadowBuilderRa`, Cb `kL3ShadowBuilderRa`) — keep in sync on any
   guest rebase; a drift shows up as `rejected_ra`, never silently.
+  (Correction 2026-12-10, DISPATCH-FIX/DOC-SWEEP: the Cb
+  `kL3ShadowBuilderRa` copy was deleted — unused, zero code uses —
+  and the Cb mint has been record-all since TOKEN-DERIVE, recording
+  RA as-is; the const now lives only in `prefixScan.h` and EntryGpu.
+  The "three places" above is the section-10.8-era state.)
 - The concurrent fb3c workstream's `visibility.h` include in
   `renderCompute.cpp` was present in the working tree during this
   implementation and was not touched.
+
+## 11. ENC-PHASE2 Phase 2 — Tier-A suppression prep (implemented unbuilt, DEFAULT OFF, excision deferred)
+
+**Status:** implemented uncommitted in exactly two code files + this
+section. **No build was run by this workstream** (main builds; compile
+correctness by inspection only, §11.6). **No packet is suppressed by
+anything in this section:** the guest span is handed to the executor /
+`FrameRecorder` byte-identical in every env combination
+(`suppress_applied`/`suppressed` is 0 by construction). What is shipped
+is the ack/plumbing half of §10.5 Tier A plus a log-only submit-drain
+decision; span excision itself is **deferred to main** for the four
+reasons in §11.2. `renderCompute.cpp` was read-only for this
+workstream and is untouched; the additive render-graph block in
+`EntryGpu.cpp` (another workstream) is untouched (the Phase-2 drain
+call is inserted after it, changing no lines of it).
+
+| File | Change |
+|---|---|
+| `core/libs/prx/libSceAgcDriver/KytyShim/src/EntryGpu.cpp` (token/submit-seam regions only) | `KYTY_L3_BUILDER_SUPPRESS` gate (`L3SuppressRequested`/`L3SuppressEnabled`); token field `ra_conjunction`; bounded CP ack registry keyed by `(submit_serial, ordinal)` (kind 1 written inside the existing CP-consume entry point, kind 2 via new strong `AgcDriverL3BuilderShadowAck_nid_no_patch` for main to call from `renderCompute.cpp`); per-reason fallback counters + throttled `[l3-suppress]` logs; `TraceBuilderDispatches` now returns the stampable candidates its walk captured; `SubmitDescriptor` calls log-only `L3SuppressDrainDecide` after the trace walk and render-graph record, before guest accept. Span/descriptor construction unchanged |
+| `core/libs/prx/libSceAgc/Cb/src/Dispatch.cpp` | Comment only. The builder deliberately does **not** read `KYTY_L3_BUILDER_SUPPRESS`; `Emit`+`TraceDispatch`+mint are byte-identical Phase-1 behavior in every env combination (Tier A: builder-side emission unchanged, §10.5) |
+
+### 11.1 What is implemented vs deferred
+
+Implemented (this workstream):
+
+- **Gating plumbing.** `L3SuppressEnabled() = (KYTY_L3_BUILDER_SUPPRESS=="1")
+  && (KYTY_L3_BUILDER_SHADOW=="1")`, exact-string cached bools read once
+  (same pattern as Phase 1). There is no other enable path: no
+  config-file key, no `!= "0"` semantics, no partial-credit parse.
+- **Stamp-time RA conjunction record.** `L3ShadowStampToken` now also
+  stores `token.ra_conjunction` (trace `guest_pc == L3ShadowBuilderRa`
+  at the dispatch that stamped it), and `BuilderTraceWalk` captures a
+  `L3StampedCandidate {packet_addr, submit_serial, data_addr, ordinal,
+  ra_ok, stamped_ok}` per stampable 817d dispatch (only collected when
+  suppression was requested, so shadow-only runs allocate nothing).
+  `TraceBuilderDispatches` returns these candidates (empty on
+  trace-off/file-failure/exception — exception path also drops
+  pre-failure candidates, Phase-1 flush behavior unchanged).
+- **Token ack registry.** 8192-slot bounded hash table in
+  `L3ShadowState`, keyed by `(submit_serial, ordinal)`, guarded by the
+  existing token-ring mutex (leaf lock; insert under the consume lock,
+  lookup under the drain lock, logging always after unlock). Entries
+  survive token pop/clear. `kind=1`: written by
+  `L3ShadowConsumeToken` when a **stamped** token is popped — i.e. the
+  existing `renderCompute.cpp` 817d gate reached its consume call
+  (`program.shader_hash == 817d…`, `rt_pass==0`). Honest limit:
+  `kind=1` does **not** prove the §10.4 classification matched
+  (data/RA/dims are checked in `renderCompute.cpp` *after* the consume
+  call returns) and does **not** prove a native op was recorded
+  (`TryPrefixScanAtDispatchSite` runs later still) — neither outcome is
+  returned to `EntryGpu.cpp`, and that file is read-only here.
+  `kind=2`: reserved for main, via new strong
+  `AgcDriverL3BuilderShadowAck_nid_no_patch(serial, ordinal, seq,
+  data_addr)`, to be called from `renderCompute.cpp` only after
+  **both** a §10.4 match **and** a recorded native op. No caller exists
+  in this workstream. The drain accepts `kind>=1` for the
+  would-suppress *log*; since execution never changes here, the
+  kind-1/kind-2 distinction is bookkeeping main must tighten (require
+  kind 2) before enabling excision.
+- **Submit-drain decision (log only).** `SubmitDescriptor`: `TapSubmit`
+  → `TraceBuilderDispatches` (stamp + candidates) → render-graph
+  record (untouched) → `L3SuppressDrainDecide(candidates)` →
+  `commands` span → `Submit`/`FrameRecorder` unchanged. Per candidate
+  the drain re-reads the queued token and the ack registry under the
+  token mutex and requires **all** of, in precedence order:
+  (1) suppress env on, (2) shadow env on, (3) token still queued for
+  `(serial, ordinal)` (else `unstamped` if the stamp itself failed, or
+  `token_gone` if it stamped then vanished), (4) `token_data ==
+  expected 817d data_addr` in **both** the ring token and the
+  trace-walk capture (else `data_addr`), (5) RA conjunction present:
+  `candidate.ra_ok && token.ra_conjunction && token.caller_return ==
+  <guest-va>` (else `ra_conjunction_missing`), (6) CP ack recorded for
+  `(serial, ordinal)` (else `no_cp_ack`). All-pass logs
+  `[l3-suppress] would-suppress … suppressed=0 kept=guest
+  excision=deferred`; any failure logs `[l3-suppress] fallback
+  reason=<…>` and keeps the guest packet (always). Logs throttled
+  (first 16 per class, then every 64th; `[l3-suppress] summary` every
+  256 decisions). With zero candidates in a submit, only
+  configuration doubt is counted (`shadow_off` if shadow off,
+  `trace_off` if builder-trace off or its file failed to open); a
+  trace-on submit with no 817d candidate needs no decision and counts
+  nothing.
+- **Counters.** `suppress_would`, `suppress_applied` (never
+  incremented here), and per-reason fallbacks
+  `shadow_off/trace_off/unstamped/data_addr/ra_conjunction_missing/
+  no_cp_ack/token_gone`, all relaxed atomics in `L3ShadowState`,
+  surfaced in the summary line alongside Phase-1
+  `minted/stamped/consumed`.
+
+Deferred to main (explicitly **not** implemented, §11.2): excising the
+5-dw packet from a host span copy; kind-2 ack wiring in
+`renderCompute.cpp`; scheduler lifetime for any host copy; the
+§10.5 sampled guest-oracle policy for excised runs.
+
+### 11.2 Why excision is deferred (four inspection findings)
+
+1. **Causality (load-bearing).** The prompt's Tier-A order — drain
+   consults CP acks, then excises — cannot fire for a token of the
+   *same* submit: `SubmitDescriptor` stamps the token, then
+   `Submit()` enqueues the span, and only then does the CP consume the
+   token and write any ack. At drain time every fresh candidate
+   therefore correctly logs `fallback reason=no_cp_ack`. Ack-gated
+   same-submit excision would require deferring/blocking the submit
+   until CP execution (no such offer at this seam; blocking would
+   deadlock the pipeline that runs the CP) or the §10.5 alternative:
+   a **pre-CP** validation ack at drain (`RA ∧ data_addr ∧
+   packet-words ∧ ordinal`, native op then recorded
+   unconditionally-by-token CP-side) — which re-opens §10.5's residual
+   risk (a CP-side gate failure after excision has no guest packet to
+   fall back to) and needs the shadow-oracle policy decided by main.
+2. **Span lifetime.** `GuestGpu::Submit`/`SubmitCompute`
+   (`graphicsRun.cpp`) store the span pointer in an async
+   `Submission`; a host-owned excised copy must outlive async
+   execution, i.e. needs scheduler-owned lifetime — outside this
+   workstream's ownership (`graphicsRun`/`commandScheduler`).
+3. **Split/recorder paths.** `Submit()` (EntryGpu) EOP-flip-splits the
+   span by offsets (`FindEopFlipPoints`) and the `FrameRecorder`
+   branch submits via the original `Packet` descriptor; an excised
+   span changes flip offsets/lengths and must be threaded through
+   both — not a local edit at this seam.
+4. **Indirect inners.** Trace-walk ordinals flatten `INDIRECT_BUFFER`
+   inners; a stamped packet may live in an inner guest buffer that is
+   not part of the outer span at all. Excising it means copying guest
+   indirect memory and rewriting the pointer — a different mechanism
+   than an outer-span copy, and unsafe to improvise here.
+
+### 11.3 Gating truth table
+
+`SUPPRESS` = `KYTY_L3_BUILDER_SUPPRESS=="1"`,
+`SHADOW` = `KYTY_L3_BUILDER_SHADOW=="1"` (exact, cached at first read).
+`TRACE` = `KYTY_BUILDER_TRACE=="1"` with its file open (stamping —
+Phase 1 and Phase 2 alike — happens only inside the trace walk).
+
+| SUPPRESS | SHADOW | TRACE | Builder emits+mints | Tokens stamp | CP consume+ack(kind1) | Drain decision | Guest span submitted |
+|---|---|---|---|---|---|---|---|
+| off | any | any | Phase-1 (mint iff SHADOW) | iff TRACE | pop iff SHADOW; ack iff SUPPRESS∧SHADOW | not evaluated (single cached-bool return, zero logs/counters) | untouched |
+| on | off | any | Phase-1 (no mint: shadow off) | no (no tokens) | no (gated shadow-side too) | `fallback reason=shadow_off` counted per submit with no candidates* | untouched |
+| on | on | off | mint | **no** (serial stays 0) | pop yields unstamped; no ack inserted | `fallback reason=trace_off` per submit* | untouched |
+| on | on | on | mint | yes | pop→ack kind1 (stamped only) | per-candidate §11.1 checks; fresh tokens ⇒ `no_cp_ack`; all-pass ⇒ `would-suppress` log only | untouched (**suppressed=0 always**) |
+
+\* counted once per submit (per-candidate counting is impossible: with
+shadow/trace off no candidate can be produced). Default (nothing set)
+is row 1: Phase-1 behavior is byte-identical, including zero added
+logging — the new code paths are behind the cached
+`L3SuppressRequested()` check, and candidate collection itself is
+skipped unless suppression was requested.
+
+### 11.4 PM4-elimination accounting (no double count)
+
+This workstream adds **no** counter movement to the PM4/native
+accounting, by construction:
+
+- Suppression *decisions* here never call
+  `CommandScheduler::NoteNativeDispatch` (declared in
+  `commandScheduler.h`, defined in `commandScheduler.cpp` — neither
+  owned here, neither touched). The drain is log-only and the guest
+  dispatch still runs CP-side, so `pm4_dispatches` is incremented
+  exactly as in Phase 1 for every 817d packet (excised or not: there
+  are no excised packets yet).
+- `native_dispatches` continues to move **only** where the existing
+  CP-side code already calls `NoteNativeDispatch` on a recorded
+  native op (the prefix-scan shadow/replace paths in
+  `renderCompute.cpp`/`renderThin.cpp`, driven by
+  `KYTY_PREFIXSCAN_*`, unchanged semantics). A Phase-2
+  `would-suppress` log line is **not** a native dispatch and must
+  never be joined 1:1 against `native_dispatches` deltas.
+- When main implements excision, the accounting rule is: the excised
+  packet contributes `pm4_dispatches −1` (it never reaches CP) and
+  the CP-recorded native op contributes `native_dispatches +1`
+  **through the existing CP `NoteNativeDispatch` call in the
+  replacement path** — exactly once, at CP record time, never at
+  drain time. The drain's `would-suppress`/`suppressed` counters are
+  decision telemetry only; wiring `suppressed` into
+  `NoteNativeDispatch` at drain time would double-count (once at
+  drain, once at CP record) and is explicitly forbidden by this
+  design. `suppress_applied` likewise stays a decision counter, not
+  a scheduler counter.
+
+### 11.5 Validation recipe (main agent; run 6791 evidence first)
+
+**Prerequisite — do not test suppression before this passes.** Run
+6791 (fixed strong-symbol build, Phase-1 recipe §10.6:
+`KYTY_L3_BUILDER_SHADOW=1 KYTY_BUILDER_TRACE=1
+KYTY_COMPUTE_DISPATCH_ORIGINS=1`) must first show, over a full
+gameplay run: `[l3-shadow-token] summary` with **`matched>0`** (and
+ideally `minted == stamped == matched`, `empty` stable at 0 after
+warmup, `unresolved=dropped=rejected_addr=0`; any residual
+`guest_pc=0` trace rows must account 1:1 for `unstamped` mismatches
+per §10.6). Runs 6786/6787 (`matched≈0`, empty-queue dominated, mint
+was weak-symbol-null then) are **not** evidence for Phase 2. If 6791
+shows `matched=0`, stop: the Phase-1 alignment (§10.4/§10.7 limits)
+is falsified for this build and Phase-2 plumbing results would be
+meaningless noise.
+
+Then, single gameplay runs, in order:
+
+1. **Off sanity (rollback baseline):** no Phase-2 envs →
+   zero `[l3-suppress]` lines; `[l3-shadow-token]` and PM4 counters
+   identical to 6791.
+2. **Suppress-only:** `KYTY_L3_BUILDER_SUPPRESS=1` alone (shadow off)
+   → only throttled `fallback reason=shadow_off` lines; gameplay/PM4
+   unchanged. Proves the hard gate cannot fire accidentally.
+3. **Suppress+shadow, trace off:** → `fallback reason=trace_off`
+   only; `[l3-shadow-token]` shows `unstamped` mismatches as in
+   Phase 1. Proves stamping precondition fails safe.
+4. **All three on:** expect, characteristically,
+   `fallback reason=no_cp_ack` dominating the per-candidate lines
+   (§11.2.1 causality — fresh tokens cannot be acked yet at drain),
+   `suppressed=0` in every summary, `would_suppress≈0`, and PM4
+   counters **unchanged** vs step 1 (no `NoteNativeDispatch` added,
+   §11.4). Any `would-suppress` line for a fresh `(serial, ordinal)`
+   is itself a bug signal (stale/colliding ack key — serials are
+   monotonic per trace file, so investigate before trusting the
+   registry): acks recorded by *earlier* submits' consumes under the
+   same `(serial, ordinal)` must never match a later candidate.
+5. **Ack-registry audit (offline join):** every `kind=1` ack is
+   internal-only (not logged per-pop); validate indirectly — drain
+   `no_cp_ack` fallbacks for serial S ordinals must correspond to
+   `[l3-shadow-token] match` lines (6791-style classification) at the
+   same `(serial, ordinal)` occurring *after* that submit's
+   `[l3-suppress]` summary point. Mismatched joins falsify the
+   registry keying, not just the drain.
+
+Success criterion for **this prep** (not for excision): steps 1–4
+behave as above with zero gameplay/PM4 delta attributable to Phase
+2. Excision enabling (main) additionally requires: §10.5 residual
+policy decided (pre-CP drain ack vs deferred submit, sampled
+guest-oracle cadence), kind-2 ack required, scheduler-owned span
+lifetime, EOP/recorder threading — each a separate reviewed change.
+
+### 11.6 Risks, limits, inspection notes
+
+- **Not built by this workstream.** Main must build; watch
+  specifically: (i) `L3StampedCandidate` aggregate initialization in
+  `BuilderTraceWalk::NoteDispatch` (field order:
+  packet/serial/data/ordinal/ra_ok/stamped_ok); (ii) the ack-table
+  mask arithmetic (`RingSlots*2 == 8192` slots — if `RingSlots`
+  changes, the mask and array size must change together); (iii)
+  `BuilderTrace().file` read in the drain's empty-candidate path
+  (only reached after `TraceBuilderDispatches` ran `Init()` for this
+  submit; no new lock — `file` is set once under `call_once` and only
+  read here); (iv) new strong symbol
+  `AgcDriverL3BuilderShadowAck_nid_no_patch` has no caller yet
+  (expected; dead-but-defined mirrors the Phase-1 counters exports —
+  if the toolchain uses `-Werror=unused-function`-style diagnostics
+  for extern-C definitions, none apply to exported symbols).
+- **Locking:** all new shared-state access is under the existing
+  token-ring leaf mutex (ack insert inside the consume lock; lookup +
+  ring re-read inside the drain lock) or relaxed atomics; logging and
+  `NoteFallback` run after unlock. `L3SuppressEnabled()` inside the
+  consume lock reads only cached-env bools. The drain's per-candidate
+  ring scan is bounded (≤4096 slots/candidate, only when suppression
+  was requested) — in a monster submit (§1: ~1500 817d candidates at
+  one serial) this is the only new submit-path cost, and it is
+  diagnostic-only; main may hoist it if excision lands.
+- **Ack semantics risk (documented, not hidden):** kind-1 acks prove
+  "popped at the 817d gate", not "matched + native recorded"
+  (§11.1). Because nothing is excised yet this cannot corrupt
+  execution; it *would* matter the moment excision is wired against
+  kind-1 acks. Main must require kind 2 before any excision (one-line
+  drain-condition change + the `renderCompute.cpp` call site).
+- **Known Phase-1 limits inherited (§10.7):** FIFO order assumption,
+  thin/meta early paths skipping the consume, `guest_pc=0` ring
+  misses — all surface here as `unstamped`/`token_gone`/`no_cp_ack`
+  fallbacks rather than wrong decisions, which is the safe direction.
+- **Rollback:** unset `KYTY_L3_BUILDER_SUPPRESS` (and/or
+  `KYTY_L3_BUILDER_SHADOW`) → exact Phase-1 behavior (truth table row
+  1); no env, file, or state persists across runs. Code rollback is
+  the two-file diff of this section; removing the (unused) ack symbol
+  and drain call restores Phase-1 sources exactly, since Phase-1
+  mint/stamp/consume logic is unchanged apart from the additive
+  `ra_conjunction` field, the additive ack insert in consume
+  (gate-checked), and `TraceBuilderDispatches`' return value.
+
+## 12. TOKEN-DERIVE — mint authority rework: expected address demoted to telemetry
+
+**Status:** implemented uncommitted in `EntryGpu.cpp` (L3 token regions
+only) + comment-only updates in `Cb/src/Dispatch.cpp` + this section.
+**No build was run by this workstream** (main builds). No GPU/game run.
+`renderCompute.cpp` untouched (read-only; main wires nothing new).
+
+**Why.** The mint/stamp/drain path compared builder-derived `data_addr`
+against a baked-in expected constant (default `0xa8f5600`, run-6768
+cluster; env override `KYTY_L3_BUILDER_SHADOW_DATA_ADDR`). Recent
+deterministic runs cluster at `0xa957a00` (6786/6787/6791 CP-side), so
+tokens were rejected at mint (queue empty 7/7 in 6791) even though the
+CP-side consume already verifies the full authority triple
+(`token_data == cs_regs.data_addr`, `shader_hash == 817d…`,
+`token_ra == cp_ra`). The constant gate was redundant defense that breaks
+on any layout/ASLR/session variance.
+
+**Audit (pre-rework, `EntryGpu.cpp`).** Three expected-addr comparisons:
+(1) mint `L3ShadowRecordToken`: `data_addr != expected → rejected_addr++`,
+drop — after an RA gate (`caller_return != 0x9330eb6 → rejected_ra++`,
+drop) and `data_addr==0 → unresolved++`, drop; (2) stamp
+(`BuilderTraceWalk::NoteDispatch`): stamp only if trace `guest_pc == RA`
+**and** walk `data_addr == expected`; (3) drain (`L3SuppressDrainDecide`):
+`token.data_addr == expected && candidate.data_addr == expected`, else
+`data_addr` fallback. Note the builder side had already moved to
+record-all (`79b50c4`: `Dispatch.cpp` mints every 1×1×1 with its in-frame
+RA), so the Entry-side RA mint gate re-imposed builder gating the builder
+had removed.
+
+**Change — authority split.**
+- *mint = record-all:* every 1×1×1 stub30 dispatch forwarded by the
+  builder is ring-recorded with RA + derived `data_addr` **as-is**. No
+  expected-addr rejection, no RA rejection. Mismatches vs expected are
+  counted as telemetry only: `addr_vs_expected_mismatch` /
+  `ra_vs_expected_mismatch` (old `rejected_addr`/`rejected_ra` log keys
+  kept as aliases of the same values; the CP-side counters API's third
+  out-param keeps its slot and now carries the mismatch count). Sole
+  remaining mint filter: derived `data_addr==0` (no COMPUTE_PGM LO/HI
+  pair derived — value-independent pre-filter, `unresolved`).
+- *stamp = bind to submit:* stamp gate drops the addr conjunct (trace
+  `guest_pc == RA` conjunction retained and recorded); the trace-walk
+  `data_addr` is recorded as-is into new token field `stamped_data_addr`.
+- *CP consume = verify:* unchanged authority (above), read-only here.
+- *drain = telemetry (log-only, `suppressed=0` always):* data check is now
+  self-consistency `token.data_addr == candidate.data_addr` (mint-derived
+  vs trace-walk, same stamped packet) instead of `== expected`. ENC-FIX
+  hard gates preserved byte-for-byte in logic: ack `kind>=2`, ack identity
+  (`builder_seq`/`data_addr` vs token), RA conjunction, fallback buckets,
+  `[l3-token-counters]` emission. Suppression remains impossible.
+- `KYTY_L3_BUILDER_SHADOW_DATA_ADDR` now steers **only** the telemetry
+  baseline (default `0xa8f5600`); it can no longer affect minting.
+
+**Ring-pressure analysis (record-all vs 4096 ring).** Run-6768
+builder-trace (§1): 28,982 direct dispatches; dominant-RA rows 14,839, of
+which the 817d cluster is 1,471 (the same RA's top other cluster alone is
+5,096 rows). Record-all therefore hands the ring every 1×1×1 dispatch
+(trace carries no dims, so the exact 1×1×1 fraction is unquantified
+in-tree; upper bound = all direct rows), while CP pops one token per
+817d-hash dispatch. Expected consequences, all bounded and counted:
+queue depth grows while non-817d 1×1×1 tokens accumulate; at 4096 queued
+tokens further mints drop (`dropped++`, try_lock — guest threads never
+block, memory fixed); CP FIFO pops may land on non-817d tokens and
+classify `data_addr`/`builder_ra` mismatches (drift is visible in
+CP logs, §10.7 limits apply). No addr-based pre-filter was reintroduced;
+the existing non-addr filters (builder 1×1×1 gate, derived-nonzero,
+trace-RA stamp conjunction for drain candidates) are the cheap pre-filters
+that already exist. If drift dominates the next run's CP classify counts,
+the fix is CP-side selective pop (main's file), not mint filtering.
+
+**Validation recipe (next run, main).** Phase-1 envs (§10.6, no
+`KYTY_L3_BUILDER_SHADOW_DATA_ADDR` override required):
+`KYTY_L3_BUILDER_SHADOW=1 KYTY_BUILDER_TRACE=1
+KYTY_COMPUTE_DISPATCH_ORIGINS=1`. Expect: `[l3-token-counters]` with
+`minted>0` (independent of the live cluster address), `stamped>0`,
+`queue_depth>0` at times, `addr_vs_expected_mismatch` tracking
+minted-minus-cluster matches (nonzero is now *expected* telemetry, not a
+failure), `suppressed=0`; CP-side `[l3-shadow-token]` pops occurring
+(consumed>0; `match`/`MISMATCH` classify per the authority triple —
+mismatch reasons are the diagnostic, empty-queue should no longer be
+7/7). Rollback: this diff only; unset shadow env → pre-existing off path.
 

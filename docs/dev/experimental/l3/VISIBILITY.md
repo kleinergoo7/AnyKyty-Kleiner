@@ -350,3 +350,281 @@ it as a span mismatch if the ticket word is included in the span).
   `visibility.cpp` is picked up by the existing
   `GLOB_RECURSE` in `core/kyty/CMakeLists.txt:285`; no CMake edit was
   needed or made.
+
+## 7. RE addendum 2026-12-10 (VIS-LAYOUT-RE): 6791 s-dump decode, stride tests, probe parameters
+
+Read-only analysis; no code changed by this workstream. Evidence:
+run 6791 ident + s-dump (`gameplay/input-0x70726f6791/game.log:39169-39171`),
+run 6787 ident (same constants, no s-dump logged), all 63
+`input-0x70726f67*/game.log` files grepped for `s-dump` (6791 is the
+only hit; 6788/6790 excluded as stale per tasking, both ident-only),
+guest decode/IR in the fb3c probe log, and `ProbeVisibilitySlotLayout`
+(`visibility.{h,cpp}`) + the `renderCompute.cpp` VIS hook.
+
+Counting note: the 6791 log line contains **46** words (184 bytes),
+not 48. The hook format string has 46 `%08x` placeholders while
+passing 48 word arguments, so words 46-47 are dropped by the format.
+All statements below about "the dump" mean those 46 words; the probe
+itself scanned `min(s_segment_remaining, 64 KiB)` words, whose exact
+length 6791 does not log, and reported `no-terminator-in-probe`.
+
+### 7.1 Correction to the buffer identification in §1 (appended, §1 unchanged)
+
+Re-reading the guest decode against §1's descriptor table changes
+which buffer holds the candidate records:
+
+- `SRT+72` (loaded `X2 @0x1c` into s12/s13) is the descriptor used
+  once, at `0x50`: `BUFFER_LOAD_DWORD v13, v2, s12` with
+  `v2 = thread_index >> 2`. Its result `v13` is a per-lane **word
+  index**, not a record.
+- Every Loop B/C record load/store uses descriptor **s48**, built at
+  `0x60` as `S_MOV_B32 s48, s4` — i.e. the **SRT buffer itself**
+  (the s4 user-data struct), indexed by `v13`:
+  sentinel load `offset=0 @0x544`, record loads `offset=16/32
+  @0x580/0x588`, Loop B stage stores `offset=16/32 @0x420/0x428`,
+  Loop C stores `offset=16/32 @0x6c8/0x6d4`, head `X4` load
+  `offset=0 @0xb8`, tail reload index `4` + `24*(lane&3)` byte
+  offset `@0x764/0x76c`. The ticket atomics use s8 (SRT+56 buffer C)
+  at the same index `v13 @0x4bc/0x650`.
+
+So §1's "pointer to staging buffer S" (SRT+72) is the **index source**,
+and the staging/compaction records live in the **SRT buffer** (the
+360-byte segment in the 6791/6787 ident, `remain=360`) at
+ticket/index-derived word offsets. The current hook downloads and
+slot-scans the SRT+72 buffer (`s_guest` from q72). That is the wrong
+buffer for the slot scan under this reading, independent of stride.
+
+Relative slot layout inside the SRT buffer is proven by the offsets
+above, in word-index units (the recompiler's `LoadBuffer*` index
+argument, cf. tail `%803=4`, `%802=24*(lane&3)`):
+
+| Word relative to slot index v13 | Guest use |
+|---|---|
+| +0 | sentinel/head word (load @0x544; `!=30 && !=-1` = live @0x550/0x558) |
+| +1..+3 | remainder of head `X4` (@0xb8, selected per lane&3); not written by Loop B/C stores |
+| +4..+7 | record words 0..3 (`X4` @+16B) |
+| +8..+9 | record words 4..5 (`X2` @+32B) |
+
+Hence a staging slot spans at least 10 words (40 B) from sentinel to
+record end. The tail reloads compacted records at 24-byte spacing
+(`24*(lane&3)`), i.e. the **output** region is 24 B-packed records
+with no sentinel — a different layout from staging slots. The probe's
+single-stride model can only describe one of these at a time.
+
+Guest termination is ticket-driven (`S_CMP_LG_U64` on permuted ticket
+fields @0x500 → tail @0x6ec), **not** sentinel/inf driven. The probe's
+terminator (sentinel AND {+inf,+inf,+inf,-inf,-inf,-inf}) is a
+hook-invented heuristic: no proven guest store writes that
+combination (Loop B writes only record words @+16/+32, never the
+sentinel word; an inf-identity record there is possible, a sentinel
+word there is not written by fb3c). Absence of a terminator therefore
+cannot by itself falsify a stride — it falsifies terminator-as-count.
+
+### 7.2 Structural decode of the 6791 dump (buffer at SRT+72, 46 words)
+
+Ident (6791): `srt=0x101b2b7ca8 remain=360 q56(C)=0x100a950b00
+q72=0x100a951570 q88=0 q96=0x3f800000 w128=0x15c9acf0 alt_d88zero=1`.
+6787 is the same object in another session (`srt=0x101b219098`,
+`q56=0x10086b5140`, `q72=0x10086b5bb0`, all other fields identical);
+`q72-q56 = 0xa70` in both sessions, so C and the q72 buffer are
+neighbours in one heap layout whose base moves between sessions.
+
+Qword view (lo,hi pairs; pointers are the usual devmem
+`0x10_xxxxxxxx` pattern, i.e. hi word `0x10`):
+
+| Byte | Words | Qword reading |
+|---:|---|---|
+| 0 | `34333231 00000018` | ASCII `"1234"` (LE) + 24 |
+| 8 | `0a951650 00000010` | ptr `0x100a951650` = S+224 |
+| 16 | `649eea00 00000010` | ptr `0x10649eea00` (other heap region) |
+| 24 | `0 0` | null |
+| 32 | `0a951600 00000010` | ptr `0x100a951600` = S+144 |
+| 40 | `0a9515d0 00000010` | ptr `0x100a9515d0` = S+96 |
+| 48 | `0 0` | null |
+| 56 | `0 0` | null |
+| 64 | `00000130 00000130` | 304, 304 |
+| 72 | `00000000 0000000e` | 0, 14 |
+| 80 | `0 0` | null |
+| 88 | `00080030 0000000a` | packed `0x30`/`8<<16`, then 10 |
+| 96 | `0 0` | null (sub-object at S+96 is mostly zero) |
+| 104 | `0 0` | null |
+| 112 | `00000000 00020000` | 0, `2<<16` |
+| 120 | `0 0` | null |
+| 128 | `0 0` | null |
+| 136 | `0 0` | null |
+| 144 | `00000000 0000160c` | 0, 5644 (sub-object at S+144) |
+| 152 | `00000001 40106804` | 1, float `2.2563486` (only non-integer plausible float in the dump) |
+| 160 | `00000002 00000000` | 2, 0 |
+| 168 | `00000005 00000001` | 5, 1 |
+| 176 | `00000003 00000005` | 3, 5 (words 46-47 not logged) |
+
+Word 4 (`0x649eea00`) read as a float is `2.3e22` — implausible as an
+AABB coordinate, explained as the low word of the +16 pointer.
+`0x18=24`, `0x10=16` (pointer hi words), `0x130=304`, `0xe=14`,
+`0x80030` (low16 `0x30=48`, hi `8`), `0xa=10`, `0x20000`,
+`0x160c=5644` are counts/sizes/packed fields of a descriptor/graph
+object, plus a header at byte 0 (`"1234"`, 24) and pointers to
+sub-objects at S+96, S+144, S+224 inside the same allocation. This
+is a small heap/graph descriptor object, not an array of
+{sentinel, AABB-record} slots.
+
+Decisive negatives over all 46 words:
+
+- No word equals `30` or `0xffffffff` (probe sentinel values) —
+  at **any** word position, under any stride/offset alignment.
+- No word equals `0x7f800000` (+inf) or `0xff800000` (-inf) — at any
+  position. An inf-identity record cannot occur in this span.
+- No 6-word window is a plausible AABB record except all-zero
+  windows (words 30-35, 31-36).
+- Brute force over strides 4..16 words × sentinel offsets × record
+  offsets (record fitting the stride): zero terminators.
+
+So no `VisibilitySlotLayout` parameters can make the probe terminate
+inside the logged span. The 6791 probe run over the full downloaded
+segment (up to 64 KiB) also found no terminator at the default
+layout — consistent with §7.1 (wrong buffer and/or no guest
+terminator exists), not informative about stride by itself.
+
+### 7.3 Stride candidates vs guest semantics
+
+Probe validity (`ProbeVisibilitySlotLayout`): `record_end =
+record_word_offset+6 <= stride_words`, sentinel word outside the
+record. With the guest-proven `record_word_offset=4` (bytes +16/+32):
+
+| Candidate | stride_words | Valid? | Guest-semantics evidence |
+|---|---:|---|---|
+| 16 B slots | 4 | No — record (6w) overflows stride | Contradicted: sentinel@+0 and record@+4..+9 already span 40 B |
+| 24 B pure records | 6 | No — sentinel would overlap record | True only for the tail **output** region (24 B-packed, no sentinel, tail reload `24*(lane&3)`); sentinel check @0x550 cannot apply there |
+| 32 B slots | 8 | No — record@4 needs 10w | Contradicted as above |
+| 40 B minimal slots | 10 | Yes | Minimum packed staging slot: sentinel@0, gap@1..3, record@4..9, next sentinel immediately after. No guest store writes words +1..+3, so a 2-word (or 0-word) gap is plausible but unproven |
+| 48 B slots (current default) | 12 | Yes | {12,0,4}; 2 trailing words after record. Matches nothing in guest decode directly — ticket destination indices (permuted `v5`) are not a constant increment in the decode, so stride cannot be read off Loop C arithmetic |
+| 64 B slots | 16 | Yes | Alignment-friendly alternative; no direct guest evidence |
+
+Next-slot index step in Loop C comes from permuted ticket fields in
+C (`0x4bc` atomic, `0x4e0/0x4e8` permutes, `v5` carry @0x6e8), whose
+runtime values are the C buffer contents, not constants in the
+shader. Stride is therefore a **runtime-data** question (what index
+step does the ticket encode?), not decidable from the dump of the
+q72 buffer. It is decidable from the SRT buffer + C contents at the
+hook (see §7.5).
+
+### 7.4 Ranked hypotheses
+
+**H1 (most likely): records are in the SRT buffer, q72 buffer is the
+index source; hook scans the wrong buffer.** Guest decode (§7.1) is
+direct evidence: all record traffic uses s48=SRT buffer at index
+`v13`, and `v13` comes from q72-buffer words. Layout params to try
+**on the SRT buffer words** (360 B = 90 words in ident; slot base
+alignment unknown — `v13` initial values are data, gates compare
+against 4 @0x65c/0x668, tail loads at index 4):
+`{12,0,4}` at SRT+0w and SRT+4w, `{10,0,4}` at SRT+0w, `{16,0,4}` at
+SRT+0w. Terminator may still never fire (§7.1); score layouts by
+sentinel-word membership in {30,-1} and record-float plausibility
+per slot, not by `terminated`.
+
+**H2: SRT identification picked the wrong struct.** The hook accepts
+the first s4/s5 candidate whose +72 word is a plausible pointer
+(code comment itself cites a non-visibility struct precedent). For:
+q72-buffer words 0..15 as `v13` indices into a 90-word SRT buffer
+are mostly huge (magic, pointer lows) — active lanes would index
+out of bounds; `q88=0`, `q96=0x3f800000` (float 1.0 bit pattern, or a
+low-address pointer), `w128=0x15c9acf0` (`>>2 = 0x5726b3c`, an
+implausible record bound) are constant across sessions, i.e.
+game-data fields of *some* struct, but not obviously the fb3c SRT
+signature (which should have plausible +88/+96 pointers when
+Loops A/B run). Against: Loops A/B are gated off by the head-word
+sentinel check (@0xf4-0xfc → Loop C @0x440), so a degenerate SRT
+with null/float +88/+96 fields is possible for a no-op dispatch;
+`remain=360` and tail output at SRT+152..175 fit inside it.
+
+**H3: 40 B staging slots {10,0,4} in the SRT buffer (stride variant
+of H1).** Minimum stride consistent with proven offsets; if ticket
+indices step by 10, {12,0,4} misaligns after slot 0 and {10,0,4}
+aligns throughout. Discriminated from H1-{12,0,4} by sentinel
+membership persistence across slots in the SRT-buffer probe.
+
+**H4 (least likely): q72 buffer really is the record buffer and
+records start after the `"1234"` header/graph object.** Against:
+no sentinel/inf/plausible-AABB in 184 B at any alignment (§7.2);
+first 48 B decode as header+pointer table; guest decode puts
+record traffic in the s48 buffer, not the s12/q72 buffer. Only
+survives if the s48=s4 identification is wrong (s4 naming a
+different allocation in this dispatch than the hook's SRT).
+
+Private-dump cross-check (§7.6) and the H1/H2 discriminator below
+are expected to settle H1 vs H2; H4 is already contradicted by
+guest decode unless H2's misidentification is the whole story.
+
+### 7.5 Recommended probe parameters + cheapest discriminator (log-only)
+
+No behaviour change proposed; all items are logging additions the
+hook can make with existing machinery (`ProbeVisibilitySlotLayout`
+already takes a layout parameter):
+
+1. **Buffer:** download the **SRT buffer** (`srt_guest`, 360 B) in
+   addition to the q72 buffer; dump its first 48 words the same way.
+   This is the single most informative missing evidence: H1 predicts
+   sentinel/record structure there; H2 predicts the same
+   descriptor-object pattern as q72.
+2. **Layouts to probe-log on both buffers** (same dump, log-only):
+   `{12,0,4}` (current), `{10,0,4}`, `{16,0,4}`; on the SRT buffer
+   also `{12,0,4}`/`{10,0,4}` with the word pointer advanced by 4
+   (slot-base-at-4 variant, cf. gates @0x65c/0x668 and tail index 4).
+   For each, log `classification, sentinel_popcount, live_popcount,
+   first_slot_sentinel_word, any_live_nan` — **not** just
+   `terminated`, which guest semantics say may never occur.
+   Discriminator: correct alignment ⇒ sentinel words concentrated
+   in {30,-1} and/or records with plausible finite floats slot after
+   slot; wrong alignment ⇒ sentinel words are arbitrary integers
+   (as in the 6791 q72 dump: zero hits in 46 words).
+3. **SRT-identification evidence:** for every s4/s5 candidate that
+   passes the q72-plausibility check (not just the first accepted),
+   log q56/q72/q88/q96/w128 + candidate source. H2 predicts a second
+   candidate with a fuller fb3c signature (nonzero q88, pointer q96,
+   sane w128 bound); H1 predicts only the accepted candidate fits.
+4. **Fix the s-dump format** (46 placeholders, 48 args — words
+   46-47 silently dropped) and log `s_seg.remaining`/`probe_bytes`
+   plus `probe.slots_scanned`, so a future dump states its own span.
+5. **Ticket evidence:** log C words at the index-0..15 range
+   (ticket word encoding decides slot step; §7.3). If H1 holds,
+   `v13` initial values (q72 words at `thread>>2`) should be small
+   SRT word indices in active lanes — log q72 words 0..15 against
+   the 90-word SRT bound as an ident sanity check.
+
+Exact first tries for main, in order: SRT-buffer `{12,0,4}`@+0w,
+SRT-buffer `{10,0,4}`@+0w, SRT-buffer `{12,0,4}`@+4w, then
+`{16,0,4}`@+0w on SRT; q72-buffer layouts are already falsified for
+termination in the first 184 B and need no re-run except as control.
+
+### 7.6 Private dump cross-check
+
+Structural search only (patterns from the ident constants, never
+6791 addresses; no dump contents reproduced beyond word shapes
+already in evidence). Searched the dump's large `0x10_xxxxxxxxxx`-VA
+anon heap segments (5.5 GB class) and executable segments:
+
+- The `"1234",0x18` header pattern occurs **18,963 times** in the
+  first heap segment alone, in clusters at ~1152-byte spacing, each
+  instance with the same shape as the 6791 dump: header words
+  `["1234", 24, ptr, 0x10, ptr, 0x10, ...]`, size-like words at
+  +64/+68 (e.g. `0x110/0x2f0`, `0x168/0x260` vs emulator
+  `0x130/0x130`), word +76 = `14` in both sampled instances and in
+  6791, packed field at +88, small count at +92. Pointers in dump
+  instances target neighbouring instances (self/±few-hundred-bytes),
+  as in 6791 (S+224/S+144/S+96). Sampled instances (576 words each)
+  contain **zero** ±inf words and no AABB-record structure. This is
+  a ubiquitous descriptor/node heap object type — the q72 buffer is
+  one instance of it. That corroborates H1/H2 over H4: whatever
+  fb3c's SRT+72 points at in this dispatch family, it is this object
+  type, used by the guest as the `v13` index source (§7.1), not as a
+  packed candidate-record array.
+- The SRT signature (`q88=0`, `+96` dword `0x3f800000`, `+128`
+  dword `0x15c9acf0`) was **not** located in the searched heap or
+  executable segments (one bare `0x15c9acf0`-pattern hit in the heap
+  segment failed the neighbour checks). The remaining ~9k small aux
+  segments were not exhaustively searched (a full scan was aborted
+  on HDD throughput after ~9.7 GB read); a dump-session SRT instance
+  therefore remains unlocated, and no dump-session slot layout can
+  be read off it. This does not weaken §7.1-7.5, which rest on guest
+  decode + emulator evidence; it only means the dump cannot yet
+  confirm the SRT-buffer slot stride directly.

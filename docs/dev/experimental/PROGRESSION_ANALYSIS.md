@@ -224,3 +224,201 @@ GPU VM fault without watchdog → H2 is the next gate and the late frame's
 draw/dispatch data needs the lifetime trace. A run that merely reaches a
 static night-city again should be classified as *frame completed, still not
 gameplay* — the following frames (H2) are then the target.
+
+## 7. Frozen-frame update — 2026-12-10 (runs `input-0x70726f6731`…`6791`)
+
+**Scope:** read-only re-analysis of the newer `prog` runs (stale replays
+`6788`/`6790` excluded; `6775` has no screenshots). Method as §0–§3 plus
+full-tree md5 sweep of every `shot-*.png` (shots are ~5–6 s apart, so
+sub-0.2 Hz animation aliases; two PIL pixel-diffs for the overlay cases).
+This section supersedes §§5–6 where they conflict.
+
+### 7.0 Answer in one paragraph
+
+The freeze is **not one terminal event but a proximal guest block**: after
+the loading carousel and a black present loop, the guest stops submitting
+new scene work — it sits in `wait_label` (or, in the cleanest case, fully
+idle with ≤5 submits in 28 s) waiting for a completion that never signals,
+while the host either (flood regime) presents one mostly-black frame per
+9–38 s from `compile_wait`/`pipeline_lookup` with hundreds–thousands of
+skipped ops per frame, or (zero-skip regime) idles/replays. The headline
+15–30 FPS is the VideoOut flip/callback loop re-presenting the *same*
+buffer (black, darkened carousel art, or a black buffer + host compile
+overlay); it is not scene rendering at that rate. Termination is then a
+race between the guest watchdog stub (`rip 0x8fd3a40`, ~28–33 s blocked),
+an `fb3c` indirect-threads GPU wedge/ring, or a guest SIGSEGV — all
+*downstream* of the freeze onset, which precedes them by tens to hundreds
+of seconds of hash-identical screenshots. Skipped producers are a proven
+contributor in the flood regime only: identical freezes occur with
+0–26 total skipped ops and zero dependency-blocked lines. No run presents
+an interactive prompt; harness input therefore cannot be the freeze cause
+(it may still be an unmeasured later blocker, §7.3 H-C).
+
+### 7.1 What the screenshots actually do
+
+Full md5 sweep: of 58 runs with shots, 52 contain a run of ≥3 consecutive
+byte-identical shots; the exceptions (`6736`, `6753`, `6763`, `6766`,
+`6774`, `6780`) still end in a never-presented frame or a terminal fault
+with no interactive image (§7.2). Three phenotypes:
+
+| Phenotype | Evidence | Reading |
+|---|---|---|
+| **Terminal identical hash ≥17 shots (~85 s+)** | black `438e994b` ×19–29 (`6731` ×25, `6732` ×26, `6733` ×25, `6743` ×24, `6752` ×29, `6759` ×19, `6761` ×22); frozen **scene** `6734` `a5198ea4` 860,432 B ×24 shots 48–71, `6735` `83b18257` 864,468 B ×24 shots 46–69 (corrupt night-city, viewed), `6737` `99aeca6b` 543,634 B ×17; frozen dark frame `673a` `1ffb3481` 67,428 B ×24, `6751` `77581b03` 66,469 B ×27 | Last-presented image held while flips/death proceed. Skipped-op totals span the full range: `6735`=7, `6743`=8, `673a`=166 vs `6737`=24,061 — skip count does not gate the freeze. |
+| **Hash changes, pixels don't (overlay/cursor/spinner only)** | `6791` shots 66–71 all distinct md5, then 72=73=74 `da1b9436`; PIL diff shot66↔71: **2,193 px (0.24 %)**, diff confined to the bottom compile-overlay box/cursor — background (black + degenerate diagonal lines) is pixel-identical (viewed: “Waiting for shader `0x703e50a6…` graphics-sync” → “…`0xd5009f68…` compute-sync”). `6769` shots 45↔63 differ by **151 px total** over 19 shots (identical triples `edd26930` ×3 …), diff at bottom-centre spinner/cursor; viewed image is the carousel art darkened to near-black. `6781`/`6782`/`6779` tails alternate black `438e994b` with ~6 kB overlay shots | Host overlay text (shader hash + cause + `(0 s)/(1 s)`) and the harness mouse cursor are the only motion. The guest scene behind them never advances. |
+| **Images change until abrupt death** | `6736`: no ≥3 identical run; shots 39–47 all distinct, PIL shot39↔40 = 89 % pixels differ but max channel Δ ≤52 (global exposure/fade ramp: whiteout → corrupt night scene, both viewed), shot40↔47 = 100 % differ. `673b` steps in pairs/triples (580–610 kB) to its end | A corrupt fade/scene evolution at ≤1 distinct image per 5 s shot, killed mid-ramp (below). Still no stable/interactive frame at any sampled instant. |
+
+Phase order is unchanged from §1 and is now timestamp-anchored
+(shot mtime − `result.txt` start; frame profile `frame 1` line can be
+off by the seconds-scale clock skew noted in §0):
+
+- `6791`: host compile screen shots 2–25 (+11…+138 s) → carousel
+  (+143…+305 s, finite art set — identical sizes recur across runs,
+  e.g. 294,170 B / 270,831 B) → black/small-dark (+310…+362 s) →
+  overlay+lines (+369…+413 s) → fb3c wedge/death (+415 s, `rc=0` harness end).
+- `6769`: compile (+3…+81 s) → carousel (+86…+181 s) → darkened art
+  (+186…+295 s, ≤151 px of change) → watchdog death.
+- `6748`: compile/black interleave → carousel flashes (+199…+317 s) →
+  black with a tiny top-right glyph (+323…+465 s; shot33↔24 diff in the
+  sibling run `6785` is 143 px at that glyph) → watchdog death.
+- `6736`: compile (+7…+62 s) → carousel (+69…+140 s) → dark frames
+  (+145…+195 s) → changing corrupt scene (+202…+247 s) → ring death.
+
+**Frame 1 is neither loading art nor 3D.** The profile line
+“frame 1 first presented at …” (43–155 s across sampled runs) lands on
+the *last host compile/preparing frame*: in `6791` it is +116.8 s =
+shot-21 (6 kB compile screen); carousel art starts ~26 s later. In
+`6769` frame 1 (= +68.6 s) falls between compile shots 22/23. FP
+“graphics compiles after the first draw” therefore means “after the
+first *presented compile-screen* frame” — late-scene compiles still mark
+the post-black frame, but frame-1 time itself must not be read as
+scene start. Presentation FPS from `window.txt` begins at frame 1 and
+counts flips of whatever buffer is current (carousel → black → overlay).
+
+### 7.2 Correlation with log events
+
+| Run | Skipped ops (FP header) | `dependency-blocked` lines (`game.log`) | Terminal event | Open/terminal frame signature |
+|---|---|---|---|---|
+| `6731` | 0 (“no skipped operations”) | — (pre-B builds) | never-presented 3962 | black `438e994b` ×25 to end |
+| `6735` | 7 | — | frozen scene ×24 | corrupt night-city held (viewed) |
+| `6741` | 26 | 0 | ring (1 line) | frame 3502 open 18.0 s: guest `wait_label` 17.6 s, execute `wait_gpu` in readback 14.4 s |
+| `6743` | 8 | 0 | never-presented 3002 | black ×24 |
+| `6748` | 8 | 0 | **watchdog stub** `rip 0x8fd3a40`, code 1, addr 0, #1 `0x887c640`, `libkernel+0xcd84a` | frame 2916 open **33.2 s**: guest `wait_label` **32.7 s / 54,415 waits**, `record;replay` 26.0 s; window counter frozen at 2888 (≈25 repeated samples) |
+| `6752` | 86 | 0 | **watchdog stub** (same RIP/chain) | black ×29 to end; window frozen |
+| `6769` | **0** | **0** (also 0 sync-stall lines) | **watchdog stub** (same RIP/chain) | frame 1371 open **28.1 s, 100 % idle, guest `idle` 28.1 s, only 5 submits**; window frozen at 1365 (~25 samples); `[kyty-labels]` collapses 34→20→8 labels/10–13 s while execute drains the GPU 51–69×/interval “to keep a label in order” |
+| `6736` | 6,865 | (pre-B) | ring 03:18:55, tick 53828 (STATUS §Class R reproduced: draw-indirect VS `6f9e9782…` PS `02defa99…`) | frame 2390 never presented; scene images still changing at death |
+| `6779` | 44,284 | 3,688 | fb3c wedge candidate ×1 | tail steps of 64–164 kB frozen ×3 |
+| `6781` | 6,925 | 842 | never-presented 4710 | frames 4706–4709 present at 14.0–18.7 s each, 56–87 % `compile_wait`, guest `wait_label` 11.6–17.2 s/frame, 892–1,754 skipped/frame |
+| `6791` | 8,494 | 1,486 | **fb3c wedge**: `[kyty-op-ts] wedge candidate: dispatch-indirect-threads shader=0xfb3ca6c727da6121 tick=57131 … end pending`, then context lost / device-lost report | frames 4242–4246 present at 9.1–15.3 s each (60–88 % `compile_wait` in `pipeline_lookup`, guest `wait_label` 11–17 s, 900–3,265 skipped/frame); window counter 4242→4246 at **0.07–0.11 FPS**, then frozen; shots 72–74 byte-identical |
+| `6783` | — (0 frames) | 0 | startup SIGSEGV, frame 1 never presented in 90.3 s (all threads idle, 606 fallback submits) | black ×18, final shot 0 bytes — startup-death outlier, excluded from freeze statistics |
+
+`fb3ca6c7` shader-compile lines appear in every sampled log (startup
+recompile), but a *wedge candidate* naming it appears exactly once in
+each flood run checked (`6762/6765/6779/6781/6791`) and never in the
+watchdog runs — it is a terminal GPU wedge, not the freeze onset (in
+`6791` at least five 9–15 s overlay frames present *before* tick 57131).
+Guest totals confirm the block is run-wide in the late phase, not a
+sampling artifact: `wait_label` = 248.7 s (`6791`), 270.5 s (`6781`),
+183.9 s (`6765`) of guest-thread wall time. During the carousel the
+same machinery is healthy (`[kyty-labels]` ~10³ labels/10 s in `6791`).
+
+### 7.3 Ranked hypotheses — verdicts
+
+1. **H-E (top) — Guest blocked on a never-signalled completion for the
+   late-scene submission; host cannot make it signal.** *Supported in
+   both regimes.* Flood: guest `wait_label` consumes 11–17 s of every
+   9–18 s tail frame while execute is in `pipeline_lookup`/`compile_wait`
+   presenting overlay frames (`6791`, `6781`). Zero-skip: `6748` guest
+   spins `wait_label` 32.7 s in one frame with 8 total skips; `6769`
+   guest goes idle with 5 submits in 28.1 s and label production
+   collapses to 8/13 s with zero skips/dep-blocks/sync-stalls. In both,
+   the last-presented image freezes tens–hundreds of seconds before the
+   terminal event. *Open:* no sampled log names the awaited
+   label/event or its writer — that is the instrumentation gap (§7.4).
+2. **H-A — Guest waiting on a never-completed producer because its op
+   was skipped (budget/no-pipeline).** *Confirmed as a contributor in
+   the flood regime, refuted as the necessary cause.* For: `dependency-
+   blocked` lines 390 (`6759`)…3,688 (`6779`); tail frames carry
+   900–3,265 skipped ops each (`6791` frames 4242–4246). Against
+   necessity: freezes with 0 dep-blocked lines and 0–26 total skips
+   (`6769`, `6731`, `6735`, `6743`, `6748`, `6741`) reach the same
+   static image + never-presented frame. A skipped producer is one way
+   for H-E's completion to never signal; device-side signal/data loss
+   with the producer executed (STATUS P3/P4/P6 residuals) is another.
+3. **H-D — Present-without-redraw loop inflates presentation FPS.**
+   *Confirmed (measurement mechanism, not root cause).* Window counters
+   read 29.97 FPS during black/dark-art stretches whose screenshots are
+   byte-identical for 85 s+ (`6785`: black ×9 then ×3 while FP shows
+   28.91 FPS flips after frame 1 then death); FP stage shares are
+   42–52 % idle + callback in sampled runs. Headline “16 FPS after
+   frame 1” averages ~4,200 trivial callback flips with a tail of
+   9–38 s frames; tail presentation rate in `6791` is 0.07–0.11 Hz.
+   This is why “presentation 15–30 FPS vs actual 3D ~0.2 FPS” is not a
+   contradiction.
+4. **H-B — Watchdog-stub termination before the scene advances.**
+   *Confirmed as terminator, refuted as freeze cause.* `6748/6752/6769`
+   die at `rip 0x8fd3a40` code 1 addr 0 (same chain) after 28.1–33.2 s
+   blocked open frames — but identical-image stretches and frozen
+   window counters precede the stub by ~100 s+ (`6769` dark-art
+   triples from +186 s, death +299 s; `6748` black from +323 s, death
+   ≈+570 s implied by FP span). Flood runs instead die by ring/widget
+   wedge (`6791`, `6736`) with no stub line. The stub reports the
+   block; it does not start it.
+5. **H-F — Corrupt late-scene GPU work wedges the GPU (fb3c family).**
+   *Confirmed as a second terminator, downstream of freeze onset.*
+   `6791` presents ≥5 overlay frames over ~45 s before the tick-57131
+   fb3c candidate; `6736`'s scene keeps changing for ~45 s before its
+   ring. Wedge ≠ onset in either regime.
+6. **H-C — Harness input (Return/Space/W + mouse) not reaching the
+   guest.** *Undecidable from these logs; low rank as freeze cause.*
+   The only input evidence in any sampled `game.log` is one
+   `Pad: connected … PS4 Controller` line at +1.7…+7.2 s; no pad-read,
+   button, or axis lines follow in any run, and no frontend-state logs
+   exist. The mouse cursor *is* visible in screenshots (`6791` overlay
+   shots, `6769` shot-50), so input reaches the window/OS layer. But
+   every frozen image is a pre-interactive state (compile screen,
+   loading carousel, black loop, corrupt scene) — loading states
+   ignore input on real hardware too, so non-response during the
+   freeze is expected regardless of pad wiring. H-C remains an open
+   *later* blocker once a prompt exists; it explains none of the
+   hash-freeze evidence.
+
+### 7.4 Cheapest discriminating experiment (for H-E vs H-A branch)
+
+One warm run in the **zero-skip regime** — replay the `6769` specification
+(seed-base-10, same build/harness input stamps, 300 s duration, breadcrumb
+copier + hang-snapshot dir as in that run). `6769` is the cleanest case:
+0 skipped ops, 0 dependency-blocked lines, 0 sync-stall lines, freeze
+onset visible as identical-triple shots, distinctive guest-idle partial.
+No other factor (seed, input, env) changes in the same run.
+
+Already-existing signals to capture at freeze (no new code): two
+consecutive identical shot md5s + unchanged `window.txt` counter =
+freeze declared; then read (a) the open frame's FP partial (`guest
+wait_label` spin vs `guest;idle` — replicates-or-refutes the `6748` vs
+`6769` sub-branches), (b) trailing `[kyty-labels]` summaries (label
+production rate), (c) last `bc-*.txt` breadcrumb files (submit/tick
+cadence at freeze), (d) `[kyty-op-ts]` pairs (any writer with
+`end pending`).
+
+Only if (a)–(d) stay ambiguous, add **one** rate-limited log site
+(spec only, no code here): when a guest label/event wait exceeds 2 s on
+the same wait, emit once per frame — wait kind, label VA, expected vs
+current value, last writer submission/op (op-ts registry), writer
+disposition (`executed` / `skipped:no-pipeline` /
+`skipped:dependency-blocked` + shader hash), and the same record from
+the watchdog-stub handler (`0x8fd3a40` path, which already dumps
+registers). Bundled at zero extra runs: one rate-limited pad-read
+return-code line at the PadInput read site, with the harness Return
+injection timestamped in `bench.log`, settles H-C for the post-prompt
+phase.
+
+Decision mapping: writer skipped (any disposition) → H-A branch even in
+zero-skip runs (producer registry missed it; cf. STATUS B4b gaps);
+writer executed/submitted (op-ts end resolved) but label stale →
+device-side signal/coherence loss (H-E device-side); no writer
+submitted in the open frame (`6769`-like ≤5 submits) → guest waits on a
+non-GPU event (flip callback/IPC/input-adjacent) → instrument that
+wait's wakeup edge next. Success observable for “unfrozen” (stricter
+than §§6): two shots 5 s apart differing by >1 % of pixels *outside*
+the overlay/cursor boxes, window counter advancing ≥10 flips between
+them, and those frames' wall time <1 s in the FP partial.

@@ -244,3 +244,269 @@ log**, no device-loss hang file, and the run continues past the burst
 that is Class G, not Class R). Control: `input-0x65316435` (E2, sane
 args 180/1) must be unchanged — no `skipped indirect command … sanity`
 lines for the family and identical E2DIAG counts.
+
+## Evidence synthesis — all Class R (2026-12-10, CLASSR-SYNTH, docs only)
+
+Scope: this section synthesizes CLASS_R_DEEPDIVE (above), CLASS_R_PROBE.md,
+EVICTION_AUDIT.md (§§0–10), and the phase-8 STATUS ledger tail. It adds no new
+runs and changes no verdict above except where a later section supersedes an
+earlier one (flagged in §S.5). Three distinct wedger families now sit under
+"Class R" and must not be conflated:
+
+- **Family A (draw):** indirect-draw pixel shaders `35062359573ec117`,
+  `2599a25246cb7357`, `4c4a4fe9ced97a17`, `02defa99cc8f3d1e`, all paired with
+  VS `6f9e978243267b71`, count image `0xfbd7e10000+0xb6d00`.
+- **Family B (compute buffers):** `fb3ca6c727da6121` (dispatch-indirect-threads,
+  sentinel-walk over input buffers), `817d9d2f8e73938d` (direct, prefix-sum
+  over a buffer-loaded count at offset +108), `e7a01e452c8778b7`
+  (dispatch-indirect, pointer chase; wedged 4× per STATUS op-ts captures).
+- **Class G terminations** (guest watchdog abort stub) are *not* Class R: runs
+  dying that way (6435-era, 6737, 6748/6749/6752, 6785–6787 in part) prove
+  only that no ring fired before the watchdog, nothing about input data.
+
+### S.0 Provenance and evidence-integrity flags (read first)
+
+1. **Runs 6788 and 6790 are INVALID — stale replays (harness bug).**
+   Per the spawning brief, both runs replayed stale state instead of executing
+   the intended fresh input/binary; the bug is fixed in the private harness
+   but the two runs' outputs stand invalidated. **No conclusion may cite
+   6788/6790** — not their tick numbers, not zero/negative transition or
+   writer lines, not "no wedge". Lesson, stated as a rule for all future
+   Class R evidence: a run directory existing, or a log existing, is not
+   proof the intended binary/input ran. Every attribution run must first
+   verify (i) fresh stamp dir with advancing mtimes/ticks, (ii) deployed PRX
+   revision/hash matching the intended commit, (iii) seed dir identity
+   (`seed-base-10`, auto-merge on). Any run failing (i)–(iii) is discarded
+   *before* its data lines are interpreted — negative evidence ("zero
+   transitions") from a replay is worse than no evidence, because it looks
+   like a discriminator result.
+2. **STATUS ledger lag.** The STATUS.md on disk ends at 782 lines / run 6782
+   (HEAD `06cf8fd4` era). Runs 6784–6791 cited below come from the spawning
+   brief's ground truth, marked **[brief]**, not from the ledger file. Where
+   [brief] and the ledger overlap they agree; 6784+ detail should be
+   transcribed into STATUS by its owner before being quoted as ledger fact.
+3. **Writer-attribution commit identity.** The brief cites `608a0415`
+   (writer-candidate attribution built, no writer lines captured yet, 6791
+   pending). `608a0415` is **not a valid object in this repo's history**
+   (`git cat-file` fails); the local equivalent is `cfdf7c0dc9`
+   "writer-candidate attribution for watched buffers" (+ `6b5b9b4256` watch
+   mutex fix, + `1045b2ee12` D/E extraction widening). Until main confirms
+   `608a0415` ≡ `cfdf7c0dc9` in another tree, quote the local hashes.
+4. **Duplicate 6782 sedimentary entries.** STATUS carries two 6782 entries
+   with different "next discriminator" text (deferred-replay/P6-pin vs
+   P6-refuted). The later entry supersedes on P6 (see §S.5); both agree on
+   the facts (SRT +56/+72 register, zero host transitions, wedge tick 54934).
+
+### S.1 (a) Confirmed facts
+
+| # | Fact | Evidence (run / tick / shader) |
+|---|---|---|
+| F1 | Pre-validation, an invalid count word `0xffff0000` (start 0, bound 65535 → 65,536 iterations) in PS 3506's outer loop is a proven ring mechanism. Runtime INVALID observed for 3506 and 02de (`0 → 0xffff0000 → 0` flips); no runtime word ever observed for 2599/4c4a. | r5 (pre-validation); live run 124220, shader-capture §2.2; count-source §0 |
+| F2 | On the validated build, **all three** family PS (3506/2599/4c4a, both production variants each) carry exactly **+20 SPIR-V words** vs r5 — one validated site each. A loop-guard build adds ~+479 instead, so +20 is the validator's signature. | E1c `input-0x65316334` game.log:7945,8246,8263,28988,29279,29282 vs r5 :7853,8157,8166,28942,29218,29220 |
+| F3 | Offline probe: the validator's single site **is** the count loop in all three PS — `resource=` 26/27/22 = `si=`/capture slot of the sole `Uint/3D` image, `source_pc` = that image's `IMAGE_LOAD` PC (0x1e24/0x1f8c/0x1248), `dimension=4`, `validated=1`; canonical matcher shape (ULE32, header phi, preheader bound, `SubgroupUMaxU32`); 2599's 143 blocks are straight-line body code, same 3-loop nest. | CLASS_R_PROBE §2–§4 (branch `45b36976c9`, Dec-8 cross-check identical CFG/IR) |
+| F4 | E1c freeze is instance-data-dependent, not shader-intrinsic: the 2599/4c4a pair succeeded at tick 31305 (sub 34206, ~11.4 s earlier) and again after recovery (ticks 34364, 45651, 54334, 55269); 3506 succeeded at tick 31745 on the validated build; freeze at tick 31748, sub 34650, TC3 VM fault `0x433B06B` at 00:48:14, ring 00:48:16 seq 841243/841245. | DEEPDIVE §2 (kernel.txt, bc-…0100/0101/0102 byte-identical) |
+| F5 | Count-image producer `1c55d7dcf0bd821d` **did run** ~0.73 s / 129 submissions before the E1c freeze (tick 31619, sub 34521); a correct `1c55` clamps both word halves ≤11, so `high16=0xffff` at z=0 implies a lifetime defect, whatever the proximate loop. | DEEPDIVE §2/§4a; shader-count §1.2 |
+| F6 | Family A reproduced with hang-snapshot naming: wedged op = draw-indirect VS `6f9e978243267b71` / PS `02defa99cc8f3d1e`, submission 2666 / op 471210 begun-not-finished (completed 471208), tick 53828; ~75 family draws in sub 56624 (tick 53826) then fatal sub 56625. | `input-0x70726f6736`, wall 03:18:55 ring + soft reset |
+| F7 | The 6736 fatal datum is proven garbage indirect args at `0x106c007b80`: count `3129026584 (0xba812818)`, instances `1061678867 (0x3f47ef13)`, float-like, logged twice (3506 then 02de, same slot), interleaved with RADV CS-cancel/GPUVM fault. That run had **6865 skipped ops** + 540 `kyty-sync-budget` lines. | 6736 game.log:48367-48368,48372-48373,48375; frame-profile.txt:1; E3 audit above |
+| F8 | Sanity-**clamping** garbage to 2^24 × 2^16 and emitting it is itself a wedge. Fix implemented (skip-not-clamp in `EmitValidatedIndirectDraws` + tessellation instances skip, `renderDraw.cpp` only, built exit 0, not run by E3). Across all phase-8 logs the only sanity-clamp firings anywhere are the two 6736 commands — no legitimate draw ever exceeded the caps. | E3 audit above; full-log search therein |
+| F9 | E2 captures (when family draws occurred at all): args sane — count=180, instances=1, stride=16 (PS 3506/02de/d2167b); all three PS `validated=1` at compile. Runs `0x65326432` (300 s) had zero family draws; `0x65326433` (600 s) died via Class H pre-fix. | DEEPDIVE "E2 outcome" (2026-12-10) |
+| F10 | Zero-skip wedge exists: seed-9 run 6741 (`input-0x70726f6741`, 600 s) — `exhausted=0`, 26 skipped ops, one ring at tick ~44853 (04:56:02) — with VRAM pressure active: local peak 7,359,827,968 vs target 7,152,934,912 (~460 MiB over), 11 age-eviction passes / 4,962 blocks (64 KiB), and **0** refault notices, 0 spoiled, 0 starvations, 0 unbound reads, 0 give-backs. | STATUS 6741 entry; EVICTION_AUDIT §0 (parsed [kyty-mem]/[kyty-mirror]) |
+| F11 | Op-ts ground-truth wedgers (record-time breadcrumbs alone misnamed them; 6741 hang markers "unreliable, last-finished 817d"): `fb3ca6c727da6121`, `817d9d2f8e73938d`, `e7a01e452c8778b7` (4×). | STATUS op-ts entries (6741–6765 era) |
+| F12 | 817d's legitimate runtime counts are tiny: ≤8 measured (6765, download-first probe). Its wedge therefore needs corrupted input, not legitimately large work. | STATUS 6765; EVICTION_AUDIT §2 |
+| F13 | Host-transition watches on fb3c inputs have repeatedly seen **nothing**: main input buffer untouched t37947→t41103 (6755) with sane backing peeks at wedge bind (6756); SRT +56/+72 ptr-targets register correctly (Base48 fix `dd28b8a4`) with ZERO upload/download/evict/forget transitions before wedge tick 54934 (6782); D/E ptr-targets registered (descriptor-encoded sub-struct +8/+16 fields, `1045b2ee12`) with ZERO host transitions before wedge (6784 **[brief]**). | STATUS 6755/6756, 6777/6779, 6782; [brief] 6784 |
+| F14 | SRT layout on the main struct (`src 0x101b2b66e8`, 6781 dump): repeating 64 B sub-structs; +56 (C ticket) and +72 (S staging) are valid pointers; **+88 = 0, +96 = 1.0f** — not D/E pointers. D/E (`0xb4150c9880`/`0xfbd21d9070`-pattern VAs) live in descriptor-encoded fields at sub-struct +8/+16, requiring Base48 descriptor decode, not raw-qword range checks. | STATUS 6781/6782; `1045b2ee12` diff comment |
+| F15 | fb3c wedges persist after every coherence fix landed so far: after F2b (`bb908d85`) at tick 51055 (6767); after B4 taint + B4b BDA producer ranges (`9c778b218f`, `03ce95be5a`) in 6778/6779 — producer **not registered as skipped** even with BDA ranges; after wave-1 integration (B2/F2/F2b/F3/L3-SCAN3, `3118c8fddd`). | STATUS 6767, 6778/6779, wave-1 entry |
+| F16 | Direct-dispatch dep-blocking is causally harmful and was reverted: dep-on → guest CPU crashes 6759/6761 (null-vtable tree-rebuild, PC `0xc099b0`); dep-off (6762, B3 `3c68bc1dbc`) → ring returns, no guest crash. Indirect dep-block retained. | STATUS B2/B3 entries |
+| F17 | Watchdog deaths / fb3c wedge at tick ~40118 in 6785–6787 **[brief]**; zero-ring 600 s runs exist (6748/6749/6752, 6767–6769 era) ending via watchdog/guest faults, so ~half of flood-regime runs wedge and half don't — run-to-run timing/pressure variance is itself data. | STATUS 6748–6769; [brief] 6785–6787 |
+| F18 | No amdgpu devcoredump available in this environment; per-op GPU timestamps do not exist — op-ts (submission-timestamp attribution hooks) is the only wedger-naming mechanism, and hang-marker files alone are unreliable (F11). | STATUS 6741 entry |
+
+### S.2 (b) Refuted hypotheses (with the refuting evidence)
+
+| # | Hypothesis | Refuted by |
+|---|---|---|
+| R1 | **R2-a1**: validator rewrote a *different* `<=` loop in 2599/4c4a. | Probe identity chain (F3): one site, it is the count loop's own comparison block (CFG 47/53/39), `source_pc`/`resource`/`dimension` all agree three-way. No second candidate exists in these bodies. |
+| R2 | **R2-a2**: sibling count loop is matcher-invisible (LT form / phi outside header / bound inside loop / non-U32). | Probe §2 matcher-rule audit: all rules ✓ in all three PS; LT form is the scalar loop (≤255 by `>>24`), `!=` is the mask loop (≤32) — neither can reach 10 s. |
+| R3 | "Producer never ran" (E1c count image). | F5: `1c55` at tick 31619, 0.73 s before freeze. Only "ran then image recycled/re-uploaded/overwritten" survives, as upstream mechanism under L1/L3 below. |
+| R4 | PS-intrinsic / always-hangs shader defect. | F4: same pair succeeds before and after the freeze on the same build. |
+| R5 | **R2-c**: systematic args layout/stride mismatch. | Same draws succeed before/after (F4/F9); a per-packet constant stride error would fail every instance, not one in seven groups (DEEPDIVE §4c). |
+| R6 | "Huge indirect args" as the *universal* Class R mechanism. | True and proven for 6736 (F7) — but F9 captured sane 180/1 family draws, F12 caps 817d legit counts at ≤8, and fb3c/e7a01 wedges are buffer-data loops whose grids are clamped downstream. Huge-args is one arm (Family A, skip-era), not the class. Conversely **clamp-to-cap as a safe fix is refuted** by F8. |
+| R7 | Budget-skip-only upstream ("skipped producer → stale args" as sole cause; E3 audit's original ranking). | F10: 6741 wedged with `exhausted=0`/26 skips. F15: fb3c wedges in 6778/6779 with producer not registered skipped under B4/B4b. The skip arm is proven only for the 6736-era draw path (F7). |
+| R8 | P3 spoiled-bind reads (sparse-unbound = zero) as the 6741 mechanism. | F10 counters: 0 starvations, 0 spoiled in 6741. P3 remains a proven *class* at higher pressure (loud signature in other runs), excluded for 6741 specifically. |
+| R9 | P4 BDA first-read-zero as 6741's sole mechanism. | 0 refault HackNotices in 6741 (1 in 6745 proves the class exists but is rare). Excluded for 6741; F3-era fixes (F5 drain ordering) target it regardless. |
+| R10 | P6 window move/drop corrupting fb3c inputs. | 6782 (later entry): window moves in the wedge run are startup-only, unused windows; EVICTION §10 also shows direct moves gated to unbound windows. The F3 residency-repair fixes a real latent hole, but P6 is refuted *for fb3c* (F13). |
+| R11 | Missing GPU barrier / flush-reset on the validated draw path (E3 hypothesis iii); GPU-side direct-indirect bypass (ii) for Family A. | E3 audit: `ReadMemory` fence-wait discharges producer→draw host-side; the 6736 clamp log lines themselves prove the validated path ran. EVICTION F8: failures are record-time upload ordering, not `pipelineBarrier` gaps. |
+| R12 | TrimCompleted / pipeline-release freeing in-use buffer data (P8). | Audited clean (EVICTION §3 P8): completion-gated resets, pinned stream handles. |
+| R13 | D/E pointers at raw SRT +88/+96 (VISIBILITY.md offsets for this layout). | F14: +88=0, +96=1.0f in the 6781 main-SRT dump. Superseded by descriptor-encoded +8/+16 (F14, `1045b2ee12`). |
+| R14 | "Legitimately long data-dependent loop" for 817d. | F12: measured legit counts ≤8. A wedge at 817d requires corrupted count/input bytes (or a corrupted pointer chain), not workload. (For fb3c's sentinel walk this remains formally open until the list head/length is peeked sane at the wedging bind — see L5.) |
+| R15 | Direct-dispatch dep-blocking as a safe mitigation. | F16 A/B proof: it converts rings into guest CPU crashes. Reverted in B3. |
+
+### S.3 (c) Remaining live hypotheses, ranked
+
+Ranking is for the *currently wedging* population (fb3c persistent, 817d/e7a01
+recurrent, Family A dormant since the skip-not-clamp fix). "Kill" = experiment
+whose negative result eliminates the hypothesis; "confirm" = its positive
+signature.
+
+| # | Hypothesis | For / against | Discriminator (kill / confirm) |
+|---|---|---|---|
+| **L1** | **Device-side slot divergence without host transition**: producer's BDA writes land in mirror slot A; consumer bind reads slot B (deferred-replay rebind, window rehoming after record, slot reuse — `GuestMirror::Bind` never clears, `guestMirror.cpp:1699-1711`). Host upload/download/evict logs are silent because no host copy ever moves. | For: F13 (three separate zero-transition observations incl. 6784 D/E), sane backing peeks (6756) alongside corrupted GPU reads, persistence after F1/F2/F2b/F3/B4 (F15). Against: none direct — it is precisely the "invisible to host logs" remainder. | **Confirm**: `[kyty-watch] peek…diverged=1` (device≠backing) on a D/E/fb3c target at a bind shortly before a wedge tick, with zero transition lines on that range. **Kill**: peek shows `diverged=0` with sane values at the last bind before *every* observed wedge (≥2 runs) — then the bytes were right and the loop is legit (→L5) or corruption is after bind (→L4). |
+| **L2** | **Transitive producer corruption**: the immediate producer runs (not skipped, F15) but itself reads stale inputs one level up; B4 taint missed it because taint starts at *registered skips*. | For: F15 (producer executes, unregistered), F13. Against: no named chain yet — writer attribution has never captured a line (6791 pending [brief]). | **Confirm**: writer-candidate lines name producer P at tick T < wedge tick, and P's own input peek is diverged/garbage at T. **Kill**: named writer's inputs peek sane and its output range peeks sane post-execution, across ≥2 wedge runs. |
+| **L3** | **P1 dual-dirty page re-upload** (EVICTION prime for 6741): a CPU-dirty 4 KiB page shared with producer output is uploaded over GPU bytes at consumer bind; silent, zero-skip, zero-refault. | For: uniquely fits 6741's full counter set (F10) and F7's float garbage in the skip era. Against (fb3c D/E specifically): 6784/6782 zero upload transitions on watched targets (F13) — but exact 817d +108 page and fb3c *input-buffer heads* were never watchpointed at upload granularity. | **Confirm**: `KYTY_BUFFER_WATCH` transition log shows an upload copy intersecting the watched page with `WriteTicks.Latest` after the page's CPU-dirty epoch and no eviction between. **Kill**: watched-range uploads carry only pre-producer epochs across wedge runs (→L1/L2). Fix if confirmed: EVICTION F1 (download-before-upload arbitration + union downloads; partly landed, re-audit coverage of the exact page). |
+| **L4** | **P2 residual eviction loss**: incomplete download-on-evict / no-download give-back, incl. writes executed against unbound slots (bytes dropped by hardware, fault bitmap only — unrecoverable by bookkeeping). | For: 6741 age-evicted 4,962 blocks under permanent `Over>0`; F2b notes executed-unbound bytes stay lost. Against: F1/F2/F2b/F3 landed and wedges persist (F15); give-back/evict transitions absent on watched fb3c targets (F13). | **Confirm**: evict/give-back line on a watched range with `download_bytes < gpu_modified_bytes`, or `[kyty-mirror] download faulted in…` + `pinned…age eviction` lines correlating with wedge ticks. **Kill**: zero evict/give-back intersections on watched ranges across wedge runs under `Over>0`. |
+| **L5** | **Shader-internal loop on legitimately long data** (fb3c sentinel walk / e7a01 pointer chase over a genuinely long/corrupt-at-source guest list). | For: sentinel/pointer semantics can wedge at *plausible* values; 817d's ≤8 cap (F12) does not bound fb3c's list. Against: backing peeks sane (6756) — but peeks sampled heads only. | **Kill**: download-peek of the full input head (first 64 B+ per EVICTION §6) at wedging bind shows a short/sane list. **Confirm**: peeked list is genuinely long with `diverged=0` — then the defect is guest-data-side (engine writes it) and host coherence is exonerated for that run. |
+| **L6** | **P5 stream-memo stale small args** (≤16 KiB memo fast path serving pre-producer backing; fb3c args are 12 B at `renderCompute.cpp:1415`). | For: memo keys miss deferred BDA writes (EVICTION P5). Against: memo only feeds the *grid clamp*, which bounds work — cannot by itself wedge a data loop; F6 (authoritative-set check) already landed. | **Confirm**: memo-hit log on watched args with stale generation preceding a wrong-grid dispatch. **Kill**: no memo hits on watched ranges in wedge runs. Contributor at most; never sufficient alone. |
+| **L7** | **P3/P4 at the pressure ceiling** (spoiled binds, first-read-zero) in later >7.9 GB runs. | For: proven classes with loud signatures (EVICTION P3/P4); F3/F5 fixes are recent. Against: excluded in 6741 (R8/R9) and no such lines reported in 6782/6784 wedge windows (F13). | **Confirm**: `could not allocate`/spoiled summary or refault HackNotice intersecting watched ranges before a wedge. **Kill**: wedge runs at high pressure with all three counters zero (as in 6741). |
+| **L8** | **Family A recurrence by a non-validated path** (thin arm literal `0,0` bounds; tessellation instances; Table XPR unvalidated arm). | For: E3 audit coverage table — thin arm was sanity-only, Table XPR has *no* host validation (latent). Against: F8's fix covers normal+thin via the shared helper; no Family A ring reported since 6736 in STATUS tail. | **Confirm**: a Family A ring whose hang snapshot names a thin/XPR arm, or a `skipped indirect command…sanity` line absent where garbage args were emitted. **Kill**: 600 s seed-10 run with family draws present, zero rings, and only helper-path `skipped…sanity` lines. |
+| — | E1c tick 31748's specific corrupted datum (count word vs args). | Unobservable in retrospect: E1c set neither `KYTY_DIAG_COUNT_WORD` nor args logging (DEEPDIVE §3/§6). F3+F7 make args prime by analogy, but analogy is not measurement. | Only a recurrence under the E2 regime (`KYTY_DIAG_COUNT_WORD=1` + pre-clamp args log + `KYTY_HANG_SNAPSHOT_DIR`) decides it. Treat E1c itself as closed-by-analogy, datum permanently unmeasured. |
+
+### S.4 (d) Instrumentation gaps — what we still cannot observe
+
+1. **No writer attribution in evidence yet.** Writer-candidate logging exists
+   (`cfdf7c0dc9`, local) but 6791 is pending and has produced no lines
+   **[brief]**. Worse, the hooks sit only at DispatchDirect /
+   DispatchIndirectThreads / DispatchIndirect prepared-binding sites
+   (`renderCompute.cpp` `NoteWatchWriterCandidate`, ≤512 lines, ≥1 tick/shader
+   throttle) — PS draws, thin-resolved binds, and raw BDA/DMA writes via
+   `NoteGpuWrites` are not writer candidates. Absent lines will *not* prove
+   "no writer".
+2. **No routine device-vs-backing compare at consumer bind.** `PeekWatchRange`
+   exists with a `diverged` flag (download-then-peek), and was decisive where
+   used (6756 sane backing), but peeks are change-detected, head-only
+   (first 8 dwords), and sampled — L1's confirming signature may simply not
+   have been sampled yet.
+3. **Host transition logs stop at the host boundary.** Upload/download/evict/
+   forget/give-back are logged; device-side slot identity (which physical
+   32 MiB chunk slot a bind actually resolved to at execute time), deferred
+   replay rebinds, and writes dropped against unbound sparse slots are not.
+   This is exactly L1's hiding place.
+4. **No per-op GPU timestamps; hang markers unreliable** (F11/F18). Op-ts
+   naming is a hook-based workaround covering compute dispatch sites; draw
+   and thin paths have thinner coverage.
+5. **Pointer-target extraction was wrong for most of the campaign.** Wrong
+   offsets (+88/+96, R13), a 128 GiB heap ceiling that excluded real D/E VAs,
+   and relaxed extraction admitting float-bit false positives (6782) mean
+   several "zero transitions" results (6777/6779 era) watched the wrong
+   ranges. Only post-`1045b2ee12` observations (6784 **[brief]**) watch the
+   descriptor-encoded +8/+16 D/E fields. Pre-fix zero-transition claims must
+   be re-earned, not inherited.
+6. **Observer effect is documented and large.** DIAG/logging regimes changed
+   the outcome (6737: 24,061 skipped ops, all-zero args; 6432: family draws
+   never occurred). Absence of a wedge under instrumentation is weak
+   evidence; presence with instrumentation is strong.
+7. **Ledger/provenance lag** (§S.0.2–3): STATUS ends at 6782 on disk;
+   6784–6791 and the `608a0415` identity rest on the brief. Synthesis
+   conclusions that need 6784+ (F13's D/E leg, F17) are marked **[brief]**
+   and should be re-verified against primary logs before being used to kill
+   L3/L4.
+8. **Small-control-buffer watchpoints were never at page granularity.**
+   817d's count lives at buffer offset +108; no run has yet logged
+   `SynchronizeRange` upload copies vs `WriteTicks` for that exact page
+   (EVICTION §6 Phase 2, still unimplemented as specified).
+
+### S.5 Contradictions and supersessions between documents
+
+| # | Tension | Resolution |
+|---|---|---|
+| C1 | DEEPDIVE §0 ranks R2-b (huge args) prime *for E1c*; E3 proves huge-args for 6736 only (F7). | E1c's datum was never measured (§S.3, last row). F7 confirms the mechanism for its own run; do not retro-claim tick 31748. |
+| C2 | DEEPDIVE §6 decision table leaves (a1)/(a2) open pending probe; PROBE closes both offline (R1/R2). | Probe supersedes. §6's E2 table rows 2–3 are moot for 2599/4c4a. |
+| C3 | E3 validation recipe expects zero rings on re-running 6736; STATUS later reports rings persisting (dispatch-indirect variants, CS `05dc60d7`/`8c003955`/`b1cb4fc`, 6739-era). | Not a contradiction of the fix: skip-not-clamp covers the draw-indirect validated arm only. Later rings are Family B / other arms (L8). |
+| C4 | EVICTION §2 ranks P1 prime for 6741 and P3/P4 "excluded for 6741, live class at higher pressure"; §10 then implements P3/P4/P6 fixes. | Compatible: exclusion was run-scoped (F10 counters), fixes are class-scoped. Misquoting either scope is the error. |
+| C5 | STATUS 6781: D/E "likely +104/+120/+128 heap patterns"; 6782: descriptor-encoded +8/+16; `1045b2ee12` implements +8/+16. | 6782 supersedes 6781. The +104… candidates remain in the scan list as false-positive-prone fillers. |
+| C6 | STATUS duplicate 6782 entries: "remaining = deferred-replay window move hazard / pin windows" vs "P6 move hazard refuted for fb3c". | Later entry supersedes on P6 (R10); L1 survives in the narrower slot-divergence form (rebind-to-different-slot ≠ window move of a bound window). |
+| C7 | Brief: writer attribution `608a0415`; local git: `cfdf7c0dc9` (+`6b5b9b4256`). §S.0.3. | Unresolved provenance; quote local hashes until main equates them. |
+| C8 | Brief cites 6784–6791; STATUS on disk ends at 6782. §S.0.2. | [brief]-marked facts are secondary until transcribed. |
+| C9 | "817d counts ≤8" (6765) vs "garbage-but-plausible count at +108" (6741 analysis). | Compatible: legit ≤8; wedge values are corrupted-but-plausible (not necessarily huge). Sentinel/pointer loops wedge at plausible values; hugeness was never required outside Family A. |
+
+### S.6 (e) Recommended next three experiments (in order)
+
+All three presuppose the §S.0.1 integrity gate (fresh stamp, PRX hash =
+intended commit, `seed-base-10` auto-merge) — the 6788/6790 lesson applied
+prospectively. Runs 6785–6787's shapes (watchdog death, fb3c wedge ~tick
+40118) are the recurrence targets.
+
+**Experiment 1 — 6791 as planned: writer-candidate attribution on fb3c + D/E.**
+600 s, seed-base-10, `KYTY_BUFFER_WATCH_SHADER=fb3ca6c727da6121` (hex;
+`renderCompute.cpp:659`), PS/watchdog profile identical to the 6785–6787
+runs, binary including `cfdf7c0dc9`+`6b5b9b4256`+`1045b2ee12` (or the
+`608a0415` equivalent once equated).
+Expected signatures, in decision order:
+
+- `[kyty-watch] writer-candidate shader=0x… tick=… addr=0x…` lines (≤512,
+  ≥1 tick/shader throttle) naming the last same-{addr} writer before a wedge
+  tick (~40118 shape) → join with that run's peek lines: writer identified +
+  `diverged=1` peek on the same range ⇒ **L1 confirmed at that range**;
+  writer identified + sane/`diverged=0` peeks throughout ⇒ producer wrote
+  garbage itself ⇒ **L2**, and the next watch target is the writer's inputs.
+- Writer lines present but the wedging consumer's D/E targets never appear
+  as any candidate's addr ⇒ writer path uncovered (gap §S.4.1) — escalate
+  hooks to `NoteGpuWrites`/thin binds before drawing conclusions.
+- No writer lines at all ⇒ either no dispatch-site writer exists (device-side
+  or draw/DMA writer) or the run is a 6788-class replay — check the §S.0.1
+  gate first, then treat as L1 evidence, not as a null result.
+
+**Experiment 2 — device-vs-backing divergence at the wedging bind (817d, then
+fb3c).** Two 600 s seed-10 runs, `KYTY_BUFFER_WATCH_SHADER=817d9d2f8e73938d`
+and `…=fb3ca6c727da6121` respectively (single-hash env, so one run each),
+with the existing `PeekWatchRange` download-then-peek active on watched
+ranges. Expected signatures:
+
+- `[kyty-watch] peek addr=… diverged=1 vals=<device> pre=<backing>` on
+  817d's count buffer / fb3c's input head **before** the wedge tick, with
+  zero transition lines on that range ⇒ **L1 confirmed** (bytes correct in
+  backing, wrong on device, nobody moved them) → fix direction becomes
+  slot-identity/replay-rebind audit + EVICTION F7 zero-fill safety net
+  reconsidered.
+- `diverged=0` with sane short values (817d count ≤8 per F12) at the last
+  bind before the wedge ⇒ **L1 killed for that target**, L5 (legit long
+  loop) or post-bind corruption (L4 replay window) remains.
+- `diverged=1` *and* a preceding transition line on the same range ⇒ L3/L4,
+  and Experiment 3's logs already name which.
+
+**Experiment 3 — page-granular P1/P2 watchpoints on 817d's count page (+108)
+and fb3c input heads** (EVICTION §6 Phase 2, implemented minimally inside
+`BufferCache`): log, for watched ranges only, every `SynchronizeRange`
+upload copy (`{tick, is_written, copy addr/size, cpu-dirty?, in
+gpu_modified_ranges?, WriteTicks.Latest}`) and every
+`EvictBlocks`/`GiveBackBlocks` intersection (`{reason, download_bytes,
+gpu_modified_bytes}`), plus memo-hit lines (P5). 600 s, seed-base-10,
+`KYTY_BUFFER_WATCH_SHADER=817d9d2f8e73938d`. Expected signatures:
+
+- Upload-over-watched-page **after** the producer's write tick, no eviction
+  between ⇒ **P1/L3 confirmed** → EVICTION F1 arbitration is the fix (audit
+  why landed F1 didn't cover this page: resident vs stream-memo path).
+- Eviction intersection with `download_bytes < gpu_modified_bytes` ⇒
+  **P2/L4 confirmed** → F1 union + F2 pin re-audit on that path (give-back
+  no-download arm first).
+- Memo hit with stale generation ⇒ **L6** (contributor; fix F6 coverage).
+- None of the above across a wedge ⇒ host-side paths exonerated at page
+  granularity; L1/L2 (Experiments 1–2) carry the remaining weight, and the
+  fix budget moves device-side (slot identity, replay rebind, F7).
+
+Explicitly **not** in the top three: re-running the E3 6736 validation
+(skip-not-clamp is committed; a Family A recurrence would be caught by L8's
+kill criteria in normal seed-10 runs), and any 6788/6790-style replay —
+discarded per §S.0.1 before interpretation.
+
+### S.7 Evidence pointers for this synthesis
+
+- DEEPDIVE §§0–7 + E2/E3 outcomes above (E1c tick 31748, 6736 tick 53828,
+  6737 mirror zeros, 6432/6433/6435 E2 runs, clamp-fix build log
+  `integration/classr-e3-build.log`).
+- CLASS_R_PROBE §2 (loop inventory, PCs 3506/2599/4c4a), §3 (site identity,
+  validator rules), §6 (probe-specialization caveat).
+- EVICTION_AUDIT §0 (6741 counters), §2–§3 (P1–P8), §5 (F1–F8 designs),
+  §6 (watchpoint spec), §§8–10 (F2/F2b/F3 implementations).
+- STATUS ledger: 6741 (seed-9 zero-skip), op-ts entries (fb3c/817d/e7a01),
+  6755/6756, 6759/6761/6762 (B3 A/B), 6765 (817d ≤8), 6767 (post-F2b fb3c
+  tick 51055), 6778/6779 (B4/B4b), 6781/6782 (SRT dump, +56/+72, tick 54934).
+- [brief]-only: 6784 (D/E +8/+16 registered, zero transitions), 6785–6787
+  (watchdog deaths, fb3c ~tick 40118), 6788/6790 (invalid stale replays,
+  harness fixed privately), 6791 pending (writer lines).
+- Code: `renderCompute.cpp` (`BufferWatchShaderHash:659`, `PeekWatchRange`
+  diverged flag, `NoteWatchWriterCandidate`, gates `:1058-1064` 817d /
+  `:1478-1491` fb3c in EVICTION-era numbering); `bufferCache.cpp`
+  (`AddBufferWatch`/`WatchIntersects` `cfdf7c0dc9`, `SynchronizeRange`,
+  `CollectDownloadCopies`, `EvictBlocks`/`ForgetBlocks`/`GiveBackBlocks`);
+  `renderDraw.cpp:2663` (`EmitValidatedIndirectDraws`, skip-not-clamp);
+  `CountWordDiagnostic.cpp:83-214`; commits `1045b2ee12`, `cfdf7c0dc9`,
+  `6b5b9b4256`, `dd28b8a4`, `03ce95be5a`, `bb908d85`, `3c68bc1dbc`.

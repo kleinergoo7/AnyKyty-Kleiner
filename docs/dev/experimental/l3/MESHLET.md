@@ -272,3 +272,173 @@ host validation — discard outputs and fall back (§5).
   `shader/shader.cpp:540-595`; `pipeline/descriptors.cpp:5582`.
 - Prior: ENGINE_FUNCTIONS.md Rank 4 (§5); NATIVE_BACKEND_PLAN.md §15.1
   Stage 3; MESH_AND_REDUCTIONS (5581 precondition).
+
+## 8. MESH-SHADOW Step 1 — classification + provenance logging (2026-12-10)
+
+**Status:** shadow instrumentation only, default OFF. No build was run for
+this step (main builds serially); compile correctness is by inspection
+only. No GPU/game run, no commit/push. Guest mesh draws are **never**
+suppressed, retargeted or altered by this step — the guest dispatch below
+the hook runs byte-identically (same pipeline, bindings, pushes, dims).
+
+### 8.1 Sites found and the one file touched
+
+There is no `renderGraphics.cpp` in this tree; all guest mesh dispatch
+handling lives in **one** function,
+`RenderExecutor::ExecutePreparedDraw` in
+`core/kyty/graphics/host_gpu/renderer/renderDraw.cpp` (the only file
+edited, mesh region only, plus one `#include` line for `meshlet.h`).
+Dispatch sites downstream of the hook (line numbers pre-edit):
+
+| Site | Where | What |
+|---|---|---|
+| Split-layer native mesh/task | `:3575,3585` | `drawMeshTasksEXT` per layer window |
+| Mesh-as-compute fallback | `:3713` (+ readback `:3801`) | `dispatch(mesh_groups, instances, 1)` of the guest mesh body into record blocks, then indirect readback draw |
+| Native mesh / mesh-task | `:3908,3918` | `drawMeshTasksEXT(task_groups\|mesh_groups, …)` in the else branch |
+
+Instead of logging at each site (which would double-count split-layer
+windows and repeat per readback chunk), Step 1 installs **one hook**
+immediately after `PrepareGraphicsBindings` (`:3315` pre-edit) and before
+all three branches: every draw that will reach a mesh dispatch is
+classified exactly once, with bound-buffer metadata already prepared.
+Draws that never dispatch (null-pipeline early return, zero-primitive
+early return at `:3120`) never reach the hook and are not counted —
+recorded as a known limitation, not a silent gap in the dispatch census.
+
+### 8.2 Classification design (env `KYTY_MESHLET_SHADOW=1`, default OFF)
+
+Gate: exact string `"1"` (same pattern as `KYTY_ARGSGEN_SHADOW`), cached
+in a function-local `static const bool`. With the env unset the cost is
+one cached-bool test inside `if (mesh_active)`; the block body never runs.
+
+Per mesh draw the hook logs (throttled, §8.3) one `[meshlet-shadow]` line:
+route (`mesh-as-compute|mesh-task|native-mesh`), bucket, candidate flag,
+module reject name, mesh shader hash (+ pixel hash when active), dims
+(`groups/instances/indexed/index_count/indirect_count/maxv/maxp/ppg/vpg/
+wave/subgroup`), bound-buffer count and the first 4 bound buffers as
+`addr:size` (guest addresses/sizes only — **no guest contents are read**,
+no readback, no sync), index address/element size, tick, per-bucket and
+total counts.
+
+Buckets (exactly one per draw, precedence order):
+
+| Bucket | Condition | Module called? |
+|---|---|---|
+| `guest-mesh-task` (2) | `mesh_task` | No — indirect task records are draw args, not meshlet headers |
+| `guest-mesh-as-compute` (0) | `mesh_as_compute` (Polaris fallback) | No — §3 audit: full transform/cull program, records manufactured by the recompiled body |
+| `no-structural-candidate` (3) | native non-task mesh failing the metadata candidate test below | No |
+| `module-reject` (32+`MeshletReject`) | candidate passed; `ValidateMeshletDesc` verdict, bucketed per `MeshletRejectName` | Yes — validate only, never record |
+| `module-accepted-shadow` (50) | candidate passed and module returned `None` | Yes — still shadow; guest dispatch runs unchanged |
+
+**Structural candidate test (metadata only, native non-task mesh):**
+≥3 bound buffers on the mesh stage (`PreparedBindings::buffer_sources`
+from `PrepareBindings`), first three pairwise-distinct non-null guest
+addresses, each ≥16 B, address and size 4-aligned, host handles present
+(`buffers[i].buffer != nullptr`), `host_subgroup_size == 64`. Only then is
+a `MeshletDesc` probe built and `ValidateMeshletDesc` called. The probe's
+role assignment, `vertex_stride_words=1`, `corners=3`,
+`meshlet_count=0` (deliberately **not** `mesh_groups` — never a proven
+count) and `count_source=Unknown` are probe constants whose sole purpose
+is to let the module reach its provenance check; they assert nothing
+about guest contents or format match. By construction the expected
+verdict today is `unproven-count-source` (Amendment 3: no host mirror was
+validated for any guest draw, and none is read in this step), bucket
+50 is unreachable until a future step supplies a proven
+`count_source`, and `ValidateMeshletHeaders/Indices` /
+`RecordMeshletDecode` are **not** called (both would require assuming a
+host mirror / recording a dispatch). This respects the §1/§3 prior
+finding: guest mesh shaders have no separable payload decode to replace.
+
+### 8.3 Counters and logging bound
+
+Function-local atomics (no new globals): one total + a 64-entry bucket
+array (indices above; 32+reject covers all 18 `MeshletReject` values).
+Classification lines print only for the first **8** occurrences per bucket
+and on every 256th mesh draw overall; a `[meshlet-shadow] summary` line
+(every 256th draw) prints total + guest/task/no-candidate/accepted counts
+followed by one line per non-zero module-reject reason with its count.
+Worst-case log volume is therefore bounded independent of draw count
+(~8 lines/bucket once, then 1 summary block per 256 draws). Counters are
+process-lifetime; there is no shutdown/final summary (no other file may
+be touched to register one) — use the periodic summaries.
+
+### 8.4 What evidence would justify a future native Stage-3 replacement
+
+Step 1 is evidence gathering only. A guest draw may be considered for
+native replacement in a later step **only** when all of the following are
+proven for that specific shader-hash + buffer-set combination (not
+inferred from counts/sizes alone):
+
+1. **Format match, structurally:** a captured host mirror of the actual
+   bound buffers parses as the §4 native format — 4-word headers
+   `{vertex_count, triangle_count, vertex_offset, triangle_offset}`,
+   packed vertices at a single proven stride, indices `< vertex_count`
+   per meshlet — under a role assignment derived from the shader's own
+   descriptor/compilation evidence, not positional guessing. The §3
+   probes show the opposite for sampled guest programs (SRT transform
+   programs exporting position/parameters); a format-match claim must
+   rebut that per-hash.
+2. **Provenance:** `ValidateMeshletHeaders` + `ValidateMeshletIndices`
+   pass over that mirror → `count_source=HostVerifiedHeaders` (or a
+   `HostKnownLayout` native-pipeline producer), never `Unknown`.
+3. **Semantic equivalence:** shadow decode (record into scratch, cf. §5.4)
+   byte-compared against the guest mesh-as-compute records for the same
+   draw — outputs, counts, cull/clip/parameter exports included — over
+   many draws, not one frame. A decode that drops transform/cull
+   semantics is not a replacement for these programs (§3 conclusion).
+4. **Route coverage:** task/indirect variants, layered splits and
+   zero-primitive draws classified and handled or explicitly fallen back.
+
+Until 1–4 hold for a given hash, that draw stays guest on the existing
+path; `module_accepted` in Step 1 (unreachable today) would signal only
+"structurally nameable buffers", never format proof.
+
+### 8.5 Validation recipe (for main's serial build + a future GPU run)
+
+```sh
+# off (default): expect zero [meshlet-shadow] lines, behaviour unchanged
+env -u KYTY_MESHLET_SHADOW <run>
+# on: expect first-8-per-bucket classification lines, then summaries
+KYTY_MESHLET_SHADOW=1 <run> 2>&1 | grep meshlet-shadow
+```
+
+Expected on Polaris/GFX8 (no HW mesh): every line `route=mesh-as-compute
+bucket=guest-mesh-as-compute candidate=0 module_reject=none`, or
+`route=mesh-task bucket=guest-mesh-task` for task draws reaching the hook
+(note: task draws on the fallback route are then skipped by the existing
+`!mesh_task` readiness gate — classification precedes that skip and does
+not change it). `candidate=1 module_reject=unproven-count-source` is
+expected only on hosts with native mesh shaders (`mesh_shader_enabled`)
+whose mesh stage binds ≥3 qualifying buffers. Any
+`bucket=module-accepted-shadow` line today would contradict the
+`count_source=Unknown` construction and should be treated as a bug
+signal, not as replacement enablement. Verify with the env unset that
+frame output/logs are otherwise identical (the hook is inert).
+
+### 8.6 Risks
+
+- **Compile risk (unverified here):** NO build was run for this step, per
+  instructions; correctness is by inspection (types checked against
+  `render.h` `DrawIndirectArgs`, `descriptors.h` `PreparedBindings`,
+  `shader.h` `ShaderMeshInputInfo`, and the existing
+  `buffers[i].buffer` usage pattern in `renderCompute.cpp`). Main's
+  serial build is the first real compile check.
+- **Probe-constant misreading:** the candidate `MeshletDesc` probe could
+  be misread by a future editor as a format claim. Mitigated by comments
+  at the site and §8.2/§8.4 here; the probe never records and its
+  expected verdict is a reject.
+- **Coverage gaps:** draws exiting before `PrepareGraphicsBindings`
+  (null pipeline, zero primitives) and thin/meta replay paths that bypass
+  `ExecutePreparedDraw` are not classified; counts are a census of
+  dispatches reaching this function, not of all guest mesh work.
+- **Log cost when enabled:** bounded per §8.3, but first-8-per-bucket
+  lines still include tick/buffer metadata per mesh draw class; do not
+  enable in perf runs. When disabled, cost is one static-bool test.
+- **Threading:** counters are relaxed atomics; classification lines from
+  concurrent draw submission may interleave at line granularity only
+  (single `LOGF` per line; the ≤4-buffer suffix is pre-formatted into a
+  stack buffer). No locks, no guest-memory access, no Vulkan calls —
+  no new synchronization or hazard surface.
+- **Static empty stage:** the `stage_count==0` fallback uses a
+  function-local `static const PreparedBindings` so `mesh_sources` never
+  dangles; it is read-only and yields `candidate=0`.
