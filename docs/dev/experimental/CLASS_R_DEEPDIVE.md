@@ -126,3 +126,19 @@ Falsifiability: if E2 logs a huge raw vertexCount *and* an INVALID count word on
   huge-args is refuted for captured draws; (a) refuted offline by probe.
   Remaining: E1c's specific 2599/4c4a draws uncaptured (timeline-dependent);
   E3 image/count-word lifetime trace is the next discriminator if it recurs.
+
+## Class R reproduced with breadcrumb evidence (2026-12-10, run input-0x70726f6736)
+
+- Kernel: `ring gfx timeout` + soft reset at wall 03:18:55.
+- Hang snapshot `device-lost-...-tick53828.txt`: wedged op = draw-indirect
+  VS=0x6f9e978243267b71 PS=0x02defa99cc8f3d1e, submission 2666 / op 471210,
+  begun-not-finished while completed=471208.
+- Breadcrumbs tick53826: burst of ~75 family draws (same VS, many PS
+  variants) in submit sub56624, then fatal SUBMIT sub56625.
+- Follow-up E2-regime rerun (input-0x70726f6737, DIAG on): no ring; all
+  E2DIAG family draws read count=0/instances=0/geometry_bound=0 (producer
+  args never written — 24061 skipped ops under logging perturbation), died
+  via guest watchdog stub. Prime hypothesis now: producer compute skipped
+  (frame budget) while consumer indirect draw still emitted against a
+  stale/unwritten args buffer -> GPU-side garbage counts -> wedge. Audit
+  E3 delegated (indirect emit paths + producer/consumer sync).
