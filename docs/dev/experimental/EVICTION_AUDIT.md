@@ -167,3 +167,48 @@ State queries needed are all existing public/`BufferCache`-internal APIs: `IsReg
 - P7/P8: `imageHeap.cpp:2037-2167,3421-3539`; `textureCache.cpp:6395-6526`; `vma.cpp:42-62,593-607,848-868`; `commandScheduler.cpp:84-122,372-412`; `pipelineCache.cpp:4993-5014`.
 
 *No files changed by this workstream except this report. No builds, no GPU runs.*
+
+## 8. F2/F3 implementation (workstream F2, uncommitted)
+
+**Files changed:** only `core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp` (eviction sections) + this report section. `guestMirror.{cpp,h}` and `renderer/cache/mirrorEviction.h` are **unchanged**: the picker has no access to `WriteTicks`/scheduler ticks, and threading a tick predicate through `PickVictims`/`Picker::Pick` signatures would widen the API for no benefit — the existing `PickCold` eligible-lambda (give-back) and a post-pick victim filter (age eviction) achieve the same exclusion at the BufferCache layer, per the workstream brief's preferred plumbing.
+
+**Tick source.** One helper computes the pin threshold from the two existing tick counters on the same master-semaphore counter (`NextTick` at submit, `commandScheduler.cpp:925`):
+
+```
+pin_from = min(KnownGpuTick()+1, CurrentTick()-1)      // = min(oldest unretired, one-flip bound)
+```
+
+`KnownGpuTick()` (`MasterSemaphore`, via `m_scheduler.GetMasterSemaphore()`) is the completion watermark — `IsFree(tick) ⟺ KnownGpuTick() >= tick` — so `Known+1` is the oldest unretired tick (F2). `CurrentTick()-1` is the F3 one-flip bound, which dominates only when the GPU has caught up (`Known >= Current-1`). A tick-0 ("never written") latest never pins. `SubmittedTick()` was considered and rejected: it bounds the *submitted* end of the window, not the unretired end, and would miss recorded-but-unsubmitted writes in the current tick (pending writes, below).
+
+**Per-block pin test** (file-local `BlockPinnedByRecentWrite` in an anonymous namespace just above `GiveBackColdBlocks`; template over the three state containers so no `bufferCache.h` change was needed — `WriteTicks` is a private nested type). A block `[begin,end)` pins iff any of:
+
+1. a `m_pending_writes` entry intersects it — recorded in the current operation, not yet tick-committed (`CommitWriteTicks` runs per graphicsRun operation); its commit tick will be `CurrentTick() >= pin_from`;
+2. a `m_gpu_modified_ranges` segment intersecting it has `WriteTicks::Latest(segment) >= pin_from`, or coverage unknown (`Latest == UINT64_MAX`) — unknown pinned, matching the readback paths' treatment (`StartReadbackQueueRead`, `TryReadMirroredGpuWrites`);
+3. `m_device_address_pending` and the block intersects `m_gpu_modified_ranges` — the BDA epoch has no per-range tick until commit (global flag only, `bufferCache.h:385-389`), so existing readback code refuses to reason while it is set; pinning GPU-modified bytes is the conservative equivalent, and it clears at the next per-operation commit;
+4. no GPU-modified segment, but `Latest(begin,end)` is finite and `>= pin_from` (written-then-downloaded blocks retain their tick) — pin.
+
+Rule 4's finite-coverage condition is load-bearing: `Latest` returns `UINT64_MAX` on *any* coverage gap, so a naive `Latest(block) >= pin_from` would permanently pin every partially-written block (e.g. a 12 B args write inside a 64 KiB block). Segment-wise `Latest` over `m_gpu_modified_ranges ∩ block` is the correct reading of "last GPU write tick": those segments are exactly the ranges with GPU-only bytes, and all three `m_gpu_modified_ranges.Add` sites pair with `NoteWrite` on the same range, so committed segments are tick-covered. Blocks with no GPU-modified bytes and no finite recent tick carry nothing eviction could lose.
+
+**Call sites.**
+
+- *Age eviction* (`EvictOldBlocks`, evict lambda): after `ProcessUseBuffer`/`FilterAgeVictims` and `KeepRefaultedBlocks`, victims are split into mirror blocks, pinned blocks dropped (survivors re-merged into runs), empty → return 0 before `EvictBlocks(victims, true)`. Runs after the existing filters, so the relative order of the three exclusions does not affect the outcome set.
+- *Give-back* (`GiveBackBlocks`): the test is folded into the pick-time `is_clean` lambda (inside its existing `m_readback_state_mutex` section, after the tracker/`m_gpu_modified_ranges` checks), so `PickCold` skips pinned blocks and substitutes older clean ones in both the primary and refaulted-fallback picks, instead of shrinking relief post-pick. This matters because give-back has no download path (`ForgetBlocks` marks CPU-modified) — exclusion is its only safety, and rule 1/4 cover the cases the clean check alone misses (pending BDA writes beyond tracker-marked pages; written-then-downloaded blocks). The existing wait for the last *submitted* tick is unchanged.
+- *Deliberately unchanged:* `ReclaimMirrorWindows`/`ReleaseWindowBlocks` call `EvictBlocks` directly for explicitly requested windows and then `WaitIdle()`; filtering there would break the window-move contract, and their download+wait is the F1-fixed path, not age eviction. Stated here so the exclusion's scope is unambiguous.
+
+**Locking.** No new lock or ordering: the helper takes no lock and documents that callers hold `m_readback_state_mutex` — the same lock every existing `m_write_ticks.Latest`/`m_pending_writes` reader uses (`RecordReadbackTraceState`, `StartReadbackQueueRead`, `ReadAheadSize`). Age path holds it once for the whole filter pass (helper calls only `Latest`/`ForEachInRange`, neither of which locks); give-back takes it per candidate exactly as the pre-existing `is_clean` did. Logging happens after unlock in both paths.
+
+**Logging / no-op when idle.** Throttled (1 s, `static std::atomic<int64_t>` last-report, same pattern as `AdmitMirrorGrowth`), one line per path per second:
+
+```
+[kyty-mirror] pinned N recently-written block(s) (X.X MiB) against age eviction (write tick >= T pinned; current tick C, known GPU tick K)
+[kyty-mirror] skipped N recently-written block(s) (X.X MiB) in give-back for <reason> (write tick >= T pinned; current tick C, known GPU tick K)
+```
+
+When nothing is pinned the kept-runs reconstruction is byte-identical to the input victims (block-piece split/re-merge), so behaviour is unchanged.
+
+**Validation recipe (main builds first; no build/GPU run in this workstream).**
+
+1. Build `experimental/engine-native-backend` with this diff; confirm clean compile (watch the templated helper's deduction against the private nested `WriteTicks` type from the two member-function call sites).
+2. 600 s seed-10 run (same title/config as the seed-9 zero-skip validation). Expect: under VRAM pressure (`Over>0`), sparse `[kyty-mirror] pinned … age eviction` and/or `skipped … in give-back` lines (≤1/s each); zero `mirror block evicted by age reached again` HackNotices ideally; ring timeout target **zero** (the seed-10 wedge in `fb3ca6c727da6121`/`817d9d2f8e73938d` should not recur from the P2 arm).
+3. Discriminators if it still wedges: pin lines firing heavily ⇒ F2/F3 engaged but P1 (F1) is the remaining arm; no pin lines at all under pressure ⇒ write ticks are ageing out before eviction picks the blocks (filter is a no-op in practice, revisit `pin_from`); pin lines + wedge ⇒ consumers still observe stale bytes via a non-eviction path (P1/P5), escalate to §6 watchpoints.
+4. Regression check: eviction/give-back byte counters (`gave back …`, mirror summaries) should stay within noise of the seed-9 run when the GPU is not stalled — the pin window is normally ≪ the 3 s age floor, so relief throughput must not materially drop; if give-back returns 0 significantly more often, quota pressure will show as spoil/starvation lines, which would argue for narrowing rule 3.

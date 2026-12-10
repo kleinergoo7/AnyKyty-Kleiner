@@ -929,15 +929,41 @@ private:
 	// frame change alongside m_sync_frame_exhausted.
 	std::unordered_set<uint64_t>               m_compute_binary_miss;
 	// Workstream B (dependency-aware scheduling): guest ranges written by
-	// compute dispatches that were budget-skipped this frame (producer
-	// outputs never produced). Consumers intersecting these ranges must not
-	// execute against stale data (Class R): they are skipped (counted,
-	// logged) until the producer runs in a later frame. Replaces the blunt
-	// suspect-window heuristic per-path as coverage lands. Frame-keyed like
-	// the budget memo; conservatively registers ALL bound buffers of the
-	// skipped dispatch as potential outputs.
-	std::vector<std::pair<uint64_t, uint64_t>> m_skipped_producer_ranges;
-	uint64_t                                   m_skipped_producer_frame_key = 0;
+	// compute dispatches that were budget-skipped (producer outputs never
+	// produced). Consumers intersecting these ranges must not execute
+	// against stale data (Class R): they are skipped (counted, logged) --
+	// deferral = the guest re-issues the PM4 packet on a later tick; there
+	// is no host-side retry queue (bindings are reset at the skip site and
+	// intervening ops may write the same buffers, so replay could reorder
+	// writes). v2: entries are cross-frame. Each entry records the producer
+	// shader hash + module id and the frame/flip it was registered in, and
+	// stays live while the producer remains missing: same frame, or the
+	// producer hash is back in the frame-exhausted memo ("compute-sync") on
+	// a later frame, or its pipeline is not yet in m_compute_pipelines.
+	// Expiry: producer pipeline present in the map (it ran), or the bounded
+	// flip cap SkippedProducerMaxFlips (safety valve, logged) -- a producer
+	// re-skipped in a later frame re-registers and refreshes its entries.
+	// Conservatively registers ALL bound buffers of the skipped dispatch
+	// as potential outputs. Guarded by m_sync_budget_mutex; the pipeline
+	// presence probe reads m_compute_pipelines on the execute thread, like
+	// GetComputePipeline itself (warmup inserts finish before frames run).
+	struct SkippedProducerRange {
+		uint64_t address          = 0;
+		uint64_t size             = 0;
+		uint64_t producer_hash   = 0;
+		uint64_t producer_module = 0;
+		uint64_t frame_key        = 0;
+		uint64_t flip             = UINT64_MAX;  // UINT64_MAX: not flip-keyed
+		uint64_t last_frame_key   = 0;
+		uint32_t frames_observed  = 0;  // distinct frames seen (non-flip keys)
+	};
+	static constexpr uint32_t          SkippedProducerMaxFlips = 64;
+	std::vector<SkippedProducerRange>  m_skipped_producer_ranges;
+	[[nodiscard]] bool                 SkippedProducerLiveLocked(const SkippedProducerRange& entry,
+	                                                             uint64_t frame_key);
+	// Drops expired entries (m_sync_budget_mutex held); returns producer
+	// hashes whose entries expired by the flip cap (log after unlocking).
+	[[nodiscard]] std::vector<uint64_t> PruneSkippedProducersLocked(uint64_t frame_key);
 	// (declarations moved to public section below)
 	// Per-frame budget for synchronous binary-probe pipeline creation
 	// (CreateGraphicsPipelineNow / FindComputePipeline): each probe can cost
@@ -962,7 +988,12 @@ private:
 	std::atomic<uint64_t>                      m_sync_skip_frame_key {0};
 public:
 	[[nodiscard]] bool                         AnySyncBudgetSkipThisFrame();
-	void                                       NoteProducerSkipped(std::span<const std::pair<uint64_t, uint64_t>> ranges);
+	// producer_hash/producer_module identify the skipped dispatch's shader
+	// (0 = unknown: same-frame + cap retention only). Defaults keep the v1
+	// call form source-compatible.
+	void                                       NoteProducerSkipped(std::span<const std::pair<uint64_t, uint64_t>> ranges,
+	                                                             uint64_t producer_hash = 0,
+	                                                             uint64_t producer_module = 0);
 	[[nodiscard]] bool                         SkippedProducerIntersects(
 	                                            std::span<const std::pair<uint64_t, uint64_t>> ranges);
 	// Wider window (in guest flips) for cross-frame staleness: a producer

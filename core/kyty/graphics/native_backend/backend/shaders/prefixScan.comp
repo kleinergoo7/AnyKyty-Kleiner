@@ -1,0 +1,41 @@
+#version 450
+// Exclusive u32 scan replacing the serial loop of guest shader
+// 0x817d9d2f8e73938d (out[i]=acc_before_i, acc+=in[i], acc wraps mod 2^32).
+// One workgroup of 64 invocations (= one Polaris/GFX8 wave64) loops over
+// 64-element chunks: Hillis-Steele inclusive scan via subgroup shuffles,
+// block sum broadcast from lane 63, register carry across chunks. The
+// chunk is snapshotted in LDS before any store, so in==out (the guest
+// case) is safe. No global scratch: grid is a single workgroup.
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer InBuf { uint in_values[]; } inb;
+layout(std430, set = 0, binding = 1) buffer OutBuf { uint out_values[]; } outb;
+layout(push_constant) uniform Push {
+	uint count;
+	uint in_offset_elems;
+	uint out_offset_elems;
+	uint reserved;
+} pc;
+shared uint s_chunk[64];
+void main() {
+	uint lane  = gl_LocalInvocationID.x;
+	uint carry = 0;
+	for (uint base = 0; base < pc.count; base += 64u) {
+		uint idx = base + lane;
+		uint v   = idx < pc.count ? inb.in_values[pc.in_offset_elems + idx] : 0u;
+		s_chunk[lane] = v;
+		barrier();
+		v              = s_chunk[lane];
+		uint orig      = v;
+		for (uint off = 1u; off < 64u; off <<= 1u) {
+			uint t = subgroupShuffleUp(v, off);
+			if (lane >= off) v += t;
+		}
+		uint block_sum = subgroupShuffle(v, 63u);
+		if (idx < pc.count) outb.out_values[pc.out_offset_elems + idx] = (v - orig) + carry;
+		carry += block_sum;
+		barrier();
+	}
+}

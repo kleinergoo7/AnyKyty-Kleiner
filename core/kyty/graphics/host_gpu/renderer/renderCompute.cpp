@@ -717,6 +717,49 @@ static std::span<const std::pair<uint64_t, uint64_t>> ProducerRangesOf(
 	return ranges;
 }
 
+// Consumer-side dependency ranges (Workstream B v2): bound buffer sources
+// plus the shader's BDA/DMA windows, computed exactly like the track_writes
+// lambda in RenderContext::PrepareShaderBda (base-before .. base+last per
+// program.info.dma_windows, plus the 48-bit masked-base alias). A consumer
+// that reaches producer data through device addresses must be gated just
+// like one binding it as an SSBO. Windows whose base register cannot be
+// resolved or would overflow are skipped (conservative miss, logged nowhere:
+// the SSBO ranges still gate the common case).
+static std::span<const std::pair<uint64_t, uint64_t>> ConsumerRangesOf(const ShaderStageRuntime& stage,
+                                                                       const PreparedBindings&   bindings,
+                                                                       uint64_t extra_addr = 0,
+                                                                       uint64_t extra_size = 0) {
+	static thread_local std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	ranges.clear();
+	const auto bound = ProducerRangesOf(bindings);
+	ranges.insert(ranges.end(), bound.begin(), bound.end());
+	if (extra_addr != 0 && extra_size != 0) {
+		ranges.emplace_back(extra_addr, extra_size);
+	}
+	if (stage.module != nullptr && stage.resources != nullptr) {
+		const auto& program = stage.module->info;
+		const auto& user    = stage.resources->user_data;
+		for (const auto& window: program.info.dma_windows) {
+			const auto index = uint64_t {window.base_register} - program.user_data_base;
+			if (window.base_register < program.user_data_base || index + 1u >= user.size()) {
+				continue;
+			}
+			const auto base   = user[index] | (uint64_t {user[index + 1u]} << 32u);
+			const auto before = static_cast<uint64_t>(-window.first) + 8u;
+			if (base < before || base > UINT64_MAX - window.last) {
+				continue;
+			}
+			ranges.emplace_back(base - before, before + window.last);
+			const auto buffer_base = base & UINT64_C(0x0000ffffffffffff);
+			if (base != buffer_base) {
+				const auto first = buffer_base > before ? buffer_base - before : 0;
+				ranges.emplace_back(first, buffer_base + window.last - first);
+			}
+		}
+	}
+	return ranges;
+}
+
 static std::array<uint32_t, 3> SafeWorkGroupArray(const GraphicContext& graphics) {
 	const auto limits = SafeWorkGroups(graphics);
 	return {limits.axis[0], limits.axis[1], limits.axis[2]};
@@ -944,10 +987,14 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		Common::SkipLog::Request(0);
 		auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
 		if (!compiled) {
-			// Workstream B: record this dispatch's bound ranges as skipped-
-			// producer outputs so same-tick consumers do not execute against
-			// stale data (Class R). Conservative: all bound buffers.
-			m_context.GetPipelineCache().NoteProducerSkipped(ProducerRangesOf(input_info.stage.resources->buffers));
+			// Workstream B v2: record this dispatch's bound ranges as skipped-
+			// producer outputs (keyed by shader hash + module id, retained
+			// cross-frame while the pipeline stays missing) so consumers do
+			// not execute against stale data (Class R). Conservative: all
+			// bound buffers.
+			m_context.GetPipelineCache().NoteProducerSkipped(
+			    ProducerRangesOf(input_info.stage.resources->buffers),
+			    input_info.stage.module->info.shader_hash, input_info.stage.module->id);
 			Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, input_info.stage.module->info.shader_hash);
 			return;
 		}
@@ -1157,19 +1204,31 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		// Class R gate (direct dispatches): compute shaders commonly loop over
 		// buffer-resident counts/indices written by an earlier producer this
 		// frame (op-ts capture: 817d9d2f prefix-sum over a garbage count
-		// wedged the ring). In suspect frames the producer may not have run;
-		// skip rather than wedge. Logged throttled; counted via SkipLog.
-		const bool op_ts_dep_blocked =
-		    m_context.GetPipelineCache().SkippedProducerIntersects(ProducerRangesOf(*descriptor_stage));
-		const bool op_ts_suspect = op_ts_dep_blocked ||
-		                           m_context.GetPipelineCache().AnySyncBudgetSkipThisFrame();
+		// wedged the ring). If the producer dispatch was budget-skipped its
+		// outputs were never produced; skip rather than wedge. Logged
+		// throttled; counted via SkipLog. Deferral = the guest re-issues this
+		// packet next tick; the fall-through below is guest-visible-state
+		// safe: already-recorded barriers become no-ops for skipped work,
+		// m_deferred_barrier stays set for the next op, and ResetBindings()
+		// at the end still clears bindings (no host retry queue: bindings
+		// are reset here and later ops may write the same buffers, so a
+		// replay could reorder writes).
+		// v2: the same-frame AnySyncBudgetSkipThisFrame window is removed --
+		// the registry now subsumes it for compute producers (same-frame +
+		// cross-frame retention keyed by producer hash/module, BDA ranges
+		// via ConsumerRangesOf). Residual gap, accepted: producers skipped
+		// outside the three compute registration sites (graphics draws,
+		// module/RuntimeTablesFit misses) do not register.
+		const bool op_ts_dep_blocked = m_context.GetPipelineCache().SkippedProducerIntersects(
+		    ConsumerRangesOf(input_info.stage, *descriptor_stage));
+		const bool op_ts_suspect     = op_ts_dep_blocked;
 		if (op_ts_suspect) {
 			static std::atomic<uint32_t> direct_suspect_logged {0};
 			if (direct_suspect_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-				LOGF("GPU: skipped direct dispatch shader 0x%016llx groups %ux%ux%u (suspect window; "
-				     "stale/unwritten producer data? dep=%d)\n",
+				LOGF("GPU: skipped direct dispatch shader 0x%016llx groups %ux%ux%u (dependency-blocked: "
+				     "producer skipped, stale/unwritten data?)\n",
 				     static_cast<unsigned long long>(program.shader_hash), thread_group_x, thread_group_y,
-				     thread_group_z, op_ts_dep_blocked ? 1 : 0);
+				     thread_group_z);
 			}
 			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
 			                      program.shader_hash);
@@ -1486,8 +1545,10 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	Common::SkipLog::Request(0);
 	auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	if (!compiled) {
-		// Workstream B: see DispatchDirect site (producer registration).
-		m_context.GetPipelineCache().NoteProducerSkipped(ProducerRangesOf(input_info.stage.resources->buffers));
+		// Workstream B v2: see DispatchDirect site (producer registration).
+		m_context.GetPipelineCache().NoteProducerSkipped(
+		    ProducerRangesOf(input_info.stage.resources->buffers), program.shader_hash,
+		    input_info.stage.module->id);
 		Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, input_info.stage.module->info.shader_hash);
 		return;
 	}
@@ -1586,13 +1647,21 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, false);
 		// Class R gate (same policy as DispatchIndirect): the pass clamps the
 		// grid, but the shader loops over buffer data the producer may not
-		// have written this frame (op-ts capture: fb3ca6c727da6121 wedged
-		// here). Skip in suspect frames; the guest re-issues next frame.
-		const bool dep_blocked_threads =
-		    m_context.GetPipelineCache().SkippedProducerIntersects(ProducerRangesOf(*descriptor_stage));
-		if (dep_blocked_threads || m_context.GetPipelineCache().AnySyncBudgetSkipWithinFlips(64)) {
-			LOGF("GPU: skipped indirect-threads dispatch shader 0x%016llx (suspect args window; "
-			     "stale/unwritten producer data?)\n",
+		// have written (op-ts capture: fb3ca6c727da6121 wedged here). Skip
+		// when a registered producer is still missing; deferral = guest
+		// re-issues next tick. The already-recorded clamp pass above only
+		// writes scratch, and the ShaderAccessBarrier/ResetBindings below
+		// still run, so guest-visible state stays consistent.
+		// v2: the 64-flip suspect window is removed -- the registry's
+		// cross-frame retention (producer-hash/module keyed, 64-flip safety
+		// cap) now subsumes its horizon for registered compute producers,
+		// BDA ranges included via ConsumerRangesOf. Residual gap: producers
+		// skipped outside the three compute registration sites.
+		const bool dep_blocked_threads = m_context.GetPipelineCache().SkippedProducerIntersects(
+		    ConsumerRangesOf(input_info.stage, *descriptor_stage));
+		if (dep_blocked_threads) {
+			LOGF("GPU: skipped indirect-threads dispatch shader 0x%016llx (dependency-blocked: "
+			     "producer skipped, stale/unwritten producer data?)\n",
 			     static_cast<unsigned long long>(program.shader_hash));
 			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
 			                      program.shader_hash);
@@ -1730,10 +1799,14 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		Common::SkipLog::Request(0);
 		auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
 		if (!compiled) {
-			// Workstream B: record this dispatch's bound ranges as skipped-
-			// producer outputs so same-tick consumers do not execute against
-			// stale data (Class R). Conservative: all bound buffers.
-			m_context.GetPipelineCache().NoteProducerSkipped(ProducerRangesOf(input_info.stage.resources->buffers));
+			// Workstream B v2: record this dispatch's bound ranges as skipped-
+			// producer outputs (keyed by shader hash + module id, retained
+			// cross-frame while the pipeline stays missing) so consumers do
+			// not execute against stale data (Class R). Conservative: all
+			// bound buffers.
+			m_context.GetPipelineCache().NoteProducerSkipped(
+			    ProducerRangesOf(input_info.stage.resources->buffers),
+			    input_info.stage.module->info.shader_hash, input_info.stage.module->id);
 			Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, input_info.stage.module->info.shader_hash);
 			return;
 		}
@@ -1834,14 +1907,22 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		m_context.NoteFirstGuestCommand(true);
 		// Class R (673b wedge): GPU-side indirect args (cpu_args == false) are
 		// never host-validated; when the producer dispatch was budget-skipped
-		// this frame the buffer holds stale garbage and the GPU can grind on
-		// an enormous grid until the ring watchdog fires. Distrust them for
-		// the rest of such a frame (same policy as unbounded indirect draws).
+		// the buffer holds stale garbage and the GPU can grind on an
+		// enormous grid until the ring watchdog fires. Skip while the
+		// producer is registered-missing (args range + bound buffers + BDA
+		// windows all checked); deferral = guest re-issues next tick, and
+		// the barriers recorded above plus ResetBindings() below still run.
+		// v2: the 64-flip suspect window for !cpu_args is removed -- the
+		// registry's cross-frame retention (64-flip safety cap) subsumes
+		// its horizon for registered compute producers. Residual gap:
+		// args written by producers outside the three registration sites
+		// (e.g. BDA-only writes not among the producer's bound buffers).
 		const bool dep_blocked_indirect = m_context.GetPipelineCache().SkippedProducerIntersects(
-		    ProducerRangesOf(*descriptor_stage, args_addr, sizeof(vk::DispatchIndirectCommand)));
-		if (dep_blocked_indirect || (!cpu_args && m_context.GetPipelineCache().AnySyncBudgetSkipWithinFlips(64))) {
-			LOGF("GPU: skipped indirect dispatch shader 0x%016llx (GPU-side args in a frame with "
-			     "budget-skipped producer compiles; stale/unwritten args?)\n",
+		    ConsumerRangesOf(input_info.stage, *descriptor_stage, args_addr,
+		                     sizeof(vk::DispatchIndirectCommand)));
+		if (dep_blocked_indirect) {
+			LOGF("GPU: skipped indirect dispatch shader 0x%016llx (dependency-blocked: producer "
+			     "skipped, stale/unwritten args?)\n",
 			     static_cast<unsigned long long>(program.shader_hash));
 			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
 			                      program.shader_hash);

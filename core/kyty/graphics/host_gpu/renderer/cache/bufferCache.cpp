@@ -4898,6 +4898,53 @@ void BufferCache::RelieveGuestMirror() {
 	}
 }
 
+namespace {
+
+// F2/F3 eviction pinning (EVICTION_AUDIT.md §5): the oldest tick that is not
+// known complete is KnownGpuTick()+1 (MasterSemaphore::IsFree), and the
+// one-flip exclusion pins writes at CurrentTick()-1 even when every submitted
+// tick has completed. A block is ineligible from either bound, so the pin
+// threshold is the smaller of the two.
+uint64_t RecentWritePinFrom(uint64_t current_tick, uint64_t known_gpu_tick) noexcept {
+	const auto oldest_unretired = known_gpu_tick == UINT64_MAX ? UINT64_MAX : known_gpu_tick + 1;
+	const auto one_flip         = current_tick == 0 ? 0 : current_tick - 1;
+	return std::min(oldest_unretired, one_flip);
+}
+
+// True when [begin, end) carries a GPU write that must not be evicted yet: a
+// pending (recorded, not yet tick-committed) write, an uncommitted
+// device-address epoch over GPU-modified bytes, or a committed write tick at
+// or after pin_from. Callers hold m_readback_state_mutex, matching every
+// other m_write_ticks/m_pending_writes reader in this file; no lock is taken
+// here. A GPU-modified segment whose tick coverage is unknown (Latest ==
+// UINT64_MAX) pins, as the readback paths treat unknown ticks as unsafe. A
+// block with no GPU-modified bytes but full tick coverage (written, then
+// downloaded) still pins on its retained tick; a coverage gap there means
+// never/partially written, which carries no GPU-only bytes to lose.
+template <typename WriteTicks, typename GpuModifiedRanges, typename PendingWrites>
+bool BlockPinnedByRecentWrite(const WriteTicks& write_ticks, const GpuModifiedRanges& gpu_modified_ranges,
+                              const PendingWrites& pending_writes, bool device_address_pending, uint64_t begin,
+                              uint64_t end, uint64_t pin_from) {
+	if (begin >= end) return false;
+	for (const auto& [pending, bytes]: pending_writes) {
+		if (pending < end && begin < pending + bytes) return true;
+	}
+	bool pinned   = false;
+	bool modified = false;
+	gpu_modified_ranges.ForEachInRange(begin, end - begin, [&](uint64_t segment_begin, uint64_t segment_end) {
+		modified = true;
+		const auto latest = write_ticks.Latest(segment_begin, segment_end);
+		if (latest == UINT64_MAX || (latest != 0 && latest >= pin_from)) pinned = true;
+	});
+	if (pinned) return true;
+	if (device_address_pending && modified) return true;
+	if (modified) return false;
+	const auto latest = write_ticks.Latest(begin, end);
+	return latest != UINT64_MAX && latest != 0 && latest >= pin_from;
+}
+
+}  // namespace
+
 uint64_t BufferCache::GiveBackColdBlocks(uint64_t bytes, const char* reason) {
 	return GiveBackBlocks(bytes, m_mirror_pacer.Cutoff(m_mirror_pacer.StampAt(SteadyNs())), "cold clean blocks", reason);
 }
@@ -4908,12 +4955,27 @@ uint64_t BufferCache::GiveBackBlocks(uint64_t bytes, uint32_t cutoff, const char
 	GuestMirror::Runs victims;
 	const auto block    = m_guest_mirror->BlockSize();
 	const auto now      = SteadyNs();
-	const auto is_clean = [this, block](uint64_t address) {
+	// F2/F3: give-back has no download path, so the recent-write exclusion is
+	// its only safety for producer output still in the unretired window.
+	// Applying it inside is_clean makes PickCold skip pinned blocks and pick
+	// substitutes instead of shrinking the relief after picking.
+	const auto pin_from       = RecentWritePinFrom(m_scheduler.CurrentTick(),
+	                                               m_scheduler.GetMasterSemaphore().KnownGpuTick());
+	uint64_t   pinned_blocks  = 0;
+	const auto is_clean       = [this, block, pin_from, &pinned_blocks](uint64_t address) {
 		if (m_memory_tracker.IsRegionGpuModified(address, block)) {
 			return false;
 		}
 		std::lock_guard readback_lock(m_readback_state_mutex);
-		return !m_gpu_modified_ranges.Intersects(address, block);
+		if (m_gpu_modified_ranges.Intersects(address, block)) {
+			return false;
+		}
+		if (BlockPinnedByRecentWrite(m_write_ticks, m_gpu_modified_ranges, m_pending_writes,
+		                             m_device_address_pending, address, address + block, pin_from)) {
+			pinned_blocks++;
+			return false;
+		}
+		return true;
 	};
 	m_guest_mirror->PickCold(bytes, cutoff, victims, [&](uint64_t address) {
 		return is_clean(address) && !IsRefaultedBlock(address, block, now);
@@ -4930,6 +4992,18 @@ uint64_t BufferCache::GiveBackBlocks(uint64_t bytes, uint32_t cutoff, const char
 		for (const auto& [begin, end]: fallback) {
 			given += end - begin;
 			victims.emplace_back(begin, end);
+		}
+	}
+	if (pinned_blocks != 0) {
+		static std::atomic<int64_t> last_report {0};
+		const auto                  previous = last_report.load(std::memory_order_relaxed);
+		if (previous == 0 || now - previous >= 1'000'000'000) {
+			last_report.store(now, std::memory_order_relaxed);
+			::Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-mirror] skipped {} recently-written block(s) ({:.1f} MiB) in give-back for {} "
+			    "(write tick >= {} pinned; current tick {}, known GPU tick {})\n",
+			    pinned_blocks, static_cast<double>(pinned_blocks * block) / static_cast<double>(MiB), reason,
+			    pin_from, m_scheduler.CurrentTick(), m_scheduler.GetMasterSemaphore().KnownGpuTick()));
 		}
 	}
 	if (given == 0) return 0;
@@ -5011,6 +5085,55 @@ void BufferCache::EvictOldBlocks() {
 			    if (victims.empty()) return 0;
 		    }
 		    KeepRefaultedBlocks(victims);
+		    if (victims.empty()) return 0;
+		    // F2/F3: age stamps say nothing about producer output still being
+		    // consumed in the unretired tick window (or written within one
+		    // flip under the relaxed cutoff). Filter those blocks here,
+		    // before EvictBlocks downloads/marks them; the explicit
+		    // window-reclaim EvictBlocks callers below are unchanged.
+		    {
+			    const auto block     = m_guest_mirror->BlockSize();
+			    const auto current   = m_scheduler.CurrentTick();
+			    const auto known     = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+			    const auto pin_from  = RecentWritePinFrom(current, known);
+			    GuestMirror::Runs kept;
+			    kept.reserve(victims.size());
+			    uint64_t pinned_blocks = 0;
+			    uint64_t pinned_bytes  = 0;
+			    {
+				    std::lock_guard readback_lock(m_readback_state_mutex);
+				    for (const auto& [begin, end]: victims) {
+					    for (auto address = begin; address < end; address += block) {
+						    const auto piece_end = std::min(end, address + block);
+						    if (BlockPinnedByRecentWrite(m_write_ticks, m_gpu_modified_ranges, m_pending_writes,
+						                                 m_device_address_pending, address, piece_end, pin_from)) {
+							    pinned_blocks++;
+							    pinned_bytes += piece_end - address;
+							    continue;
+						    }
+						    if (!kept.empty() && kept.back().second == address) {
+							    kept.back().second = piece_end;
+						    } else {
+							    kept.emplace_back(address, piece_end);
+						    }
+					    }
+				    }
+			    }
+			    if (pinned_blocks != 0) {
+				    static std::atomic<int64_t> last_report {0};
+				    const auto                  now      = SteadyNs();
+				    const auto                  previous = last_report.load(std::memory_order_relaxed);
+				    if (previous == 0 || now - previous >= 1'000'000'000) {
+					    last_report.store(now, std::memory_order_relaxed);
+					    ::Log::WriteToConsoleAndLog(fmt::format(
+					        "[kyty-mirror] pinned {} recently-written block(s) ({:.1f} MiB) against age eviction "
+					        "(write tick >= {} pinned; current tick {}, known GPU tick {})\n",
+					        pinned_blocks, static_cast<double>(pinned_bytes) / static_cast<double>(MiB), pin_from,
+					        current, known));
+				    }
+			    }
+			    victims.swap(kept);
+		    }
 		    if (victims.empty()) return 0;
 		    EvictBlocks(victims, true);
 		    m_guest_mirror_evictions++;

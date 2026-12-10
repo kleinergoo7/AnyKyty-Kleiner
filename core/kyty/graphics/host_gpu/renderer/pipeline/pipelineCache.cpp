@@ -5153,8 +5153,8 @@ PipelineCache::SyncFrameBegin PipelineCache::BeginSyncFrameWait(std::chrono::ste
 		m_sync_frame_window_start = now;
 		m_sync_frame_exhausted.clear();
 		m_compute_binary_miss.clear();
-		m_skipped_producer_ranges.clear();
-		m_skipped_producer_frame_key = key;
+		// m_skipped_producer_ranges is cross-frame in v2: pruned lazily by
+		// NoteProducerSkipped/SkippedProducerIntersects, not on frame change.
 	}
 	const auto already_ms = static_cast<int64_t>(
 	    std::chrono::duration_cast<std::chrono::milliseconds>(m_sync_frame_waited).count());
@@ -5243,35 +5243,128 @@ bool PipelineCache::AnySyncBudgetSkipThisFrame() {
 	return key != 0 && m_sync_skip_frame_key.load(std::memory_order_relaxed) == key;
 }
 
-void PipelineCache::NoteProducerSkipped(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
-	const uint64_t frame_key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key;
-	if (frame_key == 0) return;
-	std::scoped_lock lock(m_sync_budget_mutex);
-	if (frame_key != m_skipped_producer_frame_key) {
-		m_skipped_producer_frame_key = frame_key;
-		m_skipped_producer_ranges.clear();
+namespace {
+// Guest flip encoded in a flip-tagged frame key (see BeginSyncFrameWait);
+// UINT64_MAX for profile/fallback keys, which carry no flip number.
+uint64_t SkippedProducerFlipOf(uint64_t frame_key) {
+	constexpr uint64_t FlipTag = uint64_t {1} << 63u;
+	return (frame_key & FlipTag) != 0 ? frame_key & (FlipTag - 1u) : UINT64_MAX;
+}
+void LogSkippedProducerCapExpiry(const std::vector<uint64_t>& expired_hashes, uint32_t max_flips) {
+	for (const uint64_t hash: expired_hashes) {
+		PipelineCacheLog("[kyty-dep] skipped-producer entries for shader 0x{:016x} expired after {} flips "
+		                 "(safety cap; producer still missing will re-register on re-skip)",
+		                 hash, max_flips);
 	}
-	for (const auto& [address, size]: ranges) {
-		if (size != 0 && m_skipped_producer_ranges.size() < 8192) {
-			m_skipped_producer_ranges.emplace_back(address, size);
+}
+}  // namespace
+
+bool PipelineCache::SkippedProducerLiveLocked(const SkippedProducerRange& entry, uint64_t frame_key) {
+	if (entry.frame_key == frame_key) return true;  // same frame: always live (v1)
+	// Producer compiled meanwhile: its pipeline is in the compute map (it
+	// can only get there by a successful GetComputePipeline attempt, i.e.
+	// the producer dispatch ran). Expire regardless of memo state.
+	if (entry.producer_module != 0) {
+		if (const auto found = m_compute_pipelines.find(entry.producer_module);
+		    found != m_compute_pipelines.end() && found->second.pipeline != nullptr &&
+		    found->second.pipeline_layout != nullptr) {
+			return false;
 		}
 	}
+	// Producer still missing this frame: re-skipped (memo re-populated) or
+	// not yet re-attempted. Retained until the flip cap below.
+	if (entry.producer_hash != 0 &&
+	    m_sync_frame_exhausted.contains(SyncBudgetKey(entry.producer_hash, "compute-sync", true))) {
+		return true;
+	}
+	const uint64_t flip = SkippedProducerFlipOf(frame_key);
+	if (flip != UINT64_MAX && entry.flip != UINT64_MAX) {
+		return flip < entry.flip || flip - entry.flip <= SkippedProducerMaxFlips;
+	}
+	return entry.frames_observed <= SkippedProducerMaxFlips;
+}
+
+std::vector<uint64_t> PipelineCache::PruneSkippedProducersLocked(uint64_t frame_key) {
+	std::vector<uint64_t> capped;
+	for (auto it = m_skipped_producer_ranges.begin(); it != m_skipped_producer_ranges.end();) {
+		if (it->frame_key != frame_key && it->last_frame_key != frame_key) {
+			it->last_frame_key = frame_key;
+			it->frames_observed++;
+		}
+		if (SkippedProducerLiveLocked(*it, frame_key)) {
+			++it;
+			continue;
+		}
+		// Distinguish cap expiry (logged) from producer-compiled expiry:
+		// a compiled producer's pipeline is present in the map.
+		const bool compiled = it->producer_module != 0 &&
+		                      m_compute_pipelines.contains(it->producer_module) &&
+		                      m_compute_pipelines.at(it->producer_module).pipeline != nullptr;
+		if (!compiled && it->producer_hash != 0 &&
+		    std::ranges::find(capped, it->producer_hash) == capped.end()) {
+			capped.push_back(it->producer_hash);
+		}
+		it = m_skipped_producer_ranges.erase(it);
+	}
+	return capped;
+}
+
+void PipelineCache::NoteProducerSkipped(std::span<const std::pair<uint64_t, uint64_t>> ranges,
+                                        uint64_t producer_hash, uint64_t producer_module) {
+	const uint64_t frame_key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key;
+	if (frame_key == 0) return;
+	std::vector<uint64_t> capped;
+	{
+		std::scoped_lock lock(m_sync_budget_mutex);
+		capped = PruneSkippedProducersLocked(frame_key);
+		const uint64_t flip = SkippedProducerFlipOf(frame_key);
+		for (const auto& [address, size]: ranges) {
+			if (size == 0) continue;
+			if (address > UINT64_MAX - size) continue;
+			bool refreshed = false;
+			for (auto& entry: m_skipped_producer_ranges) {
+				if (entry.address == address && entry.size == size &&
+				    entry.producer_hash == producer_hash && entry.producer_module == producer_module) {
+					entry.frame_key       = frame_key;
+					entry.flip            = flip;
+					entry.last_frame_key  = frame_key;
+					entry.frames_observed = 0;
+					refreshed             = true;
+					break;
+				}
+			}
+			if (!refreshed && m_skipped_producer_ranges.size() < 8192) {
+				m_skipped_producer_ranges.push_back({address, size, producer_hash, producer_module, frame_key,
+				                                     flip, frame_key, 0});
+			}
+		}
+	}
+	LogSkippedProducerCapExpiry(capped, SkippedProducerMaxFlips);
 }
 
 bool PipelineCache::SkippedProducerIntersects(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
 	if (ranges.empty()) return false;
 	const uint64_t frame_key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key;
 	if (frame_key == 0) return false;
-	std::scoped_lock lock(m_sync_budget_mutex);
-	if (frame_key != m_skipped_producer_frame_key) return false;
-	for (const auto& [address, size]: ranges) {
-		if (size == 0) continue;
-		const uint64_t end = address + size;
-		for (const auto& [begin, bytes]: m_skipped_producer_ranges) {
-			if (address < begin + bytes && begin < end) return true;
+	bool blocked = false;
+	std::vector<uint64_t> capped;
+	{
+		std::scoped_lock lock(m_sync_budget_mutex);
+		capped = PruneSkippedProducersLocked(frame_key);
+		for (const auto& [address, size]: ranges) {
+			if (size == 0 || address > UINT64_MAX - size) continue;
+			const uint64_t end = address + size;
+			for (const auto& entry: m_skipped_producer_ranges) {
+				if (address < entry.address + entry.size && entry.address < end) {
+					blocked = true;
+					break;
+				}
+			}
+			if (blocked) break;
 		}
 	}
-	return false;
+	LogSkippedProducerCapExpiry(capped, SkippedProducerMaxFlips);
+	return blocked;
 }
 
 void PipelineCache::NoteSyncBudgetExceeded(uint64_t hash, int64_t waited_ms, const char* kind,
