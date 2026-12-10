@@ -161,6 +161,23 @@ ArgsGenReject ValidateArgsGenDesc(const ArgsGenDesc& desc) noexcept {
 	return ArgsGenReject::None;
 }
 
+const char* ArgsGenRejectName(ArgsGenReject reject) noexcept {
+	switch (reject) {
+	case ArgsGenReject::None: return "none";
+	case ArgsGenReject::InvalidArgument: return "invalid-argument";
+	case ArgsGenReject::NullBuffer: return "null-buffer";
+	case ArgsGenReject::MisalignedOffset: return "misaligned-offset";
+	case ArgsGenReject::CounterWordOutOfRange: return "counter-word-out-of-range";
+	case ArgsGenReject::FlagWordOutOfRange: return "flag-word-out-of-range";
+	case ArgsGenReject::DispatchLoOutOfRange: return "dispatch-lo-out-of-range";
+	case ArgsGenReject::DispatchHiOutOfRange: return "dispatch-hi-out-of-range";
+	case ArgsGenReject::DrawRecordOutOfRange: return "draw-record-out-of-range";
+	case ArgsGenReject::OffsetOverflow: return "offset-overflow";
+	case ArgsGenReject::PartialOverlap: return "partial-overlap";
+	}
+	return "unknown";
+}
+
 bool ArgsGenGuestReference(const ArgsGenHostInputs& in, ArgsGenHostOutputs& out) noexcept {
 	out = {};
 	if (!in.write_lo && !in.write_hi && !in.write_draw) return false;

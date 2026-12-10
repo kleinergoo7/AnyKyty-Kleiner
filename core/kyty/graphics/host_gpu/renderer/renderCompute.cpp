@@ -32,6 +32,7 @@
 #include "graphics/native_backend/resourceBroker/resourceBroker.h"
 #include "graphics/native_backend/production/productionBroker.h"
 #include "graphics/native_backend/prefixScan.h"
+#include "graphics/native_backend/argsGen.h"
 #include <unordered_map>
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "common/skipLog.h"
@@ -1753,6 +1754,470 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 				}
 			}
 		}
+		// L3-ARGSGEN integration: native replacement for guest shader
+		// d812658a (indirect-args finalizer: OUT_lo = halve(C[4]) gated by
+		// flag word *(SRT_s2+4744)+136, OUT_hi = C[5] iff s6 != 0).
+		// KYTY_ARGSGEN_SHADOW=1: every 64th dispatch records the native op
+		// into a scratch arena (real counters/flag read-only), the guest
+		// dispatch still runs, and a deferred op compares the OUT words
+		// against the guest outputs. KYTY_ARGSGEN_REPLACE=1 (default OFF):
+		// every non-sampled validated dispatch records the native op into
+		// the REAL buffers and suppresses the guest dispatch below (op-ts /
+		// breadcrumb / counter bookkeeping still runs, via
+		// NoteNativeDispatch). Identification (prefix-scan pattern):
+		// program buffer resources classify counters (read-only) vs
+		// lo/hi (written-only, ordered by first_use_pc); the three
+		// ShaderBufferResource descriptors are cross-checked against the
+		// SRT descriptors read from guest memory at the s4 user-data base
+		// (+0 counters, +32 lo, +16 hi), and the flag pointer qword is read
+		// at the s2 base +4744 (word at +136). Host segments come from
+		// find_segment over the prepared bindings; the flag word is not a
+		// bound buffer, so it falls back to BufferCache::ObtainRange. Any
+		// unproven element falls back to the guest dispatch unchanged.
+		bool argsgen_replaced = false;
+		if (program.shader_hash == NativeBackend::kArgsGenGuestFinalizerHash && rt_pass == 0 &&
+		    !op_ts_suspect) {
+			static const bool shadow_enabled = [] {
+				const char* setting = std::getenv("KYTY_ARGSGEN_SHADOW");
+				return setting != nullptr && std::string_view(setting) == "1";
+			}();
+			static const bool replace_enabled = [] {
+				const char* setting = std::getenv("KYTY_ARGSGEN_REPLACE");
+				return setting != nullptr && std::string_view(setting) == "1";
+			}();
+			if (shadow_enabled || replace_enabled) {
+				static std::atomic<uint64_t> argsgen_seen {0};
+				const uint64_t dispatch_index    = argsgen_seen.fetch_add(1, std::memory_order_relaxed);
+				const bool     sampled_shadow    = shadow_enabled && (dispatch_index % 64 == 0);
+				const bool     replace_candidate = replace_enabled && !sampled_shadow;
+				if (sampled_shadow || replace_candidate) {
+					static std::atomic<uint64_t> replaced_ops {0};
+					static std::atomic<uint64_t> replace_fallback[16] {};
+					static std::atomic<uint64_t> ident_logged {0};
+					static NativeBackend::ArgsGenPipeline argsgen_pipeline {};
+					static NativeBackend::VulkanDispatch argsgen_dispatch {};
+					static vk::DescriptorPool argsgen_pool = nullptr;
+					static bool argsgen_tried              = false;
+					static bool argsgen_failed             = false;
+					const auto note_fallback = [&](NativeBackend::ArgsGenReject reason, const char* what) {
+						const uint32_t index = static_cast<uint32_t>(reason) < 16
+						                           ? static_cast<uint32_t>(reason)
+						                           : 15u;
+						const uint64_t n = replace_fallback[index].fetch_add(1, std::memory_order_relaxed) + 1;
+						if (replace_candidate && n <= 8) {
+							LOGF("[argsgen-replace] fallback reason=%s (%s) tick=%llu n=%llu\n",
+							     NativeBackend::ArgsGenRejectName(reason), what,
+							     static_cast<unsigned long long>(
+							         m_context.GetCommandScheduler().CurrentTick()),
+							     static_cast<unsigned long long>(n));
+						}
+					};
+					auto& graphics = m_context.GetGraphics();
+					const auto ensure_pipeline = [&]() -> bool {
+						if (!argsgen_tried) {
+							argsgen_tried = true;
+							const VkDevice device = static_cast<VkDevice>(graphics.device);
+							argsgen_dispatch      = NativeBackend::LoadVulkanDispatch(
+							    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, device);
+							const auto created = NativeBackend::CreateArgsGenPipeline(device, argsgen_dispatch);
+							if (!created) {
+								argsgen_failed = true;
+								LOGF("[argsgen] pipeline creation failed: %s\n", created.message.c_str());
+							} else {
+								argsgen_pipeline = created.value;
+								vk::DescriptorPoolSize pool_size {vk::DescriptorType::eStorageBuffer, 8192};
+								vk::DescriptorPoolCreateInfo pool_info {};
+								pool_info.flags            = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet;
+								pool_info.maxSets          = 4096;
+								pool_info.poolSizeCount    = 1;
+								pool_info.pPoolSizes       = &pool_size;
+								if (graphics.device.createDescriptorPool(&pool_info, nullptr, &argsgen_pool) !=
+								    vk::Result::eSuccess) {
+									argsgen_failed = true;
+									LOGF("[argsgen] descriptor pool creation failed\n");
+								}
+							}
+						}
+						return !argsgen_failed && argsgen_pipeline.valid() && argsgen_pool != nullptr &&
+						       argsgen_dispatch.cmd_bind_pipeline != nullptr &&
+						       argsgen_dispatch.cmd_bind_descriptor_sets != nullptr &&
+						       argsgen_dispatch.cmd_push_constants != nullptr &&
+						       argsgen_dispatch.cmd_dispatch != nullptr &&
+						       argsgen_dispatch.cmd_pipeline_barrier != nullptr;
+					};
+					const auto argsgen_once = [&] {
+						auto& cache = m_context.GetBufferCache();
+						if (thread_group_x != 1 || thread_group_y != 1 || thread_group_z != 1) {
+							note_fallback(NativeBackend::ArgsGenReject::InvalidArgument, "dispatch-geometry");
+							return;
+						}
+						// Classify program buffer resources: counters is the
+						// sole read-only buffer; lo/hi are the written-only
+						// buffers ordered by first_use_pc (guest stores at
+						// 0x6c = lo, 0x90 = hi; counter loads at 0x2c).
+						int32_t  counters_idx = -1;
+						uint32_t written_only[2] = {UINT32_MAX, UINT32_MAX};
+						uint32_t written_count   = 0;
+						bool     classified      = program.info.buffers.size() == 3;
+						for (uint32_t i = 0; classified && i < program.info.buffers.size(); ++i) {
+							const auto& b = program.info.buffers[i];
+							if (b.read && !b.written) {
+								if (counters_idx >= 0) classified = false;
+								counters_idx = static_cast<int32_t>(i);
+							} else if (b.written && !b.read) {
+								if (written_count >= 2) {
+									classified = false;
+								} else {
+									written_only[written_count++] = i;
+								}
+							} else {
+								classified = false;
+							}
+						}
+						if (classified && written_count == 2) {
+							if (program.info.buffers[written_only[0]].first_use_pc >
+							    program.info.buffers[written_only[1]].first_use_pc) {
+								std::swap(written_only[0], written_only[1]);
+							}
+							classified = counters_idx >= 0 &&
+							             program.info.buffers[static_cast<size_t>(counters_idx)].first_use_pc <
+							                 program.info.buffers[written_only[0]].first_use_pc &&
+							             program.info.buffers[written_only[0]].first_use_pc <
+							                 program.info.buffers[written_only[1]].first_use_pc;
+						} else {
+							classified = false;
+						}
+						if (!classified || resources.buffers.size() < program.info.buffers.size() ||
+						    resources.buffers[static_cast<size_t>(counters_idx)].dword_count < 4 ||
+						    resources.buffers[written_only[0]].dword_count < 4 ||
+						    resources.buffers[written_only[1]].dword_count < 4) {
+							note_fallback(NativeBackend::ArgsGenReject::InvalidArgument, "buffer-classification");
+							return;
+						}
+						const uint32_t lo_idx = written_only[0];
+						const uint32_t hi_idx = written_only[1];
+						const auto counters_desc = DecodeNativeDescriptor<ShaderBufferResource>(
+						    resources.buffers[static_cast<size_t>(counters_idx)]);
+						const auto lo_desc =
+						    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[lo_idx]);
+						const auto hi_desc =
+						    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[hi_idx]);
+						const uint64_t counters_base = counters_desc.Base48();
+						const uint64_t lo_base       = lo_desc.Base48();
+						const uint64_t hi_base       = hi_desc.Base48();
+						if (counters_base == 0 || lo_base == 0 || hi_base == 0) {
+							note_fallback(NativeBackend::ArgsGenReject::NullBuffer, "descriptor-base");
+							return;
+						}
+						// User-data words: s2/s3 = flag SRT base, s4/s5 =
+						// descriptor SRT base, s6 = hi-write gate (guest IR).
+						const auto user_word = [&](uint32_t reg, uint32_t& out) -> bool {
+							if (reg < program.user_data_base) return false;
+							const uint64_t index = uint64_t {reg} - program.user_data_base;
+							if (index >= resources.user_data.size()) return false;
+							out = resources.user_data[static_cast<size_t>(index)];
+							return true;
+						};
+						uint32_t s2_lo = 0, s2_hi = 0, s4_lo = 0, s4_hi = 0, s6 = 0;
+						if (!user_word(2, s2_lo) || !user_word(3, s2_hi) || !user_word(4, s4_lo) ||
+						    !user_word(5, s4_hi) || !user_word(6, s6)) {
+							note_fallback(NativeBackend::ArgsGenReject::InvalidArgument, "user-data");
+							return;
+						}
+						const uint64_t srt_s2 = uint64_t {s2_lo} | (uint64_t {s2_hi} & 0xffffu) << 32u;
+						const uint64_t srt_s4 = uint64_t {s4_lo} | (uint64_t {s4_hi} & 0xffffu) << 32u;
+						const bool     write_hi = s6 != 0;
+						const auto readable_range = [&](uint64_t address, uint64_t size) {
+							return address != 0 && (address & 3u) == 0 && GuestRange {address, size}.Valid() &&
+							       LibKernel::Memory::IsFullyMapped(address, size);
+						};
+						// SRT descriptors at s4+0/+16/+32 (48B) must match the
+						// materialized snapshot descriptors (cross-check).
+						std::array<uint32_t, 12> srt_words {};
+						if (!readable_range(srt_s4, sizeof(srt_words))) {
+							note_fallback(NativeBackend::ArgsGenReject::NullBuffer, "srt-descriptor-range");
+							return;
+						}
+						(void)cache.DownloadMemorySync(srt_s4, sizeof(srt_words));
+						if (!LibKernel::Memory::TryReadBacking(srt_s4, srt_words.data(), sizeof(srt_words))) {
+							note_fallback(NativeBackend::ArgsGenReject::InvalidArgument, "srt-descriptor-readback");
+							return;
+						}
+						const auto srt_descriptor = [&](uint32_t byte_offset) {
+							ShaderBufferResource desc {};
+							std::memcpy(desc.fields, &srt_words[byte_offset / sizeof(uint32_t)],
+							            sizeof(desc.fields));
+							return desc;
+						};
+						if (srt_descriptor(0).Base48() != counters_base || srt_descriptor(32).Base48() != lo_base ||
+						    srt_descriptor(16).Base48() != hi_base) {
+							note_fallback(NativeBackend::ArgsGenReject::InvalidArgument, "srt-descriptor-crosscheck");
+							return;
+						}
+						// Flag pointer qword at s2+4744; flag word at +136.
+						if (srt_s2 == 0 || srt_s2 > UINT64_MAX - 4744u - 8u ||
+						    !readable_range(srt_s2 + 4744u, 8)) {
+							note_fallback(NativeBackend::ArgsGenReject::NullBuffer, "flag-pointer-range");
+							return;
+						}
+						(void)cache.DownloadMemorySync(srt_s2 + 4744u, 8);
+						uint64_t flag_ptr = 0;
+						if (!LibKernel::Memory::TryReadBacking(srt_s2 + 4744u, &flag_ptr, sizeof(flag_ptr))) {
+							note_fallback(NativeBackend::ArgsGenReject::InvalidArgument, "flag-pointer-readback");
+							return;
+						}
+						flag_ptr &= 0xffffffffffffull;
+						if (flag_ptr == 0 || flag_ptr > UINT64_MAX - 136u - 4u) {
+							note_fallback(NativeBackend::ArgsGenReject::NullBuffer, "flag-pointer");
+							return;
+						}
+						const uint64_t flag_guest = flag_ptr + 136u;
+						struct Seg {
+							bool        ok          = false;
+							vk::Buffer  buffer      = nullptr;
+							uint64_t    host_offset = 0;
+							uint64_t    remaining   = 0;
+						};
+						const auto find_segment = [&](uint64_t guest, uint64_t need) {
+							Seg seg;
+							for (uint32_t i = 0; i < descriptor_stage->buffer_sources.size(); ++i) {
+								if (i >= descriptor_stage->buffers.size() ||
+								    descriptor_stage->buffers[i].buffer == nullptr) {
+									continue;
+								}
+								const auto& src = descriptor_stage->buffer_sources[i];
+								if (guest >= src.address && guest - src.address <= src.size &&
+								    need <= src.size - (guest - src.address)) {
+									seg.ok          = true;
+									seg.buffer      = descriptor_stage->buffers[i].buffer;
+									seg.host_offset = descriptor_stage->buffers[i].offset + (guest - src.address);
+									seg.remaining   = src.size - (guest - src.address);
+									return seg;
+								}
+							}
+							return seg;
+						};
+						const uint64_t counter_access_bytes = write_hi ? 24 : 20; // words 4 (+5)
+						const Seg      counters_seg = find_segment(counters_base, counter_access_bytes);
+						const Seg      lo_seg       = find_segment(lo_base, 4);
+						const Seg      hi_seg       = write_hi ? find_segment(hi_base, 4) : Seg {};
+						Seg            flag_seg     = find_segment(flag_guest, 4);
+						if (!flag_seg.ok) {
+							// The flag word is not a bound buffer; resolve
+							// its guest range through the buffer cache.
+							const auto [flag_buffer, flag_offset] = cache.ObtainRange(flag_guest, 4, false);
+							if (flag_buffer != nullptr && flag_buffer->Handle() != nullptr &&
+							    flag_buffer->Capacity(flag_offset) >= 4) {
+								flag_seg.ok          = true;
+								flag_seg.buffer      = flag_buffer->Handle();
+								flag_seg.host_offset = flag_offset;
+								flag_seg.remaining   = flag_buffer->Capacity(flag_offset);
+							}
+						}
+						if (!counters_seg.ok || !lo_seg.ok || (write_hi && !hi_seg.ok) || !flag_seg.ok) {
+							note_fallback(NativeBackend::ArgsGenReject::NullBuffer, "segment-identification");
+							return;
+						}
+						if (ident_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+							LOGF("[argsgen] ident counters=0x%016" PRIx64 " lo=0x%016" PRIx64
+							     " hi=0x%016" PRIx64 " flag=0x%016" PRIx64 " s6=0x%08" PRIx32
+							     " write_hi=%d tick=%llu\n",
+							     counters_base, lo_base, hi_base, flag_guest, s6, write_hi ? 1 : 0,
+							     static_cast<unsigned long long>(
+							         m_context.GetCommandScheduler().CurrentTick()));
+						}
+						if (!ensure_pipeline()) {
+							note_fallback(NativeBackend::ArgsGenReject::InvalidArgument, "pipeline");
+							return;
+						}
+						const auto alloc_argsgen_set =
+						    [&](const std::array<vk::DescriptorBufferInfo, 5>& infos) -> vk::DescriptorSet {
+							if (argsgen_pool == nullptr) return nullptr;
+							vk::DescriptorSetLayout layout {argsgen_pipeline.set_layout};
+							vk::DescriptorSetAllocateInfo alloc_info {};
+							alloc_info.descriptorPool      = argsgen_pool;
+							alloc_info.descriptorSetCount  = 1;
+							alloc_info.pSetLayouts         = &layout;
+							vk::DescriptorSet set = nullptr;
+							if (graphics.device.allocateDescriptorSets(&alloc_info, &set) != vk::Result::eSuccess) {
+								return nullptr;
+							}
+							std::array<vk::WriteDescriptorSet, 5> writes {};
+							for (uint32_t i = 0; i < 5; ++i) {
+								writes[i].dstSet          = set;
+								writes[i].dstBinding      = i;
+								writes[i].descriptorCount = 1;
+								writes[i].descriptorType  = vk::DescriptorType::eStorageBuffer;
+								writes[i].pBufferInfo     = &infos[i];
+							}
+							graphics.device.updateDescriptorSets(5, writes.data(), 0, nullptr);
+							return set;
+						};
+						const auto record_native = [&](const NativeBackend::ArgsGenDesc& desc,
+						                               vk::DescriptorSet set) {
+							const auto dispatch_copy  = argsgen_dispatch;
+							const auto pipeline_copy  = argsgen_pipeline;
+							vk_buffer.RecordRaw([dispatch_copy, pipeline_copy, set, desc](vk::CommandBuffer cmd) {
+								(void)NativeBackend::RecordArgsGen(static_cast<VkCommandBuffer>(cmd), dispatch_copy,
+								                                     pipeline_copy, static_cast<VkDescriptorSet>(set),
+								                                     desc, nullptr);
+							});
+						};
+						const auto free_set_deferred = [&](vk::DescriptorSet set) {
+							if (set == nullptr) return;
+							const vk::Device device = graphics.device;
+							const vk::DescriptorPool pool = argsgen_pool;
+							m_context.GetCommandScheduler().DeferHostOperation(
+							    [device, pool, set]() mutable {
+								    const auto freed = device.freeDescriptorSets(pool, 1, &set);
+								    (void)freed;
+							    });
+						};
+						// Desc bindings are segment-relative (offsets are
+						// carried by the descriptor ranges, push offsets
+						// are 0); capacities are the accessed word counts.
+						NativeBackend::ArgsGenDesc desc {};
+						desc.counter_buffer           = static_cast<VkBuffer>(counters_seg.buffer);
+						desc.counter_offset_bytes     = 0;
+						desc.counter_capacity_words   = static_cast<uint32_t>(counter_access_bytes / 4);
+						desc.flag_buffer              = static_cast<VkBuffer>(flag_seg.buffer);
+						desc.flag_offset_bytes        = 0;
+						desc.flag_capacity_words      = 1;
+						desc.write_lo                 = true;
+						desc.write_hi                 = write_hi;
+						desc.write_draw               = false;
+						desc.barrier_before           = true;
+						std::array<vk::DescriptorBufferInfo, 5> infos {};
+						infos[0] = {counters_seg.buffer, counters_seg.host_offset, counter_access_bytes};
+						infos[1] = {flag_seg.buffer, flag_seg.host_offset, 4};
+						infos[4] = {counters_seg.buffer, counters_seg.host_offset, 4}; // draw dummy
+						if (sampled_shadow) {
+							static Buffer* argsgen_arena = nullptr;
+							if (argsgen_arena == nullptr) {
+								argsgen_arena = new Buffer(graphics, m_context.GetCommandScheduler(),
+								                           MemoryUsage::Download, 0,
+								                           AllFlags | vk::BufferUsageFlagBits::eStorageBuffer,
+								                           uint64_t {4096});
+								if (argsgen_arena->Handle() == nullptr) {
+									note_fallback(NativeBackend::ArgsGenReject::NullBuffer, "arena");
+									return;
+								}
+							}
+							desc.dispatch_lo_buffer          = static_cast<VkBuffer>(argsgen_arena->Handle());
+							desc.dispatch_lo_offset_bytes    = 0;
+							desc.dispatch_lo_capacity_words  = 1;
+							infos[2] = {argsgen_arena->Handle(), 0, 4};
+							if (write_hi) {
+								desc.dispatch_hi_buffer         = static_cast<VkBuffer>(argsgen_arena->Handle());
+								desc.dispatch_hi_offset_bytes   = 0;
+								desc.dispatch_hi_capacity_words = 1;
+								infos[3] = {argsgen_arena->Handle(), 16, 4};
+							} else {
+								infos[3] = infos[4];
+							}
+							const auto validation = NativeBackend::ValidateArgsGenDesc(desc);
+							if (validation != NativeBackend::ArgsGenReject::None) {
+								note_fallback(validation, "shadow-desc");
+								return;
+							}
+							vk::DescriptorSet set = alloc_argsgen_set(infos);
+							if (set == nullptr) {
+								note_fallback(NativeBackend::ArgsGenReject::InvalidArgument, "descriptor-set");
+								return;
+							}
+							vk_buffer.fillBuffer(argsgen_arena->Handle(), 0, 32, 0xdeadbeefu);
+							record_native(desc, set);
+							auto* const cache_ptr       = &cache;
+							Buffer* const arena_ptr     = argsgen_arena;
+							const uint64_t tick         = m_context.GetCommandScheduler().CurrentTick();
+							const vk::Device device     = graphics.device;
+							const vk::DescriptorPool pool = argsgen_pool;
+							m_context.GetCommandScheduler().DeferHostOperation(
+							    [cache_ptr, arena_ptr, lo_base, hi_base, write_hi, tick, device, pool,
+							     set]() mutable {
+								    static std::atomic<uint64_t> compared {0};
+								    static std::atomic<uint64_t> mismatched {0};
+								    uint32_t guest_lo = 0, guest_hi = 0;
+								    bool ok = cache_ptr->DownloadMemorySync(lo_base, 4);
+								    ok = LibKernel::Memory::TryReadBacking(lo_base, &guest_lo, 4) && ok;
+								    if (write_hi) {
+									    ok = cache_ptr->DownloadMemorySync(hi_base, 4) && ok;
+									    ok = LibKernel::Memory::TryReadBacking(hi_base, &guest_hi, 4) && ok;
+								    }
+								    arena_ptr->Invalidate(0, 32);
+								    std::array<uint32_t, 8> native {};
+								    std::memcpy(native.data(), arena_ptr->Mapped().data(), 32);
+								    const uint64_t n_compared = compared.fetch_add(1, std::memory_order_relaxed) + 1;
+								    const bool lo_match = native[0] == guest_lo;
+								    const bool hi_match = !write_hi || native[4] == guest_hi;
+								    if (lo_match && hi_match) {
+									    if (n_compared <= 8) {
+										    LOGF("[argsgen-shadow] match lo=0x%08x hi=0x%08x write_hi=%d "
+										         "tick=%llu compared=%llu mismatched=%llu ok=%d\n",
+										         guest_lo, guest_hi, write_hi ? 1 : 0,
+										         static_cast<unsigned long long>(tick),
+										         static_cast<unsigned long long>(n_compared),
+										         static_cast<unsigned long long>(mismatched.load()), ok ? 1 : 0);
+									    }
+								    } else {
+									    const uint64_t n_mismatch =
+									        mismatched.fetch_add(1, std::memory_order_relaxed) + 1;
+									    if (n_mismatch <= 64 || n_mismatch % 64 == 0) {
+										    LOGF("[argsgen-shadow] MISMATCH lo guest=0x%08x native=0x%08x "
+										         "hi guest=0x%08x native=0x%08x write_hi=%d tick=%llu "
+										         "compared=%llu mismatched=%llu ok=%d\n",
+										         guest_lo, native[0], guest_hi, native[4], write_hi ? 1 : 0,
+										         static_cast<unsigned long long>(tick),
+										         static_cast<unsigned long long>(n_compared),
+										         static_cast<unsigned long long>(n_mismatch), ok ? 1 : 0);
+									    }
+								    }
+								    if (set != nullptr) {
+									    const auto freed = device.freeDescriptorSets(pool, 1, &set);
+									    (void)freed;
+								    }
+							    });
+							return;
+						}
+						// Replacement: native op into the REAL buffers.
+						desc.dispatch_lo_buffer         = static_cast<VkBuffer>(lo_seg.buffer);
+						desc.dispatch_lo_offset_bytes   = 0;
+						desc.dispatch_lo_capacity_words = 1;
+						infos[2] = {lo_seg.buffer, lo_seg.host_offset, 4};
+						if (write_hi) {
+							desc.dispatch_hi_buffer         = static_cast<VkBuffer>(hi_seg.buffer);
+							desc.dispatch_hi_offset_bytes   = 0;
+							desc.dispatch_hi_capacity_words = 1;
+							infos[3] = {hi_seg.buffer, hi_seg.host_offset, 4};
+						} else {
+							infos[3] = infos[4];
+						}
+						const auto validation = NativeBackend::ValidateArgsGenDesc(desc);
+						if (validation != NativeBackend::ArgsGenReject::None) {
+							note_fallback(validation, "replace-desc");
+							return;
+						}
+						vk::DescriptorSet set = alloc_argsgen_set(infos);
+						if (set == nullptr) {
+							note_fallback(NativeBackend::ArgsGenReject::InvalidArgument, "descriptor-set");
+							return;
+						}
+						record_native(desc, set);
+						free_set_deferred(set);
+						argsgen_replaced = true;
+						const uint64_t n_replaced = replaced_ops.fetch_add(1, std::memory_order_relaxed) + 1;
+						if (n_replaced <= 8 || n_replaced % 1000 == 0) {
+							LOGF("[argsgen-replace] replaced write_hi=%d tick=%llu total=%llu\n",
+							     write_hi ? 1 : 0,
+							     static_cast<unsigned long long>(
+							         m_context.GetCommandScheduler().CurrentTick()),
+							     static_cast<unsigned long long>(n_replaced));
+						}
+					};
+					argsgen_once();
+				}
+			}
+		}
 		if (op_ts_suspect) {
 			static std::atomic<uint32_t> direct_suspect_logged {0};
 			if (direct_suspect_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -1763,8 +2228,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			}
 			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
 			                      program.shader_hash);
-		} else if (prefixscan_replaced) {
-			// L3-SCAN3: guest suppressed; op-ts/breadcrumb/linked/counter
+		} else if (prefixscan_replaced || argsgen_replaced) {
+			// L3-SCAN3/L3-ARGSGEN: guest suppressed; op-ts/breadcrumb/linked/counter
 			// bookkeeping below still runs, via the native counter.
 			m_context.GetCommandScheduler().NoteNativeDispatch();
 		} else if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
@@ -1783,7 +2248,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 		}
 		OpTimestamps::Stamp(vk_buffer, op_ts_pair, true);
-		if (!op_ts_suspect && !prefixscan_replaced) {
+		if (!op_ts_suspect && !prefixscan_replaced && !argsgen_replaced) {
 			m_context.GetCommandScheduler().NotePm4Dispatch();
 		}
 		if (GpuBreadcrumbs::Enabled()) {

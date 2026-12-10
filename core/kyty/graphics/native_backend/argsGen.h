@@ -154,6 +154,8 @@ static_assert(sizeof(ArgsGenPushConstants) == kArgsGenPushConstantSize);
 // enabled writes is proven in-range. Never clamps.
 [[nodiscard]] ArgsGenReject ValidateArgsGenDesc(const ArgsGenDesc& desc) noexcept;
 
+[[nodiscard]] const char* ArgsGenRejectName(ArgsGenReject reject) noexcept;
+
 [[nodiscard]] constexpr uint32_t ArgsGenHalveCondition(uint32_t flags) noexcept {
 	return (((flags & 1u) != 0u) && ((flags & 2u) == 0u)) ? 1u : 0u;
 }
