@@ -880,9 +880,15 @@ private:
 	struct SyncFrameBegin {
 		uint64_t                                              frame_key   = 0;
 		int64_t                                               already_ms  = 0;
+		int64_t                                               budget_ms   = 0;
 		std::optional<std::chrono::steady_clock::time_point>  deadline;
 	};
-	[[nodiscard]] SyncFrameBegin               BeginSyncFrameWait(std::chrono::steady_clock::time_point now);
+	// budget_ms_override < 0: use SyncFrameBudgetMs(). Compute segments pass
+	// 2x the frame budget (producer-aware exemption: dispatches write the
+	// buffers later indirect ops consume; skipping them under the graphics
+	// budget leaves stale garbage that wedges the GPU - Class R).
+	[[nodiscard]] SyncFrameBegin               BeginSyncFrameWait(std::chrono::steady_clock::time_point now,
+	                                                            int64_t budget_ms_override = -1);
 	void                                       DebitSyncFrameWait(uint64_t frame_key,
 	                                                              std::chrono::steady_clock::time_point from,
 	                                                              std::chrono::steady_clock::time_point to);
@@ -892,7 +898,7 @@ private:
 	// is disabled, so Deadline() is then nullopt and nothing is debited.
 	class SyncFrameWait {
 	public:
-		explicit SyncFrameWait(PipelineCache* self);
+		explicit SyncFrameWait(PipelineCache* self, bool compute = false);
 		~SyncFrameWait();
 		SyncFrameWait(const SyncFrameWait&)            = delete;
 		SyncFrameWait& operator=(const SyncFrameWait&) = delete;

@@ -1673,7 +1673,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		// this frame the buffer holds stale garbage and the GPU can grind on
 		// an enormous grid until the ring watchdog fires. Distrust them for
 		// the rest of such a frame (same policy as unbounded indirect draws).
-		if (!cpu_args && m_context.GetPipelineCache().AnySyncBudgetSkipWithinFlips(8)) {
+		if (!cpu_args && m_context.GetPipelineCache().AnySyncBudgetSkipWithinFlips(64)) {
 			LOGF("GPU: skipped indirect dispatch shader 0x%016llx (GPU-side args in a frame with "
 			     "budget-skipped producer compiles; stale/unwritten args?)\n",
 			     static_cast<unsigned long long>(program.shader_hash));

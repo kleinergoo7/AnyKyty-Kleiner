@@ -5117,8 +5117,10 @@ uint64_t SyncBudgetKey(uint64_t hash, const char* kind, bool frame_exceeded) {
 }
 }  // namespace
 
-PipelineCache::SyncFrameBegin PipelineCache::BeginSyncFrameWait(std::chrono::steady_clock::time_point now) {
-	const auto budget = SyncFrameBudgetMs();
+PipelineCache::SyncFrameBegin PipelineCache::BeginSyncFrameWait(std::chrono::steady_clock::time_point now,
+                                                                int64_t budget_ms_override) {
+	const auto budget = budget_ms_override >= 0 ? std::chrono::milliseconds {budget_ms_override}
+	                                            : SyncFrameBudgetMs();
 	if (budget.count() == 0) return {};
 	// Frame identity, in preference order: guest flip number (constant within
 	// a frame, changes at the flip), FrameProfile open frame (only while
@@ -5155,7 +5157,10 @@ PipelineCache::SyncFrameBegin PipelineCache::BeginSyncFrameWait(std::chrono::ste
 	const auto already_ms = static_cast<int64_t>(
 	    std::chrono::duration_cast<std::chrono::milliseconds>(m_sync_frame_waited).count());
 	const auto remaining = std::max<int64_t>(budget.count() - already_ms, 0);
-	return {.frame_key = key, .already_ms = already_ms, .deadline = now + std::chrono::milliseconds {remaining}};
+	return {.frame_key = key,
+	        .already_ms = already_ms,
+	        .budget_ms = budget.count(),
+	        .deadline = now + std::chrono::milliseconds {remaining}};
 }
 
 void PipelineCache::DebitSyncFrameWait(uint64_t frame_key, std::chrono::steady_clock::time_point from,
@@ -5167,10 +5172,12 @@ void PipelineCache::DebitSyncFrameWait(uint64_t frame_key, std::chrono::steady_c
 	if (m_sync_frame_key == frame_key) m_sync_frame_waited += to - from;
 }
 
-PipelineCache::SyncFrameWait::SyncFrameWait(PipelineCache* self)
+PipelineCache::SyncFrameWait::SyncFrameWait(PipelineCache* self, bool compute)
     : m_self(self), m_started(std::chrono::steady_clock::now()) {
 	if (m_self != nullptr) {
-		m_begin  = m_self->BeginSyncFrameWait(m_started);
+		const auto frame_budget = SyncFrameBudgetMs().count();
+		const int64_t override_ms = compute && frame_budget > 0 ? frame_budget * 2 : -1;
+		m_begin  = m_self->BeginSyncFrameWait(m_started, override_ms);
 		m_active = m_begin.frame_key != 0;
 	}
 }
@@ -5194,7 +5201,7 @@ int64_t PipelineCache::SyncFrameWait::FrameWaitedMs(std::chrono::steady_clock::t
 }
 
 bool PipelineCache::SyncFrameWait::FrameExhausted(std::chrono::steady_clock::time_point now) const {
-	return m_active && FrameWaitedMs(now) >= SyncFrameBudgetMs().count();
+	return m_active && FrameWaitedMs(now) >= (m_begin.budget_ms > 0 ? m_begin.budget_ms : SyncFrameBudgetMs().count());
 }
 
 bool PipelineCache::SyncFrameExhaustedFor(uint64_t hash, const char* kind) {
@@ -7471,7 +7478,8 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 	const auto sync_wait_started = std::chrono::steady_clock::now();
 	// Cumulative frame segment for the async wait below; finished before the
 	// foreground compile (its own segment) so no time is double counted.
-	SyncFrameWait frame_wait {this};
+	// Compute=true: producer-aware 2x frame budget (Class R, see header).
+	SyncFrameWait frame_wait {this, true};
 	const std::optional<std::chrono::steady_clock::time_point> sync_deadline = EffectiveSyncDeadline(
 	    sync_budget.count() > 0 ? std::optional {sync_wait_started + sync_budget} : std::nullopt,
 	    frame_wait.Deadline());
@@ -7728,7 +7736,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 	// Close the async-wait segment; the foreground segment below opens (and
 	// debits) its own, so the frame total is not double counted.
 	frame_wait.FinishSegment();
-	SyncFrameWait foreground_frame_wait {this};
+	SyncFrameWait foreground_frame_wait {this, true};
 	{
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
