@@ -253,6 +253,14 @@ public:
 	void               PrepareFaultBuffer(bool may_write = false);
 	void               PrepareBdaFaultBuffer(bool may_write);
 	void               ProcessFaultBuffer();
+	// Any unexpired refault-ring entries (cheap gate for inline fault drains).
+	[[nodiscard]] bool HasRefaultedBlocks() const;
+	// F1 arbitration pre-check: does [vaddr,size) intersect the authoritative
+	// GPU-modified set? (Dual-dirty overlap with a pending CPU upload is the
+	// only case where download-before-upload matters.)
+	[[nodiscard]] bool HasAuthoritativeGpuModified(uint64_t vaddr, uint64_t size);
+	// F5: drain the fault buffer at most once per scheduler tick.
+	void               DrainFaultsOncePerTick();
 	bool               ProcessHackMarks() { return m_fault_manager.ProcessHackMarkBuffer(); }
 	bool               ProcessUseBuffer(bool before_eviction = false);
 	void ProcessWriteBuffer(FaultManager::PagesHandler&& handler) {
@@ -724,6 +732,7 @@ private:
 	struct UploadBatch;
 	bool                                              m_upload_batching   = false;
 	uint64_t                                          m_upload_batch_tick = 0;
+	std::atomic<uint64_t>                             m_fault_drain_tick {0};
 	std::vector<uint32_t>                             m_upload_batch_counts;
 	std::vector<vk::BufferCopy>                       m_upload_batch_copies;
 	vk::DescriptorSetLayout                           m_wait_set_layout = nullptr;

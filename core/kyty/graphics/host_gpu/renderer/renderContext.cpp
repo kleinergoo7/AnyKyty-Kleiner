@@ -1648,6 +1648,14 @@ bool RenderContext::AddRayTracingReach(const ShaderStageRuntime& runtime) {
 }
 
 void RenderContext::PrepareShaderBda(std::span<const ShaderStageRuntime* const> stages, bool may_write) {
+	// F5 (Class R P4): a footprint block evicted by age and re-faulted by a
+	// device-address read before re-bind yields a first read of zero (the
+	// HackNotice class). Drain the fault buffer inline here so contents are
+	// ensured before footprint sync binds them. Gated on a non-empty refault
+	// ring (rare), so steady-state cost is one ring scan.
+	if (m_buffer_cache.HasRefaultedBlocks()) {
+		m_buffer_cache.DrainFaultsOncePerTick();
+	}
 	BdaFullSyncCause cause {BdaFullSyncReason::ShaderReachUnproven};
 	const bool synchronized = SynchronizeDmaFootprint(stages, &cause);
 	const auto track_writes = [&](const ShaderStageRuntime* stage) {

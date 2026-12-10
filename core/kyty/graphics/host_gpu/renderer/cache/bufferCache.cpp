@@ -2257,6 +2257,16 @@ bool BufferCache::IsRefaultedBlock(uint64_t address, uint64_t size, int64_t now)
 	return false;
 }
 
+bool BufferCache::HasRefaultedBlocks() const {
+	Common::ScopedLock lock {m_refault_mutex};
+	if (m_refault_ring_next == 0) return false;
+	const auto now = SteadyNs();
+	for (const auto& [begin, end, expires]: m_refault_ring) {
+		if (end > begin && expires > now) return true;
+	}
+	return false;
+}
+
 void BufferCache::KeepRefaultedBlocks(GuestMirror::Runs& victims) const {
 	KeepRefaultedBlocks(victims, SteadyNs());
 }
@@ -2672,6 +2682,18 @@ bool BufferCache::NoImageStartsAt(uint64_t vaddr) const noexcept {
 	return GuestRange {vaddr, 1}.Valid() && !m_texture_cache.MayHoldRegisteredPages(vaddr, 1);
 }
 
+bool BufferCache::HasAuthoritativeGpuModified(uint64_t vaddr, uint64_t size) {
+	std::scoped_lock lock(m_readback_state_mutex);
+	return m_gpu_modified_ranges.Intersects(vaddr, size);
+}
+
+void BufferCache::DrainFaultsOncePerTick() {
+	const uint64_t tick = m_scheduler.CurrentTick();
+	if (tick != 0 && m_fault_drain_tick.exchange(tick, std::memory_order_relaxed) != tick) {
+		ProcessFaultBuffer();
+	}
+}
+
 bool BufferCache::SynchronizeRange(uint64_t vaddr, uint64_t size, bool is_written, bool is_texel_buffer) {
 	if (!is_written && !m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
 		if (is_texel_buffer && !NoImageStartsAt(vaddr)) {
@@ -2679,13 +2701,14 @@ bool BufferCache::SynchronizeRange(uint64_t vaddr, uint64_t size, bool is_writte
 		}
 		return false;
 	}
-	if (!is_written) {
+	if (!is_written && HasAuthoritativeGpuModified(vaddr, size)) {
 		// F1 arbitration: fetch GPU-modified pages (incl. dual-dirty) into
 		// backing first so the upload below cannot overwrite fresher GPU
 		// bytes with stale CPU copies (Class R P1). Flush any active upload
 		// batch first: the synchronous download submits readback work and
 		// advances the scheduler tick, which the batch tick invariant
-		// forbids mid-batch (RecordUploadBatch assert).
+		// forbids mid-batch (RecordUploadBatch assert). Overlap-gated: most
+		// binds have no GPU-modified pages and skip the download entirely.
 		if (m_upload_batching) FlushUploadBatch();
 		(void)DownloadMemory<false>(vaddr, size);
 	}
@@ -2729,7 +2752,9 @@ void BufferCache::SynchronizeRanges(std::span<const std::pair<uint64_t, uint64_t
 	}
 	if (m_upload_batching) FlushUploadBatch();
 	for (const auto& [address, bytes]: ranges) {
-		(void)DownloadMemory<false>(address, bytes);
+		if (HasAuthoritativeGpuModified(address, bytes)) {
+			(void)DownloadMemory<false>(address, bytes);
+		}
 	}
 	if (m_span_copies.size() < ranges.size()) {
 		m_span_copies.resize(ranges.size());
