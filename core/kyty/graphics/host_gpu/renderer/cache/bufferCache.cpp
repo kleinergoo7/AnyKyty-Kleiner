@@ -2682,7 +2682,11 @@ bool BufferCache::SynchronizeRange(uint64_t vaddr, uint64_t size, bool is_writte
 	if (!is_written) {
 		// F1 arbitration: fetch GPU-modified pages (incl. dual-dirty) into
 		// backing first so the upload below cannot overwrite fresher GPU
-		// bytes with stale CPU copies (Class R P1).
+		// bytes with stale CPU copies (Class R P1). Flush any active upload
+		// batch first: the synchronous download submits readback work and
+		// advances the scheduler tick, which the batch tick invariant
+		// forbids mid-batch (RecordUploadBatch assert).
+		if (m_upload_batching) FlushUploadBatch();
 		(void)DownloadMemory<false>(vaddr, size);
 	}
 	std::vector<vk::BufferCopy> copies;
@@ -2723,6 +2727,7 @@ void BufferCache::SynchronizeRanges(std::span<const std::pair<uint64_t, uint64_t
 	if (!m_wait_labels.empty()) {
 		for (const auto& [address, bytes]: ranges) MaterializeWaitLabels(address, bytes);
 	}
+	if (m_upload_batching) FlushUploadBatch();
 	for (const auto& [address, bytes]: ranges) {
 		(void)DownloadMemory<false>(address, bytes);
 	}
