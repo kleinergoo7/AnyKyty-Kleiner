@@ -5301,6 +5301,35 @@ bool PipelineCache::SkippedProducerLiveLocked(const SkippedProducerRange& entry,
 		if (const auto found = m_compute_pipelines.find(entry.producer_module);
 		    found != m_compute_pipelines.end() && found->second.pipeline != nullptr &&
 		    found->second.pipeline_layout != nullptr) {
+			// DEFER2-FIX2 (MAJOR-2b): pipeline presence alone must not
+			// prune skipped ranges for a key with a live deferred-queue
+			// entry (PendingCompile or ReadyToReplay; any entry in
+			// m_deferred_producers is in one of those states): the
+			// retained dispatch has not replayed yet, so its
+			// registration must survive until replay confirmation
+			// erases it (NoteProducerReplayed). Same lock domain:
+			// m_deferred_producers is guarded by m_sync_budget_mutex,
+			// which the prune callers hold (header queue comment).
+			// Exact-key lookup: registration sites note deferred +
+			// skipped ranges under the identical (hash,module) pair.
+			// The 64-flip cap still bounds retention (mirroring the
+			// flip/frames_observed checks below), so exempted ranges
+			// expire via confirmation erase or cap as before, and
+			// prune success/counter semantics are unchanged
+			// (exempted keys simply report live -> not pruned, not
+			// added to the cap-expiry log list). Comment-only: the
+			// prune path has no general throttled log to extend
+			// (only the cap-expiry list above), and this runs on hot
+			// registration paths.
+			if (m_deferred_producers.contains(
+			        DeferredProducerKey {entry.producer_hash, entry.producer_module})) {
+				const uint64_t flip = SkippedProducerFlipOf(frame_key);
+				if (flip != UINT64_MAX && entry.flip != UINT64_MAX) {
+					if (flip < entry.flip || flip - entry.flip <= SkippedProducerMaxFlips) return true;
+				} else if (entry.frames_observed <= SkippedProducerMaxFlips) {
+					return true;
+				}
+			}
 			return false;
 		}
 	}
@@ -5600,16 +5629,41 @@ bool PipelineCache::NoteDeferredProducerLocked(uint64_t shader_hash, uint64_t pr
 	// still owns replaying any specific lost dispatch record it kept.
 	if (DeferredPipelinePresentLocked(producer_module)) return true;
 	if (m_deferred_producers.size() >= DeferredProducerCapacity()) {
+		// DEFER2-FIX3: prefer PendingCompile victims over ReadyToReplay
+		// ones. Invariant: a ReadyToReplay entry's producer pipeline
+		// exists and its retained dispatch record (renderCompute store)
+		// still needs replay; the DEFER2-FIX2 prune exemption keeps
+		// that record's ranges alive only while this queue entry
+		// exists, until replay confirmation (NoteProducerReplayed) or
+		// TTL expiry removes it. Evicting a ReadyToReplay entry here
+		// would drop the exemption, let a later prune drop its
+		// ranges, and strand the retained record (downstream readiness
+		// would see no intersecting key and run on pre-producer data).
+		// A PendingCompile victim loses only prioritized compilation
+		// until re-skipped. Two passes, unchanged LRU tie-break inside
+		// each pass: pass 2 (any state, as before) runs only when no
+		// PendingCompile entry exists.
 		// LRU victim: least recently noted, then oldest, then least blocking.
-		auto victim = m_deferred_producers.begin();
-		for (auto it = std::next(victim); it != m_deferred_producers.end(); ++it) {
-			const auto& candidate = it->second;
-			const auto& current   = victim->second;
-			if (candidate.last_tick < current.last_tick ||
-			    (candidate.last_tick == current.last_tick && candidate.first_tick < current.first_tick) ||
-			    (candidate.last_tick == current.last_tick && candidate.first_tick == current.first_tick &&
-			     candidate.blocks < current.blocks)) {
+		const auto is_preferred_victim = [](const DeferredProducer& candidate,
+		                                    const DeferredProducer& current) { // DEFER2-FIX3
+			return candidate.last_tick < current.last_tick ||
+			       (candidate.last_tick == current.last_tick && candidate.first_tick < current.first_tick) ||
+			       (candidate.last_tick == current.last_tick && candidate.first_tick == current.first_tick &&
+			        candidate.blocks < current.blocks);
+		};
+		auto victim = m_deferred_producers.end(); // DEFER2-FIX3: pass 1, PendingCompile only
+		for (auto it = m_deferred_producers.begin(); it != m_deferred_producers.end(); ++it) {
+			if (it->second.state != DeferredProducerState::PendingCompile) continue; // DEFER2-FIX3
+			if (victim == m_deferred_producers.end() || is_preferred_victim(it->second, victim->second)) {
 				victim = it;
+			}
+		}
+		if (victim == m_deferred_producers.end()) { // DEFER2-FIX3: all ReadyToReplay; any-state pass
+			victim = m_deferred_producers.begin();
+			for (auto it = std::next(victim); it != m_deferred_producers.end(); ++it) {
+				if (is_preferred_victim(it->second, victim->second)) {
+					victim = it;
+				}
 			}
 		}
 		m_deferred_producers.erase(victim);

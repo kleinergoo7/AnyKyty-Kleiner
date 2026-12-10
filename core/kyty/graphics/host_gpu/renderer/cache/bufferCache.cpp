@@ -769,6 +769,20 @@ bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* t
 			return true;
 		}
 	}
+	// BUFFER-GUARD: the main-queue path below is unreachable from a deferred
+	// callback (InDeferredOperation): MapDownload can reach
+	// WaitPriorityOperations via StreamBuffer::WaitPendingOperations, recording
+	// into m_scheduler.Current() from the wrong thread/context is unsafe for
+	// both instantiations (async included -- it is not a pure enqueue: it
+	// records the copy into Current() before DeferPriorityOperation), and the
+	// sync branch waits via Wait/WaitPriorityOperations, which asserts (and
+	// would self-deadlock waiting for the priority thread) in deferred
+	// context. Degrade to false; shadow-compare callers treat that as
+	// compare-failed. The sync readback-queue attempt above already ran, so
+	// already-complete readbacks can still succeed from deferred callbacks.
+	if (CommandScheduler::InDeferredOperation()) {
+		return false;
+	}
 	auto download = m_download_buffer.MapDownload(total_size, 64);
 	for (auto& copy: copies) {
 		copy.dstOffset += download.offset;
@@ -819,6 +833,13 @@ bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* t
 		m_scheduler.DeferPriorityOperation(std::move(publish), written_begin,
 		                                   written_end - written_begin);
 	} else {
+		// BUFFER-GUARD: never WaitPriorityOperations from a deferred callback
+		// (asserts at commandScheduler.cpp:858; waiting would self-deadlock).
+		// Unreachable while the pre-recording guard above holds on this
+		// thread; kept as the per-site guard for the wait itself.
+		if (CommandScheduler::InDeferredOperation()) {
+			return false;
+		}
 		const auto tick = m_scheduler.CurrentTick();
 		m_scheduler.Wait(tick);
 		m_scheduler.WaitPriorityOperations(tick);
@@ -4139,6 +4160,16 @@ bool BufferCache::DownloadOnReadbackQueue(std::span<const vk::BufferCopy> copies
 	if (needed >= m_scheduler.CurrentTick()) {
 		return false;
 	}
+	// BUFFER-GUARD: from a deferred callback we must not block, and must not
+	// publish ahead of pending priority operations through `needed` (the
+	// WaitPriorityOperations below asserts there). Only proceed when the
+	// tick is already submitted and no priority work through `needed` is
+	// pending; otherwise degrade to false (caller then also refuses the
+	// main-queue path, so the compare fails instead of asserting).
+	if (CommandScheduler::InDeferredOperation() &&
+	    (m_scheduler.SubmittedTick() < needed || m_scheduler.PriorityOperationsPendingThrough(needed))) {
+		return false;
+	}
 
 #if defined(ANYPS5_KYTY)
 	const auto submit_from = std::chrono::steady_clock::now();
@@ -4274,7 +4305,16 @@ bool BufferCache::DownloadOnReadbackQueue(std::span<const vk::BufferCopy> copies
 	}
 #endif
 	(void)device.resetFences(1, &m_readback.fence);
-	m_scheduler.WaitPriorityOperations(needed);
+	// BUFFER-GUARD: per-site guard. In deferred context, skip the wait only
+	// when nothing through `needed` is pending (re-checked here); if work
+	// appeared meanwhile, fail instead of publishing ahead of it.
+	if (CommandScheduler::InDeferredOperation()) {
+		if (m_scheduler.PriorityOperationsPendingThrough(needed)) {
+			return false;
+		}
+	} else {
+		m_scheduler.WaitPriorityOperations(needed);
+	}
 	staging.Invalidate(0, total_size);
 	const auto* mapped = staging.Mapped().data();
 	for (const auto& copy: copies) {

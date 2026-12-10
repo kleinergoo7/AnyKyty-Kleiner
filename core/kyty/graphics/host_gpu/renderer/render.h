@@ -1186,6 +1186,20 @@ private:
 	                                 uint32_t mode, uint64_t args_addr, bool cpu_args,
 	                                 const vk::DispatchIndirectCommand& cpu_words,
 	                                 const std::array<uint32_t, 3>& groups); // DEFER-REPLAY2 + DEFER-REPLAY3
+	// DEFER2-FIX2 (M3): snapshot-less prefix live-match drop for the
+	// early-thin success sites (Direct/Indirect), where no input_info /
+	// snapshot exists yet so the shared sig is not computable and the
+	// resolved hash/module are not available (pre-resolve; the thin
+	// tables are opaque outside renderThin.cpp). Matches retained
+	// records by (kind, guest shader data_addr from cs_regs -- the
+	// pre-resolve identity keying the retained record's hash/module,
+	// mode, capture-equivalent groups, and args_addr when
+	// match_args_addr). A member decl is required here because the
+	// helper must access the private m_retained_dispatches store.
+	void DeferredReplayLiveMatchDropByPrefix(const HW::ComputeShaderInfo& cs_regs, uint32_t mode,
+	                                         const std::array<uint32_t, 3>& groups, uint64_t args_addr,
+	                                         bool match_args_addr,
+	                                         bool include_consumer_indirect); // DEFER2-FIX2 (M3)
 	[[nodiscard]] bool TryThinDispatch(CommandBuffer& buffer, const HW::ComputeShaderInfo& cs_regs,
 	                                   const uint32_t (&groups)[3], uint32_t mode, bool async_compute,
 	                                   uint64_t args_addr = 0, bool cpu_args = false,

@@ -3221,7 +3221,29 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	// on this path (cs_regs alone lacks the snapshot/input components).
 	// The retained record is left for a later resolved/live match or
 	// TTL expiry; the resolved-thin site below does drop (sig computable).
+	// DEFER2-FIX2 (M3): superseded on this path by the snapshot-less
+	// prefix drop below (kind + guest data_addr + mode + capture-
+	// equivalent groups; hash/module are not resolvable pre-resolve --
+	// data_addr is the identity resolve keys off, and retained records
+	// store their hash/module for logging). Direct has no consumer-
+	// direct kind, so only ProducerDirect records match.
 	if (TryThinDispatch(buffer, cs_regs, thin_groups, mode, async_compute)) {
+		if (DeferredReplayEnabled() && DeferredReplayBudget() > 0 && !m_retained_dispatches.empty()) {
+			std::array<uint32_t, 3> prefix_groups {thread_group_x, thread_group_y, thread_group_z};
+			if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
+				// Mirror the capture-time conversion below (workgroup
+				// counts from thread dimensions) so prefix groups
+				// equal the retained thread_groups.
+				const uint32_t group_sizes[] = {cs_regs.cs_regs.num_thread_x, cs_regs.cs_regs.num_thread_y,
+				                                cs_regs.cs_regs.num_thread_z};
+				for (uint32_t axis = 0; axis < 3u; ++axis) {
+					const auto size = std::max(group_sizes[axis], 1u);
+					const auto threads = prefix_groups[axis];
+					prefix_groups[axis] = threads / size + (threads % size != 0u);
+				}
+			}
+			DeferredReplayLiveMatchDropByPrefix(cs_regs, mode, prefix_groups, 0, false, false); // DEFER2-FIX2 (M3)
+		}
 		return;
 	}
 
@@ -6819,7 +6841,20 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	// the shared sig is not computable and live-match drop cannot run
 	// here. The resolved-thin site below does drop (sig computable);
 	// otherwise the retained record awaits a later match or TTL expiry.
+	// DEFER2-FIX2 (M3): superseded on this path by the snapshot-less
+	// prefix drop below (kind + guest data_addr + mode + capture groups
+	// + args_addr; capture groups mirror the capture/live arms exactly:
+	// cpu_args keeps args.xyz, GPU-args is the {0,0,0} sentinel). This
+	// DispatchIndirect guest path serves BOTH ProducerIndirect and
+	// ConsumerIndirect retained records, so both kinds match by prefix.
 	if (TryThinDispatch(buffer, cs_regs, thin_groups, mode, async_compute, args_addr, cpu_args, args)) {
+		if (DeferredReplayEnabled() && DeferredReplayBudget() > 0 && !m_retained_dispatches.empty()) {
+			DeferredReplayLiveMatchDropByPrefix(
+			    cs_regs, mode,
+			    cpu_args ? std::array<uint32_t, 3> {args.x, args.y, args.z}
+			             : std::array<uint32_t, 3> {}, // DEFER3-FIX (M1(iii)): capture literal
+			    args_addr, true, true);                 // DEFER2-FIX2 (M3): args_addr + consumer kind
+		}
 		return;
 	}
 	ShaderComputeInputInfo input_info {};
@@ -7206,6 +7241,10 @@ static bool DeferredReplayValidateRecord(RenderContext& context, const RetainedD
 	// only sound when the counts agree; a mismatch means the retained
 	// snapshot does not describe this module -- drop.
 	if (module_info.buffers.size() != snapshot.buffers.size()) return false;
+	// DEFER2-FIX2 (B2/M6): mirror the buffers equality gate for images --
+	// positional image pairing (the written-storage-image loop below and
+	// the tails) is only sound when the counts agree.
+	if (module_info.images.size() != snapshot.images.size()) return false;
 	const bool indirect_words = record.kind == RetainedDispatchKind::ProducerIndirect ||
 	                            record.kind == RetainedDispatchKind::ConsumerIndirect; // DEFER2-FIX (B1)
 	// DEFER2-FIX (B1/M8): cpu_args replay must never dispatchIndirect
@@ -7886,6 +7925,58 @@ void RenderExecutor::DeferredReplayLiveMatchDrop(RetainedDispatchKind kind,
 	}
 }
 
+// DEFER2-FIX2 (M3): snapshot-less prefix variant of
+// DeferredReplayLiveMatchDrop for the early-thin success sites, where
+// the dispatch bypasses resolve (no input_info/snapshot, sig not
+// computable) and the resolved hash/module are unavailable (the thin
+// tables are opaque outside renderThin.cpp). Matches retained records
+// by kind + guest shader data_addr (cs_regs stored on the record; the
+// pre-resolve identity resolve keys the hash/module off) + mode +
+// capture-equivalent groups (+ args_addr for indirect kinds). This is
+// deliberately looser than the sig live-match (no snapshot/descriptor
+// equality): a same-prefix retained record whose descriptors differed
+// would be dropped without replay -- accepted per review to avoid
+// double execution when the thin path already executed the dispatch;
+// the sig path remains the precise drop everywhere resolve happened.
+// Counted/logged throttled exactly like live-match (shared counter).
+void RenderExecutor::DeferredReplayLiveMatchDropByPrefix(const HW::ComputeShaderInfo& cs_regs, uint32_t mode,
+                                                         const std::array<uint32_t, 3>& groups, uint64_t args_addr,
+                                                         bool match_args_addr, bool include_consumer_indirect) {
+	if (!DeferredReplayEnabled() || DeferredReplayBudget() == 0 || m_retained_dispatches.empty()) return;
+	const uint64_t data_addr = cs_regs.cs_regs.data_addr;
+	if (data_addr == 0) return;
+	auto& counters = DeferredReplayStats();
+	for (size_t index = 0; index < m_retained_dispatches.size();) {
+		const RetainedDispatch& record = m_retained_dispatches[index];
+		const bool kind_match =
+		    match_args_addr
+		        ? (record.kind == RetainedDispatchKind::ProducerIndirect ||
+		           (include_consumer_indirect && record.kind == RetainedDispatchKind::ConsumerIndirect))
+		        : (record.kind == RetainedDispatchKind::ProducerDirect); // DEFER2-FIX2 (M3): direct has no consumer kind
+		if (!kind_match || record.cs_regs.cs_regs.data_addr != data_addr || record.mode != mode ||
+		    record.thread_groups != groups || (match_args_addr && record.args_addr != args_addr)) {
+			++index;
+			continue;
+		}
+		const auto     kind       = record.kind;
+		const uint64_t hash       = record.shader_hash;
+		const uint64_t module_id  = record.module_id;
+		const uint64_t seq        = record.seq;
+		const uint64_t est_bytes  = record.est_bytes;
+		m_retained_dispatches.erase(m_retained_dispatches.begin() + static_cast<std::ptrdiff_t>(index));
+		counters.bytes_live.fetch_sub(est_bytes, std::memory_order_relaxed);
+		const uint64_t n = counters.live_match_dropped.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (n <= 16 || n % 64 == 0) {
+			LOGF("[kyty-defer-replay] live-match-drop-prefix kind=%s shader=0x%016llx module=0x%016llx seq=%llu "
+			     "data_addr=0x%016llx dropped=%llu live_records=%zu\n",
+			     DeferredReplayKindName(kind), static_cast<unsigned long long>(hash),
+			     static_cast<unsigned long long>(module_id), static_cast<unsigned long long>(seq),
+			     static_cast<unsigned long long>(data_addr), static_cast<unsigned long long>(n),
+			     m_retained_dispatches.size());
+		}
+	}
+}
+
 // DEFER-REPLAY2: producer replay pass (step 2). Runs at most once per
 // Dispatch* entry call (hooks above); the in-pass flag also blocks any
 // recursive trigger from replay recording.
@@ -7899,7 +7990,10 @@ void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
 	if (!DeferredReplayEnabled() || m_deferred_replay_in_pass || m_retained_dispatches.empty()) return;
 	if (CommandScheduler::InDeferredOperation()) return;
 	const size_t budget = DeferredReplayBudget();
-	if (budget == 0) return; // capture-only (step-1 validation mode)
+	// DEFER2-FIX2 (M2-minor): budget==0 no longer returns here -- the
+	// TTL sweep below runs even in capture-only mode so records are
+	// reclaimed (the sweep only erases/logs; the budget==0 return after
+	// it guarantees no execution, grants, or latching happens there).
 	m_deferred_replay_in_pass = true;
 	struct PassGuard { // DEFER-REPLAY2
 		bool& flag;
@@ -7936,6 +8030,29 @@ void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
 		}
 		return m_retained_dispatches.size();
 	};
+	// DEFER2-FIX2 (MAJOR-2a): pass-start snapshot of the confirmed set
+	// plus the pass-local satisfied-this-pass key list (marked at the
+	// DeferredKeyConfirm sites below). Producer readiness/taint uses
+	// (satisfied_this_pass ∪ confirmed_before_pass_start) to tell
+	// "data already produced before this pass" from "produced earlier
+	// in this pass" -- both are fresh reads, neither taints. The
+	// snapshot is a copy because the live set mutates during the pass
+	// (confirm inserts, cap flush, taint invalidation).
+	const std::unordered_set<std::pair<uint64_t, uint64_t>, DeferredConfirmedKeyHash>
+	    confirmed_before_pass_start = counters.confirmed_producer_keys; // DEFER2-FIX2 (MAJOR-2a)
+	std::vector<std::pair<uint64_t, uint64_t>> satisfied_this_pass;      // DEFER2-FIX2 (MAJOR-2a)
+	const auto mark_satisfied_this_pass = [&](uint64_t hash, uint64_t module_id) { // DEFER2-FIX2 (MAJOR-2a)
+		const std::pair key {hash, module_id};
+		if (std::ranges::find(satisfied_this_pass, key) == satisfied_this_pass.end()) {
+			satisfied_this_pass.push_back(key);
+		}
+	};
+	const auto satisfied_this_pass_contains = [&](uint64_t hash, uint64_t module_id) { // DEFER2-FIX2 (MAJOR-2a)
+		return std::ranges::find(satisfied_this_pass, std::pair {hash, module_id}) != satisfied_this_pass.end();
+	};
+	const auto confirmed_before_pass_contains = [&](uint64_t hash, uint64_t module_id) { // DEFER2-FIX2 (MAJOR-2a)
+		return confirmed_before_pass_start.contains(std::pair {hash, module_id});
+	};
 	// TTL sweep at pass start: ALL records (producer + consumer), frames.
 	{
 		const uint64_t cur_frame = static_cast<uint64_t>(m_context.GetGpu().GetFrameNum());
@@ -7967,6 +8084,10 @@ void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
 			++it;
 		}
 	}
+	// DEFER2-FIX2 (M2-minor): capture-only mode -- the TTL sweep above
+	// already reclaimed expired records; nothing executes, is granted,
+	// or latches below this line when the budget is zero.
+	if (budget == 0) return; // capture-only (step-1 validation mode)
 	if (m_retained_dispatches.empty()) return;
 	// Grants: exactly one TakeReadyDeferredProducers call per pass.
 	const auto grants = m_context.GetPipelineCache().TakeReadyDeferredProducers(budget);
@@ -8348,7 +8469,21 @@ void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
 		// note below, mirroring live taint (which likewise sees other
 		// producers' ranges; the live dispatch is not self-registered).
 		// Consumers keep their REPLAY-3 latch gate unchanged.
-		bool                                     inputs_tainted = false; // DEFER2-FIX (B3)
+		// DEFER2-FIX2 (MAJOR-2a): inputs_tainted is now set ONLY for an
+		// intersecting other-key that is NOT satisfied-this-pass and NOT
+		// confirmed-before-pass-start (snapshot above): a predecessor
+		// confirmed in an earlier pass already wrote its data before
+		// this pass (and one confirmed earlier in THIS pass wrote it
+		// in stream order), so reading it is fresh, not stale -- the
+		// previous any-intersection taint over-tainted satisfied
+		// predecessors and suppressed their downstream confirmation.
+		// The blocked/readiness check below is unchanged (current
+		// confirmed set + no remaining producer record; it never
+		// consults deps_satisfied), so an unsatisfied intersecting key
+		// still requeues and never reaches the tail; any intersecting
+		// key that somehow reaches execution unconfirmed is exactly
+		// the tainted case set here.
+		bool                                     inputs_tainted = false; // DEFER2-FIX (B3); DEFER2-FIX2 (MAJOR-2a)
 		std::vector<std::pair<uint64_t, uint64_t>> output_ranges;      // DEFER2-FIX (B3): taint ranges (record erased later)
 		if (!consumer) {                                               // DEFER2-FIX (B3)
 			const auto intersecting =
@@ -8356,7 +8491,10 @@ void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
 			bool blocked = false;
 			for (const auto& key: intersecting) {
 				if (key.first == hash && key.second == module_id) continue;
-				inputs_tainted = true;
+				if (!satisfied_this_pass_contains(key.first, key.second) &&
+				    !confirmed_before_pass_contains(key.first, key.second)) {
+					inputs_tainted = true; // DEFER2-FIX2 (MAJOR-2a)
+				}
 				const bool satisfied = key_confirmed(key.first, key.second) &&
 				                       !producer_record_exists(key.first, key.second);
 				if (!satisfied) blocked = true;
@@ -8510,6 +8648,7 @@ void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
 					}
 				} else {
 					DeferredKeyConfirm(counters, hash, module_id); // DEFER3-FIX (MINOR-1)
+					mark_satisfied_this_pass(hash, module_id); // DEFER2-FIX2 (MAJOR-2a): alongside confirm insert
 					try_latch_consumers();
 					if (n <= 16 || n % 64 == 0) {
 						LOGF("[kyty-defer-replay] consumer-confirmed kind=%s shader=0x%016llx module=0x%016llx "
@@ -8549,8 +8688,10 @@ void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
 		// evaluated at the moment the group's last record is erased
 		// instead of end-of-loop, so consumers later in seq order latch
 		// and replay in this same pass. Success (erased>0) additionally
-		// feeds the consumer latch set (consumers_enabled only; when
-		// off, no latch state is touched -- step-2 behavior).
+		// feeds the producer-confirmation set (DEFER2-FIX2 (MAJOR-1):
+		// unconditionally, see below) and -- consumers_enabled only --
+		// latches consumers; try_latch_consumers stays gated, so no
+		// deps_satisfied latch is set in producer-only mode.
 		// DEFER2-FIX (M1): any drop/expiry for this key this pass blocks
 		// confirmation (success+drop mix leaving zero records included).
 		// DEFER3-FIX2 (MAJOR-2c): a tainted producer execution (DEFER2-FIX
@@ -8580,8 +8721,18 @@ void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
 					     static_cast<unsigned long long>(hash), static_cast<unsigned long long>(module_id), erased,
 					     m_retained_dispatches.size());
 				}
-				if (consumers_enabled) { // DEFER-REPLAY3
-					DeferredKeyConfirm(counters, hash, module_id); // DEFER3-FIX (MINOR-1)
+				// DEFER2-FIX2 (MAJOR-1): producer confirmation insert is
+				// UNconditional -- whenever NoteProducerReplayed succeeds
+				// for a producer group, regardless of the consumers env.
+				// Gating it on consumers_enabled (the removed predicate)
+				// made the confirmed set permanently empty in
+				// producer-only mode, so producer readiness (key_confirmed
+				// + no remaining producer record; never deps_satisfied)
+				// could never be satisfied by a same-pass predecessor.
+				// Only the latch evaluation stays consumers_enabled-gated.
+				DeferredKeyConfirm(counters, hash, module_id); // DEFER3-FIX (MINOR-1); DEFER2-FIX2 (MAJOR-1)
+				mark_satisfied_this_pass(hash, module_id);     // DEFER2-FIX2 (MAJOR-2a): alongside confirm insert
+				if (consumers_enabled) {                       // DEFER-REPLAY3: latch eval only
 					try_latch_consumers();
 				}
 			}
