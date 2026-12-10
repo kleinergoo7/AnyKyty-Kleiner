@@ -18,6 +18,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/dispatchGuard.h"
+#include "graphics/host_gpu/renderer/opTimestamps.h"
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -1050,6 +1051,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
 		                                   std::max(input_info.threads_num[1], 1u) *
 		                                   std::max(input_info.threads_num[2], 1u);
+		const auto op_ts_pair = OpTimestamps::Alloc(m_context.GetGraphics(), "dispatch", program.shader_hash,
+		                                          m_context.GetCommandScheduler().CurrentTick(), thread_group_x,
+		                                          thread_group_y, thread_group_z);
+		OpTimestamps::Stamp(vk_buffer, op_ts_pair, false);
 		if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
 		    group_threads <= input_info.wave_size && !input_info.lds_storage) {
 			for (uint32_t z = 0; z < thread_group_z; ++z) {
@@ -1065,6 +1070,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		} else {
 			vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 		}
+		OpTimestamps::Stamp(vk_buffer, op_ts_pair, true);
 		if (GpuBreadcrumbs::Enabled()) {
 			GpuBreadcrumbs::Entry entry {};
 			entry.kind       = GpuBreadcrumbs::Kind::Dispatch;
@@ -1446,7 +1452,16 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	pipeline.last_use = PipelineCache::UseClock();
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	m_context.NoteFirstGuestCommand(true);
-	vk_buffer.dispatchIndirect(scratch_buffer->Handle(), scratch_offset);
+	{
+		const auto op_ts_pair = OpTimestamps::Alloc(m_context.GetGraphics(), "dispatch-indirect-threads",
+		                                          program.shader_hash,
+		                                          m_context.GetCommandScheduler().CurrentTick(),
+		                                          input_info.workgroup_counts[0], input_info.workgroup_counts[1],
+		                                          input_info.workgroup_counts[2]);
+		OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, false);
+		vk_buffer.dispatchIndirect(scratch_buffer->Handle(), scratch_offset);
+		OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, true);
+	}
 	if (GpuBreadcrumbs::Enabled()) {
 		GpuBreadcrumbs::Entry entry {};
 		entry.kind       = GpuBreadcrumbs::Kind::Dispatch;
@@ -1680,7 +1695,14 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
 			                      program.shader_hash);
 		} else {
+			const auto op_ts_pair = OpTimestamps::Alloc(m_context.GetGraphics(), "dispatch-indirect",
+		                                              program.shader_hash,
+		                                              m_context.GetCommandScheduler().CurrentTick(),
+		                                              cpu_args ? args.x : 0u, cpu_args ? args.y : 0u,
+		                                              cpu_args ? args.z : 0u);
+			OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, false);
 			vk_buffer.dispatchIndirect(dispatch_buffer, dispatch_offset);
+			OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, true);
 		}
 		if (GpuBreadcrumbs::Enabled()) {
 			GpuBreadcrumbs::Entry entry {};

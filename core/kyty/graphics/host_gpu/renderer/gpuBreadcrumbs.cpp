@@ -4,6 +4,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreTypes.h"
+#include "graphics/host_gpu/renderer/opTimestamps.h"
 #include "graphics/host_gpu/renderer/stallSnapshot.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 
@@ -79,6 +80,7 @@ void Initialize(GraphicContext& graphics) {
 		g_sampler = std::jthread([](std::stop_token stop) {
 			while (!stop.stop_requested()) {
 				g_history->Sample(Mapped());
+				OpTimestamps::Sample();
 				std::this_thread::sleep_for(std::chrono::milliseconds(200));
 			}
 		});
@@ -206,6 +208,8 @@ void History::Report(GraphicContext& graphics, vk::Result result, const char* ca
 		std::fflush(file);
 		std::fputs("mapped markers at device loss (best effort)\n", file);
 		std::fputs(describeMarkers(markers).c_str(), file);
+		std::fflush(file);
+		OpTimestamps::Dump(file);
 		std::fflush(file);
 		if (graphics.checkpoints_enabled && graphics.queue) {
 			uint32_t count = 0;
