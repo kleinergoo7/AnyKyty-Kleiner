@@ -568,8 +568,11 @@ private:
 		}
 		if (m_copy_feedback_entries != 0) InvalidateCopyFeedback(vaddr, size);
 		NoteHeapTransfer(vaddr, size, writer);
-		if (m_pending_writes.empty() || m_pending_writes.back() != std::pair {vaddr, size}) {
-			m_pending_writes.emplace_back(vaddr, size);
+		{ // PENDING-LOCK: m_pending_writes is read under m_readback_state_mutex by the readback paths.
+			std::lock_guard readback_lock(m_readback_state_mutex);
+			if (m_pending_writes.empty() || m_pending_writes.back() != std::pair {vaddr, size}) {
+				m_pending_writes.emplace_back(vaddr, size);
+			}
 		}
 	}
 

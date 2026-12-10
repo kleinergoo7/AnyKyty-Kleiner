@@ -572,6 +572,31 @@ bool StreamBuffer::WaitPendingOperations(const std::vector<Watch>& watches,
 	}
 	while (requested_upper_bound > wait_bound && wait_cursor < *invalidation_mark) {
 		const auto& watch = watches[wait_cursor];
+		// BUFFER-GUARD2 (R4): a deferred callback must not wait. Scheduler::Wait
+		// on the current tick submits and begins the next tick, and
+		// WaitPriorityOperations asserts in deferred context (waiting would
+		// also self-deadlock the priority thread). Treat deferred exactly as
+		// allow_wait=false: advance only over watches that are already free
+		// (and, for Download usage, have no priority work pending through
+		// them), otherwise refuse the map by returning false. MapDownload
+		// turns a refused map into a freshly allocated dedicated buffer, so
+		// its callers (renderDraw probe with allow_wait=false, textureCache
+		// DownloadImageMemory, and DownloadMemory's main path, which
+		// BUFFER-GUARD already keeps out of deferred context) stay safe;
+		// returning true without advancing would
+		// instead reuse ring bytes the GPU may still be reading.
+		if (CommandScheduler::InDeferredOperation()) {
+			if (!Scheduler().IsFree(watch.tick)) {
+				return false;
+			}
+			if (Usage() == MemoryUsage::Download &&
+			    Scheduler().PriorityOperationsPendingThrough(watch.tick)) {
+				return false;
+			}
+			wait_bound = watch.upper_bound;
+			++wait_cursor;
+			continue;
+		}
 		if (!Scheduler().IsFree(watch.tick) && !allow_wait) {
 			return false;
 		}

@@ -566,16 +566,64 @@ void BufferCache::RecordReadbackTraceState(ReadbackTrace& trace, uint64_t addres
 			shader.ForEachInRange(begin, stop - begin, [&](uint64_t a, uint64_t b) { trace.shader += b - a; });
 			immediate.ForEachInRange(begin, stop - begin, [&](uint64_t a, uint64_t b) { trace.immediate += b - a; });
 		});
+		// PENDING-LOCK2: pending/device reads moved inside this lock block
+		// (were unlocked below); no behavior change beyond locking.
+		trace.pending = std::ranges::any_of(m_pending_writes, [&](const auto& write) {
+			return write.first < end && first < write.first + write.second;
+		});
+		trace.device_tick    = m_device_address_tick;
+		trace.device_pending = m_device_address_pending;
 	}
-	trace.pending = std::ranges::any_of(m_pending_writes, [&](const auto& write) {
-		return write.first < end && first < write.first + write.second;
-	});
-	trace.device_tick = m_device_address_tick;
-	trace.device_pending = m_device_address_pending;
 	trace.submitted = m_scheduler.SubmittedTick();
 	trace.imported = m_host_view->Lookup(address) != 0;
 	trace.resident = IsResident(address);
 }
+
+// BUFFER-GUARD2: peek mode for CollectDownloadCopies. A thread_local scope
+// (rather than a new parameter, which would need a bufferCache.h change) is
+// armed by DownloadMemory only when it is entered from a deferred callback.
+// In peek mode Collect computes the same copies but does not fault
+// non-resident segments in, does not Subtract/NoteGpuModifiedChange the
+// GPU-modified tracking, does not reserve an in-flight readback, and does
+// not forget color-metadata checks or count BufferDownloadBytes; instead it
+// records the ranges it would have consumed in
+// g_collect_download_peek_ranges. DownloadMemory consumes that tracking only
+// after a successful publish (see the sync readback-queue success path), so
+// every false return on the deferred path leaves tracking intact for a
+// later retry. The scope saves/restores any outer peek state, so a nested
+// DownloadMemory during Collect (fault-in is disabled in peek, so none is
+// expected) cannot corrupt the outer snapshot.
+namespace {
+
+// BUFFER-GUARD3: a peeked range carries the WriteTicks::Latest snapshot
+// taken at peek time (M2), and the slot records whether emit_copies had to
+// skip a chunk==0 segment inside the mirror span (M1: partial coverage).
+using CollectDownloadPeekRange = std::pair<GuestRange, uint64_t>;
+
+thread_local bool                                      g_collect_download_peek           = false;
+thread_local bool                                      g_collect_download_peek_incomplete = false; // BUFFER-GUARD3 (M1)
+thread_local std::vector<CollectDownloadPeekRange>     g_collect_download_peek_ranges;
+
+struct CollectDownloadPeekScope {
+	bool                                previous_peek;
+	bool                                previous_incomplete; // BUFFER-GUARD3 (M1)
+	std::vector<CollectDownloadPeekRange> previous_ranges;
+
+	explicit CollectDownloadPeekScope(bool peek)
+	    : previous_peek(g_collect_download_peek), previous_incomplete(g_collect_download_peek_incomplete),
+	      previous_ranges(std::move(g_collect_download_peek_ranges)) {
+		g_collect_download_peek            = peek;
+		g_collect_download_peek_incomplete = false; // BUFFER-GUARD3 (M1)
+		g_collect_download_peek_ranges.clear();
+	}
+	~CollectDownloadPeekScope() {
+		g_collect_download_peek            = previous_peek;
+		g_collect_download_peek_incomplete = previous_incomplete; // BUFFER-GUARD3 (M1)
+		g_collect_download_peek_ranges     = std::move(previous_ranges);
+	}
+};
+
+} // namespace
 
 void BufferCache::CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vector<vk::BufferCopy>& copies,
                                         uint64_t& total_size, const InFlightReadback* reserve_inflight) {
@@ -595,7 +643,9 @@ void BufferCache::CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vect
 	// double-counted (the main pass re-reads the set under the lock).
 	{
 		thread_local bool faulting_in = false;
-		if (!faulting_in && size != 0 && GuestRange {vaddr, size}.Valid()) {
+		// BUFFER-GUARD2: peek (deferred) collects never fault in; non-resident
+		// segments simply yield no copies below.
+		if (!g_collect_download_peek && !faulting_in && size != 0 && GuestRange {vaddr, size}.Valid()) {
 			std::vector<std::pair<uint64_t, uint64_t>> tracked;
 			{
 				std::lock_guard readback_lock(m_readback_state_mutex);
@@ -670,15 +720,50 @@ void BufferCache::CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vect
 						// backing stays authoritative.
 						const auto piece_end = std::min(end, Common::AlignDown(start, MIRROR_BLOCK_SIZE) +
 						                                         MIRROR_BLOCK_SIZE);
-						start                = piece_end > start ? piece_end : end;
+						// BUFFER-GUARD3 (M1): in peek mode the fault-in pre-pass
+						// is disabled, so a chunk==0 piece inside the mirror span
+						// ([Base, Base+GuestSpan), the same span vars as the
+						// pre-pass) is merely not-yet-resident, not permanently
+						// unbound. The copy list is then partial coverage of the
+						// requested span: flag it so DownloadMemory refuses to
+						// publish/consume instead of over-subtracting tracking
+						// for bytes never copied. Pieces outside the mirror span
+						// keep the non-peek drop semantics above. Non-peek path
+						// unchanged.
+						if (g_collect_download_peek) {
+							const auto span_begin   = m_guest_mirror->Base();
+							const auto span_end     = span_begin + m_guest_mirror->GuestSpan();
+							const auto effective_end = piece_end > start ? piece_end : end;
+							if (start < span_end && effective_end > span_begin) {
+								g_collect_download_peek_incomplete = true;
+							}
+						}
+						start = piece_end > start ? piece_end : end;
 						continue;
 					}
 					copies.emplace_back(FlatOffset(start), total_size, chunk);
 					total_size += Common::AlignUp(chunk, 64);
+					// BUFFER-GUARD4 (M1 residual): chunk!=0 means placed,
+					// not resident-backed. Peek never faults in or
+					// uploads backing, so a placed-but-nonresident block
+					// would publish stale slot bytes. Flag incomplete
+					// if any block of the emitted chunk (from the chunk
+					// cursor) is !IsResident, so DownloadMemory refuses
+					// publish/consume. Peek only; non-peek unchanged.
+					if (g_collect_download_peek) {
+						for (uint64_t at = start; at < start + chunk; at += MIRROR_BLOCK_SIZE) {
+							if (!IsResident(at)) {
+								g_collect_download_peek_incomplete = true; // BUFFER-GUARD4
+								break;
+							}
+						}
+					}
 					start += chunk;
 				}
 			});
-			if (m_gpu_modified_ranges.Subtract(address, bytes)) {
+			// BUFFER-GUARD2: peek leaves tracking in place; DownloadMemory
+			// subtracts it only after a successful publish.
+			if (!g_collect_download_peek && m_gpu_modified_ranges.Subtract(address, bytes)) {
 				NoteGpuModifiedChange(address, bytes, false);
 			}
 		};
@@ -723,12 +808,36 @@ void BufferCache::CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vect
 				LogWatchTransition("download", FlatGuestAddress(copy.dstOffset), copy.size);
 			}
 		}
-		if (reserve_inflight != nullptr && !copies.empty()) {
+		// BUFFER-GUARD2: peek reserves no in-flight readback; the reservation
+		// is pushed only when DownloadMemory consumes the peek after publish.
+		if (!g_collect_download_peek && reserve_inflight != nullptr && !copies.empty()) {
 			m_inflight_readbacks.push_back(*reserve_inflight);
 		}
 		for (const auto& [address, bytes]: extras) {
 			ranges.emplace_back(address, bytes);
 		}
+		// BUFFER-GUARD3 (M2): snapshot each peeked range's write tick under
+		// this same lock (WriteTicks::Latest(begin, end), the read-only
+		// accessor every other Latest reader in this file holds
+		// m_readback_state_mutex for). UINT64_MAX (unknown coverage) is
+		// stored as-is; consume compares equality, so a later commit that
+		// resolves it counts as changed and keeps the tracking.
+		if (g_collect_download_peek) {
+			g_collect_download_peek_ranges.clear();
+			g_collect_download_peek_ranges.reserve(ranges.size());
+			for (const auto& [address, bytes]: ranges) {
+				g_collect_download_peek_ranges.emplace_back(GuestRange {address, bytes},
+				                                            m_write_ticks.Latest(address, address + bytes));
+			}
+		}
+	}
+	// BUFFER-GUARD2: in peek mode, hand the would-be-consumed ranges (tracker
+	// ranges plus the dual-dirty extras folded in above) to DownloadMemory
+	// and defer the color-metadata forget and the BufferDownloadBytes count
+	// to its post-publish consume step; the non-peek path is unchanged.
+	// BUFFER-GUARD3: the peek ranges were snapshotted above, under the lock.
+	if (g_collect_download_peek) {
+		return;
 	}
 	if (!ranges.empty()) {
 		for (const auto& [address, bytes]: ranges) {
@@ -750,10 +859,38 @@ template <bool async>
 bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* trace,
                                  const InFlightReadback* reserve_inflight) {
 	KYTY_FRAME_STAGE(Readback);
-	ApplyPendingReplayedWrites();
-	std::vector<vk::BufferCopy> copies;
-	uint64_t                    total_size     = 0;
-	CollectDownloadCopies(vaddr, size, copies, total_size, reserve_inflight);
+	// BUFFER-GUARD2 (R1): decide deferred context before anything that faults
+	// in or applies replayed writes. In a deferred callback
+	// ApplyPendingReplayedWrites is skipped entirely and Collect runs in
+	// peek mode with its fault-in pre-pass disabled, so non-resident
+	// segments yield no copies and an all-non-resident peek simply returns
+	// false below with GPU-modified tracking intact. The non-deferred path
+	// is unchanged.
+	const bool deferred = CommandScheduler::InDeferredOperation();
+	if (!deferred) {
+		ApplyPendingReplayedWrites();
+	}
+	std::vector<vk::BufferCopy>             copies;
+	uint64_t                                total_size = 0;
+	std::vector<CollectDownloadPeekRange> peek_ranges; // BUFFER-GUARD3 (M2: (range, tick snapshot) pairs)
+	bool                                  peek_incomplete = false; // BUFFER-GUARD3 (M1)
+	{
+		CollectDownloadPeekScope peek_scope(deferred); // BUFFER-GUARD2
+		CollectDownloadCopies(vaddr, size, copies, total_size, reserve_inflight);
+		peek_ranges      = std::move(g_collect_download_peek_ranges);
+		peek_incomplete  = g_collect_download_peek_incomplete; // BUFFER-GUARD3 (M1)
+	}
+	// BUFFER-GUARD3 (M1): a partial-coverage peek (a chunk==0 segment inside
+	// the mirror span was skipped because peek never faults in) must neither
+	// publish the partial copies nor consume the tracking: both would drop
+	// GPU-modified bytes that were never copied to backing. Return false
+	// with tracking fully intact, before DownloadOnReadbackQueue and before
+	// the main-queue publish below; a later non-deferred retry faults the
+	// segment in properly. Non-deferred entries never peek, so
+	// peek_incomplete is false there by construction.
+	if (deferred && peek_incomplete) {
+		return false;
+	}
 	if (copies.empty()) {
 		return false;
 	}
@@ -761,6 +898,75 @@ bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* t
 
 	if constexpr (!async) {
 		if (DownloadOnReadbackQueue(copies, total_size)) {
+			if (deferred) {
+				// BUFFER-GUARD2: the readback-queue publish (WriteBacking)
+				// has succeeded, so consume the peeked tracking now, in
+				// Collect's original order (subtract + in-flight
+				// reservation under the lock, then the metadata forget
+				// and the byte counter outside it). Between the peek and
+				// here nothing on this path re-enters BufferCache or
+				// reads m_gpu_modified_ranges: CheckMirrorCopies reads
+				// only mirror bitmaps, DownloadOnReadbackQueue reads
+				// pending writes/write ticks, and in deferred context it
+				// waits for neither the master tick (guarded to already
+				// submitted) nor priority operations (skipped when
+				// nothing through `needed` is pending, else it returns
+				// false before publishing). WriteBacking is a leaf shim
+				// write. The async deferred path never reaches a
+				// publish (the BUFFER-GUARD below returns false first),
+				// so it never consumes.
+				// BUFFER-GUARD3 (M2): a new GPU write can still land between
+				// the peek and this consume (the peek->publish window on
+				// this thread is not exclusive against GPU-thread writers).
+				// Such a write re-Assigns a newer tick over (part of) a
+				// peeked range; the snapshot taken at peek time then differs
+				// from the current Latest. Only unchanged-tick ranges are
+				// subtracted -- a changed range keeps its tracking whole
+				// (conservative: leftover tracking re-downloads later,
+				// over-subtraction would lose the new write's bytes).
+				std::vector<GuestRange> consumed_ranges; // BUFFER-GUARD3 (M2)
+				{
+					std::lock_guard readback_lock(m_readback_state_mutex);
+					for (const auto& [range, snapshot_tick]: peek_ranges) {
+						if (m_write_ticks.Latest(range.address, range.address + range.size) !=
+						    snapshot_tick) {
+							continue; // BUFFER-GUARD3 (M2): changed tick, keep tracking
+						}
+						// BUFFER-GUARD4 (M2 pending-write residual): pending
+						// writes are tick-stamped only at CommitWriteTicks,
+						// so the snapshot compare above misses a write
+						// noted after the peek but not yet committed.
+						// Mirror the pending-overlap-as-unknown check in
+						// StartReadbackQueueRead (pending < end &&
+						// start < pending + bytes): any overlap keeps
+						// tracking (continue skips both the Subtract here
+						// and the ForgetColorMetadataChecks via
+						// consumed_ranges below, same as changed-tick).
+						bool pending_overlap = false; // BUFFER-GUARD4
+						for (const auto& [pending, bytes]: m_pending_writes) {
+							pending_overlap |= pending < range.address + range.size &&
+							                   range.address < pending + bytes;
+						}
+						if (pending_overlap) {
+							continue; // BUFFER-GUARD4: pending write, keep tracking
+						}
+						consumed_ranges.push_back(range);
+						if (m_gpu_modified_ranges.Subtract(range.address, range.size)) {
+							NoteGpuModifiedChange(range.address, range.size, false);
+						}
+					}
+					if (reserve_inflight != nullptr && !copies.empty()) {
+						m_inflight_readbacks.push_back(*reserve_inflight);
+					}
+				}
+				for (const auto& range: consumed_ranges) {
+					ForgetColorMetadataChecks(range.address, range.size);
+				}
+				if (!copies.empty()) {
+					Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes,
+					                           total_size);
+				}
+			}
 			if (trace) {
 				AccumulateReadbackCopies(trace->copy_bytes, trace->address, trace->size,
 				                         trace->decoded_load_bytes, copies, false, trace->bulk_store);
@@ -833,13 +1039,11 @@ bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* t
 		m_scheduler.DeferPriorityOperation(std::move(publish), written_begin,
 		                                   written_end - written_begin);
 	} else {
-		// BUFFER-GUARD: never WaitPriorityOperations from a deferred callback
-		// (asserts at commandScheduler.cpp:858; waiting would self-deadlock).
-		// Unreachable while the pre-recording guard above holds on this
-		// thread; kept as the per-site guard for the wait itself.
-		if (CommandScheduler::InDeferredOperation()) {
-			return false;
-		}
+		// BUFFER-GUARD2: the pre-recording BUFFER-GUARD above already returned
+		// false for every deferred entry on this thread, so this wait site
+		// is unreachable from a deferred callback. Assert that invariant
+		// loudly instead of silently returning false after recording.
+		EXIT_IF(CommandScheduler::InDeferredOperation());
 		const auto tick = m_scheduler.CurrentTick();
 		m_scheduler.Wait(tick);
 		m_scheduler.WaitPriorityOperations(tick);
@@ -1668,6 +1872,15 @@ void BufferCache::NoteGuestReadPages(uint64_t pages_begin, uint64_t pages_end) {
 
 bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t pages_begin, uint64_t pages_end,
                                          ReadbackQueueRead& read, bool followers) {
+	// BUFFER-GUARD4 (m2, revises BUFFER-GUARD3): this entry runs
+	// CollectDownloadCopies directly (primary + followers below), whose
+	// fault-in pre-pass and tracking consume assume a thread that may
+	// block -- unsafe from a deferred callback. Refuse-and-degrade
+	// (return false, consistent with the BUFFER-GUARD philosophy) rather
+	// than an invariant assert: this function already has clean false
+	// paths and the caller degrades gracefully. A future deferred caller
+	// must not crash the process; it simply gets no readback-queue read.
+	if (CommandScheduler::InDeferredOperation()) return false; // BUFFER-GUARD4
 	if (!m_graphics.readback_queue || m_device_address_pending) {
 		return false;
 	}
@@ -3935,22 +4148,41 @@ void BufferCache::CompareWaitLabel(uint64_t address, uint32_t bytes, uint64_t re
 }
 
 void BufferCache::CommitWriteTicks() {
-	if (m_pending_writes.empty() && !m_device_address_pending) {
-		return;
-	}
-	const auto tick = m_scheduler.CurrentTick();
-	for (const auto& [vaddr, size]: m_pending_writes) {
-		m_write_ticks.Assign(vaddr, vaddr + size, tick);
-	}
-	if (!m_mirror_lines.empty()) {
-		for (const auto& [vaddr, size]: m_pending_writes) {
-			MarkMirrorLinesWritten(vaddr, size, tick);
+	// PENDING-LOCK2: swap m_pending_writes out and stamp the swapped-out
+	// ranges under m_readback_state_mutex. Every m_pending_writes reader in
+	// this file now holds that mutex (existing locked readers, the
+	// PENDING-LOCK2 snapshot in DownloadOnReadbackQueue, and
+	// RecordReadbackTraceState moved inside its lock block); every
+	// m_write_ticks Latest reader likewise, and Assign is now under the
+	// same lock so no Latest can race an Assign. Remaining unlocked
+	// accesses are scalar m_device_address_pending/m_device_address_tick
+	// reads before the lock in StartReadbackQueueRead/TryReadMirroredGpuWrites
+	// and the unlocked write in NoteDeviceAddressUse (bufferCache.h) --
+	// not m_pending_writes/m_write_ticks readers, left for a follow-up.
+	// WriteTicks::Assign (below) is a leaf map/array update only: no waits,
+	// callbacks, or lock acquisition, so holding the lock across it is safe.
+	// MarkMirrorLinesWritten below stays outside the lock, as before.
+	std::vector<std::pair<uint64_t, uint64_t>> pending_writes;
+	uint64_t                                   tick = 0;
+	{
+		std::lock_guard readback_lock(m_readback_state_mutex); // PENDING-LOCK
+		if (m_pending_writes.empty() && !m_device_address_pending) {
+			return;
+		}
+		pending_writes.swap(m_pending_writes); // PENDING-LOCK2
+		tick = m_scheduler.CurrentTick();
+		if (m_device_address_pending) {
+			m_device_address_pending = false;
+			m_device_address_tick    = tick;
+		}
+		for (const auto& [vaddr, size]: pending_writes) { // PENDING-LOCK2: Assign under lock
+			m_write_ticks.Assign(vaddr, vaddr + size, tick);
 		}
 	}
-	m_pending_writes.clear();
-	if (m_device_address_pending) {
-		m_device_address_pending = false;
-		m_device_address_tick    = tick;
+	if (!m_mirror_lines.empty()) {
+		for (const auto& [vaddr, size]: pending_writes) {
+			MarkMirrorLinesWritten(vaddr, size, tick);
+		}
 	}
 }
 
@@ -4140,22 +4372,53 @@ void BufferCache::RecordMirrorCopies(CommandBuffer& command) {
 
 bool BufferCache::DownloadOnReadbackQueue(std::span<const vk::BufferCopy> copies, uint64_t total_size) {
 	KYTY_FRAME_STAGE(Readback);
-	if (!m_graphics.readback_queue || m_device_address_pending) {
+	if (!m_graphics.readback_queue) {
 		return false;
 	}
-	m_readback_count++;
-	uint64_t needed = m_device_address_tick;
 	const auto readback_begin = FlatGuestAddress(copies.front().srcOffset);
 	const auto readback_end   = FlatGuestAddress(copies.back().srcOffset) + copies.back().size;
+	// PENDING-LOCK2: snapshot pending writes, the device-address pair, and
+	// the per-copy Latest() ticks under try_to_lock at entry, then run the
+	// checks below against the snapshot with no lock held. A failed
+	// try_to_lock returns false immediately (callers already treat false as
+	// not-downloaded) so this never blocks in deferred context. Latest()
+	// is a leaf map walk with no callbacks, safe under the lock; the
+	// FlatGuestAddress ranges are precomputed above, outside the lock.
+	std::vector<std::pair<uint64_t, uint64_t>> copy_ranges; // PENDING-LOCK2
+	copy_ranges.reserve(copies.size());
 	for (const auto& copy: copies) {
 		const auto begin = FlatGuestAddress(copy.srcOffset);
-		const auto end   = begin + copy.size;
-		for (const auto& [vaddr, size]: m_pending_writes) {
+		copy_ranges.emplace_back(begin, begin + copy.size);
+	}
+	std::vector<std::pair<uint64_t, uint64_t>> pending_snapshot; // PENDING-LOCK2
+	std::vector<uint64_t>                      latest_snapshot;  // PENDING-LOCK2
+	bool                                       device_pending = false; // PENDING-LOCK2
+	uint64_t                                   device_tick    = 0;     // PENDING-LOCK2
+	{
+		std::unique_lock readback_lock(m_readback_state_mutex, std::try_to_lock); // PENDING-LOCK2
+		if (!readback_lock.owns_lock()) {
+			return false; // PENDING-LOCK2: never block in deferred context
+		}
+		pending_snapshot = m_pending_writes; // PENDING-LOCK2
+		device_pending   = m_device_address_pending; // PENDING-LOCK2
+		device_tick      = m_device_address_tick;    // PENDING-LOCK2
+		latest_snapshot.reserve(copy_ranges.size());
+		for (const auto& [begin, end]: copy_ranges) { // PENDING-LOCK2
+			latest_snapshot.push_back(m_write_ticks.Latest(begin, end));
+		}
+	} // PENDING-LOCK2: lock released; no wait/callback below runs under it
+	if (device_pending) { // PENDING-LOCK2 (was unlocked m_device_address_pending)
+		return false;
+	}
+	uint64_t needed = device_tick; // PENDING-LOCK2 (was unlocked m_device_address_tick)
+	auto     latest_it = latest_snapshot.begin(); // PENDING-LOCK2: paired with copy_ranges by construction
+	for (const auto& [begin, end]: copy_ranges) { // PENDING-LOCK2
+		for (const auto& [vaddr, size]: pending_snapshot) { // PENDING-LOCK2 (was m_pending_writes)
 			if (vaddr < end && begin < vaddr + size) {
 				return false;
 			}
 		}
-		needed = std::max(needed, m_write_ticks.Latest(begin, end));
+		needed = std::max(needed, *latest_it++); // PENDING-LOCK2 (was Latest(begin, end))
 	}
 	if (needed >= m_scheduler.CurrentTick()) {
 		return false;
@@ -4170,6 +4433,9 @@ bool BufferCache::DownloadOnReadbackQueue(std::span<const vk::BufferCopy> copies
 	    (m_scheduler.SubmittedTick() < needed || m_scheduler.PriorityOperationsPendingThrough(needed))) {
 		return false;
 	}
+	// BUFFER-GUARD2: count only readback attempts that passed every guard
+	// above (pending writes, tick currency, deferred submission/pending).
+	m_readback_count++;
 
 #if defined(ANYPS5_KYTY)
 	const auto submit_from = std::chrono::steady_clock::now();
@@ -5512,6 +5778,24 @@ void BufferCache::EvictOldBlocks() {
 }
 
 bool BufferCache::ReclaimMirrorWindows(std::span<const uint64_t> windows) {
+	// BUFFER-GUARD2: eviction from a deferred callback can neither download
+	// (EvictBlocks early-outs there) nor wait for sparse unbinds, so report
+	// honestly that nothing was reclaimed. MapWindows breaks its reclaim
+	// loop on false and RequestRange then fails admission instead of
+	// admitting a range over still-bound windows; after BUFFER-GUARD2 R1
+	// that path is unreachable from deferred fault-in.
+	if (CommandScheduler::InDeferredOperation()) {
+		static std::atomic<int64_t> last_report {0};
+		const auto                  now      = SteadyNs();
+		const auto                  previous = last_report.load(std::memory_order_relaxed);
+		if (previous == 0 || now - previous >= 1'000'000'000) {
+			last_report.store(now, std::memory_order_relaxed);
+			::Log::WriteToConsoleAndLog(
+			    "[kyty-mirror] BUFFER-GUARD2: refusing mirror-window reclaim inside a deferred operation; "
+			    "windows stay resident\n");
+		}
+		return false;
+	}
 	GuestMirror::Runs runs;
 	for (const auto address: windows) {
 		m_guest_mirror->ForEachRequested(address, GuestMirror::WindowSize,
@@ -5526,6 +5810,25 @@ bool BufferCache::ReclaimMirrorWindows(std::span<const uint64_t> windows) {
 }
 
 void BufferCache::ReleaseWindowBlocks(std::span<const uint64_t> windows) {
+	// BUFFER-GUARD3 (m1): symmetric with EvictBlocks/ReclaimMirrorWindows.
+	// EvictBlocks already early-outs in a deferred callback, but this
+	// function's trailing WaitIdle() would still block (and the release
+	// would be half-done) if reached from one. Return at entry without
+	// WaitIdle or forgetting anything; the windows stay resident and the
+	// release can be retried from a normal context.
+	if (CommandScheduler::InDeferredOperation()) {
+		static std::atomic<int64_t> last_report {0};
+		const auto                  now      = SteadyNs();
+		const auto                  previous = last_report.load(std::memory_order_relaxed);
+		if (previous == 0 || now - previous >= 1'000'000'000) {
+			last_report.store(now, std::memory_order_relaxed);
+			::Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-mirror] BUFFER-GUARD3: skipping ReleaseWindowBlocks of {} window(s) inside a deferred "
+			    "operation; windows stay resident\n",
+			    windows.size()));
+		}
+		return;
+	}
 	GuestMirror::Runs runs;
 	for (const auto address: windows) {
 		m_guest_mirror->ForEachRequested(address, GuestMirror::WindowSize,
@@ -5537,6 +5840,25 @@ void BufferCache::ReleaseWindowBlocks(std::span<const uint64_t> windows) {
 
 void BufferCache::EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction) {
 	KYTY_FRAME_STAGE(Evict);
+	// BUFFER-GUARD2: never evict from a deferred callback. The download and
+	// Wait/WaitPriorityOperations passes below assume a thread that may
+	// block, and ForgetBlocks would mark GPU-dirty ranges CPU-modified and
+	// release their mirror slots before any deferred-safe download could
+	// publish them (silent data loss). Leave every block resident and its
+	// tracking intact; eviction can be retried from a normal context.
+	if (CommandScheduler::InDeferredOperation()) {
+		static std::atomic<int64_t> last_report {0};
+		const auto                  now      = SteadyNs();
+		const auto                  previous = last_report.load(std::memory_order_relaxed);
+		if (previous == 0 || now - previous >= 1'000'000'000) {
+			last_report.store(now, std::memory_order_relaxed);
+			::Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-mirror] BUFFER-GUARD2: skipping EvictBlocks of {} range(s) inside a deferred "
+			    "operation; blocks stay resident\n",
+			    runs.size()));
+		}
+		return;
+	}
 	if (m_has_buffer_watch.load(std::memory_order_relaxed)) {
 		for (const auto& [begin, end]: runs) {
 			LogWatchTransition("evict", begin, end - begin);
