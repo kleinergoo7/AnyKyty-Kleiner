@@ -694,7 +694,9 @@ static void ExtractPointerTargetWatches(BufferCache& cache, const PreparedBindin
 	// candidates 0x150c9880/0xd21d9070 at +128/+136 masked). False positives
 	// are bounded by the 16-target cap and FIFO watch eviction.
 	constexpr uint64_t kHeapMin     = UINT64_C(0x10000000);
-	constexpr uint64_t kHeapMax     = UINT64_C(0x2000000000);
+	// Guest mirror span reaches ~0x1617000001 (6781 dump): D/E descriptor
+	// VAs near 0xb4150c9880 / 0xfbd21d9070 exceed the old 128GB ceiling.
+	constexpr uint64_t kHeapMax     = UINT64_C(0x20000000000);
 	constexpr auto     in_heap      = [](uint64_t value) { return value >= kHeapMin && value < kHeapMax; };
 	struct ScannedSource {
 		uint64_t                          address = 0;
@@ -783,7 +785,9 @@ static void ExtractPointerTargetWatches(BufferCache& cache, const PreparedBindin
 	// +96 E); a generic aligned-qword scan then fills any remaining slots.
 	// +104..+184 added from the 6781 SRT dump (descriptor-encoded D/E
 	// pointer candidates live there, not at +88/+96 raw qword pointers).
-	constexpr uint64_t kKnownOffsets[] = {56, 72, 88, 96, 104, 112, 120, 128, 136, 144, 168, 176, 184};
+	// +8/+16 carry the descriptor-encoded D/E buffer VAs (6781 SRT dump);
+	// +88/+96 proven non-pointers (0 / 1.0f) on the main SRT - kept last.
+	constexpr uint64_t kKnownOffsets[] = {56, 72, 8, 16, 128, 136, 176, 184, 104, 112, 120, 144, 168, 88, 96};
 	for (const auto& scan: scanned) {
 		for (const uint64_t offset: kKnownOffsets) consider(scan, offset);
 	}
