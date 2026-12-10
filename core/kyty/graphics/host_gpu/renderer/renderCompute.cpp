@@ -1017,7 +1017,7 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			return NativeBackend::PrefixScanSiteOutcome::Guest;
 		}
 		// Guest pointers (u64 wrap, as in the shader): B_pre
-		// nominal = A+qword(A+32), effective rows at +16;
+		// nominal = A+qword(A+32), effective rows at +64 (L3-SCAN5);
 		// B_scan = A+qword(A+80) (only used when s2).
 		const uint64_t q32 = uint64_t {a_words[32 / 4]} | uint64_t {a_words[36 / 4]} << 32u;
 		const uint64_t q80 = uint64_t {a_words[80 / 4]} | uint64_t {a_words[84 / 4]} << 32u;
@@ -1078,6 +1078,17 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			hist[5].fetch_add(1, std::memory_order_relaxed);
 			note_fallback(plan_reject, "preamble-plan");
 			return NativeBackend::PrefixScanSiteOutcome::Guest;
+		}
+		// L3-SCAN5: the evidenced geometry (qword(A+32)=0) puts the
+		// effective B_pre rows (nominal+64) inside the A struct, so the
+		// A and B_pre copy images overlap. Compose both images to the
+		// guest-order final values (B_pre stores, then A tail) before
+		// staging; no-op when the ranges are disjoint.
+		{
+			const int64_t eff_rel_a = bpre_eff >= a_base
+			                              ? static_cast<int64_t>(bpre_eff - a_base)
+			                              : -static_cast<int64_t>(a_base - bpre_eff);
+			NativeBackend::ApplyPrefixScanPreambleOverlap(&plan, eff_rel_a);
 		}
 		if (plan.merge) {
 			branch_merge.fetch_add(1, std::memory_order_relaxed);
@@ -1201,7 +1212,11 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 				                        AllFlags | vk::BufferUsageFlagBits::eStorageBuffer, uint64_t {4} << 20u);
 				if (scan_arena->Handle() == nullptr) return NativeBackend::PrefixScanSiteOutcome::Guest;
 			}
-			const uint64_t arena_base = std::min({bpre_nominal, a_base,
+			// L3-SCAN5: span starts at the EFFECTIVE B_pre base, not the
+			// nominal base; the [nominal, eff) gap is never written by
+			// the guest and is not pre-copied below, so including it
+			// would compare stale arena bytes there.
+			const uint64_t arena_base = std::min({bpre_eff, a_base,
 			                                      plan.scan_enabled ? bscan_guest : a_base});
 			const uint64_t arena_end = std::max({a_base + 256, bpre_eff + 128,
 			                                     plan.scan_enabled && count != 0

@@ -332,7 +332,7 @@ bool ComputePrefixScanPreamble(const uint32_t* a_words, const uint32_t* b_pre_wo
 			plan.b_pre_out[word_index + 2] = c2;
 			plan.b_pre_out[word_index + 3] = c3;
 		};
-		// Effective-row order (idxen +16 already applied by indexing from eff base).
+		// Effective-row order (idxen +64 already applied by indexing from eff base).
 		row(0, kNegOneBits, kNegOneBits, kNegOneBits, kNegOneBits);          // nom0
 		row(4, kPosInf, kPosInf, kPosInf, kNegInf);                          // nom16
 		row(8, kNegInf, kNegInf, kPosInf, kPosInf);                          // nom32
@@ -406,6 +406,31 @@ bool ComputePrefixScanPreamble(const uint32_t* a_words, const uint32_t* b_pre_wo
 	*out = plan;
 	if (reject_out != nullptr) *reject_out = PrefixScanReject::None;
 	return true;
+}
+
+void ApplyPrefixScanPreambleOverlap(PrefixScanPreamblePlan* plan, int64_t bpre_eff_rel_a_bytes) noexcept {
+	if (plan == nullptr || !plan->ok) return;
+	if ((bpre_eff_rel_a_bytes & 3) != 0) return; // both bases are dword-aligned when overlapping
+	// A words written by the guest common tail (after the B_pre stores):
+	// A+24 X2, A+128 X3, A+144 X4, A+160 X4, A+192 X4, A+224 X4, A+240.
+	constexpr std::array<uint32_t, 22> kTailWords {6, 7, 32, 33, 34, 36, 37, 38, 39, 40, 41,
+	                                                42, 43, 48, 49, 50, 51, 56, 57, 58, 59, 60};
+	auto tail_written = [&](uint32_t word) noexcept {
+		for (uint32_t t : kTailWords) {
+			if (t == word) return true;
+		}
+		return false;
+	};
+	const int64_t copy_bytes = static_cast<int64_t>(plan->b_pre_copy_bytes);
+	for (uint32_t a_word = 0; a_word < kPrefixScanAStructBytes / sizeof(uint32_t); ++a_word) {
+		const int64_t b_rel = static_cast<int64_t>(a_word * sizeof(uint32_t)) - bpre_eff_rel_a_bytes;
+		if (b_rel < 0 || b_rel >= copy_bytes) continue;
+		const uint32_t b_word = static_cast<uint32_t>(b_rel / static_cast<int64_t>(sizeof(uint32_t)));
+		// Guest order: B_pre store first, A tail store second.
+		const uint32_t final_value = tail_written(a_word) ? plan->a_out[a_word] : plan->b_pre_out[b_word];
+		plan->a_out[a_word]        = final_value;
+		plan->b_pre_out[b_word]    = final_value;
+	}
 }
 
 bool RecordPrefixScanCombined(VkCommandBuffer cmd, const VulkanDispatch& dispatch,

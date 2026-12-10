@@ -75,11 +75,19 @@
 //   A+144 X2, A+24 X2, A+124, A+108 count, qwords at A+32/A+80.
 //   Branch 0xbc: init iff signed(w0(A+24)<<20)>0 iff ((w0&0x800)==0 &&
 //   (w0&0xfff)!=0); else merge.
-//   IDXEN CORRECTION: every B_pre BUFFER op has idxen with index reg =4,
-//   so effective byte offset = nominal offset + 16 (index*4B) relative
-//   to the s8 qword base. L3-SCAN2's nominal list omitted this. The port
-//   below works at the EFFECTIVE base (s8+16, kPrefixScanPreambleRowBase
-//   OffsetBytes): init stores (nominal->effective values) at eff+0
+//   IDXEN CORRECTION (L3-SCAN5, supersedes L3-SCAN3's +16): every B_pre
+//   BUFFER op is DWORDX4 with idxen and index reg =4. For unformatted
+//   MUBUF the vector index is scaled by the transfer size (16B for
+//   DWORDX4; the guest scan loop's DWORDX1 index i scaling by 4B is the
+//   same rule), so effective byte offset = nominal offset + 64
+//   (index*16B) relative to the s8 qword base. L3-SCAN3 assumed 4B units
+//   (+16), which the live shadow refuted: with the evidenced geometry
+//   qword(A+32)=0 (B_pre nominal == A base), the port's +16 base wrote
+//   the init row0 {-1}x4 onto A+16 (guest=0xa9ac/0xc50 preserved input,
+//   native=0xffffffff), while the guest's +64 base leaves A+0..63
+//   untouched by B_pre stores. The port below works at the EFFECTIVE
+//   base (s8+64, kPrefixScanPreambleRowBaseOffsetBytes): init stores
+//   (nominal->effective values) at eff+0
 //   {-1}x4, eff+112 {-1}x4, eff+16 {+inf,+inf,+inf,-inf}, eff+32
 //   {-inf,-inf,+inf,+inf}, eff+48 {+inf,-inf,-inf,-inf}, eff+64/+80/+96
 //   = eff+16/+32/+48 images; merge loads eff+0/16/32/48/64/80/96 rows,
@@ -142,7 +150,7 @@ inline constexpr uint32_t kPrefixScanPushConstantSize      = 16;
 inline constexpr uint32_t kPrefixScanRequiredSubgroupSize  = 64;
 // L3-SCAN3 preamble geometry.
 inline constexpr uint32_t kPrefixScanAStructBytes          = 256;
-inline constexpr uint32_t kPrefixScanPreambleRowBaseOffsetBytes = 16; // idxen index=4 * 4B
+inline constexpr uint32_t kPrefixScanPreambleRowBaseOffsetBytes = 64; // idxen index=4 * 16B (DWORDX4 transfer size); L3-SCAN5
 inline constexpr uint32_t kPrefixScanPreambleRowsBytes     = 112;     // 7 rows eff+0..112
 inline constexpr uint32_t kPrefixScanPreambleInitBytes     = 128;     // eff+0..128 (incl. nom112 row)
 inline constexpr uint32_t kPrefixScanPreambleMergeCopyBytes = 16;     // eff+0 mask row only
@@ -267,7 +275,7 @@ void DestroyPrefixScanPipeline(VkDevice device, const VulkanDispatch& dispatch,
 
 // Full guest-preamble plan computed host-side from downloaded words.
 // a_out is the complete post-tail 256B A image; b_pre_out is indexed
-// from the EFFECTIVE row base (s8+16): init fills 128B, merge fills the
+// from the EFFECTIVE row base (s8+64): init fills 128B, merge fills the
 // 112B of input rows with the first 16B replaced by the mask row.
 struct PrefixScanPreamblePlan {
 	bool     ok                 = false;
@@ -287,13 +295,28 @@ struct PrefixScanPreamblePlan {
                                              PrefixScanPreamblePlan* out,
                                              PrefixScanReject* reject_out = nullptr) noexcept;
 
+// L3-SCAN5 overlap composition. The evidenced runtime geometry is
+// qword(A+32)=0, i.e. the EFFECTIVE B_pre rows (nominal+64) lie INSIDE
+// the 256B A struct (A+64..A+191 init), overlapping A words that the
+// guest common tail also writes. Guest order is B_pre stores first,
+// then the A tail, so the final value of an overlapped dword is the
+// tail value for tail-written A words and the B_pre row value for all
+// other overlapped words. RecordPrefixScanCombined copies the A image
+// and then the B_pre image, so neither copy order alone reproduces
+// that composition; patch BOTH plan images in the overlap to the
+// guest-order final value (then either copy order yields it).
+// bpre_eff_rel_a_bytes is (bpre_eff - a_base) in bytes (caller-computed
+// from guest addresses). No-op when the ranges do not overlap, the
+// offset is not dword-aligned, or the plan is not ok.
+void ApplyPrefixScanPreambleOverlap(PrefixScanPreamblePlan* plan, int64_t bpre_eff_rel_a_bytes) noexcept;
+
 // Combined preamble+scan record. scan is the existing PrefixScanDesc for
 // B_scan (in==out in-place or disjoint); a_buffer/a_offset is the A
 // struct destination (256B copy from staging_a), b_pre_buffer/
-// b_pre_offset_bytes is the EFFECTIVE row base (s8 nominal base + 16).
+// b_pre_offset_bytes is the EFFECTIVE row base (s8 nominal base + 64).
 // staging must hold [256B A image][128B Bpre image] prepared host-side
 // from plan (caller uploads, e.g. StreamUpload). b_pre_offset_bytes is
-// the EFFECTIVE row-base host offset (s8 guest base + 16); the module
+// the EFFECTIVE row-base host offset (s8 guest base + 64); the module
 // copies plan->b_pre_copy_bytes there directly. Validates everything
 // (plan, buffers, alignment, scan count/bounds/overlap) BEFORE recording
 // anything; false => caller falls back to guest (never partial-apply).
