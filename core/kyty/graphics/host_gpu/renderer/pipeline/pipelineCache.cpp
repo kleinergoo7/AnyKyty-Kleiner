@@ -5108,6 +5108,16 @@ std::optional<std::chrono::steady_clock::time_point> EffectiveSyncDeadline(
 	if (!frame) return per_compile;
 	return std::min(*per_compile, *frame);
 }
+// A/B switch for dependency-blocked consumer skipping (default on).
+// KYTY_DEP_BLOCK=0 disables registry checks (registry still records).
+bool DepBlockEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_DEP_BLOCK");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
 uint64_t SyncBudgetKey(uint64_t hash, const char* kind, bool frame_exceeded) {
 	uint64_t kind_hash = 1469598103934665603ull;
 	for (const char* p = kind; *p != '\0'; ++p) {
@@ -5343,7 +5353,7 @@ void PipelineCache::NoteProducerSkipped(std::span<const std::pair<uint64_t, uint
 }
 
 bool PipelineCache::SkippedProducerIntersects(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
-	if (ranges.empty()) return false;
+	if (ranges.empty() || !DepBlockEnabled()) return false;
 	const uint64_t frame_key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key;
 	if (frame_key == 0) return false;
 	bool blocked = false;

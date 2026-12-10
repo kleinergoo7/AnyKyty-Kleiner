@@ -653,6 +653,70 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 		return false;
 	}
 
+	{
+		// Workstream B coverage hole: thin-resolved replay bypasses the
+		// record-lambda dependency checks. Decline (fallback to full record
+		// path) when a skipped producer feeds this dispatch's buffers.
+		std::vector<std::pair<uint64_t, uint64_t>> dep_ranges;
+		for (uint32_t r = 0; r < program.info.buffers.size() && r < snapshot.buffers.size(); ++r) {
+			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[r]);
+			if (descriptor.Base48() != 0 && descriptor.GetSize() != 0) {
+				dep_ranges.emplace_back(descriptor.Base48(), descriptor.GetSize());
+			}
+		}
+		const auto& user = snapshot.user_data;
+		for (const auto& window: program.info.dma_windows) {
+			const auto index = static_cast<uint64_t>(window.base_register) - program.user_data_base;
+			if (window.base_register < program.user_data_base || index + 1u >= user.size()) {
+				continue;
+			}
+			const auto base   = user[index] | (uint64_t {user[index + 1u]} << 32u);
+			const auto before = static_cast<uint64_t>(-window.first) + 8u;
+			if (base < before || base > UINT64_MAX - window.last) {
+				continue;
+			}
+			dep_ranges.emplace_back(base - before, before + window.last);
+		}
+		// 817d count-distribution probe (env KYTY_PREFIXSCAN_PROBE=1).
+		if (program.shader_hash == 0x817d9d2f8e73938dull) {
+			static const bool probe_enabled =
+			    std::getenv("KYTY_PREFIXSCAN_PROBE") != nullptr &&
+			    std::getenv("KYTY_PREFIXSCAN_PROBE")[0] != '0';
+			if (probe_enabled) {
+				static std::atomic<uint64_t> probe_seen {0};
+				if (probe_seen.fetch_add(1, std::memory_order_relaxed) % 256 == 0) {
+					for (const auto& [addr, sz]: dep_ranges) {
+						if (sz <= 112) continue;
+						uint32_t w108 = 0;
+						uint32_t w80  = 0;
+						const bool ok108 =
+						    LibKernel::Memory::TryReadGpuCleanBacking(addr + 108, &w108, sizeof(w108));
+						const bool ok80 =
+						    LibKernel::Memory::TryReadGpuCleanBacking(addr + 80, &w80, sizeof(w80));
+						LOGF("[prefixscan-probe] tick=%llu addr=0x%016" PRIx64 " size=%llu word108=%08x(%d) "
+						     "word80=%08x(%d)\n",
+						     static_cast<unsigned long long>(
+						         m_context.GetCommandScheduler().CurrentTick()),
+						     addr, static_cast<unsigned long long>(sz), w108, ok108 ? 1 : 0, w80,
+						     ok80 ? 1 : 0);
+					}
+				}
+			}
+		}
+		if (!dep_ranges.empty() &&
+		    m_context.GetPipelineCache().SkippedProducerIntersects(dep_ranges)) {
+			static std::atomic<uint32_t> thin_dep_logged {0};
+			if (thin_dep_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+				LOGF("GPU: declined thin-resolved dispatch shader 0x%016llx (dependency-blocked: "
+				     "producer skipped)\n",
+				     static_cast<unsigned long long>(program.shader_hash));
+			}
+			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
+			                      program.shader_hash);
+			return false;
+		}
+	}
+
 	CacheComputeDmaBases(input_info.stage);
 	if (bound.uses_dma) {
 		auto& buffer_cache = m_context.GetBufferCache();
