@@ -31,6 +31,24 @@ class GuestGpu;
 
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func);
 
+#if defined(ANYPS5_KYTY)
+// Watchdog snapshot mirror: defined in graphicsRun.cpp, written only by
+// GuestGpu::RecordBlockedWait (same odd/even seqlock protocol as its member
+// slots), read only by KytyBlockedWaitSnapshot_nid_no_patch in EntryGpu.cpp.
+// Declared here because both TUs already include this header (graphicsRun.cpp
+// directly, EntryGpu.cpp via graphicsRun.h); CrashText.hpp stays POD-only for
+// libc. 57 = GuestGpu QueueCount (1 graphics + 7 compute pipes x 8 queues),
+// pinned by the static_assert in RecordBlockedWait.
+struct BlockedWaitMirrorSlot {
+	std::atomic_uint64_t sequence {0};
+	std::atomic_uint64_t address {0};
+	std::atomic_uint64_t reference {0};
+	std::atomic_uint64_t mask {0};
+	std::atomic_uint64_t shape {0};
+};
+extern std::array<BlockedWaitMirrorSlot, 57> g_blocked_wait_mirror;
+#endif
+
 enum class Pm4ProcessResult { Complete, Blocked, Yielded };
 
 enum class ContextStateOperation : uint32_t {

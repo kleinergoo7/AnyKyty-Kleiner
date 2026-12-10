@@ -74,22 +74,19 @@ static thread_local GuestGpu*         g_gpu_state         = nullptr;
 static std::atomic<uint32_t>          g_deferred_labels {0};
 
 #if defined(ANYPS5_KYTY)
-// Watchdog snapshot mirror: TU-static copy of GuestGpu::m_blocked_slots,
-// written by RecordBlockedWait (the sole writer of the member slots) under
-// the same odd/even seqlock protocol, one slot per queue. It lets the
-// free-function accessor at the end of this file (called from libc's
-// fatal-signal handler) read blocked waits with atomics only, without
-// dereferencing a GuestGpu instance whose lifetime a signal cannot pin.
-// 57 = QueueCount (1 graphics + 7 compute pipes x 8 queues); a
-// static_assert in RecordBlockedWait pins this size to QueueCount.
-struct BlockedWaitMirrorSlot {
-	std::atomic_uint64_t sequence {0};
-	std::atomic_uint64_t address {0};
-	std::atomic_uint64_t reference {0};
-	std::atomic_uint64_t mask {0};
-	std::atomic_uint64_t shape {0};
-};
-static std::array<BlockedWaitMirrorSlot, 57> g_blocked_wait_mirror;
+// Watchdog snapshot mirror: extern copy of GuestGpu::m_blocked_slots
+// (type and declaration in commandProcessor.h), written by
+// RecordBlockedWait (the sole writer of the member slots) under the same
+// odd/even seqlock protocol, one slot per queue. It lets the free-function
+// accessor in EntryGpu.cpp (called from libc's fatal-signal handler) read
+// blocked waits with atomics only, without dereferencing a GuestGpu
+// instance whose lifetime a signal cannot pin. The accessor lives in
+// EntryGpu.cpp, not here: this TU is in the hidden-visibility kyty_gpu
+// archive, so a definition here stays local in libSceAgcDriver.prx and
+// libc's weak reference never resolves. 57 = QueueCount (see
+// commandProcessor.h); a static_assert in RecordBlockedWait pins this
+// size to QueueCount.
+std::array<BlockedWaitMirrorSlot, 57> g_blocked_wait_mirror;
 #endif
 
 #if defined(ANYPS5_KYTY)
@@ -4651,45 +4648,8 @@ bool GuestGpu::IsCommandProcessorThread() noexcept {
 
 } // namespace Libs::Graphics
 
-#if defined(ANYPS5_KYTY)
-// Watchdog snapshot accessor for libc's fatal-signal handler (declared in
-// prx/libc/include/CrashText.hpp). Plain free function: libc cannot reach
-// KytyShim::Entry::Gpu(), and this TU cannot be included from libc.
-// Reads only the TU-static mirror atomics (see g_blocked_wait_mirror):
-// lock-free seqlock reads mirroring BlockedWaits, bounded to 3 attempts
-// per queue. Returns the lowest-index queue with a seqlock-consistent,
-// non-zero blocked wait; otherwise a zeroed snapshot with valid=0. No
-// locks, allocations, or logging, so it is async-signal-safe to call.
-extern "C" crash_text::BlockedWaitSnapshot KytyBlockedWaitSnapshot_nid_no_patch() {
-	crash_text::BlockedWaitSnapshot snapshot {};
-	for (std::size_t queue = 0; queue < Libs::Graphics::g_blocked_wait_mirror.size(); queue++) {
-		const auto& slot = Libs::Graphics::g_blocked_wait_mirror[queue];
-		for (int attempt = 0; attempt < 3; attempt++) {
-			const auto before = slot.sequence.load(std::memory_order_acquire);
-			if ((before & 1u) != 0) {
-				continue;
-			}
-			const auto address   = slot.address.load(std::memory_order_relaxed);
-			const auto reference = slot.reference.load(std::memory_order_relaxed);
-			const auto mask      = slot.mask.load(std::memory_order_relaxed);
-			const auto shape     = slot.shape.load(std::memory_order_relaxed);
-			std::atomic_thread_fence(std::memory_order_acquire);
-			if (slot.sequence.load(std::memory_order_relaxed) != before) {
-				continue;
-			}
-			if (address == 0) {
-				break;
-			}
-			snapshot.address   = address;
-			snapshot.reference = reference;
-			snapshot.mask      = mask;
-			snapshot.function  = static_cast<uint32_t>(shape);
-			snapshot.bytes     = static_cast<uint32_t>(shape >> 32u);
-			snapshot.queue     = static_cast<uint32_t>(queue);
-			snapshot.valid     = 1;
-			return snapshot;
-		}
-	}
-	return snapshot;
-}
-#endif
+// KytyBlockedWaitSnapshot_nid_no_patch (watchdog snapshot accessor for
+// libc's fatal-signal handler, declared in prx/libc/include/CrashText.hpp)
+// is defined in EntryGpu.cpp, which reads g_blocked_wait_mirror above:
+// defining it in this hidden-visibility archive TU left it local in
+// libSceAgcDriver.prx, so libc's weak reference resolved to null.

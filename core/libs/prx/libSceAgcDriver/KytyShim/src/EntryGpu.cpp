@@ -1021,9 +1021,14 @@ struct L3ShadowToken {
 // (SubmitDescriptor) for the Phase-2 would-suppress decision. Carries
 // only values proven at stamp time; the drain re-reads the queued token and
 // the ack registry under the token mutex before deciding.
-// Per-walk cap (MINOR-5): candidates past this are dropped into
-// suppress_candidates_overflow instead of growing the vector unboundedly.
-inline constexpr std::size_t kL3MaxSuppressCandidatesPerWalk = 64;
+// Per-walk cap (MINOR-5; TOKEN-OBS: 64 -> 1024): candidates past this are
+// dropped into suppress_candidates_overflow (counter retained) instead of
+// growing the vector unboundedly. The old 64 meant target ordinals 12500+
+// in a giant submit never became candidates. Cost bound: drain scans
+// <=1024 candidates x ring 4096 worst case per submit, only when
+// SUPPRESS+SHADOW envs are on (candidates are collected only when
+// L3SuppressRequested()).
+inline constexpr std::size_t kL3MaxSuppressCandidatesPerWalk = 1024;  // TOKEN-OBS
 struct L3StampedCandidate {
     std::uint64_t packet_addr = 0;
     std::uint64_t submit_serial = 0;
@@ -1168,6 +1173,11 @@ L3AckLookupResult L3ShadowAckLookupLocked(std::uint64_t serial, std::uint32_t or
     return {};
 }
 
+// TOKEN-OBS: forward declaration of the [l3-token-counters] emitter defined
+// below (shared with the decimated drain emission, format unchanged), so the
+// first-mint call site in L3ShadowRecordToken can reuse the same path.
+void L3ShadowLogTokenCounters();
+
 // TOKEN-DERIVE mint = record-all (section 12): every 1x1x1 stub30 dispatch
 // the builder forwards (Cb/src/Dispatch.cpp already gates on shadow+1x1x1)
 // is recorded with its RA and builder-derived data_addr AS-IS. Neither the
@@ -1209,7 +1219,9 @@ void L3ShadowRecordToken(const std::uint32_t* packet, std::uint64_t caller_retur
     }
     state.ring[state.ring_head % L3ShadowState::RingSlots] = token;
     ++state.ring_head;
-    state.minted.fetch_add(1, std::memory_order_relaxed);
+    const bool first_mint = state.minted.fetch_add(1, std::memory_order_relaxed) == 0;  // TOKEN-OBS
+    lock.unlock();  // TOKEN-OBS: release the leaf mutex before emitting; the emitter re-acquires it briefly for the queue_depth snapshot, so emitting here would self-deadlock. No other lock is held at this point (telemetry atomics above are lock-free).
+    if (first_mint) L3ShadowLogTokenCounters();  // TOKEN-OBS: exactly once per process (only the fetch_add returning 0); unreachable when shadow is off (early return above)
 }
 
 // Stamp the oldest still-queued token for this exact packet address with the
@@ -1484,7 +1496,9 @@ std::uint64_t L3SuppressDecisionTotal() {
            state.suppress_fb_ack_present_token_gone.load(std::memory_order_relaxed);
 }
 
-// TOKEN COUNTER EMISSION (EVIDENCE-6791): [l3-token-counters] is emitted from
+// TOKEN COUNTER EMISSION (EVIDENCE-6791; TOKEN-OBS: also emitted once from
+// L3ShadowRecordToken on the minted 0->1 transition, after that path's
+// try_lock is released): [l3-token-counters] is emitted from
 // L3SuppressDrainDecide (EntryGpu submit drain, every 256th drain call when
 // KYTY_L3_BUILDER_SHADOW=1, allocation-free fprintf, leaf lock only for the
 // queue-depth snapshot on that tick). Unlike the CP-side [l3-shadow-token]
@@ -2744,3 +2758,57 @@ extern "C" void AgcDriverLockVulkanLoader_nid_postfix() {
 extern "C" void AgcDriverUnlockVulkanLoader_nid_postfix() {
     KytyShim::Entry::state().vulkanLoader.unlock();
 }
+
+#include "prx/libc/include/CrashText.hpp"
+
+#if defined(ANYPS5_KYTY)
+// Watchdog snapshot accessor for libc's fatal-signal handler (declared in
+// CrashText.hpp, included just above; this TU previously did not include
+// it). Defined here, in a TU linked directly into libSceAgcDriver.prx at
+// default visibility like the AgcDriverL3BuilderShadow*_nid_no_patch
+// tokens above, so it lands in .dynsym and libc.prx's weak reference
+// resolves at load; defining it in graphicsRun.cpp (hidden-visibility
+// kyty_gpu archive) left it a local 't' symbol and the weak reference
+// resolved to null (run 6793: watchdog valid=0). Reads only the extern
+// mirror atomics (Libs::Graphics::g_blocked_wait_mirror, declared in
+// commandProcessor.h, written by GuestGpu::RecordBlockedWait in
+// graphicsRun.cpp): lock-free seqlock reads mirroring BlockedWaits,
+// bounded to 3 attempts per queue. Returns the lowest-index queue with a
+// seqlock-consistent, non-zero blocked wait by value; otherwise a zeroed
+// snapshot with valid=0. No locks, allocations, or logging, so it is
+// async-signal-safe to call. In DLL mode this TU is replaced by DllHost
+// and the accessor is absent there too, so libc's weak reference stays
+// null and CrashReport's valid=0 fallback is preserved unchanged.
+extern "C" crash_text::BlockedWaitSnapshot KytyBlockedWaitSnapshot_nid_no_patch() {
+    crash_text::BlockedWaitSnapshot snapshot {};
+    for (std::size_t queue = 0; queue < Libs::Graphics::g_blocked_wait_mirror.size(); queue++) {
+        const auto& slot = Libs::Graphics::g_blocked_wait_mirror[queue];
+        for (int attempt = 0; attempt < 3; attempt++) {
+            const auto before = slot.sequence.load(std::memory_order_acquire);
+            if ((before & 1u) != 0) {
+                continue;
+            }
+            const auto address   = slot.address.load(std::memory_order_relaxed);
+            const auto reference = slot.reference.load(std::memory_order_relaxed);
+            const auto mask      = slot.mask.load(std::memory_order_relaxed);
+            const auto shape     = slot.shape.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (slot.sequence.load(std::memory_order_relaxed) != before) {
+                continue;
+            }
+            if (address == 0) {
+                break;
+            }
+            snapshot.address   = address;
+            snapshot.reference = reference;
+            snapshot.mask      = mask;
+            snapshot.function  = static_cast<std::uint32_t>(shape);
+            snapshot.bytes     = static_cast<std::uint32_t>(shape >> 32u);
+            snapshot.queue     = static_cast<std::uint32_t>(queue);
+            snapshot.valid     = 1;
+            return snapshot;
+        }
+    }
+    return snapshot;
+}
+#endif
