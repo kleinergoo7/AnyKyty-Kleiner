@@ -549,6 +549,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 						cache.ApplyPartialBufferCopy(descriptor.Base48(), size, *dst, dst_offset);
 						cache.NoteMetaFill(descriptor.Base48(), size, packed_clear, false);
 						native_done = true;
+						m_context.GetCommandScheduler().NoteNativeDispatch();
 						static std::atomic<uint32_t> native_fill_logged {0};
 						if (native_fill_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
 							LOGF("native-backend compute fill: native dispatch addr=0x%016" PRIx64 " size=%llu value=0x%08x gpu_modified=%d\n",
@@ -1055,7 +1056,23 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		                                          m_context.GetCommandScheduler().CurrentTick(), thread_group_x,
 		                                          thread_group_y, thread_group_z);
 		OpTimestamps::Stamp(vk_buffer, op_ts_pair, false);
-		if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
+		// Class R gate (direct dispatches): compute shaders commonly loop over
+		// buffer-resident counts/indices written by an earlier producer this
+		// frame (op-ts capture: 817d9d2f prefix-sum over a garbage count
+		// wedged the ring). In suspect frames the producer may not have run;
+		// skip rather than wedge. Logged throttled; counted via SkipLog.
+		const bool op_ts_suspect = m_context.GetPipelineCache().AnySyncBudgetSkipThisFrame();
+		if (op_ts_suspect) {
+			static std::atomic<uint32_t> direct_suspect_logged {0};
+			if (direct_suspect_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+				LOGF("GPU: skipped direct dispatch shader 0x%016llx groups %ux%ux%u (suspect window; "
+				     "stale/unwritten producer data?)\n",
+				     static_cast<unsigned long long>(program.shader_hash), thread_group_x, thread_group_y,
+				     thread_group_z);
+			}
+			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
+			                      program.shader_hash);
+		} else if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
 		    group_threads <= input_info.wave_size && !input_info.lds_storage) {
 			for (uint32_t z = 0; z < thread_group_z; ++z) {
 				for (uint32_t y = 0; y < thread_group_y; ++y) {
@@ -1071,6 +1088,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 		}
 		OpTimestamps::Stamp(vk_buffer, op_ts_pair, true);
+		if (!op_ts_suspect) {
+			m_context.GetCommandScheduler().NotePm4Dispatch();
+		}
 		if (GpuBreadcrumbs::Enabled()) {
 			GpuBreadcrumbs::Entry entry {};
 			entry.kind       = GpuBreadcrumbs::Kind::Dispatch;
@@ -1471,6 +1491,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 			                      program.shader_hash);
 		} else {
 			vk_buffer.dispatchIndirect(scratch_buffer->Handle(), scratch_offset);
+			m_context.GetCommandScheduler().NotePm4Dispatch();
 		}
 		OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, true);
 	}
@@ -1714,6 +1735,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		                                              cpu_args ? args.z : 0u);
 			OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, false);
 			vk_buffer.dispatchIndirect(dispatch_buffer, dispatch_offset);
+			m_context.GetCommandScheduler().NotePm4Dispatch();
 			OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, true);
 		}
 		if (GpuBreadcrumbs::Enabled()) {

@@ -399,3 +399,116 @@ frozen path on the compile-progress scene (title-band SSIM 1.0000), zero
 skipped operations and zero compile defects in a 120 s seeded run. This is
 loading-scene content — not gameplay and not a performance claim. Next:
 indexed/indirect draws, mesh-as-compute native path, Class R/G diagnosis.
+
+## 13. Amended architectural direction (2026-12-10)
+
+GTA VI is the sole compatibility target; RX 580 Polaris (GFX8) / Mesa RADV
+Linux is the primary platform (Ryzen 7 5800X, 24 GB RAM). L1 (frozen
+renderer fallback) < L2 (GPU-operation HLE, supporting) < L3 (engine-level
+HLE, primary); L4 design-compatible only; L5 out of scope. The text below
+is the controlling amendment set for §§1-12 where they conflict.
+
+
+Date: 2026-12-10. Branch: experimental/engine-native-backend. Supersedes prior
+workstream ordering in the approved plan; incorporates user amendments verbatim
+in intent. Apply to the master plan at checkpoint closure (Milestone M1).
+
+## Amendments (controlling)
+
+1. **L3 engine-function interception is the primary implementation workstream**,
+   not a research task. It progresses from function discovery to independently
+   validated native replacements for: prefix sums, visibility/occlusion,
+   indirect-command generation, meshlet processing. Each replacement must pass
+   differential validation against the frozen renderer path it replaces
+   (pixel/buffer-output equivalence on captured inputs) before becoming the
+   default path, and must be measurable in the AGC/PM4 elimination counters
+   (Milestone M2.5 below).
+2. **Workstream B ultimate guarantee:** producer/consumer correctness is
+   achieved through dependency-aware scheduling, prioritized compilation, and
+   deferred execution. Skipping a dependent operation is temporary diagnostic
+   containment only; no new skip gates. Existing suspect gates are removed as
+   each dependency path lands, with the removal itself validated by op-ts.
+3. **No arbitrary dispatch limits as correctness mechanism.** Replace policy
+   caps with verified, engine-specific workload bounds derived from the
+   identified engine functions (expected group-count ranges, buffer sizes,
+   sentinel invariants). Legitimate work is never truncated: out-of-bounds
+   means proven-invalid inputs (producer dependency violated or cache
+   corruption), which are handled by B/F fixes, not silent clamping. Existing
+   DispatchGuard bounds remain only as device-safety backstops until per-
+   function bounds replace them.
+4. **Polaris/RADV optimization starts immediately, in parallel** with stability
+   work (subgroup/Wave64 efficiency, occupancy/LDS/atomics on the identified
+   kernels, ACO/NIR behavior, VRAM/GTT tiering under 8 GB). Capability-gated;
+   RX 580 (2048SP, GFX8, Mesa RADV Linux) is the primary platform, Ryzen 7
+   5800X / 24 GB RAM the reference CPU.
+5. **Seed auto-merge is configuration-gated:** only merge pipeline caches whose
+   config fingerprint matches (seed format version, driver/device identity,
+   .code store version). Merges are validated (manifest parse + entry checks)
+   and persisted atomically (write temp + rename; never overwrite a good seed
+   with a partial merge). Incompatible caches are quarantined, not merged.
+6. **New explicit milestone gates:** (a) native engine-function interception
+   demonstrated for at least one subsystem end-to-end (prefix-sum or
+   visibility first); (b) measurable elimination of AGC/PM4 processing —
+   counters for submits/draws/dispatches handled natively vs. via PM4
+   translation, reported per validation run, trending to majority-native for
+   the intercepted subsystems.
+7. **Safety:** a single ring timeout stops the individual test run for
+   investigation; no repeated stress loops against a wedged GPU. Screenshot/
+   profile evidence is captured at the stop.
+8. **Subagents:** deployed continuously across the 11 subsystem areas without
+   model/provider restriction; file ownership coordinated per workstream;
+   existing implementations audited before new code (no duplicated infra).
+
+## Workstream architecture (revised ordering)
+
+- **L3 (primary):** engine-function identification → native replacements
+  (render-graph scheduling, geometry submission, meshlet compute, visibility,
+  material binding, texture residency, AOT shader catalog, RT alternatives on
+  Polaris, native sync, resolution control, post passes). First targets, in
+  evidence order: prefix-sum, visibility compaction, indirect-command
+  generation, meshlet processing — the exact functions behind the captured
+  Class R wedges (fb3ca6c727da6121, 817d9d2f8e73938d class).
+- **L2 (supporting):** mesh/task emulation, indirect preparation, detiling,
+  recurring compute (prefix sums/visibility are L3/L2-shared), descriptor/
+  state reconstruction elimination, polling/sync reduction, template caching.
+  L2 exists to serve L3, not as a generic emulator.
+- **B (dependency scheduling):** write-range registry per dispatch; budget
+  skip becomes impossible for registered producers (priority compile +
+  deferred consumer execution instead). Suspect gates removed per-path as B
+  coverage lands.
+- **C (AOT):** config-gated atomic seed merge (Amendment 5); coverage-driven
+  precook toward zero late compiles in covered passes.
+- **E (Polaris):** immediate, parallel (Amendment 4).
+- **F (corruption source):** eviction/coherence audit with op-ts timeline;
+  fixes land in bufferCache/residency, not in consumers.
+- **G (measurement):** actual-3D-FPS only (animated-frame cadence), PM4-
+  elimination counters (Amendment 6), zero-ring/watchdog gates.
+
+## Milestone gates (evidence required)
+
+- M1: checkpoint closure (validate-or-revert direct-dispatch gate from the
+  interrupted 6746 run; orphan-process check; this §13 merged into master
+  plan; STATUS updated) — pushed.
+- M2: dependency scheduling (B) live for indirect/dispatch consumers; suspect
+  gates removed for covered paths; zero ring timeouts in 900 s seed run.
+- M2.5: first L3 native replacement validated differentially + PM4-elimination
+  counters reported (Amendment 6).
+- M3: animated, non-identical consecutive scene frames at steady cadence.
+- M4 (G1): player-controlled gameplay at 3–5 actual FPS.
+- M5: four-toolchain rebuilds, two independent reviews; then G2/G3.
+
+## Preservation (unchanged)
+
+Frozen original renderer as fallback; direct FPKG streaming; <=1 ring timeout
+per test then stop-and-investigate (Amendment 7); no history rewrites;
+private evidence outside public repo; shipped builds KYTY_TESTS_IN_PRX=OFF;
+every skip counted/logged; no fabricated metrics.
+
+## Execution start sequence (on switch to implementation agent)
+
+1. M1 checkpoint closure (above).
+2. Launch subagents: A (L3 discovery, primary), E (Polaris profiling),
+   C (seed merge automation), F (eviction audit), G (counters/harness).
+3. Implement B incrementally behind op-ts validation; L3 replacements per A
+   ranking; D (args sanitization) only where per-function bounds (Amendment 3)
+   justify it.

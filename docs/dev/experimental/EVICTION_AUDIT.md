@@ -1,0 +1,169 @@
+# Eviction audit — non-budget-skip corruption sources (Class R, second source)
+
+**Status:** read-only code audit + design only. No renderer code changed, no GPU run, no build.
+**Repo/branch:** `/home/reng/arch-work/AnyKyty-Kleiner`, `experimental/engine-native-backend` @ `a7d37113df` (+ uncommitted `renderCompute.cpp` suspect gates are in-tree at the lines cited).
+**Inputs:** `CLASS_R_DEEPDIVE.md`, `CLASS_H_CRASH.md` §9, `STATUS.md` tail (seed-base-9 validation `input-0x70726f6741`: zero budget exhaustions, `exhausted=0`, 26 skipped ops, one ring timeout; local VRAM 7.36/8.23 GB).
+**Wedging consumers (op-ts, later runs):** `fb3ca6c727da6121` dispatch-indirect-threads (sentinel-walk + buffer-count loops over input buffers; gate comment `renderCompute.cpp:1478-1481`) and `817d9d2f8e73938d` direct 1×1×1 (prefix-sum over buffer-loaded count at offset 108; gate comment `renderCompute.cpp:1058-1061`).
+
+**Question:** with zero budget skips, how can consumer B observe stale/zero/garbage bytes for a range producer A wrote earlier in the same tick/flip, with no producer skip? Every path below needs **no skip and no eviction failure of the scheduler** — they are coherence/bookkeeping holes in the mirror+tracker layer, amplified by VRAM pressure (local usage > target ⇒ eviction and bind-starvation paths become hot).
+
+## 0. Measured pressure state (6741, seed-9, zero-skip)
+
+From `gameplay/input-0x70726f6741/game.log` (`[kyty-mem]` minute lines + `[kyty-mirror]` 10 s summaries, parsed):
+
+- `local_usage` peaks **7,359,827,968** vs `local_target` **7,152,934,912**, `local_budget` 8,226,676,736; `mirror_bound` 6,712,655,872. `MirrorEviction::Over` (`mirrorEviction.h:56-59`, `usage + Margin(256 MiB) > target`) is therefore permanently non-zero in the wedge window — by ~460 MiB.
+- Age evictions **did run**: 4,962 blocks (64 KiB) unbound in 11 eviction passes across 15 summaries; **0** `mirror block evicted by age reached again` HackNotice lines, **0** unbound reads, **0** starvations, **0** spoiled blocks, **0** `gave back` lines in 6741. (6745: 1 refault line, 6,066 blocks/16 passes; 6744: 24 unbound reads + 1 give-back line. So the refault notice is real but rare/absent in the zero-skip run — absence in 6741 weakens "age-evicted block re-faulted" as *the* 6741 mechanism, not as a class.)
+- 53 window moves, all `(no GPU use yet)` for range `0xb000000000+0x617000001` — unbound-window repacking, not producer data (§3, P6).
+
+So in 6741 eviction was active but the classic refault signature never fired. The remaining paths are quieter: they produce no log at all.
+
+## 1. Lifecycle trace (producer A → consumer B, same tick)
+
+1. **Bind (record time).** A and B bind SSBOs via `NativeStorageBuffer` (`descriptors.cpp:483` → `BufferCache::ObtainRange`/`ObtainReach`/`ObtainRangeWithProvenWrites`). `ObtainSynchronizedRange` (`bufferCache.cpp:2980-3039`): read path syncs CPU-dirty pages CPU→GPU (`SynchronizeRange(false)`, `:2638-2665`); written path marks `m_gpu_modified_ranges` (full range, `:3015`), then `SynchronizeRange(true)` (:3033) which uploads CPU-dirty pages via `UploadWritten` (`memoryTracker.h:699-727`). Small reads (≤16 KiB) can take the stream-buffer fast path instead (:2982-3006, §3 P5).
+2. **Upload.** `ForEachUploadRange` (`memoryTracker.h:468-508`) iterates **tracker-page granularity** (4 KiB `TRACKER_PAGE_SIZE`; `RegionManager::ForEachModifiedRange`, `regionManager.h:442-466`); copies are recorded into the current command buffer at bind time (`UploadCopies`, `bufferCache.cpp:2748-2824`, reads guest backing synchronously at record time, `:2816`). Record order = execution order on the queue.
+3. **GPU execution.** A executes on the graphics queue against the sparse mirror `VkBuffer` at the flat offset (`GuestMirror::Offset`). Writes land in the physical 32 MiB chunk slot (`GuestMirror::Bind`, `guestMirror.cpp:1699-1711` — **no fill/clear on bind**).
+4. **Write bookkeeping (record time, not execution time).** A's bind already marked the range GPU-modified *before* A ran. Sub-page truth is lost: `MarkGpuDirtyUnlessCpuDirty` (`regionManager.h:573-593`) marks tracker GPU-dirty only for pages **not** CPU-dirty (`mask(~m_cpu_dirty)`, :579) — a CPU-dirty page A writes is *not* tracker-GPU-dirty, although `gpu_written`/`gpu_noted` are set (:577-578) and `m_gpu_modified_ranges` (BufferCache-level) covers the full range. `NoteGpuWrites` (`bufferCache.cpp:4983-5023`, used by the indirect-write-tables path `indirectWriteTables.cpp:184`) further restricts marking to **resident** subranges only (:5011-5022).
+5. **Consumer bind.** B's `ObtainRange` repeats step 1. Any page still (or again) CPU-dirty is re-uploaded from guest backing **after** A's recorded dispatch in the same stream — overwriting A's bytes in shared pages. This needs no eviction (§3, P1).
+6. **Eviction (any time).** GC per flip (`RenderContext::RunGarbageCollector` → `BufferCache::RunGarbageCollector`, `bufferCache.cpp:4730-4739`: `Age`+`Fold`, then `EvictOldBlocks`) and pacing during pipeline waits (`EaseMemoryWhileWaiting` → `PaceGuestMirror`, `pipelineCache.cpp:4993-5014`, throttled 500 ms, GPU thread only). `EvictOldBlocks` (`bufferCache.cpp:4868-4900`) → `PickVictims` (`guestMirror.cpp:1113-1190`, via `MirrorEviction::Picker::Pick`, `mirrorEviction.h:234-265`) → `EvictBlocks(runs, age=true)` (:4926-4941): download GPU-modified (`DownloadMemory<true>`, result **discarded**, :4933), `Wait(CurrentTick)` + `WaitPriorityOperations` (:4936-4938), then `ForgetBlocks` (:4943-4969): unmark GPU-modified, **mark whole range CPU-modified** (:4950), clear residency, bump registration epoch, `GuestMirror::Release` (async sparse unbind on binder thread, `guestMirror.cpp:1208-1244`).
+7. **Re-bind.** Next `ObtainRange` → `RequestRange` (`bufferCache.cpp:2490-2575`): retire/release window pins (:2504-2508), `MapWindows` (may reclaim/move/drop windows, `guestMirror.cpp:827-993`), `Use` (:2539), fresh blocks via `NoteRange`+`SetResident(true)` (:2544, :2570) — `SetResident` marks newly-resident blocks CPU-modified via `NotePromotion` (:2591-2596 → :2398-2403) so the following sync uploads guest backing. **If the residency bit never dropped (window moved/dropped, §3 P6) promotion does not fire and no upload happens.**
+
+## 2. Ranked hypotheses for the seed-9 zero-skip wedge
+
+| # | Path | Needs eviction? | Log signature | Fits 6741? |
+|---|---|---|---|---|
+| **P1** | **Dual-dirty page re-upload**: consumer (or any later bind) uploads a CPU-dirty 4 KiB page over producer GPU bytes in the same page | No | **None** | **Prime.** Explains zero-skip + zero-refault + zero-spoiled. Trigger is ordinary ring/args page sharing. |
+| **P2** | **Incomplete download-on-evict** (tracker ∩ `gpu_modified_ranges` intersection; result discarded; `ForgetBlocks` then marks CPU) feeding P1 on re-bind | Yes (age/GC) | None (download size never asserted) | Strong. 6741 age-evicted 4,962 blocks; any missed page becomes stale-on-rebind. Needs P1's upload to manifest. |
+| **P3** | **Spoiled bind window**: binder `Recover` gives up after 1 s grace; recorded consumers read unbound sparse (= zero on RADV) / producer writes lost | Pressure only | `[kyty-mirror] could not allocate…` + spoiled summary | Not in 6741 (0 starvations/spoiled) — **excluded for 6741**, live class at higher pressure. |
+| **P4** | **BDA first-read-zero**: consumer reads via device address before re-bind completes; fault processed next GC | Re-bind after evict | HackNotice `mirror block evicted by age reached again… (first read may be zero)` | 0 in 6741, 1 in 6745. Excluded as 6741's sole mechanism; proven class. |
+| **P5** | **Stream-buffer memo fast path** serving stale guest copy for small indirect args | No | None | Possible contributor for fb3c args (12 B at `renderCompute.cpp:1415`); grid is clamped downstream, so wedge still needs stale *input buffers* (P1/P2). |
+| **P6** | **Window move/drop without residency/upload repair** (stale slot word / missing `NotePromotion`) | Admission pressure | `moved from slot` / `dropped window` lines | 53 moves in 6741 but all unbound windows — low for 6741, latent garbage source for bound windows moved via reclaim. |
+| P7 | Image-heap park/evict + recycled `VkImage` reuse without clear | Pressure | heap stats | Consumers are buffer loops; count-image relevance only. Low. |
+| P8 | `TrimCompleted` / pipeline release | — | — | **Audited clean** for buffer data (§4). |
+
+**Ranking rationale for 6741 specifically:** P3/P4 are *excluded by the run's own counters* (0 starved/spoiled/unbound-reads/refaults). P8 cannot corrupt buffer bytes. P7 does not feed these consumers. P6's moves touched only unbound windows. That leaves **P1 (with or without P2's eviction assist)** as the only path consistent with *all* of: zero skips, active age eviction, 7.3 GB local usage, garbage-but-plausible count at `817d` offset 108, and a sentinel-walk over stale input buffers at `fb3c`. P1 also explains why the Class-R E3 float-like garbage (`0xba812818`) appeared in the *budget-skip* era too: the same overwrite occurs whenever the args page is CPU-dirty at consumer bind, skip or not — the skip era just made the page *always* stale.
+
+## 3. Path-by-path evidence
+
+### P1 — Dual-dirty page upload-over-GPU-write (prime)
+
+- Tracker marking is page-granular and asymmetric: `MarkGpuDirtyUnlessCpuDirty` (`regionManager.h:573-593`) sets GPU-dirty only on `~m_cpu_dirty` pages (:579-588). A page the guest CPU dirtied earlier in the frame and producer A then writes (via SSBO bind marking at `bufferCache.cpp:3012-3038`, or BDA/indirect-writes) is **not** tracker-GPU-dirty.
+- `SynchronizeRange` (`bufferCache.cpp:2638-2665`) uploads every CPU-dirty page in the range for both read (`is_written=false`, early-return only if *no* CPU-dirty, :2639) and written binds. `UploadWritten` (`memoryTracker.h:699-727`) uploads CPU ranges and only marks the rest GPU. Neither consults `m_gpu_modified_ranges` or `WriteTicks` (`bufferCache.cpp:3275-3474`: per-range last-write tick exists and is maintained by `CommitWriteTicks` (:3468-3475) — but sync never compares it against CPU-dirty epoch).
+- Guest CPU fault-write path completes the dual-dirty state: `InvalidateMemory` (`bufferCache.cpp:865-875`) downloads only if the *tracker* says GPU-modified (`memoryTracker.h:50-69`, `IsModified<Gpu>`); a producer-touched-but-tracker-clean page is handed to CPU with no download, CPU writes backing, page stays CPU-dirty.
+- **Same-tick sequence:** A records (bind sync uploads page, clears CPU-dirty, marks GPU in `gpu_modified_ranges` only) → guest CPU writes same 4 KiB page (args ring neighbor, descriptor ring, next-frame header — all share pages with count buffers at page granularity) → page CPU-dirty again → B bind uploads whole page from backing, recorded after A in-stream → A's count at +108 (817d) / input-buffer head (fb3c) replaced by backing bytes. Zero eviction, zero skip, zero log.
+- **Affected:** any compute/draw whose producer and consumer share a 4 KiB tracker page with CPU-writable neighbors — i.e. essentially all small control buffers (counts, args, sentinel heads). `fb3c` args via `ObtainRange(args_addr, 12, false)` (`renderCompute.cpp:1414-1415`) hit the read variant directly.
+- **Visibility:** op-ts names B only; breadcrumbs are record-time (no data); no counter increments. Invisible without §5 instrumentation.
+
+### P2 — Incomplete download on eviction, then CPU-mark + re-upload
+
+- `CollectDownloadCopies` (`bufferCache.cpp:580-615`) copies only `trackerGpuDirty ∩ m_gpu_modified_ranges` (:583-599). Pages producer-touched but tracker-clean (P1's precondition) yield **zero-copy segments silently**; `DownloadMemory` returns `false` on empty copies (:631-633) and `EvictBlocks` discards the result (`(void)DownloadMemory<true>(…)`, :4933).
+- `ForgetBlocks` then unmarks both sets and marks the *entire* run CPU-modified (:4948-4950) — destroying the evidence and guaranteeing the next sync re-uploads guest backing over the lost bytes.
+- `GiveBackBlocks` (`bufferCache.cpp:4786-4828`, starved/spoiled/admit relief) is worse: it picks "clean" victims via `IsRegionGpuModified`+`gpu_modified_ranges` (:4792-4798) and calls `ForgetBlocks` **with no download at all** (:4820), waiting only for the last *submitted* tick (:4817-4819) — producer writes recorded-but-unsubmitted in the current tick are not waited for. A P1-dual-dirty page reads as "clean" here.
+- `NoteGpuWrites` resident-only marking (:5011-5022) adds a second miss source: BDA/indirect writes to blocks not resident at marking time never enter either set.
+- **Trigger:** `Over>0` (6741: permanent, §0) + GC/pacing eviction (`EvictOldBlocks`, :4868-4900) with `KeepRefaultedBlocks` (:4894) as the only content guard — and refault protection itself expires after `YoungMs*3` ≈ 9 s (`NoteRefaultedBlocks`, :2173-2195; `IsRefaultedBlock`, :2211-2221) and is *cleared* by `ForgetRefaultedBlocks` on every forget (:2197-2209).
+- **Visibility:** mirror summaries count blocks/evictions, never bytes-downloaded vs bytes-GPU-modified. P2 is invisible in existing logs.
+
+### P3 — Spoiled/starved bind (excluded in 6741, proven class)
+
+- Binder `Allocate` (`guestMirror.cpp:1415-1509`) fails when VMA chunks can't grow (local target exceeded; spill to host allocator attempted :1474-1488). `Recover` (:1511-1564) sets `m_starved`, waits `StarveGraceNs`=1 s (:1538), then `Bind` spoils the remainder (:1691-1697 `Spoil(block, fresh)`).
+- `RelieveGuestMirror` (`bufferCache.cpp:4746-4768`) logs the consequence verbatim: *"the operations recorded meanwhile saw them unbound, they are uploaded again on their next request"* (:4755-4757). Sparse-unbound reads return zero (RADV); sparse-unbound writes are dropped and only recorded in the fault bitmap.
+- **Visibility:** loud (`could not allocate`, starvation counters). 6741: none. Keep as pressure-ceiling hazard: at 7.9 GB sustained (later runs) this is the first path to arm.
+
+### P4 — Device-address fault first-read-zero (proven, rare)
+
+- `CacheFaultedMemory` (`bufferCache.cpp:2256-2265`) HackNotice text: *"a shader read that memory before its block was bound again (first read may be zero)"* (:2259-2261). Faults are drained only at GC (`ProcessFaultBuffer`, `faultManager.cpp:105-124`; called from `RenderContext::RunGarbageCollector` only when `m_fault_process_pending`, `renderContext.cpp:1749-1753`) — i.e. the zero read already executed.
+- Age-eviction eligibility itself is sound against *recorded* uses (pending bits excluded in `Collect`, `mirrorEviction.h:83`; `FilterAgeVictims` drops pending, `guestMirror.cpp:1192-1206`; BDA uses refreshed via `ProcessUseBuffer(true)` before eviction, `bufferCache.cpp:4889-4892`, `faultManager.cpp:254-261`) — but a block whose last use is a *future* consumer (producer wrote it frames ago, consumer binds it this tick via descriptor without `RequestRange` until bind) has an old stamp. Relaxed pacer (`mirrorEviction.h:319`: `cutoff = max(Cutoff, Recent())` when `GuestMirrorEarlyEviction` — off by default, `bufferCache.cpp:72-84`) shrinks the floor from 3 s (`YoungMs`, :20) to "unused since last fold".
+- **Visibility:** HackNotice (rate-limited upstream). 6741: 0 — so P4 alone cannot explain 6741; it remains the documented failure mode of the same eviction machinery.
+
+### P5 — Stream-buffer small-range memo (fb3c args contributor)
+
+- `ObtainSynchronizedRange` fast path (`bufferCache.cpp:2982-3006`): size ≤ `CACHING_PAGESIZE`, tracker-not-GPU-modified, memo hit on `(vaddr,size,DrawWindow,StreamBuffer lap,GpuWriteGeneration)` → returns previously streamed copy of **guest backing** (`StreamGuestData`, :2826-2844).
+- `GpuWriteGeneration()` is the global `GpuWriteEpochTracker` generation (`bufferCache.h:323`), bumped by `NoteGpuWrites`/written `ObtainRange` — **not** by BDA writes whose marking is deferred to `ProcessWriteBuffer` at GC (`renderContext.cpp:1773-1778`) or host-view-import stores. A producer BDA write followed by a memoized consumer args read in the same tick can therefore serve the pre-producer backing copy to `IndirectThreadPass::Record` (`renderCompute.cpp:1450`), which clamps the grid from stale args. The grid clamp bounds work, but fb3c's wedge is a *data* loop (sentinel walk over input buffers), so P5 is at most a contributor; the input-buffer staleness still needs P1/P2.
+- Stream ring wrap itself is guarded (`WaitPendingOperations`, `streamBuffer.cpp:566-587`; wrap fallback retains dedicated temps for cache lifetime, `bufferCache.cpp:736-740, 2940-2951`) — audited sound.
+
+### P6 — Window move/drop admission (latent)
+
+- `MapWindows` (`guestMirror.cpp:827-993`) can move windows between slots and drop unbound ones (`Disown` only, :857-865 — no download, no CPU-mark, no residency-word repair). Direct moves are restricted to unbound windows (`droppable`, :845; log confirms `(no GPU use yet)`), and bound windows go through `PlanReclaim`→`ReclaimMirrorWindows`→`EvictBlocks`+`WaitIdle` (`bufferCache.cpp:4902-4914`) — safe modulo P2.
+- Residual hole: after a move/drop, `RequestRange`'s `Owned()` early-return (`bufferCache.cpp:2540-2542`) can skip the `SetResident(true)`/`NotePromotion` upload-marking (:2570, :2591-2596) for a range whose residency bits were never cleared — consumer then reads the recycled slot's previous tenant bytes (`Bind` never clears, `guestMirror.cpp:1699-1711`; slot free-lists reused in `Allocate` :1433-1440, `Free` :1837-1841). Requires a bound→moved transition 6741 didn't exhibit; latent.
+- Current-tick pins do **not** protect windows from repacking by design (`mirrorWindowTable.cpp:62-69`: pin protects only if `tick <= submitted`; `ReleasePendingPins` :96-113; `RequestRange` calls both at `bufferCache.cpp:2504-2508`). Any same-tick producer window is movable by a later same-tick admission — protection rests entirely on `EvictBlocks`' download (P2).
+
+### P7 — Image heap / recycled images (low for these consumers)
+
+- Heap parking excludes GPU-modified/bound/shader-written images (`Parkable`, `imageHeap.cpp:3421-3438`; `EvictUnread`→`CanRetireCleanTexture`, `textureCache.cpp:6468-6478,6515-6526`); sweep eviction is two-snapshot confirmed with `refs!=0` excluded (`imageHeap.cpp:2056-2164`). Sound *if* `IsGpuModified` marking is complete — same marking-completeness caveat as P2.
+- `Vma` recycled-image reuse (`vma.cpp:593-607`, pool caps :49-50, graveyard :848-853) hands a previous tenant's `VkImage` with **no clear** — the known count-image R2-d candidate. Relevant if fb3c/817d inputs include heap images; prompt evidence says input *buffers*, so ranked low here. `TrimRecycledImages` pressure path (`textureCache.cpp:6463-6465`) only frees the pool.
+
+### P8 — TrimCompleted / pipeline release (audited clean for buffer data)
+
+- `CommandPool::TrimCompleted` (`commandScheduler.cpp:98-122`) resets/frees only buffers with `tick <= KnownGpuTick` (completed), keeps ≥`GrowStep` trailing buffers, and the open deferred buffer carries `UINT64_MAX` (`CommitDeferred` :88-91, sentinel check in `Retire` :93-96) — in-use ranges cannot be released. KnownGpuTick staleness would delay, not corrupt.
+- Pipeline destroys cover only never-served duplicates and `~PipelineCache` retired handles (`pipelineCache.cpp:3088-3091, 3125-3154`); stream-recorded handles are pinned (CLASS_H §9.3). Their only buffer-data relevance is timing: `EaseMemoryWhileWaiting`→`PaceGuestMirror` during consumer pipeline waits (§1 step 6) — covered under P2's trigger, not a release-path defect.
+
+## 4. Trigger summary (pressure thresholds)
+
+| Gate | Condition | Site |
+|---|---|---|
+| Age eviction `Over` | `usage + 256 MiB > local_target` (target ≈ budget − reserve, `localMemoryBudget.cpp:89-95,116`; 6741: ~460 MiB over) | `mirrorEviction.h:17,56-59` |
+| Age floor | block stamp `< now−3000 ms` (`YoungMs`); relaxed: unused since last fold | `mirrorEviction.h:20,54,291-294,319` |
+| Pacer due | ≥1 s since check, or pressured + ≥64 MiB fresh + ≥100 ms (`RushBytes/RushNs`) | `mirrorEviction.h:19,23,302-305` |
+| Mirror bound limit | 4 GiB default (3 GiB early), local+spilled | `bufferCache.cpp:89-101` |
+| Admit give-back | `usage + growth + Margin > min(target,budget)` | `bufferCache.cpp:4830-4866` |
+| Starve/spoil | chunk `Allocate` fails after spill tries; grace 1 s | `guestMirror.cpp:1447-1509,1511-1564` |
+
+P1 needs **none** of these — it arms at any pressure, which is why it fits a zero-skip, moderate-pressure run. P2 arms whenever `Over>0`. P3/P4 arm at the top of the pressure range.
+
+## 5. Fix designs (design only — no code in this workstream)
+
+**F1. Download-before-upload arbitration for dual-dirty pages (kills P1+P2).**
+In `SynchronizeRange`/`UploadWritten`, treat a page that is in `m_gpu_modified_ranges` with `WriteTicks.Latest > cpu_dirty_epoch_tick` as GPU-owned: download it to backing first (existing `DownloadMemory`/`ReadMemory` path), clear CPU-dirty, and skip the upload for that page. Symmetrically in `CollectDownloadCopies`, union tracker-GPU-dirty with `m_gpu_modified_ranges` (authoritative at BufferCache level) instead of intersecting. Assert in `EvictBlocks`: downloaded bytes must cover `gpu_modified_ranges ∩ range`; on shortfall, fall back to downloading the `gpu_modified_ranges` set directly and *never* let `ForgetBlocks` mark undownloaded pages CPU-modified. This makes P2's silent loss impossible and removes P1's overwrite.
+
+**F2. Producer-output pinning until tick consumers complete (kills P2/P6 eviction-during-tick).**
+Extend the existing window-pin machinery (`MirrorWindowTable::PinUntil`, `mirrorWindowTable.cpp:78-81`) from *moves* to *eviction*: `PickVictims`/`GiveBackBlocks`/`EvictOldBlocks` must exclude blocks whose last write tick is ≥ oldest-unretired tick (current recording tick and submitted-but-unfinished ticks), regardless of age stamp. Concretely: maintain a `RangeSet` of ranges written since `KnownGpuTick` (fed by `NoteWrite`/`m_pending_writes` + `WriteTicks`); `FilterAgeVictims`-style subtraction before `EvictBlocks`. Age eviction then only touches ranges idle for ≥1 completed flip *and* ≥`YoungMs`. `GiveBackBlocks` (no-download path) must apply the same exclusion plus its existing clean check.
+
+**F3. Eviction exclusion window (cheap partial F2).**
+Pacer/GC: blocks with `WriteTicks.Latest >= CurrentTick-1` are ineligible even under the relaxed cutoff; disable `Recent()` relaxation for such blocks (`mirrorEviction.h:319`). Bounds worst-case staleness to one flip while keeping pressure relief within ~2 flips of data death.
+
+**F4. Spoil elimination (kills P3 zero-reads).**
+`Recover` must not spoil ranges with recorded consumers: before spoiling, force give-back of cold blocks (already partially done via `RelieveGuestMirror`) with **unbounded** wait when the pending bind's range intersects `m_gpu_modified_ranges` or the current tick's recorded descriptors; alternatively make `SubmitGuestMirror`'s gate fail the submit into a re-recordable error instead of silently executing against unbound sparse. Minimum viable: in `ObtainRange`, if `!GuestMirror::Requested(range)` after `RequestRange` (spoiled), stall and re-request rather than returning an unbound offset.
+
+**F5. BDA fault read-after-bind ordering (kills P4).**
+Process fault buffer *before* recording any dispatch whose BDA reach intersects a refaulted block (drain is already host-side and synchronous; it is only scheduled at GC). Cheaper: in `PrepareShaderBda`/`CacheDmaBases` paths, if `IsRefaultedBlock(reach)` then `ProcessFaultBuffer()` inline before bind. Converts first-read-zero into a bind-then-read.
+
+**F6. Stream memo hardening (kills P5).**
+Fast path must also require `!m_gpu_modified_ranges.Intersects(vaddr,size)` and no pending `WriteTicks` for the range (not just tracker-GPU-clean + global generation). Same check in `FindStreamCopy` (`bufferCache.cpp:2875-2887`).
+
+**F7. Bind-time zero-fill safety net (last-resort garbage→zero conversion).**
+In `GuestMirror::Bind` (`guestMirror.cpp:1660-1743`), when a recycled slot is bound for a block with no upload recorded this tick (no `NotePromotion` CPU-mark coverage), `vkCmdFillBuffer` zero the slot segment in the bind command stream. Turns any residual recycled-tenant garbage into a zero count (consumer skips loops) instead of a wedge. Cost: one fill per genuinely-fresh block under pressure only.
+
+**F8. Coherence barrier audit (not the missing piece).**
+Producer→consumer on the same queue is already ordered by stream order + deferred shader barriers (`descriptors.cpp:3007-3049`); H2's rebind covers bind/draw splits. The failures above are **host record-time upload-ordering** bugs, not GPU barrier bugs — no additional `pipelineBarrier` fixes P1/P2. Do not spend the fix budget there.
+
+## 6. Minimal instrumentation for the next run (discriminate P1 vs P2 vs P4)
+
+Goal: name the exact bytes B saw vs A wrote, for fb3c/817d input buffers, without perturbing timing enough to hide the wedge (env-gated, sampled).
+
+**Phase 1 — learn the guest addresses (one run, logging only).**
+At `NativeStorageBuffer` (`descriptors.cpp:467-484`) and at `DispatchIndirectThreads` args obtain (`renderCompute.cpp:1414-1415`), when the consuming shader is `fb3ca6c727da6121`/`817d9d2f8e73938d` (hashes already extracted via `program.shader_hash` at both sites), log per buffer: `{shader, tick, vaddr, size, written, reach}`. Buffer descriptors are guest-side (`ShaderBufferResource` source address/size via `PreparedBindings::BufferSource`, `descriptors.cpp:450`); the log line is the hook — no new plumbing. Addresses are expected stable across runs (args ring base is fixed in this title, cf. `0x106c007b80` slot in CLASS_R_DEEPDIVE E3).
+
+**Phase 2 — watchpoints on those ranges (env `KYTY_BUFFER_WATCH=addr:size,addr:size`).**
+All hooks inside `BufferCache` (existing APIs, no new surfaces):
+- `SynchronizeRange` upload copies (`bufferCache.cpp:2650-2659`): if a copy intersects a watched range, log `{tick, is_written, copy_addr/size, tracker CpuModified?, gpu_modified_ranges intersect?, WriteTicks.Latest}` — **P1 fires here**: an upload to a watched range whose `Latest` write tick is after the page's CPU-dirty epoch, with no eviction between.
+- `EvictBlocks`/`ForgetBlocks`/`GiveBackBlocks` (`bufferCache.cpp:4926-4969, 4786-4828`): if victims intersect watched range, log `{reason, download_bytes_copied, gpu_modified_bytes_in_range}` — **P2 fires** iff `download_bytes < gpu_modified_bytes`.
+- `CacheFaultedMemory` (`bufferCache.cpp:2256-2265`): existing HackNotice + watched-intersect flag — **P4 discriminator** (already counted; just add range).
+- `ObtainSynchronizedRange` fast path (`bufferCache.cpp:2982-3006`): log memo hits on watched ranges with `GpuWriteGeneration` — **P5 discriminator**.
+- Post-producer verification readback (the decisive datum): when a watched range's `WriteTicks` advances to a new tick (producer recorded), schedule a deferred `ReadMemory` of the watched dword(s) (for 817d: count at `base+108`; for fb3c: first 64 B of each input buffer) after that tick completes (`DeferPriorityOperation` on the range, `commandScheduler.cpp:471-474`), and log `{tick, value}`. Compare against the value B's bind uploaded (P1 log) and against guest backing. Three-way compare names the corrupting transition in one run.
+
+State queries needed are all existing public/`BufferCache`-internal APIs: `IsRegionCpuModified`/`IsRegionGpuModified`/`HasGpuDirtyBytes` (`bufferCache.h:223-227`), `GuestMirror::Requested/Ready/Owned/IsBound` (`guestMirror.h:273-318`), `WriteTicks::Latest` via `ReadAheadSize`'s existing pattern (`bufferCache.cpp:2136-2147`), `m_gpu_modified_ranges.Intersects` (locked by `m_readback_state_mutex`, as at :4796-4797). `IsResident` is private (:2392) — the watch code lives inside `BufferCache.cpp`, so no access change needed.
+
+**Decision table:** upload-over-watched-after-producer ⇒ P1 (fix F1). Eviction with partial download ⇒ P2 (F1+F2). Refault notice on watched range before consumer tick ⇒ P4 (F5). Memo hit with stale generation ⇒ P5 (F6). None fire but value still garbage ⇒ escalate to P6/F7 watch (log `MapWindows` moves/drops intersecting watched windows, `guestMirror.cpp:849-866`).
+
+## 7. Evidence pointers
+
+- Wedges: `renderCompute.cpp:1058-1064` (817d gate), `:1478-1491` (fb3c gate); hang files `gameplay/input-0x70726f6741/hang/device-lost-*-tick44853.txt` (last-finished 817d, markers unreliable), op-ts captures per STATUS tail.
+- Pressure/eviction counts: `input-0x70726f6741/game.log` `[kyty-mem]`/`[kyty-mirror]` summaries (parsed in §0); `localMemoryBudget.cpp:89-116`; `mirrorEviction.h:17-24,56-59,275-322`.
+- P1: `regionManager.h:573-593`; `memoryTracker.h:50-69,468-508,699-727`; `bufferCache.cpp:865-875,2638-2665,2980-3039,3275-3475`.
+- P2: `bufferCache.cpp:580-615,4786-4828,4868-5000` (4926-4969 Evict/Forget).
+- P3: `guestMirror.cpp:1415-1564,1660-1743`; `bufferCache.cpp:4746-4768`.
+- P4: `bufferCache.cpp:2173-2265`; `faultManager.cpp:105-124,254-261`; `mirrorEviction.h:75-90`; `guestMirror.cpp:1113-1206`.
+- P5: `bufferCache.cpp:2875-2904,2982-3006`; `streamBuffer.cpp:478-587`.
+- P6: `guestMirror.cpp:827-993,1208-1244,1837-1841`; `mirrorWindowTable.cpp:33-113`; `bufferCache.cpp:2490-2575,4902-4924`.
+- P7/P8: `imageHeap.cpp:2037-2167,3421-3539`; `textureCache.cpp:6395-6526`; `vma.cpp:42-62,593-607,848-868`; `commandScheduler.cpp:84-122,372-412`; `pipelineCache.cpp:4993-5014`.
+
+*No files changed by this workstream except this report. No builds, no GPU runs.*

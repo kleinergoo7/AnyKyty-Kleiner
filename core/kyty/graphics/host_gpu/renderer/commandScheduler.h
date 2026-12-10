@@ -133,6 +133,37 @@ public:
 		m_frame_point_hook_data = userdata;
 	}
 
+	// PM4-elimination counters (Amendment 6 milestone gate): process-wide,
+	// always-on relaxed atomics measuring how much submit/draw/dispatch work
+	// the native backend handles instead of the PM4 translation/replay path.
+	// Submits are counted automatically in QueueSubmit (see .cpp); draws and
+	// dispatches are counted by the Note* calls below, because the native
+	// and frozen emit arms live in renderDraw/renderCompute/swapchain, which
+	// this change does not own.  Exact wiring sites: docs/dev/experimental/
+	// PM4_COUNTERS.md.  Counters are cumulative for the process lifetime.
+	struct Pm4EliminationCounters {
+		uint64_t pm4_submits       = 0;
+		uint64_t native_submits    = 0;
+		uint64_t pm4_draws         = 0;
+		uint64_t native_draws      = 0;
+		uint64_t pm4_dispatches    = 0;
+		uint64_t native_dispatches = 0;
+	};
+
+	[[nodiscard]] static Pm4EliminationCounters Pm4EliminationSnapshot() noexcept;
+	[[nodiscard]] Pm4EliminationCounters        Pm4Counters() const noexcept {
+		return Pm4EliminationSnapshot();
+	}
+
+	// Called once per native-backend draw/dispatch/composite recorded into
+	// this scheduler's current submission.  Native calls also mark the next
+	// QueueSubmit on this scheduler as a native submit.
+	void NoteNativeDraw(uint64_t count = 1) noexcept;
+	void NotePm4Draw(uint64_t count = 1) noexcept;
+	void NoteNativeDispatch(uint64_t count = 1) noexcept;
+	void NotePm4Dispatch(uint64_t count = 1) noexcept;
+	void NoteNativeComposite() noexcept;
+
 private:
 	friend struct VramBudgetTestAccess;
 	void QueueOperation(Common::UniqueFunction<void>&& operation);
@@ -196,6 +227,7 @@ private:
 	enum class SubmitStage : uint32_t { None, QueueLock, Submit, WaitGates };
 	void        EnterRecord(RecordStage stage, uint64_t tick) noexcept;
 	void        EnterSubmit(SubmitStage stage, uint64_t tick) noexcept;
+	void        MaybeLogPm4Elimination() noexcept;
 	static void WriteSnapshot(void* self, std::FILE* file);
 	void PriorityOperationsThread(std::stop_token stop);
 	void UpdateOldestPriorityTick() noexcept KYTY_REQUIRES(m_operation_mutex);
@@ -254,6 +286,9 @@ private:
 	void*                          m_submit_hook_data = nullptr;
 	FramePointHook                 m_frame_point_hook      = nullptr;
 	void*                          m_frame_point_hook_data = nullptr;
+	// Native ops noted since this scheduler's last counted submit; claimed
+	// (exchanged for zero) by QueueSubmit.  See Pm4EliminationCounters.
+	std::atomic<uint64_t>          m_pm4_native_ops_pending {0};
 	FrameGpuTimer*                 m_frame_timer      = nullptr;
 #if defined(ANYPS5_KYTY)
 	Common::AnnotatedMutex      m_flip_mutex;

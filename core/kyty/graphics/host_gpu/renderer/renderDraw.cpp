@@ -3876,6 +3876,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		    NativeDrawEnsure(m_context.GetGraphics())) {
 			native_done = NativeDrawRecord(buffer, pipeline, *m_draw_targets, draw, emit);
 			if (native_done) {
+				m_context.GetCommandScheduler().NoteNativeDraw();
 				static std::atomic<uint32_t> native_draw_logged {0};
 				if (native_draw_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
 					LOGF("rage-native draw: native opaque draw vertices=%u instances=%u indexed=%d\n",
@@ -3891,6 +3892,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			}
 		}
 		if (!native_done && !pipeline_null) {
+			m_context.GetCommandScheduler().NotePm4Draw();
 			vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 		}
 		m_context.NoteFirstGuestCommand(false);

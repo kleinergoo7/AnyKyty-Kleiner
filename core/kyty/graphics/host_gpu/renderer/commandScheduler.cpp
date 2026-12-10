@@ -4,6 +4,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/frameProfile.h"
+#include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/timer.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -19,6 +20,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cinttypes>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -33,6 +35,22 @@
 namespace Libs::Graphics {
 
 static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
+
+namespace {
+
+// PM4-elimination counters (Amendment 6): process-wide across every
+// CommandScheduler instance (graphics + present), always on, relaxed atomics,
+// no allocation.  See CommandScheduler::Pm4EliminationCounters.
+std::atomic<uint64_t> g_pm4_submits {0};
+std::atomic<uint64_t> g_native_submits {0};
+std::atomic<uint64_t> g_pm4_draws {0};
+std::atomic<uint64_t> g_native_draws {0};
+std::atomic<uint64_t> g_pm4_dispatches {0};
+std::atomic<uint64_t> g_native_dispatches {0};
+std::atomic<uint64_t> g_pm4_elim_last_log_ns {0};
+constexpr uint64_t    Pm4ElimLogIntervalNs = 10'000'000'000ull;
+
+} // namespace
 
 CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemaphore& master)
     : m_graphics(graphics), m_master(master) {
@@ -174,6 +192,61 @@ void CommandScheduler::EnterSubmit(SubmitStage stage, uint64_t tick) noexcept {
 	m_submit_tick.store(tick, std::memory_order_relaxed);
 	m_submit_since.store(Common::SteadyNs(), std::memory_order_relaxed);
 	m_submit_stage.store(static_cast<uint32_t>(stage), std::memory_order_release);
+}
+
+CommandScheduler::Pm4EliminationCounters CommandScheduler::Pm4EliminationSnapshot() noexcept {
+	return {.pm4_submits       = g_pm4_submits.load(std::memory_order_relaxed),
+	        .native_submits    = g_native_submits.load(std::memory_order_relaxed),
+	        .pm4_draws         = g_pm4_draws.load(std::memory_order_relaxed),
+	        .native_draws      = g_native_draws.load(std::memory_order_relaxed),
+	        .pm4_dispatches    = g_pm4_dispatches.load(std::memory_order_relaxed),
+	        .native_dispatches = g_native_dispatches.load(std::memory_order_relaxed)};
+}
+
+void CommandScheduler::NoteNativeDraw(uint64_t count) noexcept {
+	if (count == 0) return;
+	g_native_draws.fetch_add(count, std::memory_order_relaxed);
+	m_pm4_native_ops_pending.fetch_add(count, std::memory_order_relaxed);
+}
+
+void CommandScheduler::NotePm4Draw(uint64_t count) noexcept {
+	if (count == 0) return;
+	g_pm4_draws.fetch_add(count, std::memory_order_relaxed);
+}
+
+void CommandScheduler::NoteNativeDispatch(uint64_t count) noexcept {
+	if (count == 0) return;
+	g_native_dispatches.fetch_add(count, std::memory_order_relaxed);
+	m_pm4_native_ops_pending.fetch_add(count, std::memory_order_relaxed);
+}
+
+void CommandScheduler::NotePm4Dispatch(uint64_t count) noexcept {
+	if (count == 0) return;
+	g_pm4_dispatches.fetch_add(count, std::memory_order_relaxed);
+}
+
+void CommandScheduler::NoteNativeComposite() noexcept {
+	// No dedicated composite counter in the Amendment 6 set: a native present
+	// marks its (present-scheduler) submit as native in QueueSubmit.
+	m_pm4_native_ops_pending.fetch_add(1, std::memory_order_relaxed);
+}
+
+void CommandScheduler::MaybeLogPm4Elimination() noexcept {
+	// Same switch and 10 s cadence as the SubmitStats periodic summary.
+	if (!SubmitStats::Enabled()) return;
+	const auto now  = Common::SteadyNs();
+	auto       last = g_pm4_elim_last_log_ns.load(std::memory_order_relaxed);
+	if (now < last || now - last < Pm4ElimLogIntervalNs) return;
+	if (!g_pm4_elim_last_log_ns.compare_exchange_weak(last, now, std::memory_order_relaxed)) return;
+	const auto   counters = Pm4EliminationSnapshot();
+	const uint64_t native = counters.native_submits + counters.native_draws + counters.native_dispatches;
+	const uint64_t pm4    = counters.pm4_submits + counters.pm4_draws + counters.pm4_dispatches;
+	const double   total  = static_cast<double>(native + pm4);
+	const double   pct    = total == 0.0 ? 0.0 : 100.0 * static_cast<double>(native) / total;
+	LOGF("[kyty-pm4-elim] native_submit=%" PRIu64 " pm4_submit=%" PRIu64 " native_draw=%" PRIu64
+	     " pm4_draw=%" PRIu64 " native_disp=%" PRIu64 " pm4_disp=%" PRIu64 " native_pct=%.1f%%\n",
+	     counters.native_submits, counters.pm4_submits, counters.native_draws, counters.pm4_draws,
+	     counters.native_dispatches, counters.pm4_dispatches, pct);
 }
 
 void CommandScheduler::WriteSnapshot(void* self, std::FILE* file) {
@@ -871,6 +944,16 @@ void CommandScheduler::QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit,
                                    const std::source_location& where) {
 	KYTY_FRAME_STAGE(Submit);
 	Common::FrameProfile::Count(Common::FrameProfile::Counter::Submits);
+	if (buffer != nullptr) {
+		// PM4-elimination submit classification (proxy, see PM4_COUNTERS.md):
+		// a submit carrying at least one noted native op counts once as a
+		// native submit, every other command-bearing submit as PM4.  Signal-
+		// only submits (null buffer) are not counted.  QueueSubmit is the
+		// single choke point for the immediate Submit and deferred
+		// SubmitRecorded paths.
+		const bool native = m_pm4_native_ops_pending.exchange(0, std::memory_order_relaxed) != 0;
+		(native ? g_native_submits : g_pm4_submits).fetch_add(1, std::memory_order_relaxed);
+	}
 	auto& graphics = m_graphics;
 	EXIT_IF(graphics.queue == nullptr);
 	const auto submission_id = GpuBreadcrumbs::Enabled() ? GpuBreadcrumbs::NewSubmissionId() : 0;
@@ -942,6 +1025,7 @@ void CommandScheduler::QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit,
 	m_master.NoteSubmitted(tick, std::span(submit.wait_semaphores.data(), submit.num_wait_semaphores),
 	                       std::span(submit.wait_ticks.data(), submit.num_wait_semaphores));
 	m_submitted_tick.store(tick, std::memory_order_release);
+	MaybeLogPm4Elimination();
 #if defined(ANYPS5_KYTY)
 	if (m_flips_pending.load(std::memory_order_acquire)) {
 		{
