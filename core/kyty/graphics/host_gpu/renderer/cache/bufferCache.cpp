@@ -579,6 +579,78 @@ void BufferCache::RecordReadbackTraceState(ReadbackTrace& trace, uint64_t addres
 
 void BufferCache::CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vector<vk::BufferCopy>& copies,
                                         uint64_t& total_size, const InFlightReadback* reserve_inflight) {
+	// F2b (EVICTION_AUDIT.md §9): NoteGpuWrites now tracks BDA/indirect writes
+	// to non-resident ranges in m_gpu_modified_ranges, so a download query can
+	// legitimately cover segments with no contiguous mirror slot. Fault those
+	// segments in first, exactly as CacheFaultedMemory does for retired blocks
+	// (EnsureRangeContents = RequestRange + SynchronizeRange(false)): a fresh
+	// block is promoted CPU-modified and its guest backing is uploaded before
+	// the copy below is recorded, so the copy reads backing bytes rather than
+	// a recycled slot tenant, and a still-bound stale-residency segment keeps
+	// its slot bytes. The pre-pass runs without m_readback_state_mutex held
+	// (RequestRange may reclaim windows, which re-enters this function through
+	// EvictBlocks/DownloadMemory); the thread-local guard bounds that
+	// re-entry to the plain copy path, and the snapshot is taken under the
+	// lock so nested downloads that already subtracted a segment are not
+	// double-counted (the main pass re-reads the set under the lock).
+	{
+		thread_local bool faulting_in = false;
+		if (!faulting_in && size != 0 && GuestRange {vaddr, size}.Valid()) {
+			std::vector<std::pair<uint64_t, uint64_t>> tracked;
+			{
+				std::lock_guard readback_lock(m_readback_state_mutex);
+				m_gpu_modified_ranges.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t end) {
+					tracked.emplace_back(begin, end);
+				});
+			}
+			std::vector<std::pair<uint64_t, uint64_t>>                                  repair;
+			const uint64_t                                                           span_begin = m_guest_mirror->Base();
+			const uint64_t                                                           span_end   = span_begin + m_guest_mirror->GuestSpan();
+			for (const auto& [begin, end]: tracked) {
+				auto cursor = std::max(begin, span_begin);
+				const auto limit = std::min(end, span_end);
+				while (cursor < limit) {
+					const auto chunk = m_guest_mirror->ContiguousSize(cursor, limit - cursor);
+					if (chunk != 0 && IsResident(cursor)) {
+						cursor += chunk;
+						continue;
+					}
+					const auto piece_end = std::min(limit, Common::AlignDown(cursor, MIRROR_BLOCK_SIZE) +
+					                                         MIRROR_BLOCK_SIZE);
+					const auto stop      = piece_end > cursor ? piece_end : limit;
+					if (!repair.empty() && repair.back().second == cursor) {
+						repair.back().second = stop;
+					} else {
+						repair.emplace_back(cursor, stop);
+					}
+					cursor = stop;
+				}
+			}
+			if (!repair.empty()) {
+				struct FaultInGuard {
+					bool& flag;
+					~FaultInGuard() { flag = false; }
+				};
+				faulting_in = true;
+				const FaultInGuard guard {faulting_in};
+				uint64_t           bytes = 0;
+				for (const auto& [begin, end]: repair) {
+					bytes += end - begin;
+					EnsureRangeContents(begin, end - begin);
+				}
+				static std::atomic<int64_t> last_report {0};
+				const auto                  now = SteadyNs();
+				if (const auto previous = last_report.load(std::memory_order_relaxed);
+				    previous == 0 || now - previous >= 1'000'000'000) {
+					last_report.store(now, std::memory_order_relaxed);
+					::Log::WriteToConsoleAndLog(fmt::format(
+					    "[kyty-mirror] download faulted in {} tracked non-resident segment(s) ({:.1f} MiB) of "
+					    "{:#x}+{:#x} from CollectDownloadCopies\n",
+					    repair.size(), static_cast<double>(bytes) / static_cast<double>(MiB), vaddr, size));
+				}
+			}
+		}
+	}
 	std::vector<std::pair<uint64_t, uint64_t>> ranges;
 	m_memory_tracker.ForEachDownloadRange<false>(
 	    vaddr, size, [&](uint64_t address, uint64_t bytes) noexcept { ranges.emplace_back(address, bytes); });
@@ -588,7 +660,19 @@ void BufferCache::CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vect
 			m_gpu_modified_ranges.ForEachInRange(address, bytes, [&](uint64_t start, uint64_t end) {
 				while (start < end) {
 					const auto chunk = m_guest_mirror->ContiguousSize(start, end - start);
-					EXIT_IF(chunk == 0);
+					if (chunk == 0) {
+						// F2b: segment still has no contiguous mirror slot after
+						// the fault-in pre-pass (outside the mirror span, or
+						// admission refused the fault-in). Its GPU write went
+						// to unbound sparse memory and no mirror bytes exist
+						// to copy, so skip the copy instead of exiting; the
+						// Subtract below still drops the tracking and guest
+						// backing stays authoritative.
+						const auto piece_end = std::min(end, Common::AlignDown(start, MIRROR_BLOCK_SIZE) +
+						                                         MIRROR_BLOCK_SIZE);
+						start                = piece_end > start ? piece_end : end;
+						continue;
+					}
 					copies.emplace_back(FlatOffset(start), total_size, chunk);
 					total_size += Common::AlignUp(chunk, 64);
 					start += chunk;
@@ -5244,13 +5328,25 @@ void BufferCache::NoteGpuWrites(uint64_t vaddr, uint64_t size, HeapWriteSource w
 	}
 	m_gpu_write_epochs.NoteWrite(vaddr, size);
 	m_scheduler.Context().CollectHotPageWrites(vaddr, size);
-	const auto written = [&](uint64_t start, uint64_t finish) {
+	// F2b (EVICTION_AUDIT.md §9): every subrange of a BDA/indirect write is
+	// tracked, not only resident ones. Resident requested runs keep the
+	// original tracker-driven marking. Requested-but-non-resident runs also
+	// mark the tracker pages they can (MarkRegionAsGpuModifiedUnlessCpuDirty)
+	// and unconditionally enter m_gpu_modified_ranges, so the F1 download
+	// union (CollectDownloadCopies extras) and the F2 recent-write pin test
+	// see CPU-dirty pages of such writes too. Subranges the mirror never
+	// requested get no tracker marking (no mirror pages are held for them --
+	// MirrorWindows test invariant) but still enter m_gpu_modified_ranges.
+	// All pieces go through NoteWrite, so CommitWriteTicks stamps the whole
+	// written range regardless of residency.
+	const auto written = [&](uint64_t start, uint64_t finish, bool resident, bool requested) {
+		if (start >= finish) return;
 		m_guest_mirror->Use(start, finish - start);
 		NoteWrite(start, finish - start, writer);
 		uint64_t marked = 0;
 		{
 			std::lock_guard readback_lock(m_readback_state_mutex);
-			m_memory_tracker.MarkRegionAsGpuModifiedUnlessCpuDirty(start, finish - start, [&](uint64_t page, uint64_t bytes) {
+			if (requested) m_memory_tracker.MarkRegionAsGpuModifiedUnlessCpuDirty(start, finish - start, [&](uint64_t page, uint64_t bytes) {
 				const auto first = std::max(page, start);
 				const auto last  = std::min(page + bytes, finish);
 				marked += last - first;
@@ -5258,23 +5354,35 @@ void BufferCache::NoteGpuWrites(uint64_t vaddr, uint64_t size, HeapWriteSource w
 					NoteGpuModifiedChange(first, last - first, true);
 				}
 			});
+			if (!resident && m_gpu_modified_ranges.Add(start, finish - start)) {
+				NoteGpuModifiedChange(start, finish - start, true);
+			}
 		}
 		g_write_block_stats.address_bytes.fetch_add(finish - start, std::memory_order_relaxed);
 		g_write_block_stats.address_cpu_dirty_bytes.fetch_add(finish - start - std::min(marked, finish - start),
 		                                                      std::memory_order_relaxed);
 	};
+	const uint64_t finish_all = vaddr + size;
+	uint64_t       cursor     = vaddr;
 	m_guest_mirror->ForEachRequested(vaddr, size, [&](uint64_t start, uint64_t finish) {
-		uint64_t run = UINT64_MAX;
+		if (cursor < start) written(cursor, std::min(start, finish_all), false, false);
+		uint64_t run          = UINT64_MAX;
+		bool     run_resident = false;
 		for (auto block = start; block < finish; block = std::min(finish, Common::AlignDown(block, MIRROR_BLOCK_SIZE) + MIRROR_BLOCK_SIZE)) {
-			if (IsResident(block)) {
-				if (run == UINT64_MAX) run = block;
-			} else if (run != UINT64_MAX) {
-				written(run, block);
-				run = UINT64_MAX;
+			const bool resident = IsResident(block);
+			if (run == UINT64_MAX) {
+				run          = block;
+				run_resident = resident;
+			} else if (resident != run_resident) {
+				written(run, block, run_resident, true);
+				run          = block;
+				run_resident = resident;
 			}
 		}
-		if (run != UINT64_MAX) written(run, finish);
+		if (run != UINT64_MAX) written(run, finish, run_resident, true);
+		cursor = finish;
 	});
+	if (cursor < finish_all) written(cursor, finish_all, false, false);
 }
 
 void BufferCache::RecordUploadBatch() {

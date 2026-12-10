@@ -31,6 +31,7 @@
 #include "graphics/native_backend/backend/vulkanBackend.h"
 #include "graphics/native_backend/resourceBroker/resourceBroker.h"
 #include "graphics/native_backend/production/productionBroker.h"
+#include "graphics/native_backend/prefixScan.h"
 #include <unordered_map>
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "common/skipLog.h"
@@ -1254,6 +1255,292 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 						     i, src.address, static_cast<unsigned long long>(src.size), word108,
 						     ok108 ? 1 : 0, word80, ok80 ? 1 : 0);
 					}
+				}
+			}
+		}
+		// L3-SCAN2 shadow (differential) mode, env KYTY_PREFIXSCAN_SHADOW=1
+		// (default OFF): for shader 817d9d2f8e73938d, every 64th real
+		// (rt_pass==0, not suspect-skipped) dispatch, verify the +108 count
+		// word host-side and record the native scan into a StreamUpload
+		// scratch buffer; a deferred op byte-compares scratch vs the guest
+		// output B[0..count). The guest dispatch is NEVER suppressed here.
+		// Ordering (deviation from a naive after-guest placement): the scan
+		// is in-place (guest reads B[i] then stores B[i]), so the native
+		// scan must be recorded BEFORE the guest dispatch to read the same
+		// pre-scan B the guest preamble/scan consumed; recorded after, it
+		// would scan the guest's exclusive-sum output and mismatch by
+		// construction. Residual known divergence: the guest preamble
+		// rewrites B[0..4) (merge) or B[0..128) (init) before its loop
+		// (see prefixScan.h inventory), so a mismatch at i>=1 with
+		// count>1 may be preamble effect, not a scan-loop defect; count==1
+		// always matches (out[0]==0 both sides). DownloadMemorySync here
+		// flushes the current tick (same pattern as the probe above).
+		if (program.shader_hash == NativeBackend::kPrefixScanGuestShaderHash && rt_pass == 0 &&
+		    !op_ts_suspect) {
+			static const bool shadow_enabled = [] {
+				const char* setting = std::getenv("KYTY_PREFIXSCAN_SHADOW");
+				return setting != nullptr && std::string_view(setting) == "1";
+			}();
+			if (shadow_enabled) {
+				static std::atomic<uint64_t> shadow_seen {0};
+				const uint64_t dispatch_index = shadow_seen.fetch_add(1, std::memory_order_relaxed);
+				if (dispatch_index % 64 == 0) {
+					// Buckets: 0, 1-8, 9-64, 65-1024, >1024, unproven.
+					static std::atomic<uint64_t> hist[6] {};
+					static std::atomic<uint64_t> shadow_ops {0};
+					static std::atomic<uint64_t> last_a_b {UINT64_MAX};
+					const auto note_op = [&] {
+						if (shadow_ops.fetch_add(1, std::memory_order_relaxed) % 1000 == 999) {
+							LOGF("[prefixscan-shadow] hist ops=%llu b0=%llu b1_8=%llu b9_64=%llu "
+							     "b65_1024=%llu bgt1024=%llu unproven=%llu\n",
+							     static_cast<unsigned long long>(shadow_ops.load()),
+							     static_cast<unsigned long long>(hist[0].load()),
+							     static_cast<unsigned long long>(hist[1].load()),
+							     static_cast<unsigned long long>(hist[2].load()),
+							     static_cast<unsigned long long>(hist[3].load()),
+							     static_cast<unsigned long long>(hist[4].load()),
+							     static_cast<unsigned long long>(hist[5].load()));
+						}
+					};
+					const auto shadow_once = [&] {
+						auto& cache = m_context.GetBufferCache();
+						// A = 256B struct view if present, else largest
+						// source; B = largest source (in probe logs both
+						// views share one guest base: A 256B, B 1152..16384B).
+						int32_t  a_index = -1;
+						int32_t  b_index = -1;
+						uint64_t b_size  = 0;
+						for (uint32_t i = 0; i < descriptor_stage->buffer_sources.size(); ++i) {
+							const auto& src = descriptor_stage->buffer_sources[i];
+							if (src.size == 256 && a_index < 0) a_index = static_cast<int32_t>(i);
+							if (src.size > b_size) {
+								b_size  = src.size;
+								b_index = static_cast<int32_t>(i);
+							}
+						}
+						if (a_index < 0) a_index = b_index;
+						if (a_index < 0 || b_index < 0) {
+							hist[5].fetch_add(1, std::memory_order_relaxed);
+							return;
+						}
+						const uint64_t selection =
+						    (static_cast<uint64_t>(static_cast<uint32_t>(a_index)) << 32u) |
+						    static_cast<uint32_t>(b_index);
+						if (selection != last_a_b.exchange(selection, std::memory_order_relaxed)) {
+							LOGF("[prefixscan-shadow] A=buf[%d] B=buf[%d] (sources=%zu)\n",
+							     a_index, b_index, descriptor_stage->buffer_sources.size());
+						}
+						const auto& a_src = descriptor_stage->buffer_sources[a_index];
+						const auto& b_src = descriptor_stage->buffer_sources[static_cast<size_t>(b_index)];
+						// Host-verified count: download A, then read A+108
+						// from clean backing (producer work already flushed).
+						(void)cache.DownloadMemorySync(a_src.address, std::min<uint64_t>(a_src.size, 4096));
+						uint32_t count = 0;
+						const bool count_ok = LibKernel::Memory::TryReadBacking(
+						    a_src.address + NativeBackend::kPrefixScanCountWordOffsetBytes, &count,
+						    sizeof(count));
+						const uint32_t b_cap_elems = static_cast<uint32_t>(std::min<uint64_t>(b_src.size / 4, UINT32_MAX));
+						// Scratch is StreamUpload-backed; cap its size so a
+						// garbage count cannot force a huge zero upload.
+						constexpr uint32_t kMaxScratchElems = (1u << 20u) / sizeof(uint32_t);
+						const uint32_t out_cap_elems = std::min(b_cap_elems, kMaxScratchElems);
+						const auto validation = NativeBackend::ValidatePrefixScanCount(
+						    count, NativeBackend::PrefixScanCountSource::BufferWord108HostVerified,
+						    b_cap_elems, out_cap_elems);
+						if (!count_ok || !validation) {
+							hist[5].fetch_add(1, std::memory_order_relaxed);
+							static std::atomic<uint32_t> reject_logged {0};
+							if (reject_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+								LOGF("[prefixscan-shadow] unproven count=%u ok=%d reject=%u "
+								     "tick=%llu\n",
+								     count, count_ok ? 1 : 0,
+								     static_cast<unsigned>(validation.reject),
+								     static_cast<unsigned long long>(
+								         m_context.GetCommandScheduler().CurrentTick()));
+							}
+							return;
+						}
+						hist[count == 0 ? 0 : count <= 8 ? 1 : count <= 64 ? 2 : count <= 1024 ? 3 : 4]
+						    .fetch_add(1, std::memory_order_relaxed);
+						if (count == 0) return;
+						if (static_cast<size_t>(b_index) >= descriptor_stage->buffers.size() ||
+						    descriptor_stage->buffers[static_cast<size_t>(b_index)].buffer == nullptr) {
+							static std::atomic<uint32_t> nobuf_logged {0};
+							if (nobuf_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+								LOGF("[prefixscan-shadow] no host buffer for B buf[%d]\n", b_index);
+							}
+							return;
+						}
+						const auto& b_info = descriptor_stage->buffers[static_cast<size_t>(b_index)];
+						// Lazily create the native pipeline + descriptor pool once.
+						static NativeBackend::PrefixScanPipeline scan_pipeline {};
+						static NativeBackend::VulkanDispatch scan_dispatch {};
+						static vk::DescriptorPool scan_pool = nullptr;
+						static bool scan_tried                 = false;
+						static bool scan_failed                = false;
+						auto& graphics                       = m_context.GetGraphics();
+						if (!scan_tried) {
+							scan_tried = true;
+							const VkDevice device = static_cast<VkDevice>(graphics.device);
+							scan_dispatch = NativeBackend::LoadVulkanDispatch(
+							    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, device);
+							const auto created = NativeBackend::CreatePrefixScanPipeline(
+							    device, scan_dispatch, input_info.host_subgroup_size);
+							if (!created) {
+								scan_failed = true;
+								LOGF("[prefixscan-shadow] pipeline creation failed: %s\n",
+								     created.message.c_str());
+							} else {
+								scan_pipeline = created.value;
+								vk::DescriptorPoolSize pool_size {vk::DescriptorType::eStorageBuffer, 8192};
+								vk::DescriptorPoolCreateInfo pool_info {};
+								pool_info.flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet;
+								pool_info.maxSets = 4096;
+								pool_info.poolSizeCount = 1;
+								pool_info.pPoolSizes = &pool_size;
+								if (graphics.device.createDescriptorPool(&pool_info, nullptr, &scan_pool) !=
+								    vk::Result::eSuccess) {
+									scan_failed = true;
+									LOGF("[prefixscan-shadow] descriptor pool creation failed\n");
+								}
+							}
+						}
+						if (scan_failed || !scan_pipeline.valid() || scan_pool == nullptr) return;
+						// Scratch output: persistent Download-usage buffer
+						// (Invalidate() in the deferred compare requires it;
+						// StreamUpload slots are Upload-usage and assert).
+						static Buffer* scan_scratch = nullptr;
+						if (scan_scratch == nullptr) {
+							scan_scratch =
+							    new Buffer(graphics, m_context.GetCommandScheduler(), MemoryUsage::Download, 0,
+							             AllFlags | vk::BufferUsageFlagBits::eStorageBuffer, uint64_t {4} << 20u);
+							if (scan_scratch->Handle() == nullptr) return;
+						}
+						Buffer* const          scratch_buffer = scan_scratch;
+						constexpr uint64_t     scratch_offset = 0;
+						if (scratch_buffer == nullptr) return;
+						vk::DescriptorSetLayout layout {scan_pipeline.set_layout};
+						vk::DescriptorSetAllocateInfo alloc_info {};
+						alloc_info.descriptorPool = scan_pool;
+						alloc_info.descriptorSetCount = 1;
+						alloc_info.pSetLayouts = &layout;
+						vk::DescriptorSet set = nullptr;
+						if (graphics.device.allocateDescriptorSets(&alloc_info, &set) != vk::Result::eSuccess) {
+							return;
+						}
+						const uint64_t input_range = b_info.range == vk::WholeSize ? b_src.size : b_info.range;
+						const vk::DescriptorBufferInfo infos[2] {
+						    {b_info.buffer, b_info.offset, input_range},
+						    {scratch_buffer->Handle(), scratch_offset, uint64_t {count} * sizeof(uint32_t)},
+						};
+						std::array<vk::WriteDescriptorSet, 2> writes {};
+						for (uint32_t i = 0; i < writes.size(); ++i) {
+							writes[i].dstSet = set;
+							writes[i].dstBinding = i;
+							writes[i].descriptorCount = 1;
+							writes[i].descriptorType = vk::DescriptorType::eStorageBuffer;
+							writes[i].pBufferInfo = &infos[i];
+						}
+						graphics.device.updateDescriptorSets(2, writes.data(), 0, nullptr);
+						NativeBackend::PrefixScanDesc desc {};
+						desc.input_buffer = static_cast<VkBuffer>(b_info.buffer);
+						desc.input_offset_bytes = 0;
+						desc.output_buffer = static_cast<VkBuffer>(scratch_buffer->Handle());
+						desc.output_offset_bytes = 0;
+						desc.count = count;
+						desc.input_capacity_elems = b_cap_elems;
+						desc.output_capacity_elems = out_cap_elems;
+						desc.count_source = NativeBackend::PrefixScanCountSource::BufferWord108HostVerified;
+						desc.subgroup_size = input_info.host_subgroup_size;
+						desc.barrier_before = true;
+						// vk_buffer is a CommandRecorder: RecordRaw runs the
+						// callable immediately in direct mode and stores it
+						// (by value; the callable must be trivially copyable,
+						// so capture scalar copies of the statics). Record
+						// failures are deterministic from these inputs and
+						// were pre-validated above (buffers non-null, pipeline
+						// valid, count proven+bounded, offsets 0); a
+						// replay-time failure (not expected) would surface
+						// as a compare mismatch against zeroed scratch, not
+						// silent corruption, since the guest dispatch always
+						// runs. To keep that guarantee also check the record
+						// dispatch entries are present before recording.
+						if (scan_dispatch.cmd_bind_pipeline == nullptr ||
+						    scan_dispatch.cmd_bind_descriptor_sets == nullptr ||
+						    scan_dispatch.cmd_push_constants == nullptr ||
+						    scan_dispatch.cmd_dispatch == nullptr ||
+						    scan_dispatch.cmd_pipeline_barrier == nullptr) {
+							const auto freed = graphics.device.freeDescriptorSets(scan_pool, 1, &set);
+							(void)freed;
+							return;
+						}
+						{
+							const auto dispatch_copy = scan_dispatch;
+							const auto pipeline_copy = scan_pipeline;
+							vk_buffer.RecordRaw([dispatch_copy, pipeline_copy, set, desc](vk::CommandBuffer cmd) {
+								const bool recorded = NativeBackend::RecordPrefixScan(
+								    static_cast<VkCommandBuffer>(cmd), dispatch_copy, pipeline_copy,
+								    static_cast<VkDescriptorSet>(set), desc, nullptr);
+								(void)recorded;
+							});
+						}
+						// Deferred compare: runs after this tick completes on
+						// GPU, so both guest B and scratch hold final values.
+						// Scratch slot safety: the stream ring is 64MiB and
+						// sampled ops are tiny/throttled, so overwrite before
+						// the deferred op runs is not expected; a wrap would
+						// surface as a value mismatch, not corruption.
+						auto* const cache_ptr = &cache;
+						const uint64_t b_addr = b_src.address;
+						const uint64_t tick = m_context.GetCommandScheduler().CurrentTick();
+						const vk::Device device = graphics.device;
+						const vk::DescriptorPool pool = scan_pool;
+						m_context.GetCommandScheduler().DeferHostOperation(
+						    [cache_ptr, scratch_buffer, scratch_offset, b_addr, count, tick, device, pool,
+						     set]() mutable {
+							    static std::atomic<uint64_t> compared {0};
+							    static std::atomic<uint64_t> mismatched {0};
+							    std::vector<uint32_t> guest(count), native(count);
+							    bool ok = cache_ptr->DownloadMemorySync(b_addr, uint64_t {count} * 4);
+							    ok = LibKernel::Memory::TryReadBacking(b_addr, guest.data(),
+							                                             uint64_t {count} * 4) &&
+							         ok;
+							    scratch_buffer->Invalidate(scratch_offset, uint64_t {count} * 4);
+							    std::memcpy(native.data(),
+							                scratch_buffer->Mapped().data() + scratch_offset,
+							                uint64_t {count} * 4);
+							    uint32_t first = count;
+							    for (uint32_t i = 0; i < count; ++i) {
+								    if (guest[i] != native[i]) {
+									    first = i;
+									    break;
+								    }
+							    }
+							    const uint64_t n_compared = compared.fetch_add(1, std::memory_order_relaxed) + 1;
+							    if (first == count) {
+								    if (n_compared <= 8) {
+									    LOGF("[prefixscan-shadow] match count=%u tick=%llu\n", count,
+									         static_cast<unsigned long long>(tick));
+								    }
+							    } else {
+								    const uint64_t n_mismatch =
+								        mismatched.fetch_add(1, std::memory_order_relaxed) + 1;
+								    if (n_mismatch <= 64 || n_mismatch % 64 == 0) {
+									    LOGF("[prefixscan-shadow] MISMATCH count=%u first=%u "
+									         "guest=0x%08x native=0x%08x tick=%llu compared=%llu "
+									         "mismatched=%llu ok=%d\n",
+									         count, first, guest[first], native[first],
+									         static_cast<unsigned long long>(tick),
+									         static_cast<unsigned long long>(n_compared),
+									         static_cast<unsigned long long>(n_mismatch), ok ? 1 : 0);
+								    }
+							    }
+							    const auto freed = device.freeDescriptorSets(pool, 1, &set);
+							    (void)freed;
+						    });
+					};
+					shadow_once();
+					note_op();
 				}
 			}
 		}

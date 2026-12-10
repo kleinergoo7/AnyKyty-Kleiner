@@ -66,6 +66,67 @@
 // subrange selection is done by the push-constant element offsets, the
 // single source of truth for offsets in this module. Passing a set
 // whose ranges already start at the offsets would double-offset.
+//
+// Guest preamble inventory (L3-SCAN2, from the 817d guest disassembly in
+// probe-outputs/817d9d2f8e73938d.log, RDNA2 decode + IR; A = s0/s4-based
+// 256B struct view, B = s8/s16-based array view, same guest base in
+// probe logs with *(A+80)==0, i.e. B_base = A_base + *(A+80)). Exactly
+// which stores a scan-loop-only replacement would MISS if it suppressed
+// the guest dispatch (all lane-uniform, executed by lane 0 of the wave):
+//   Header: loads A+236 X2 (magic pair, S_TRAP 1 at 0xa4 if the two
+//   dwords differ), A+144 X2, A+24 X2, A+124 (flag), A+108 (count, also
+//   reloaded in the loop), A+80 (B pointer, only when (A+24 & 16)!=0).
+//   Branch at 0xbc on signed(A+24.word0 << 20) > 0 selects init vs merge.
+//   Init path (0xc0-0x198), 8x BUFFER_STORE_DWORDX4 to B via s8
+//   (idxen, v14=4): B+0 {-1,-1,-1,-1}, B+112 {-1,-1,-1,-1},
+//   B+16 {+inf,+inf,+inf,-inf}, B+32 {-inf,-inf,+inf,+inf},
+//   B+48 {+inf,-inf,-inf,-inf}, B+64 = B+16 image, B+80 = B+32 image,
+//   B+96 = B+48 image (sentinel rows, 0x7f800000/0xff800000 bit patterns).
+//   Merge path (0x19c-0x28c): loads 7 rows B+0/16/32/48/64/80/96 X4,
+//   1x BUFFER_STORE_DWORDX4 to B+0: per component c, (row0.c != 0 ?
+//   row0.c : 0xffffffff) (SelectU32 in IR $7). MIN3/MAX3 merges of the 7
+//   rows feed only registers (no stores) for the common tail below.
+//   Common tail (0x294-0x30c, both paths), 7 stores to A via s4:
+//   A+144 X4 {0, A144+A148, phi21, phi22}; A+24 X2
+//   {(A+28 & 0x9fffffff) | 0x40000000, A+32 unchanged}; A+128 X3
+//   {A236.word0 << 2, (s2!=0), (s2!=0)} with s2 = (A+24.word0 & 16);
+//   A+160 X4 {phi_min0, phi_max1, phi_max2, phi_max3} (init: {+inf,-inf,
+//   -inf,-inf}; merge: componentwise MIN3/MAX3 results); A+240 X1 {0};
+//   A+192 X4 {0, 37, 0, 0}; A+224 X4 {0,0,0,0}. Then the scan loop runs
+//   only if s2 != 0; count = *(A+108) reloaded at 0x310.
+//   Totals: init path 8+7 stores / 32+22 dwords written; merge path 1+7
+//   stores / 4+22=26 dwords (the "26 buffer stores" of POLARIS_KERNELS).
+//   None of the common stores touches A+108, so the count word is stable
+//   across the preamble. The B stores DO touch the scan input: init
+//   rewrites B[0..32), merge rewrites B[0..4), i.e. with the measured
+//   counts (1 or 8) the preamble rewrites part or all of B[0..count)
+//   before the guest loop reads it.
+//
+// Replacement-mode port design (NOT implemented in L3-SCAN2; shadow mode
+// keeps the guest dispatch, so no store is missed there): to suppress
+// the guest dispatch later, option (a) preferred -- record the preamble
+// as host-side native stores in the same dispatch slot, before the scan:
+//   * header validation + branch selection on host-downloaded A words
+//     (A+236 pair equality -> skip+log on mismatch, mirroring S_TRAP's
+//     no-op effect here; A+24 bit11 sign test; s2 bit4 gate);
+//   * init arm: 8 X4 stores of the constant sentinel images above
+//     (StreamUpload of constant rows + buffer copy, or a fill dispatch);
+//   * merge arm needs the 7 row loads + MIN3/MAX3: do it in a tiny
+//     preamble compute dispatch (or extend prefixScan.comp with a
+//     preamble mode) reading B rows and writing B+0 mask row + the
+//     phi values consumed by A+144/A+160;
+//   * common tail: 7 stores to A computed host-side from downloaded A
+//     words (A+144 sum, A+28 mask-or, A+236<<2, s2 booleans, constants)
+//     except the two phi fields which come from the merge dispatch.
+//   Option (b), proving the preamble stores no-ops at the hook site, is
+//   refuted by the inventory above for init (rewrites B[0..32)) and is
+//   only conditionally true for merge when every row0 component is
+//   already nonzero (mask store then writes back identical values) --
+//   that condition is data-dependent and must be checked per dispatch
+//   on downloaded B[0..4), so (b) collapses into (a)'s validation step.
+//   Until (a) lands, replacement mode must stay off; shadow mismatches
+//   at i>=1 for count>1 are the expected preamble signature, and the
+//   shadow harness logs them with the first-divergence index.
 
 #include "graphics/native_backend/backend/vulkanBackend.h"
 
