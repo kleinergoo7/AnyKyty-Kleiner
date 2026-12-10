@@ -718,16 +718,35 @@ static void ExtractPointerTargetWatches(BufferCache& cache, const PreparedBindin
 				std::scoped_lock lock(dump_mutex);
 				fresh = dumped.insert(scan.address).second;
 			}
-			if (fresh && scan.bytes >= 104) {
-				uint64_t qwords[4] {};
-				constexpr uint64_t kDumpOffsets[] = {56, 72, 88, 96};
-				for (uint32_t i = 0; i < 4; ++i) {
-					std::memcpy(&qwords[i], scan.data.data() + kDumpOffsets[i], sizeof(uint64_t));
+			if (fresh && scan.bytes >= 256) {
+				// Full first-256B SRT dump (once per source): locate the real
+				// D/E pointer fields by value pattern.
+				for (uint32_t row = 0; row < 4; ++row) {
+				uint64_t q[8] {};
+				std::memcpy(q, scan.data.data() + row * 64, sizeof(q));
+				LOGF("[kyty-watch] srt512 src=0x%016" PRIx64 " row=%u q=%016" PRIx64 " %016" PRIx64 " %016" PRIx64
+				     " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " %016" PRIx64 " tick=%llu\n",
+				     scan.address, row, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7],
+				     static_cast<unsigned long long>(tick));
 				}
-				LOGF("[kyty-watch] srt-dump src=0x%016" PRIx64 " size=%llu q56=0x%016" PRIx64 " q72=0x%016" PRIx64
-				     " q88=0x%016" PRIx64 " q96=0x%016" PRIx64 " tick=%llu\n",
-				     scan.address, static_cast<unsigned long long>(scan.bytes), qwords[0], qwords[1],
-				     qwords[2], qwords[3], static_cast<unsigned long long>(tick));
+			}
+			{
+				// q88/q96 change tracking (D/E pointer fields per VISIBILITY.md).
+				if (scan.bytes >= 104) {
+					uint64_t q88 = 0, q96 = 0;
+					std::memcpy(&q88, scan.data.data() + 88, sizeof(q88));
+					std::memcpy(&q96, scan.data.data() + 96, sizeof(q96));
+					static std::mutex                    change_mutex;
+					static std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> last_q;
+					std::scoped_lock                     lock(change_mutex);
+					auto&                                last = last_q[scan.address];
+					if (last.first != q88 || last.second != q96) {
+						LOGF("[kyty-watch] srt-q88q96 src=0x%016" PRIx64 " q88=0x%016" PRIx64 " q96=0x%016" PRIx64
+						     " tick=%llu\n",
+						     scan.address, q88, q96, static_cast<unsigned long long>(tick));
+						last = {q88, q96};
+					}
+				}
 			}
 		}
 		scanned.push_back(std::move(scan));
