@@ -51,6 +51,8 @@ All three are **pixel shaders paired with the same VS `0x6f9e978243267b71`** (VS
 
 Both variants (generic ~130–141k and ~110–127k branches) of all three hashes grew by **exactly the same +20 words** (4 inserted instructions ≈ 20 SPIR-V words) that CLASS_RG already established for 3506. A guarded build instead adds ~+479 (r6-guard16384 logs), so +20 is the validator's signature, not the loop guard's. E1c compiles also show **no PS loop-guard lines** for these hashes (only CS guards exist in the log), i.e. no guard mark fired.
 
+A tree-wide search of all phase-8 evidence found **no** `count word diagnostic` / `KYTY_DIAG_COUNT_WORD` lines for 2599 or 4c4a in any log; the only runtime INVALID observations in evidence are for 3506 and 02de (`word=0xffff0000 … bound=65535 … INVALID`, live run 124220 — `shader-capture/REPORT.md` §2.2, including 02de flipping `0 → 0xffff0000 → 0` between draws). Family-level support for the invalid-word datum, but nothing sibling-specific — another reason E2 must produce the first 2599/4c4a-runtime words.
+
 Consequences:
 
 - **R2-a in its simple form ("sibling not covered by the matcher") is refuted for the outer count loop**: if an invalid word (`high16=0xffff`) reached the bound, `bound_ok` is false and the loop exits on its first test. 3506 completing at tick 31745 on this build is the same statement empirically.
@@ -111,3 +113,4 @@ Falsifiability: if E2 logs a huge raw vertexCount *and* an INVALID count word on
 - Loop semantics: `m4a/isa-35062359573ec117-loops.txt`; `shader-count/REPORT.md` §1.2–1.3 (producer clamp ≤11, record buffer `0x106c180000+0x30000` stride 512 × 384); `count-source/REPORT.md` §0–1.5 (invalid word, barrier emitted, recycled/re-upload candidates).
 - Code: `CountWordDiagnostic.cpp:83–84,97,108–122,139–140,152–176,189–214`; `ShaderRecompiler.cpp:682–695`; `faultManager.cpp:221–241`; `renderDraw.cpp:2644–2661,3256–3267,3766–3842,3844–3924` (interim clamp, dirty tree); `renderThin.cpp:1381–1395,1491–1496`; `graphicsRun.cpp:3177–3241`; `renderCompute.cpp:1179–1186,1199–1311,1471–1499`; `gpuBreadcrumbs.cpp:192,238,321`.
 - Prior synthesis: `docs/dev/experimental/CLASS_RG_DIAGNOSIS.md` §0 R1/R2, §4.1/§4.3; `ring-timeout/REPORT.md` §3,§5,§7.
+- Runtime invalid-word observations (3506/02de only; none for 2599/4c4a anywhere in phase-8 evidence): `shader-capture/REPORT.md` §2.2.
