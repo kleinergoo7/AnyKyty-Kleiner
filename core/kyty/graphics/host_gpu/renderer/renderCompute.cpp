@@ -677,10 +677,21 @@ static void PeekWatchRange(BufferCache& cache, uint64_t address, uint64_t size, 
 // watches alone never see a corrupting transition. Scan the head of each
 // bound buffer for aligned guest-heap qwords and watch a 64 KiB window (one
 // mirror block, GuestMirror::MinBlockBits == 16) at each target.
+//
+// Candidate qwords are decoded like a buffer descriptor base (Base48 in
+// shaderBindings.h): descriptor flag bits (stride/swizzle) sit above bit
+// 48, so the raw qword is tried first, then its 48-bit masked form.
+// Guest-heap VAs observed for this title are 0x10xxxxxxxx (37-bit, e.g.
+// direct binds at 0x1073c56400); the previous [2^32, 2^33) window excluded
+// every such pointer and matched only {small, 1} dword pairs instead.
 static void ExtractPointerTargetWatches(BufferCache& cache, const PreparedBindings& bindings, uint64_t tick) {
 	constexpr uint64_t kScanBytes   = 4096;
 	constexpr uint64_t kWindowBytes = uint64_t {1} << 16;
 	constexpr size_t   kMaxTargets  = 8;
+	constexpr uint64_t kPtrMask48   = UINT64_C(0x0000ffffffffffff);
+	constexpr uint64_t kHeapMin     = UINT64_C(0x1000000000);
+	constexpr uint64_t kHeapMax     = UINT64_C(0x2000000000);
+	constexpr auto     in_heap      = [](uint64_t value) { return value >= kHeapMin && value < kHeapMax; };
 	struct ScannedSource {
 		uint64_t                          address = 0;
 		uint64_t                          bytes   = 0;
@@ -702,6 +713,7 @@ static void ExtractPointerTargetWatches(BufferCache& cache, const PreparedBindin
 	if (scanned.empty()) return;
 	struct Target {
 		uint64_t address = 0;
+		uint64_t raw     = 0;
 		uint64_t source  = 0;
 		uint64_t offset  = 0;
 	};
@@ -709,13 +721,15 @@ static void ExtractPointerTargetWatches(BufferCache& cache, const PreparedBindin
 	size_t                          target_count = 0;
 	const auto consider = [&](const ScannedSource& scan, uint64_t offset) {
 		if (target_count >= kMaxTargets || offset + sizeof(uint64_t) > scan.bytes) return;
-		uint64_t value = 0;
-		std::memcpy(&value, scan.data.data() + offset, sizeof(value));
-		if (value < UINT64_C(0x100000000) || value >= UINT64_C(0x200000000)) return;
+		uint64_t raw = 0;
+		std::memcpy(&raw, scan.data.data() + offset, sizeof(raw));
+		const uint64_t masked = raw & kPtrMask48;
+		const uint64_t value  = in_heap(raw) ? raw : masked;
+		if (!in_heap(value)) return;
 		for (size_t i = 0; i < target_count; ++i) {
 			if (targets[i].address == value) return;
 		}
-		targets[target_count++] = {.address = value, .source = scan.address, .offset = offset};
+		targets[target_count++] = {.address = value, .raw = raw, .source = scan.address, .offset = offset};
 	};
 	// SRT pointer offsets first (VISIBILITY.md §2: +56 C, +72 S, +88 D,
 	// +96 E); a generic aligned-qword scan then fills any remaining slots.
@@ -732,11 +746,20 @@ static void ExtractPointerTargetWatches(BufferCache& cache, const PreparedBindin
 	for (size_t i = 0; i < target_count; ++i) {
 		const auto& target = targets[i];
 		if (cache.AddBufferWatch(target.address, kWindowBytes, "watch-ptr-target")) {
-			LOGF("[kyty-watch] ptr-target addr=0x%016" PRIx64 " size=0x%016" PRIx64 " from srt_off=+%llu "
-			     "src=0x%016" PRIx64 " tick=%llu\n",
-			     target.address, kWindowBytes,
-			     static_cast<unsigned long long>(target.offset), target.source,
-			     static_cast<unsigned long long>(tick));
+			const uint64_t high_bits = target.raw >> 48u;
+			if (high_bits != 0) {
+				LOGF("[kyty-watch] ptr-target addr=0x%016" PRIx64 " size=0x%016" PRIx64 " from srt_off=+%llu "
+				     "src=0x%016" PRIx64 " tick=%llu raw=0x%016" PRIx64 " hi=0x%04" PRIx64 "\n",
+				     target.address, kWindowBytes,
+				     static_cast<unsigned long long>(target.offset), target.source,
+				     static_cast<unsigned long long>(tick), target.raw, high_bits);
+			} else {
+				LOGF("[kyty-watch] ptr-target addr=0x%016" PRIx64 " size=0x%016" PRIx64 " from srt_off=+%llu "
+				     "src=0x%016" PRIx64 " tick=%llu\n",
+				     target.address, kWindowBytes,
+				     static_cast<unsigned long long>(target.offset), target.source,
+				     static_cast<unsigned long long>(tick));
+			}
 		}
 	}
 }
