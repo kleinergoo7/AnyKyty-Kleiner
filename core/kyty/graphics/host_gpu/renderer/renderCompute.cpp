@@ -687,9 +687,13 @@ static void PeekWatchRange(BufferCache& cache, uint64_t address, uint64_t size, 
 static void ExtractPointerTargetWatches(BufferCache& cache, const PreparedBindings& bindings, uint64_t tick) {
 	constexpr uint64_t kScanBytes   = 4096;
 	constexpr uint64_t kWindowBytes = uint64_t {1} << 16;
-	constexpr size_t   kMaxTargets  = 8;
+	constexpr size_t   kMaxTargets  = 16;
 	constexpr uint64_t kPtrMask48   = UINT64_C(0x0000ffffffffffff);
-	constexpr uint64_t kHeapMin     = UINT64_C(0x1000000000);
+	// Relaxed lower bound: descriptor-masked bases (Base48) of the real D/E
+	// buffers can land below the 0x1000000000 heap floor (6781 SRT dump:
+	// candidates 0x150c9880/0xd21d9070 at +128/+136 masked). False positives
+	// are bounded by the 16-target cap and FIFO watch eviction.
+	constexpr uint64_t kHeapMin     = UINT64_C(0x10000000);
 	constexpr uint64_t kHeapMax     = UINT64_C(0x2000000000);
 	constexpr auto     in_heap      = [](uint64_t value) { return value >= kHeapMin && value < kHeapMax; };
 	struct ScannedSource {
@@ -767,6 +771,9 @@ static void ExtractPointerTargetWatches(BufferCache& cache, const PreparedBindin
 		const uint64_t masked = raw & kPtrMask48;
 		const uint64_t value  = in_heap(raw) ? raw : masked;
 		if (!in_heap(value)) return;
+		// Skip self-references into the scanned source itself (SRT struct
+		// stores pointers to its own interior; they waste target slots).
+		if (value >= scan.address && value < scan.address + scan.bytes) return;
 		for (size_t i = 0; i < target_count; ++i) {
 			if (targets[i].address == value) return;
 		}
@@ -774,7 +781,9 @@ static void ExtractPointerTargetWatches(BufferCache& cache, const PreparedBindin
 	};
 	// SRT pointer offsets first (VISIBILITY.md §2: +56 C, +72 S, +88 D,
 	// +96 E); a generic aligned-qword scan then fills any remaining slots.
-	constexpr uint64_t kKnownOffsets[] = {56, 72, 88, 96};
+	// +104..+184 added from the 6781 SRT dump (descriptor-encoded D/E
+	// pointer candidates live there, not at +88/+96 raw qword pointers).
+	constexpr uint64_t kKnownOffsets[] = {56, 72, 88, 96, 104, 112, 120, 128, 136, 144, 168, 176, 184};
 	for (const auto& scan: scanned) {
 		for (const uint64_t offset: kKnownOffsets) consider(scan, offset);
 	}
