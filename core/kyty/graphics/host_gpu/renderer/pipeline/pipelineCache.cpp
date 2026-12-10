@@ -5157,9 +5157,20 @@ bool PipelineCache::SyncFrameWait::FrameExhausted(std::chrono::steady_clock::tim
 
 bool PipelineCache::SyncFrameExhaustedFor(uint64_t hash, const char* kind) {
 	if (SyncFrameBudgetMs().count() == 0) return false;
+	// Refresh the frame identity (also clears stale memos on flip change),
+	// then check membership.
+	const uint64_t frame_key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key;
 	const uint64_t key = SyncBudgetKey(hash, kind, true);
 	std::scoped_lock lock(m_sync_budget_mutex);
-	return m_sync_frame_exhausted.contains(key);
+	const bool hit = m_sync_frame_exhausted.contains(key);
+	if (hit && frame_key != 0) {
+		// A memo hit means a producer was skipped again THIS frame; refresh
+		// the suspect-window anchor so cross-frame consumers stay gated
+		// (the original NoteSyncBudgetExceeded anchor would age out after
+		// the window while memo skips continue every frame).
+		m_sync_skip_frame_key.store(frame_key, std::memory_order_relaxed);
+	}
+	return hit;
 }
 
 bool PipelineCache::AnySyncBudgetSkipWithinFlips(uint32_t flips) {
