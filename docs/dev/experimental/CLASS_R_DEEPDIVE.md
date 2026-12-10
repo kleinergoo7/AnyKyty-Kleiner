@@ -114,3 +114,15 @@ Falsifiability: if E2 logs a huge raw vertexCount *and* an INVALID count word on
 - Code: `CountWordDiagnostic.cpp:83–84,97,108–122,139–140,152–176,189–214`; `ShaderRecompiler.cpp:682–695`; `faultManager.cpp:221–241`; `renderDraw.cpp:2644–2661,3256–3267,3766–3842,3844–3924` (interim clamp, dirty tree); `renderThin.cpp:1381–1395,1491–1496`; `graphicsRun.cpp:3177–3241`; `renderCompute.cpp:1179–1186,1199–1311,1471–1499`; `gpuBreadcrumbs.cpp:192,238,321`.
 - Prior synthesis: `docs/dev/experimental/CLASS_RG_DIAGNOSIS.md` §0 R1/R2, §4.1/§4.3; `ring-timeout/REPORT.md` §3,§5,§7.
 - Runtime invalid-word observations (3506/02de only; none for 2599/4c4a anywhere in phase-8 evidence): `shader-capture/REPORT.md` §2.2.
+
+## E2 outcome (2026-12-10, two runs)
+
+- Run 0x65326432 (300 s, DIAG on): family draws never occurred (zero E2DIAG
+  lines); all three family PS report validated=1 at compile. Clean completion.
+- Run 0x65326433 (600 s): ended by Class H (pre-fix build); no family draws.
+- Run 0x65316435 (300 s, post-H2-fix): family draws captured — args SANE
+  (count=180, instances=1, stride=16) for PS 3506/02de/d2167b; run ended via
+  Class G watchdog trap (guest abort stub), not a ring. Hypothesis (b)
+  huge-args is refuted for captured draws; (a) refuted offline by probe.
+  Remaining: E1c's specific 2599/4c4a draws uncaptured (timeline-dependent);
+  E3 image/count-word lifetime trace is the next discriminator if it recurs.

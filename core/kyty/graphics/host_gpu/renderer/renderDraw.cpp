@@ -2736,7 +2736,8 @@ void RenderExecutor::EmitValidatedIndirectDraws(CommandRecorder vk_buffer, bool 
 				}
 			}
 		}
-		if (vs_hash_for_diag == 0x6f9e978243267b71ull) {
+		static const bool diag_enabled = std::getenv("KYTY_DIAG_COUNT_WORD") != nullptr;
+		if (diag_enabled && vs_hash_for_diag == 0x6f9e978243267b71ull) {
 			LOGF("E2DIAG indirect-family vs=0x%016" PRIx64 " ps=0x%016" PRIx64 " cmd=%u addr=0x%016" PRIx64
 			     " stride=%u count=%u instances=%u first=%u first_instance=%u vertex_offset=%d "
 			     "geometry_bound=%u index_capacity=%u\n",
@@ -3828,7 +3829,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	} else {
 		buffer.BeginRendering(rendering);
 		pipeline.last_use = PipelineCache::UseClock();
-		if (state.vertex_info[0].stage.module->info.shader_hash == 0x6f9e978243267b71ull) {
+		static const bool diag_entry_enabled = std::getenv("KYTY_DIAG_COUNT_WORD") != nullptr;
+		if (diag_entry_enabled && state.vertex_info[0].stage.module->info.shader_hash == 0x6f9e978243267b71ull) {
 			LOGF("E2DIAG family-draw-entry indexed=%d count=%u instances=%u indirect_addr=0x%016" PRIx64
 			     " stride=%u topology=%u\n",
 			     draw.indexed ? 1 : 0, draw.index_count, draw.instance_count,
