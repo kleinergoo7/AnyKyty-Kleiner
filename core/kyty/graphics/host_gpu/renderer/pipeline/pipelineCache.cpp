@@ -4839,6 +4839,17 @@ void PipelineCache::EaseMemoryWhileWaiting(std::unique_lock<std::mutex>& lock) {
 #if defined(ANYPS5_KYTY)
 	auto* const render = m_render.load(std::memory_order_acquire);
 	if (render == nullptr || !GuestGpu::IsGpuThread()) return;
+	// PaceGuestMirror can cost tens to hundreds of ms. It is meant to make
+	// progress during genuine multi-second waits, but the wait loops also
+	// call this after instant timeouts on already-expired deadlines, which
+	// turned a pipeline flood into an ease-per-lookup grind. Throttle to at
+	// most one ease per 500 ms (races are benign: worst case one extra).
+	static std::atomic<int64_t> last_ease_ms {0};
+	const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                           std::chrono::steady_clock::now().time_since_epoch())
+	                           .count();
+	if (now_ms - last_ease_ms.load(std::memory_order_relaxed) < 500) return;
+	last_ease_ms.store(now_ms, std::memory_order_relaxed);
 	lock.unlock();
 	render->GetBufferCache().PaceGuestMirror();
 	lock.lock();
@@ -7244,6 +7255,26 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 #endif
 				NoteUse(ready, stages);
 				return &ready;
+			}
+			if (sync_deadline && std::chrono::steady_clock::now() >= *sync_deadline) {
+				lock.unlock();
+				DrainAbandonedForegroundCompiles();
+				if (auto found = m_compute_pipelines.find(module.id);
+				    found != m_compute_pipelines.end() && found->second.pipeline != nullptr &&
+				    found->second.pipeline_layout != nullptr) {
+					if (!found->second.use_noted) {
+						NoteUse(found->second, stages);
+					}
+					return &found->second;
+				}
+				NoteSyncBudgetExceeded(module.info.shader_hash,
+				                       std::chrono::duration_cast<std::chrono::milliseconds>(
+				                           std::chrono::steady_clock::now() - sync_wait_started)
+				                           .count(),
+				                       "compute-sync", frame_wait.FrameWaitedMs(std::chrono::steady_clock::now()),
+				                       frame_wait.FrameExhausted(std::chrono::steady_clock::now()));
+				Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, module.info.shader_hash);
+				return nullptr;
 			}
 			const auto drop_queued = [&] {
 				AsyncPipelineJob dropped {};
