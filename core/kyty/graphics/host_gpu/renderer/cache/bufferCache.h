@@ -263,6 +263,11 @@ public:
 	[[nodiscard]] bool HasAuthoritativeGpuModified(uint64_t vaddr, uint64_t size);
 	// F5: drain the fault buffer at most once per scheduler tick.
 	void               DrainFaultsOncePerTick();
+	// F3-extended (P4): drain the fault buffer before a span sync when any
+	// span intersects the refault ring. Spans are [begin, end) pairs, as in
+	// SynchronizeBuffersInSpans. Returns true when a drain was issued.
+	[[nodiscard]] bool DrainFaultsIfRefaultedInSpans(
+	    std::span<const std::pair<uint64_t, uint64_t>> spans);
 	bool               ProcessHackMarks() { return m_fault_manager.ProcessHackMarkBuffer(); }
 	bool               ProcessUseBuffer(bool before_eviction = false);
 	void ProcessWriteBuffer(FaultManager::PagesHandler&& handler) {
@@ -403,6 +408,17 @@ private:
 	                                                                   ObtainFrom from = ObtainFrom::Any,
 	                                                                   HeapWriteSource writer = HeapWriteSource::Immediate);
 	void                   RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested = nullptr);
+	// P4-extended core: ranges are (address, bytes) unless end_exclusive.
+	[[nodiscard]] bool     DrainFaultsIfRefaulted(
+	        std::span<const std::pair<uint64_t, uint64_t>> ranges, bool end_exclusive);
+	// P3 (F4 minimum): after RequestRange, settle a spoiled/starved bind by
+	// relieving and re-requesting with bounded retries; never silently
+	// return an unbound offset.
+	void                   EnsureRangeBoundAfterRequest(uint64_t vaddr, uint64_t size);
+	// P6 repair: residency bits whose encoded slot no longer matches the
+	// window translation (move/drop/FreeWindow divergence) are cleared and
+	// re-promoted so the next sync re-uploads guest backing.
+	void                   RepairStaleResidencySlots(uint64_t vaddr, uint64_t size);
 	void                   SetResident(uint64_t begin, uint64_t end, bool resident);
 	void                   NoteBlockRegions(uint64_t begin, uint64_t end, bool insert);
 	[[nodiscard]] bool     Holds(uint64_t vaddr, uint64_t size) const noexcept { return m_guest_mirror->Owned(vaddr, size); }

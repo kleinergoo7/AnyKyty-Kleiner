@@ -1,12 +1,10 @@
 #pragma once
 
-// L3-SCAN: native parallel replacement for the serial exclusive prefix-sum
-// loop of guest shader 0x817d9d2f8e73938d (`out[i]=acc_before_i; acc+=in[i]`,
-// acc wraps mod 2^32, 1x1x1 dispatch, one active lane in the guest form).
-// This module replaces ONLY that scan loop. It does not port the guest
-// preamble (header validation, row init/merge, A-struct stores at
-// A+144/24/128/160/240/192/224): a DispatchDirect hook must not suppress
-// the guest dispatch until that preamble is ported by its integrator.
+// L3-SCAN3: native parallel replacement for guest shader
+// 0x817d9d2f8e73938d, now including the FULL guest preamble ported
+// host-side (L3-C1). The combined entry RecordPrefixScanCombined records
+// [preamble staging copies -> A struct + B-preamble rows] then the scan;
+// RecordPrefixScan (scan only) is unchanged for shadow/legacy callers.
 //
 // Algorithm (Polaris/GFX8, wave64 native, no global scratch):
 //   Exactly ONE workgroup of 64 invocations (= one subgroup) is dispatched
@@ -67,66 +65,46 @@
 // single source of truth for offsets in this module. Passing a set
 // whose ranges already start at the offsets would double-offset.
 //
-// Guest preamble inventory (L3-SCAN2, from the 817d guest disassembly in
-// probe-outputs/817d9d2f8e73938d.log, RDNA2 decode + IR; A = s0/s4-based
-// 256B struct view, B = s8/s16-based array view, same guest base in
-// probe logs with *(A+80)==0, i.e. B_base = A_base + *(A+80)). Exactly
-// which stores a scan-loop-only replacement would MISS if it suppressed
-// the guest dispatch (all lane-uniform, executed by lane 0 of the wave):
-//   Header: loads A+236 X2 (magic pair, S_TRAP 1 at 0xa4 if the two
-//   dwords differ), A+144 X2, A+24 X2, A+124 (flag), A+108 (count, also
-//   reloaded in the loop), A+80 (B pointer, only when (A+24 & 16)!=0).
-//   Branch at 0xbc on signed(A+24.word0 << 20) > 0 selects init vs merge.
-//   Init path (0xc0-0x198), 8x BUFFER_STORE_DWORDX4 to B via s8
-//   (idxen, v14=4): B+0 {-1,-1,-1,-1}, B+112 {-1,-1,-1,-1},
-//   B+16 {+inf,+inf,+inf,-inf}, B+32 {-inf,-inf,+inf,+inf},
-//   B+48 {+inf,-inf,-inf,-inf}, B+64 = B+16 image, B+80 = B+32 image,
-//   B+96 = B+48 image (sentinel rows, 0x7f800000/0xff800000 bit patterns).
-//   Merge path (0x19c-0x28c): loads 7 rows B+0/16/32/48/64/80/96 X4,
-//   1x BUFFER_STORE_DWORDX4 to B+0: per component c, (row0.c != 0 ?
-//   row0.c : 0xffffffff) (SelectU32 in IR $7). MIN3/MAX3 merges of the 7
-//   rows feed only registers (no stores) for the common tail below.
-//   Common tail (0x294-0x30c, both paths), 7 stores to A via s4:
-//   A+144 X4 {0, A144+A148, phi21, phi22}; A+24 X2
-//   {(A+28 & 0x9fffffff) | 0x40000000, A+32 unchanged}; A+128 X3
-//   {A236.word0 << 2, (s2!=0), (s2!=0)} with s2 = (A+24.word0 & 16);
-//   A+160 X4 {phi_min0, phi_max1, phi_max2, phi_max3} (init: {+inf,-inf,
-//   -inf,-inf}; merge: componentwise MIN3/MAX3 results); A+240 X1 {0};
-//   A+192 X4 {0, 37, 0, 0}; A+224 X4 {0,0,0,0}. Then the scan loop runs
-//   only if s2 != 0; count = *(A+108) reloaded at 0x310.
-//   Totals: init path 8+7 stores / 32+22 dwords written; merge path 1+7
-//   stores / 4+22=26 dwords (the "26 buffer stores" of POLARIS_KERNELS).
-//   None of the common stores touches A+108, so the count word is stable
-//   across the preamble. The B stores DO touch the scan input: init
-//   rewrites B[0..32), merge rewrites B[0..4), i.e. with the measured
-//   counts (1 or 8) the preamble rewrites part or all of B[0..count)
-//   before the guest loop reads it.
+// Guest preamble inventory (L3-SCAN2, corrected L3-SCAN3 for idxen).
+// A = s0/s4 256B struct; B_pre via s8 = A_base + qword(A+32); B_scan via
+// s16 = A_base + qword(A+80) (loaded only when s2=(A+24.w0&16)!=0, and
+// the scan loop runs only then). All preamble work is lane-uniform.
+//   Header: magic pair A+236/A+240 (S_TRAP at 0xa4 if differ; in the
+//   recompiled guest the trap block is empty and execution CONTINUES, so
+//   a replacement must FALL BACK to guest on mismatch, never suppress),
+//   A+144 X2, A+24 X2, A+124, A+108 count, qwords at A+32/A+80.
+//   Branch 0xbc: init iff signed(w0(A+24)<<20)>0 iff ((w0&0x800)==0 &&
+//   (w0&0xfff)!=0); else merge.
+//   IDXEN CORRECTION: every B_pre BUFFER op has idxen with index reg =4,
+//   so effective byte offset = nominal offset + 16 (index*4B) relative
+//   to the s8 qword base. L3-SCAN2's nominal list omitted this. The port
+//   below works at the EFFECTIVE base (s8+16, kPrefixScanPreambleRowBase
+//   OffsetBytes): init stores (nominal->effective values) at eff+0
+//   {-1}x4, eff+112 {-1}x4, eff+16 {+inf,+inf,+inf,-inf}, eff+32
+//   {-inf,-inf,+inf,+inf}, eff+48 {+inf,-inf,-inf,-inf}, eff+64/+80/+96
+//   = eff+16/+32/+48 images; merge loads eff+0/16/32/48/64/80/96 rows,
+//   masks eff+0 {(c!=0?c:0xffffffff)}, MIN3/MAX3 (exact asm register
+//   mapping in ComputePrefixScanPreamble; cross-component terms are the
+//   guest's, replicated verbatim, incl. minima feeding A+144.c2/.c3 and
+//   A+160.c0 and maxima feeding A+160.c1/.c2/.c3).
+//   Common tail (0x294-0x30c): A+144 X4 {0,A144+A148,phi21,phi22};
+//   A+24 X2 {(A24.w0&0x9fffffff)|0x40000000, A28}; A+128 X3
+//   {(A236.w0<<2),(s2!=0),(s2!=0)}; A+160 X4 phis (init {+inf,-inf,-inf,
+//   -inf}); A+240 {0}; A+192 {0,37,0,0}; A+224 X4 {0,0,0,0} (overwrites
+//   A+236 AFTER A+128 consumed it). No tail store touches A+108.
 //
-// Replacement-mode port design (NOT implemented in L3-SCAN2; shadow mode
-// keeps the guest dispatch, so no store is missed there): to suppress
-// the guest dispatch later, option (a) preferred -- record the preamble
-// as host-side native stores in the same dispatch slot, before the scan:
-//   * header validation + branch selection on host-downloaded A words
-//     (A+236 pair equality -> skip+log on mismatch, mirroring S_TRAP's
-//     no-op effect here; A+24 bit11 sign test; s2 bit4 gate);
-//   * init arm: 8 X4 stores of the constant sentinel images above
-//     (StreamUpload of constant rows + buffer copy, or a fill dispatch);
-//   * merge arm needs the 7 row loads + MIN3/MAX3: do it in a tiny
-//     preamble compute dispatch (or extend prefixScan.comp with a
-//     preamble mode) reading B rows and writing B+0 mask row + the
-//     phi values consumed by A+144/A+160;
-//   * common tail: 7 stores to A computed host-side from downloaded A
-//     words (A+144 sum, A+28 mask-or, A+236<<2, s2 booleans, constants)
-//     except the two phi fields which come from the merge dispatch.
-//   Option (b), proving the preamble stores no-ops at the hook site, is
-//   refuted by the inventory above for init (rewrites B[0..32)) and is
-//   only conditionally true for merge when every row0 component is
-//   already nonzero (mask store then writes back identical values) --
-//   that condition is data-dependent and must be checked per dispatch
-//   on downloaded B[0..4), so (b) collapses into (a)'s validation step.
-//   Until (a) lands, replacement mode must stay off; shadow mismatches
-//   at i>=1 for count>1 are the expected preamble signature, and the
-//   shadow harness logs them with the first-divergence index.
+// L3-SCAN3 port (option a, host-side): the hook downloads A (256B) and,
+// on merge, the 112B of B_pre rows, computes the full plan host-side
+// (ComputePrefixScanPreamble: magic/branch/s2/NaN gates, init sentinels,
+// merge MIN3/MAX3, tail), uploads [A-image|Bpre-image] via one staging
+// StreamUpload, and RecordPrefixScanCombined copies them to the A and
+// B_pre buffers (barriered), then records the existing scan on B_scan.
+// No new shader/SPIR-V and no tiny preamble dispatch are needed because
+// the count/branch validation already forces the A (and merge-row)
+// downloads; the copies are <=384B. Merge float NaN inputs are
+// UNPROVEN (V_MIN3/MAX3 NaN propagation is not replicated) -> fallback.
+// Shadow mode records the combined op into a scratch arena replicating
+// the guest A/B_pre/B_scan span and byte-compares the WHOLE span.
 
 #include "graphics/native_backend/backend/vulkanBackend.h"
 
@@ -143,6 +121,12 @@ inline constexpr uint32_t kPrefixScanWorkgroupSize         = 64;
 inline constexpr uint32_t kPrefixScanLdsBytes              = 64 * sizeof(uint32_t);
 inline constexpr uint32_t kPrefixScanPushConstantSize      = 16;
 inline constexpr uint32_t kPrefixScanRequiredSubgroupSize  = 64;
+// L3-SCAN3 preamble geometry.
+inline constexpr uint32_t kPrefixScanAStructBytes          = 256;
+inline constexpr uint32_t kPrefixScanPreambleRowBaseOffsetBytes = 16; // idxen index=4 * 4B
+inline constexpr uint32_t kPrefixScanPreambleRowsBytes     = 112;     // 7 rows eff+0..112
+inline constexpr uint32_t kPrefixScanPreambleInitBytes     = 128;     // eff+0..128 (incl. nom112 row)
+inline constexpr uint32_t kPrefixScanPreambleMergeCopyBytes = 16;     // eff+0 mask row only
 
 [[nodiscard]] constexpr uint32_t PrefixScanChunkCount(uint32_t count) noexcept {
 	return count == 0 ? 0 : (count - 1) / kPrefixScanWorkgroupSize + 1;
@@ -173,6 +157,11 @@ enum class PrefixScanReject : uint8_t {
 	NullBuffer,
 	InvalidSubgroupSize,
 	InvalidArgument,
+	// L3-SCAN3 preamble gates (appended; existing values unchanged).
+	MagicPairMismatch,
+	MergeInputNaN,
+	InvalidPreamblePlan,
+	MissingCopyDispatch,
 };
 
 struct PrefixScanCountValidation {
@@ -254,6 +243,62 @@ void DestroyPrefixScanPipeline(VkDevice device, const VulkanDispatch& dispatch,
 [[nodiscard]] bool RecordPrefixScan(VkCommandBuffer cmd, const VulkanDispatch& dispatch,
                                     const PrefixScanPipeline& pipeline, VkDescriptorSet set,
                                     const PrefixScanDesc& desc, PrefixScanReject* reject_out = nullptr) noexcept;
+
+[[nodiscard]] const char* PrefixScanRejectName(PrefixScanReject reject) noexcept;
+
+// Full guest-preamble plan computed host-side from downloaded words.
+// a_out is the complete post-tail 256B A image; b_pre_out is indexed
+// from the EFFECTIVE row base (s8+16): init fills 128B, merge fills the
+// 112B of input rows with the first 16B replaced by the mask row.
+struct PrefixScanPreamblePlan {
+	bool     ok                 = false;
+	bool     merge              = false; // false = init branch
+	bool     scan_enabled       = false; // s2 = (A+24.w0 & 16) != 0
+	uint32_t count              = 0;     // A+108 (guest loop count when s2)
+	uint32_t a_out[kPrefixScanAStructBytes / sizeof(uint32_t)]{};
+	uint32_t b_pre_out[kPrefixScanPreambleInitBytes / sizeof(uint32_t)]{};
+	uint32_t b_pre_copy_bytes   = 0;     // 128 init / 16 merge
+};
+
+// Computes the plan from a_words[64] (downloaded A) and, for merge only,
+// b_pre_words[28] (downloaded eff-base rows eff+0..112). Returns false
+// (plan untouched-ish/ok=false, *reject set) on magic mismatch (caller
+// MUST fall back to guest), merge NaN input, or null merge rows.
+[[nodiscard]] bool ComputePrefixScanPreamble(const uint32_t* a_words, const uint32_t* b_pre_words,
+                                             PrefixScanPreamblePlan* out,
+                                             PrefixScanReject* reject_out = nullptr) noexcept;
+
+// Combined preamble+scan record. scan is the existing PrefixScanDesc for
+// B_scan (in==out in-place or disjoint); a_buffer/a_offset is the A
+// struct destination (256B copy from staging_a), b_pre_buffer/
+// b_pre_offset_bytes is the EFFECTIVE row base (s8 nominal base + 16).
+// staging must hold [256B A image][128B Bpre image] prepared host-side
+// from plan (caller uploads, e.g. StreamUpload). b_pre_offset_bytes is
+// the EFFECTIVE row-base host offset (s8 guest base + 16); the module
+// copies plan->b_pre_copy_bytes there directly. Validates everything
+// (plan, buffers, alignment, scan count/bounds/overlap) BEFORE recording
+// anything; false => caller falls back to guest (never partial-apply).
+// Records copies under TRANSFER barriers, then (iff plan->scan_enabled
+// && count>0) the scan. cmd_copy_buffer is passed in because the shared
+// VulkanDispatch table has no copy entry (not this module's file).
+struct PrefixScanCombinedDesc {
+	PrefixScanDesc              scan{};
+	VkBuffer                    a_buffer              = VK_NULL_HANDLE;
+	VkDeviceSize                a_offset_bytes        = 0;
+	VkBuffer                    b_pre_buffer          = VK_NULL_HANDLE;
+	VkDeviceSize                b_pre_offset_bytes    = 0;
+	VkBuffer                    staging_buffer        = VK_NULL_HANDLE;
+	VkDeviceSize                staging_a_offset_bytes   = 0;
+	VkDeviceSize                staging_b_pre_offset_bytes = 0;
+	const PrefixScanPreamblePlan* plan                = nullptr;
+	bool                        barrier_before        = true;
+};
+
+[[nodiscard]] bool RecordPrefixScanCombined(VkCommandBuffer cmd, const VulkanDispatch& dispatch,
+                                            PFN_vkCmdCopyBuffer cmd_copy_buffer,
+                                            const PrefixScanPipeline& pipeline, VkDescriptorSet set,
+                                            const PrefixScanCombinedDesc& desc,
+                                            PrefixScanReject* reject_out = nullptr) noexcept;
 
 // Host-side models (no Vulkan), used by the offline correctness proof
 // and available to the integrator for differential checks. The serial

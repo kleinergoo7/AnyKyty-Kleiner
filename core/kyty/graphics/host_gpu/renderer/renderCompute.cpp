@@ -1258,55 +1258,130 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 				}
 			}
 		}
-		// L3-SCAN2 shadow (differential) mode, env KYTY_PREFIXSCAN_SHADOW=1
-		// (default OFF): for shader 817d9d2f8e73938d, every 64th real
-		// (rt_pass==0, not suspect-skipped) dispatch, verify the +108 count
-		// word host-side and record the native scan into a StreamUpload
-		// scratch buffer; a deferred op byte-compares scratch vs the guest
-		// output B[0..count). The guest dispatch is NEVER suppressed here.
-		// Ordering (deviation from a naive after-guest placement): the scan
-		// is in-place (guest reads B[i] then stores B[i]), so the native
-		// scan must be recorded BEFORE the guest dispatch to read the same
-		// pre-scan B the guest preamble/scan consumed; recorded after, it
-		// would scan the guest's exclusive-sum output and mismatch by
-		// construction. Residual known divergence: the guest preamble
-		// rewrites B[0..4) (merge) or B[0..128) (init) before its loop
-		// (see prefixScan.h inventory), so a mismatch at i>=1 with
-		// count>1 may be preamble effect, not a scan-loop defect; count==1
-		// always matches (out[0]==0 both sides). DownloadMemorySync here
-		// flushes the current tick (same pattern as the probe above).
+		// L3-SCAN3 (L3-C1): full guest preamble port + gated replacement.
+		// Env KYTY_PREFIXSCAN_SHADOW=1: every 64th dispatch records the
+		// native COMBINED op (preamble+scan) into a scratch arena that
+		// replicates the guest A/B_pre/B_scan span, guest dispatch still
+		// runs, and a deferred op byte-compares the WHOLE span (A struct +
+		// B_pre rows + B_scan), logging the branch (init/merge) per compare.
+		// Env KYTY_PREFIXSCAN_REPLACE=1 (default OFF): every non-sampled
+		// dispatch that passes all gates (host-verified count within the
+		// B_scan source, magic pair equal, merge rows NaN-free, subgroup
+		// 64, 1x1x1 geometry, A/B_pre/B_scan binding identification)
+		// records the combined op into the REAL buffers and suppresses
+		// the guest dispatch below (bookkeeping still runs). Any unproven
+		// element falls back to the guest dispatch and is counted/logged
+		// as [prefixscan-replace] fallback reason=<name>. When both envs
+		// are on, sampled dispatches stay shadow+guest (live oracle);
+		// all others are replaced. DownloadMemorySync flushes the current
+		// tick (same pattern as the probe above / L3-SCAN2 shadow).
+		bool prefixscan_replaced = false;
 		if (program.shader_hash == NativeBackend::kPrefixScanGuestShaderHash && rt_pass == 0 &&
 		    !op_ts_suspect) {
 			static const bool shadow_enabled = [] {
 				const char* setting = std::getenv("KYTY_PREFIXSCAN_SHADOW");
 				return setting != nullptr && std::string_view(setting) == "1";
 			}();
-			if (shadow_enabled) {
-				static std::atomic<uint64_t> shadow_seen {0};
-				const uint64_t dispatch_index = shadow_seen.fetch_add(1, std::memory_order_relaxed);
-				if (dispatch_index % 64 == 0) {
-					// Buckets: 0, 1-8, 9-64, 65-1024, >1024, unproven.
+			static const bool replace_enabled = [] {
+				const char* setting = std::getenv("KYTY_PREFIXSCAN_REPLACE");
+				return setting != nullptr && std::string_view(setting) == "1";
+			}();
+			if (shadow_enabled || replace_enabled) {
+				static std::atomic<uint64_t> scan_seen {0};
+				const uint64_t dispatch_index   = scan_seen.fetch_add(1, std::memory_order_relaxed);
+				const bool     sampled_shadow   = shadow_enabled && (dispatch_index % 64 == 0);
+				const bool     replace_candidate = replace_enabled && !sampled_shadow;
+				if (sampled_shadow || replace_candidate) {
 					static std::atomic<uint64_t> hist[6] {};
-					static std::atomic<uint64_t> shadow_ops {0};
+					static std::atomic<uint64_t> scan_ops {0};
+					static std::atomic<uint64_t> branch_init {0};
+					static std::atomic<uint64_t> branch_merge {0};
+					static std::atomic<uint64_t> replaced_ops {0};
+					static std::atomic<uint64_t> replace_fallback[32] {};
 					static std::atomic<uint64_t> last_a_b {UINT64_MAX};
+					static NativeBackend::PrefixScanPipeline scan_pipeline {};
+					static NativeBackend::VulkanDispatch scan_dispatch {};
+					static vk::DescriptorPool scan_pool = nullptr;
+					static bool scan_tried               = false;
+					static bool scan_failed              = false;
+					static PFN_vkCmdCopyBuffer scan_copy_buffer = nullptr;
 					const auto note_op = [&] {
-						if (shadow_ops.fetch_add(1, std::memory_order_relaxed) % 1000 == 999) {
-							LOGF("[prefixscan-shadow] hist ops=%llu b0=%llu b1_8=%llu b9_64=%llu "
-							     "b65_1024=%llu bgt1024=%llu unproven=%llu\n",
-							     static_cast<unsigned long long>(shadow_ops.load()),
+						if (scan_ops.fetch_add(1, std::memory_order_relaxed) % 1000 == 999) {
+							LOGF("[prefixscan] hist ops=%llu b0=%llu b1_8=%llu b9_64=%llu "
+							     "b65_1024=%llu bgt1024=%llu unproven=%llu branch_init=%llu "
+							     "branch_merge=%llu replaced=%llu\n",
+							     static_cast<unsigned long long>(scan_ops.load()),
 							     static_cast<unsigned long long>(hist[0].load()),
 							     static_cast<unsigned long long>(hist[1].load()),
 							     static_cast<unsigned long long>(hist[2].load()),
 							     static_cast<unsigned long long>(hist[3].load()),
 							     static_cast<unsigned long long>(hist[4].load()),
-							     static_cast<unsigned long long>(hist[5].load()));
+							     static_cast<unsigned long long>(hist[5].load()),
+							     static_cast<unsigned long long>(branch_init.load()),
+							     static_cast<unsigned long long>(branch_merge.load()),
+							     static_cast<unsigned long long>(replaced_ops.load()));
 						}
 					};
-					const auto shadow_once = [&] {
+					const auto note_fallback = [&](NativeBackend::PrefixScanReject reason, const char* what) {
+						const uint32_t index = static_cast<uint32_t>(reason) < 32
+						                           ? static_cast<uint32_t>(reason)
+						                           : 31u;
+						const uint64_t n = replace_fallback[index].fetch_add(1, std::memory_order_relaxed) + 1;
+						if (replace_candidate && n <= 8) {
+							LOGF("[prefixscan-replace] fallback reason=%s (%s) tick=%llu n=%llu\n",
+							     NativeBackend::PrefixScanRejectName(reason), what,
+							     static_cast<unsigned long long>(
+							         m_context.GetCommandScheduler().CurrentTick()),
+							     static_cast<unsigned long long>(n));
+						}
+					};
+					auto& graphics = m_context.GetGraphics();
+					const auto ensure_pipeline = [&]() -> bool {
+						if (!scan_tried) {
+							scan_tried = true;
+							const VkDevice device = static_cast<VkDevice>(graphics.device);
+							scan_dispatch        = NativeBackend::LoadVulkanDispatch(
+							    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, device);
+							if (scan_copy_buffer == nullptr) {
+								scan_copy_buffer = reinterpret_cast<PFN_vkCmdCopyBuffer>(
+								    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(device, "vkCmdCopyBuffer"));
+							}
+							const auto created = NativeBackend::CreatePrefixScanPipeline(
+							    device, scan_dispatch, input_info.host_subgroup_size);
+							if (!created) {
+								scan_failed = true;
+								LOGF("[prefixscan] pipeline creation failed: %s\n", created.message.c_str());
+							} else {
+								scan_pipeline = created.value;
+								vk::DescriptorPoolSize pool_size {vk::DescriptorType::eStorageBuffer, 8192};
+								vk::DescriptorPoolCreateInfo pool_info {};
+								pool_info.flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet;
+								pool_info.maxSets = 4096;
+								pool_info.poolSizeCount = 1;
+								pool_info.pPoolSizes = &pool_size;
+								if (graphics.device.createDescriptorPool(&pool_info, nullptr, &scan_pool) !=
+								    vk::Result::eSuccess) {
+									scan_failed = true;
+									LOGF("[prefixscan] descriptor pool creation failed\n");
+								}
+							}
+						}
+						return !scan_failed && scan_pipeline.valid() && scan_pool != nullptr &&
+						       scan_dispatch.cmd_bind_pipeline != nullptr &&
+						       scan_dispatch.cmd_bind_descriptor_sets != nullptr &&
+						       scan_dispatch.cmd_push_constants != nullptr && scan_dispatch.cmd_dispatch != nullptr &&
+						       scan_dispatch.cmd_pipeline_barrier != nullptr && scan_copy_buffer != nullptr;
+					};
+					const auto scan_once = [&] {
 						auto& cache = m_context.GetBufferCache();
-						// A = 256B struct view if present, else largest
-						// source; B = largest source (in probe logs both
-						// views share one guest base: A 256B, B 1152..16384B).
+						if (thread_group_x != 1 || thread_group_y != 1 || thread_group_z != 1) {
+							hist[5].fetch_add(1, std::memory_order_relaxed);
+							note_fallback(NativeBackend::PrefixScanReject::InvalidArgument, "dispatch-geometry");
+							return;
+						}
+						// A identification: 256B source if present, else largest
+						// (L3-SCAN2 heuristic); all other bindings are derived
+						// rigorously from downloaded A qwords below.
 						int32_t  a_index = -1;
 						int32_t  b_index = -1;
 						uint64_t b_size  = 0;
@@ -1319,227 +1394,361 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 							}
 						}
 						if (a_index < 0) a_index = b_index;
-						if (a_index < 0 || b_index < 0) {
+						if (a_index < 0 || b_index < 0 ||
+						    descriptor_stage->buffer_sources[static_cast<size_t>(a_index)].size < 256) {
 							hist[5].fetch_add(1, std::memory_order_relaxed);
+							note_fallback(NativeBackend::PrefixScanReject::NullBuffer, "a-identification");
 							return;
 						}
+						const auto& a_src = descriptor_stage->buffer_sources[static_cast<size_t>(a_index)];
 						const uint64_t selection =
 						    (static_cast<uint64_t>(static_cast<uint32_t>(a_index)) << 32u) |
 						    static_cast<uint32_t>(b_index);
 						if (selection != last_a_b.exchange(selection, std::memory_order_relaxed)) {
-							LOGF("[prefixscan-shadow] A=buf[%d] B=buf[%d] (sources=%zu)\n",
-							     a_index, b_index, descriptor_stage->buffer_sources.size());
+							LOGF("[prefixscan] A=buf[%d] B=buf[%d] (sources=%zu)\n", a_index, b_index,
+							     descriptor_stage->buffer_sources.size());
 						}
-						const auto& a_src = descriptor_stage->buffer_sources[a_index];
-						const auto& b_src = descriptor_stage->buffer_sources[static_cast<size_t>(b_index)];
-						// Host-verified count: download A, then read A+108
-						// from clean backing (producer work already flushed).
-						(void)cache.DownloadMemorySync(a_src.address, std::min<uint64_t>(a_src.size, 4096));
-						uint32_t count = 0;
-						const bool count_ok = LibKernel::Memory::TryReadBacking(
-						    a_src.address + NativeBackend::kPrefixScanCountWordOffsetBytes, &count,
-						    sizeof(count));
-						const uint32_t b_cap_elems = static_cast<uint32_t>(std::min<uint64_t>(b_src.size / 4, UINT32_MAX));
-						// Scratch is StreamUpload-backed; cap its size so a
-						// garbage count cannot force a huge zero upload.
-						constexpr uint32_t kMaxScratchElems = (1u << 20u) / sizeof(uint32_t);
-						const uint32_t out_cap_elems = std::min(b_cap_elems, kMaxScratchElems);
-						const auto validation = NativeBackend::ValidatePrefixScanCount(
-						    count, NativeBackend::PrefixScanCountSource::BufferWord108HostVerified,
-						    b_cap_elems, out_cap_elems);
-						if (!count_ok || !validation) {
+						const uint64_t a_base = a_src.address;
+						(void)cache.DownloadMemorySync(a_base, 256);
+						std::array<uint32_t, 64> a_words {};
+						if (!LibKernel::Memory::TryReadBacking(a_base, a_words.data(), sizeof(a_words))) {
 							hist[5].fetch_add(1, std::memory_order_relaxed);
-							static std::atomic<uint32_t> reject_logged {0};
-							if (reject_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
-								LOGF("[prefixscan-shadow] unproven count=%u ok=%d reject=%u "
-								     "tick=%llu\n",
-								     count, count_ok ? 1 : 0,
-								     static_cast<unsigned>(validation.reject),
-								     static_cast<unsigned long long>(
-								         m_context.GetCommandScheduler().CurrentTick()));
-							}
+							note_fallback(NativeBackend::PrefixScanReject::InvalidArgument, "a-readback");
 							return;
 						}
-						hist[count == 0 ? 0 : count <= 8 ? 1 : count <= 64 ? 2 : count <= 1024 ? 3 : 4]
-						    .fetch_add(1, std::memory_order_relaxed);
-						if (count == 0) return;
-						if (static_cast<size_t>(b_index) >= descriptor_stage->buffers.size() ||
-						    descriptor_stage->buffers[static_cast<size_t>(b_index)].buffer == nullptr) {
-							static std::atomic<uint32_t> nobuf_logged {0};
-							if (nobuf_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
-								LOGF("[prefixscan-shadow] no host buffer for B buf[%d]\n", b_index);
-							}
+						// Guest pointers (u64 wrap, as in the shader): B_pre
+						// nominal = A+qword(A+32), effective rows at +16;
+						// B_scan = A+qword(A+80) (only used when s2).
+						const uint64_t q32 = uint64_t {a_words[32 / 4]} | uint64_t {a_words[36 / 4]} << 32u;
+						const uint64_t q80 = uint64_t {a_words[80 / 4]} | uint64_t {a_words[84 / 4]} << 32u;
+						const uint64_t bpre_nominal = a_base + q32;
+						const uint64_t bpre_eff     = bpre_nominal + NativeBackend::kPrefixScanPreambleRowBaseOffsetBytes;
+						const uint64_t bscan_guest  = a_base + q80;
+						const uint32_t a24_w0       = a_words[24 / 4];
+						const bool     s2           = (a24_w0 & 16u) != 0;
+						const bool     merge_branch = static_cast<int32_t>(a24_w0 << 20u) <= 0;
+						if ((a_base & 3u) != 0 || (bpre_eff & 3u) != 0 || (s2 && (bscan_guest & 3u) != 0)) {
+							hist[5].fetch_add(1, std::memory_order_relaxed);
+							note_fallback(NativeBackend::PrefixScanReject::MisalignedOffset, "guest-pointer-align");
 							return;
 						}
-						const auto& b_info = descriptor_stage->buffers[static_cast<size_t>(b_index)];
-						// Lazily create the native pipeline + descriptor pool once.
-						static NativeBackend::PrefixScanPipeline scan_pipeline {};
-						static NativeBackend::VulkanDispatch scan_dispatch {};
-						static vk::DescriptorPool scan_pool = nullptr;
-						static bool scan_tried                 = false;
-						static bool scan_failed                = false;
-						auto& graphics                       = m_context.GetGraphics();
-						if (!scan_tried) {
-							scan_tried = true;
-							const VkDevice device = static_cast<VkDevice>(graphics.device);
-							scan_dispatch = NativeBackend::LoadVulkanDispatch(
-							    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, device);
-							const auto created = NativeBackend::CreatePrefixScanPipeline(
-							    device, scan_dispatch, input_info.host_subgroup_size);
-							if (!created) {
-								scan_failed = true;
-								LOGF("[prefixscan-shadow] pipeline creation failed: %s\n",
-								     created.message.c_str());
-							} else {
-								scan_pipeline = created.value;
-								vk::DescriptorPoolSize pool_size {vk::DescriptorType::eStorageBuffer, 8192};
-								vk::DescriptorPoolCreateInfo pool_info {};
-								pool_info.flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet;
-								pool_info.maxSets = 4096;
-								pool_info.poolSizeCount = 1;
-								pool_info.pPoolSizes = &pool_size;
-								if (graphics.device.createDescriptorPool(&pool_info, nullptr, &scan_pool) !=
-								    vk::Result::eSuccess) {
-									scan_failed = true;
-									LOGF("[prefixscan-shadow] descriptor pool creation failed\n");
+						struct Seg {
+							bool       ok         = false;
+							vk::Buffer buffer     = nullptr;
+							uint64_t   host_offset = 0;
+							uint64_t   remaining   = 0;
+						};
+						const auto find_segment = [&](uint64_t guest, uint64_t need) {
+							Seg seg;
+							for (uint32_t i = 0; i < descriptor_stage->buffer_sources.size(); ++i) {
+								if (i >= descriptor_stage->buffers.size() ||
+								    descriptor_stage->buffers[i].buffer == nullptr) {
+									continue;
+								}
+								const auto& src = descriptor_stage->buffer_sources[i];
+								if (guest >= src.address && guest - src.address <= src.size &&
+								    need <= src.size - (guest - src.address)) {
+									seg.ok          = true;
+									seg.buffer      = descriptor_stage->buffers[i].buffer;
+									seg.host_offset = descriptor_stage->buffers[i].offset + (guest - src.address);
+									seg.remaining   = src.size - (guest - src.address);
+									return seg;
 								}
 							}
-						}
-						if (scan_failed || !scan_pipeline.valid() || scan_pool == nullptr) return;
-						// Scratch output: persistent Download-usage buffer
-						// (Invalidate() in the deferred compare requires it;
-						// StreamUpload slots are Upload-usage and assert).
-						static Buffer* scan_scratch = nullptr;
-						if (scan_scratch == nullptr) {
-							scan_scratch =
-							    new Buffer(graphics, m_context.GetCommandScheduler(), MemoryUsage::Download, 0,
-							             AllFlags | vk::BufferUsageFlagBits::eStorageBuffer, uint64_t {4} << 20u);
-							if (scan_scratch->Handle() == nullptr) return;
-						}
-						Buffer* const          scratch_buffer = scan_scratch;
-						constexpr uint64_t     scratch_offset = 0;
-						if (scratch_buffer == nullptr) return;
-						vk::DescriptorSetLayout layout {scan_pipeline.set_layout};
-						vk::DescriptorSetAllocateInfo alloc_info {};
-						alloc_info.descriptorPool = scan_pool;
-						alloc_info.descriptorSetCount = 1;
-						alloc_info.pSetLayouts = &layout;
-						vk::DescriptorSet set = nullptr;
-						if (graphics.device.allocateDescriptorSets(&alloc_info, &set) != vk::Result::eSuccess) {
-							return;
-						}
-						const uint64_t input_range = b_info.range == vk::WholeSize ? b_src.size : b_info.range;
-						const vk::DescriptorBufferInfo infos[2] {
-						    {b_info.buffer, b_info.offset, input_range},
-						    {scratch_buffer->Handle(), scratch_offset, uint64_t {count} * sizeof(uint32_t)},
+							return seg;
 						};
-						std::array<vk::WriteDescriptorSet, 2> writes {};
-						for (uint32_t i = 0; i < writes.size(); ++i) {
-							writes[i].dstSet = set;
-							writes[i].dstBinding = i;
-							writes[i].descriptorCount = 1;
-							writes[i].descriptorType = vk::DescriptorType::eStorageBuffer;
-							writes[i].pBufferInfo = &infos[i];
+						// Merge rows are needed host-side; init is constant.
+						std::array<uint32_t, NativeBackend::kPrefixScanPreambleRowsBytes / 4> rows {};
+						if (merge_branch) {
+							const Seg rows_seg = find_segment(bpre_eff, sizeof(rows));
+							if (!rows_seg.ok) {
+								hist[5].fetch_add(1, std::memory_order_relaxed);
+								note_fallback(NativeBackend::PrefixScanReject::NullBuffer, "bpre-identification");
+								return;
+							}
+							(void)cache.DownloadMemorySync(bpre_eff, sizeof(rows));
+							if (!LibKernel::Memory::TryReadBacking(bpre_eff, rows.data(), sizeof(rows))) {
+								hist[5].fetch_add(1, std::memory_order_relaxed);
+								note_fallback(NativeBackend::PrefixScanReject::InvalidArgument, "bpre-readback");
+								return;
+							}
 						}
-						graphics.device.updateDescriptorSets(2, writes.data(), 0, nullptr);
-						NativeBackend::PrefixScanDesc desc {};
-						desc.input_buffer = static_cast<VkBuffer>(b_info.buffer);
-						desc.input_offset_bytes = 0;
-						desc.output_buffer = static_cast<VkBuffer>(scratch_buffer->Handle());
-						desc.output_offset_bytes = 0;
-						desc.count = count;
-						desc.input_capacity_elems = b_cap_elems;
-						desc.output_capacity_elems = out_cap_elems;
-						desc.count_source = NativeBackend::PrefixScanCountSource::BufferWord108HostVerified;
-						desc.subgroup_size = input_info.host_subgroup_size;
-						desc.barrier_before = true;
-						// vk_buffer is a CommandRecorder: RecordRaw runs the
-						// callable immediately in direct mode and stores it
-						// (by value; the callable must be trivially copyable,
-						// so capture scalar copies of the statics). Record
-						// failures are deterministic from these inputs and
-						// were pre-validated above (buffers non-null, pipeline
-						// valid, count proven+bounded, offsets 0); a
-						// replay-time failure (not expected) would surface
-						// as a compare mismatch against zeroed scratch, not
-						// silent corruption, since the guest dispatch always
-						// runs. To keep that guarantee also check the record
-						// dispatch entries are present before recording.
-						if (scan_dispatch.cmd_bind_pipeline == nullptr ||
-						    scan_dispatch.cmd_bind_descriptor_sets == nullptr ||
-						    scan_dispatch.cmd_push_constants == nullptr ||
-						    scan_dispatch.cmd_dispatch == nullptr ||
-						    scan_dispatch.cmd_pipeline_barrier == nullptr) {
-							const auto freed = graphics.device.freeDescriptorSets(scan_pool, 1, &set);
-							(void)freed;
+						NativeBackend::PrefixScanPreamblePlan plan {};
+						NativeBackend::PrefixScanReject plan_reject = NativeBackend::PrefixScanReject::None;
+						if (!NativeBackend::ComputePrefixScanPreamble(a_words.data(), merge_branch ? rows.data() : nullptr,
+						                                              &plan, &plan_reject)) {
+							hist[5].fetch_add(1, std::memory_order_relaxed);
+							note_fallback(plan_reject, "preamble-plan");
 							return;
 						}
-						{
-							const auto dispatch_copy = scan_dispatch;
-							const auto pipeline_copy = scan_pipeline;
-							vk_buffer.RecordRaw([dispatch_copy, pipeline_copy, set, desc](vk::CommandBuffer cmd) {
-								const bool recorded = NativeBackend::RecordPrefixScan(
-								    static_cast<VkCommandBuffer>(cmd), dispatch_copy, pipeline_copy,
-								    static_cast<VkDescriptorSet>(set), desc, nullptr);
-								(void)recorded;
-							});
+						if (plan.merge) {
+							branch_merge.fetch_add(1, std::memory_order_relaxed);
+						} else {
+							branch_init.fetch_add(1, std::memory_order_relaxed);
 						}
-						// Deferred compare: runs after this tick completes on
-						// GPU, so both guest B and scratch hold final values.
-						// Scratch slot safety: the stream ring is 64MiB and
-						// sampled ops are tiny/throttled, so overwrite before
-						// the deferred op runs is not expected; a wrap would
-						// surface as a value mismatch, not corruption.
-						auto* const cache_ptr = &cache;
-						const uint64_t b_addr = b_src.address;
-						const uint64_t tick = m_context.GetCommandScheduler().CurrentTick();
-						const vk::Device device = graphics.device;
-						const vk::DescriptorPool pool = scan_pool;
-						m_context.GetCommandScheduler().DeferHostOperation(
-						    [cache_ptr, scratch_buffer, scratch_offset, b_addr, count, tick, device, pool,
-						     set]() mutable {
-							    static std::atomic<uint64_t> compared {0};
-							    static std::atomic<uint64_t> mismatched {0};
-							    std::vector<uint32_t> guest(count), native(count);
-							    bool ok = cache_ptr->DownloadMemorySync(b_addr, uint64_t {count} * 4);
-							    ok = LibKernel::Memory::TryReadBacking(b_addr, guest.data(),
-							                                             uint64_t {count} * 4) &&
-							         ok;
-							    scratch_buffer->Invalidate(scratch_offset, uint64_t {count} * 4);
-							    std::memcpy(native.data(),
-							                scratch_buffer->Mapped().data() + scratch_offset,
-							                uint64_t {count} * 4);
-							    uint32_t first = count;
-							    for (uint32_t i = 0; i < count; ++i) {
-								    if (guest[i] != native[i]) {
-									    first = i;
-									    break;
+						const uint32_t count = plan.count;
+						if (plan.scan_enabled) {
+							hist[count == 0 ? 0 : count <= 8 ? 1 : count <= 64 ? 2 : count <= 1024 ? 3 : 4]
+							    .fetch_add(1, std::memory_order_relaxed);
+						} else {
+							hist[5].fetch_add(1, std::memory_order_relaxed);
+						}
+						const Seg a_seg     = find_segment(a_base, NativeBackend::kPrefixScanAStructBytes);
+						const Seg bpre_seg  = find_segment(bpre_eff, NativeBackend::kPrefixScanPreambleInitBytes);
+						if (!a_seg.ok || !bpre_seg.ok) {
+							note_fallback(NativeBackend::PrefixScanReject::NullBuffer, "a/bpre-identification");
+							return;
+						}
+						const bool run_scan = plan.scan_enabled && count != 0;
+						Seg bscan_seg;
+						uint32_t bscan_cap_elems = 0;
+						if (plan.scan_enabled && count != 0) {
+							bscan_seg       = find_segment(bscan_guest, 4);
+							bscan_cap_elems = bscan_seg.ok ? static_cast<uint32_t>(std::min<uint64_t>(bscan_seg.remaining / 4, UINT32_MAX)) : 0;
+							const auto validation = NativeBackend::ValidatePrefixScanCount(
+							    count, NativeBackend::PrefixScanCountSource::BufferWord108HostVerified,
+							    bscan_cap_elems, bscan_cap_elems);
+							if (!bscan_seg.ok || !validation) {
+								hist[5].fetch_add(1, std::memory_order_relaxed);
+								note_fallback(bscan_seg.ok ? validation.reject
+								                           : NativeBackend::PrefixScanReject::NullBuffer,
+								            "bscan-identification-or-count");
+								return;
+							}
+						}
+						if (run_scan && !ensure_pipeline()) {
+							note_fallback(input_info.host_subgroup_size != NativeBackend::kPrefixScanRequiredSubgroupSize
+							                  ? NativeBackend::PrefixScanReject::InvalidSubgroupSize
+							                  : NativeBackend::PrefixScanReject::InvalidArgument,
+							            "pipeline");
+							return;
+						}
+						if (scan_copy_buffer == nullptr && !run_scan && !ensure_pipeline()) {
+							note_fallback(NativeBackend::PrefixScanReject::MissingCopyDispatch, "copy-dispatch");
+							return;
+						}
+						// One staging upload: [A image 256B][Bpre image 128B].
+						std::array<uint32_t, 96> staging {};
+						std::memcpy(staging.data(), plan.a_out, sizeof(plan.a_out));
+						std::memcpy(staging.data() + 64, plan.b_pre_out, sizeof(plan.b_pre_out));
+						const auto [staging_buffer_ptr, staging_offset] =
+						    cache.StreamUpload(staging.data(), sizeof(staging), 16);
+						if (staging_buffer_ptr == nullptr) {
+							note_fallback(NativeBackend::PrefixScanReject::NullBuffer, "staging");
+							return;
+						}
+						const VkBuffer staging_vk = static_cast<VkBuffer>(staging_buffer_ptr->Handle());
+						const auto alloc_scan_set = [&](vk::Buffer buffer, uint64_t offset, uint64_t range) -> vk::DescriptorSet {
+							if (scan_pool == nullptr) return nullptr;
+							vk::DescriptorSetLayout layout {scan_pipeline.set_layout};
+							vk::DescriptorSetAllocateInfo alloc_info {};
+							alloc_info.descriptorPool = scan_pool;
+							alloc_info.descriptorSetCount = 1;
+							alloc_info.pSetLayouts = &layout;
+							vk::DescriptorSet set = nullptr;
+							if (graphics.device.allocateDescriptorSets(&alloc_info, &set) != vk::Result::eSuccess) {
+								return nullptr;
+							}
+							const vk::DescriptorBufferInfo info {buffer, offset, range};
+							std::array<vk::WriteDescriptorSet, 2> writes {};
+							for (uint32_t i = 0; i < 2; ++i) {
+								writes[i].dstSet          = set;
+								writes[i].dstBinding      = i;
+								writes[i].descriptorCount = 1;
+								writes[i].descriptorType  = vk::DescriptorType::eStorageBuffer;
+								writes[i].pBufferInfo     = &info;
+							}
+							graphics.device.updateDescriptorSets(2, writes.data(), 0, nullptr);
+							return set;
+						};
+						const auto record_combined = [&](vk::Buffer dst_a, uint64_t dst_a_off, vk::Buffer dst_bpre,
+						                                 uint64_t dst_bpre_off, vk::DescriptorSet set,
+						                                 const NativeBackend::PrefixScanDesc& scan_desc) {
+							const auto dispatch_copy  = scan_dispatch;
+							const auto pipeline_copy  = scan_pipeline;
+							const auto copy_pf        = scan_copy_buffer;
+							const auto plan_copy      = plan;
+							const VkBuffer a_vk       = static_cast<VkBuffer>(dst_a);
+							const VkBuffer bpre_vk    = static_cast<VkBuffer>(dst_bpre);
+							const uint64_t a_off      = dst_a_off;
+							const uint64_t bpre_off   = dst_bpre_off;
+							const uint64_t staging_a  = staging_offset;
+							const uint64_t staging_bp = staging_offset + NativeBackend::kPrefixScanAStructBytes;
+							vk_buffer.RecordRaw([dispatch_copy, pipeline_copy, copy_pf, set, scan_desc, plan_copy,
+							                     a_vk, bpre_vk, a_off, bpre_off, staging_vk, staging_a, staging_bp](
+							                        vk::CommandBuffer cmd) {
+								NativeBackend::PrefixScanCombinedDesc combined {};
+								combined.scan                      = scan_desc;
+								combined.a_buffer                = a_vk;
+								combined.a_offset_bytes          = a_off;
+								combined.b_pre_buffer            = bpre_vk;
+								combined.b_pre_offset_bytes      = bpre_off;
+								combined.staging_buffer          = staging_vk;
+								combined.staging_a_offset_bytes  = staging_a;
+								combined.staging_b_pre_offset_bytes = staging_bp;
+								combined.plan                    = &plan_copy;
+								combined.barrier_before          = true;
+								(void)NativeBackend::RecordPrefixScanCombined(
+								    static_cast<VkCommandBuffer>(cmd), dispatch_copy, copy_pf, pipeline_copy,
+								    static_cast<VkDescriptorSet>(set), combined, nullptr);
+							});
+						};
+						if (sampled_shadow) {
+							// Scratch arena replicating the guest span; the
+							// guest binding buffers are copied in first, then
+							// the native combined op runs on the arena.
+							static Buffer* scan_arena = nullptr;
+							if (scan_arena == nullptr) {
+								scan_arena = new Buffer(graphics, m_context.GetCommandScheduler(), MemoryUsage::Download, 0,
+								                        AllFlags | vk::BufferUsageFlagBits::eStorageBuffer, uint64_t {4} << 20u);
+								if (scan_arena->Handle() == nullptr) return;
+							}
+							const uint64_t arena_base = std::min({bpre_nominal, a_base,
+							                                      plan.scan_enabled ? bscan_guest : a_base});
+							const uint64_t arena_end = std::max({a_base + 256, bpre_eff + 128,
+							                                     plan.scan_enabled && count != 0
+							                                         ? bscan_guest + uint64_t {count} * 4
+							                                         : a_base});
+							const uint64_t span = arena_end - arena_base;
+							if (span == 0 || span > (uint64_t {4} << 20u) || (span & 3u) != 0) {
+								hist[5].fetch_add(1, std::memory_order_relaxed);
+								LOGF("[prefixscan-shadow] arena span too large span=%llu\n",
+								     static_cast<unsigned long long>(span));
+								return;
+							}
+							const uint64_t a_rel     = a_base - arena_base;
+							const uint64_t bpre_rel  = bpre_eff - arena_base;
+							const uint64_t bscan_rel = plan.scan_enabled ? bscan_guest - arena_base : 0;
+							ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+							const auto arena_copy = [&](vk::Buffer src, uint64_t src_off, uint64_t dst_off, uint64_t size) {
+								vk::BufferCopy region {src_off, dst_off, size};
+								vk_buffer.copyBuffer(src, scan_arena->Handle(), 1, &region);
+							};
+							arena_copy(a_seg.buffer, a_seg.host_offset, a_rel, 256);
+							arena_copy(bpre_seg.buffer, bpre_seg.host_offset, bpre_rel, 128);
+							if (plan.scan_enabled && count != 0) {
+								arena_copy(bscan_seg.buffer, bscan_seg.host_offset, bscan_rel, uint64_t {count} * 4);
+							}
+							vk::DescriptorSet set = nullptr;
+							if (run_scan) {
+								set = alloc_scan_set(scan_arena->Handle(), bscan_rel, uint64_t {count} * 4);
+								if (set == nullptr) return;
+							}
+							NativeBackend::PrefixScanDesc scan_desc {};
+							scan_desc.input_buffer         = static_cast<VkBuffer>(scan_arena->Handle());
+							scan_desc.output_buffer        = static_cast<VkBuffer>(scan_arena->Handle());
+							scan_desc.count_source         = NativeBackend::PrefixScanCountSource::BufferWord108HostVerified;
+							scan_desc.subgroup_size        = input_info.host_subgroup_size;
+							scan_desc.input_capacity_elems = static_cast<uint32_t>(std::min<uint64_t>((span - bscan_rel) / 4, UINT32_MAX));
+							scan_desc.output_capacity_elems = scan_desc.input_capacity_elems;
+							scan_desc.barrier_before       = false;
+							if (run_scan && scan_desc.input_capacity_elems < count) return;
+							record_combined(scan_arena->Handle(), a_rel, scan_arena->Handle(), bpre_rel, set, scan_desc);
+							// Deferred FULL-span compare (branch logged per compare).
+							auto* const cache_ptr = &cache;
+							Buffer* const arena_ptr = scan_arena;
+							const uint64_t tick = m_context.GetCommandScheduler().CurrentTick();
+							const vk::Device device = graphics.device;
+							const vk::DescriptorPool pool = scan_pool;
+							const bool merge = plan.merge;
+							m_context.GetCommandScheduler().DeferHostOperation(
+							    [cache_ptr, arena_ptr, arena_base, span, a_rel, bpre_rel, bscan_rel, count, tick,
+							     device, pool, set, merge]() mutable {
+								    static std::atomic<uint64_t> compared {0};
+								    static std::atomic<uint64_t> mismatched {0};
+								    std::vector<uint32_t> guest(span / 4), native(span / 4);
+								    bool ok = cache_ptr->DownloadMemorySync(arena_base, span);
+								    ok = LibKernel::Memory::TryReadBacking(arena_base, guest.data(), span) && ok;
+								    arena_ptr->Invalidate(0, span);
+								    std::memcpy(native.data(), arena_ptr->Mapped().data(), span);
+								    uint32_t first = static_cast<uint32_t>(span / 4);
+								    for (uint32_t i = 0; i < span / 4; ++i) {
+									    if (guest[i] != native[i]) {
+										    first = i;
+										    break;
+									    }
 								    }
-							    }
-							    const uint64_t n_compared = compared.fetch_add(1, std::memory_order_relaxed) + 1;
-							    if (first == count) {
-								    if (n_compared <= 8) {
-									    LOGF("[prefixscan-shadow] match count=%u tick=%llu\n", count,
-									         static_cast<unsigned long long>(tick));
+								    const char* branch = merge ? "merge" : "init";
+								    const uint64_t n_compared = compared.fetch_add(1, std::memory_order_relaxed) + 1;
+								    if (first == span / 4) {
+									    if (n_compared <= 8) {
+										    LOGF("[prefixscan-shadow] match branch=%s count=%u span=%llu "
+											         "tick=%llu compared=%llu mismatched=%llu\n",
+											     branch, count, static_cast<unsigned long long>(span),
+											     static_cast<unsigned long long>(tick),
+											     static_cast<unsigned long long>(n_compared),
+											     static_cast<unsigned long long>(mismatched.load()));
+									    }
+								    } else {
+									    const uint64_t byte_off = uint64_t {first} * 4;
+									    const char* region =
+									        byte_off >= a_rel && byte_off < a_rel + 256 ? "A" :
+									        byte_off >= bpre_rel && byte_off < bpre_rel + 128 ? "Bpre" : "Bscan";
+									    const uint64_t region_off =
+									        byte_off >= a_rel && byte_off < a_rel + 256 ? byte_off - a_rel :
+									        byte_off >= bpre_rel && byte_off < bpre_rel + 128 ? byte_off - bpre_rel :
+									        byte_off - bscan_rel;
+									    const uint64_t n_mismatch =
+									        mismatched.fetch_add(1, std::memory_order_relaxed) + 1;
+									    if (n_mismatch <= 64 || n_mismatch % 64 == 0) {
+										    LOGF("[prefixscan-shadow] MISMATCH branch=%s region=%s off=%llu "
+											         "count=%u span=%llu first_dword=%u guest=0x%08x native=0x%08x "
+											         "tick=%llu compared=%llu mismatched=%llu ok=%d\n",
+											     branch, region, static_cast<unsigned long long>(region_off), count,
+											     static_cast<unsigned long long>(span), first, guest[first],
+											     native[first], static_cast<unsigned long long>(tick),
+											     static_cast<unsigned long long>(n_compared),
+											     static_cast<unsigned long long>(n_mismatch), ok ? 1 : 0);
+									    }
 								    }
-							    } else {
-								    const uint64_t n_mismatch =
-								        mismatched.fetch_add(1, std::memory_order_relaxed) + 1;
-								    if (n_mismatch <= 64 || n_mismatch % 64 == 0) {
-									    LOGF("[prefixscan-shadow] MISMATCH count=%u first=%u "
-									         "guest=0x%08x native=0x%08x tick=%llu compared=%llu "
-									         "mismatched=%llu ok=%d\n",
-									         count, first, guest[first], native[first],
-									         static_cast<unsigned long long>(tick),
-									         static_cast<unsigned long long>(n_compared),
-									         static_cast<unsigned long long>(n_mismatch), ok ? 1 : 0);
+								    if (set != nullptr) {
+									    const auto freed = device.freeDescriptorSets(pool, 1, &set);
+									    (void)freed;
 								    }
-							    }
-							    const auto freed = device.freeDescriptorSets(pool, 1, &set);
-							    (void)freed;
-						    });
+							    });
+							return;
+						}
+						// Replacement: native combined into the REAL buffers.
+						vk::DescriptorSet set = nullptr;
+						if (run_scan) {
+							set = alloc_scan_set(bscan_seg.buffer, bscan_seg.host_offset, uint64_t {count} * 4);
+							if (set == nullptr) {
+								note_fallback(NativeBackend::PrefixScanReject::InvalidArgument, "descriptor-set");
+								return;
+							}
+						}
+						NativeBackend::PrefixScanDesc scan_desc {};
+						// Binding-relative offsets: the set binds the B_scan
+						// segment at its host offset, push offsets are 0.
+						scan_desc.input_buffer          = static_cast<VkBuffer>(bscan_seg.buffer);
+						scan_desc.output_buffer         = static_cast<VkBuffer>(bscan_seg.buffer);
+						scan_desc.count_source          = NativeBackend::PrefixScanCountSource::BufferWord108HostVerified;
+						scan_desc.subgroup_size         = input_info.host_subgroup_size;
+						scan_desc.input_capacity_elems  = bscan_cap_elems;
+						scan_desc.output_capacity_elems = bscan_cap_elems;
+						scan_desc.barrier_before        = false;
+						record_combined(a_seg.buffer, a_seg.host_offset, bpre_seg.buffer, bpre_seg.host_offset, set,
+						              scan_desc);
+						if (set != nullptr) {
+							const vk::Device device = graphics.device;
+							const vk::DescriptorPool pool = scan_pool;
+							m_context.GetCommandScheduler().DeferHostOperation(
+							    [device, pool, set]() mutable {
+								    const auto freed = device.freeDescriptorSets(pool, 1, &set);
+								    (void)freed;
+							    });
+						}
+						prefixscan_replaced = true;
+						const uint64_t n_replaced = replaced_ops.fetch_add(1, std::memory_order_relaxed) + 1;
+						if (n_replaced <= 8 || n_replaced % 1000 == 0) {
+							LOGF("[prefixscan-replace] replaced branch=%s scan=%d count=%u tick=%llu total=%llu\n",
+							     plan.merge ? "merge" : "init", plan.scan_enabled ? 1 : 0, count,
+							     static_cast<unsigned long long>(
+							         m_context.GetCommandScheduler().CurrentTick()),
+							     static_cast<unsigned long long>(n_replaced));
+						}
 					};
-					shadow_once();
+					scan_once();
 					note_op();
 				}
 			}
@@ -1554,6 +1763,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			}
 			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
 			                      program.shader_hash);
+		} else if (prefixscan_replaced) {
+			// L3-SCAN3: guest suppressed; op-ts/breadcrumb/linked/counter
+			// bookkeeping below still runs, via the native counter.
+			m_context.GetCommandScheduler().NoteNativeDispatch();
 		} else if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
 		    group_threads <= input_info.wave_size && !input_info.lds_storage) {
 			for (uint32_t z = 0; z < thread_group_z; ++z) {
@@ -1570,7 +1783,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 		}
 		OpTimestamps::Stamp(vk_buffer, op_ts_pair, true);
-		if (!op_ts_suspect) {
+		if (!op_ts_suspect && !prefixscan_replaced) {
 			m_context.GetCommandScheduler().NotePm4Dispatch();
 		}
 		if (GpuBreadcrumbs::Enabled()) {

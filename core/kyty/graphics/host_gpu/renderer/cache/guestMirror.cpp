@@ -761,7 +761,16 @@ uint64_t GuestMirror::ContiguousSize(uint64_t address, uint64_t bytes) const noe
 }
 
 void GuestMirror::FreeWindow(uint64_t address) {
-	if (m_windows && address >= m_base) m_windows->Free(address - m_base);
+	if (!m_windows || address < m_base) return;
+	// P6: dropping the guest->slot translation must drop page ownership
+	// with it. Otherwise a later Place at a different slot leaves
+	// Owned() true while BufferCache's residency word still encodes the
+	// old slot, and RequestRange's Owned() early return skips the
+	// promotion/upload marking. Disown is a no-op when nothing is owned.
+	const uint64_t begin = Common::AlignDown(address, WindowSize);
+	const uint64_t end   = std::min(begin + WindowSize, m_base + m_guest_span);
+	if (begin < end) Disown(begin, end);
+	m_windows->Free(address - m_base);
 }
 
 void GuestMirror::RetirePins(uint64_t completed_tick) noexcept {
@@ -846,8 +855,36 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin, const Re
 	// A window whose submission pin retired is movable, but if it still owns blocks Map may only change its slot
 	// translation. PlanReclaim returns such requested windows so the reclaimer can unbind them first.
 	const auto resident = [this](uint32_t window) { return WindowBound(window) || WindowInFlight(window); };
+	// P6 defensive repair: Relocate only moves/drops windows the droppable
+	// predicate approved (no bound blocks, no unbind in flight), and bound
+	// windows reach a move only after the reclaimer unbound them. If that
+	// invariant is ever broken, the moved/dropped window's BufferCache
+	// residency word still encodes the old slot while Owned() stays true,
+	// so the next request would skip promotion and read the recycled
+	// slot's previous tenant. Drop ownership here (forcing the re-Own ->
+	// SetResident(true) path, whose stale-slot repair re-marks the pages
+	// CPU-modified) and say so, throttled. GuestMirror cannot mark
+	// CPU-modified itself: the tracker lives in BufferCache, which implements
+	// the upload side of the repair in RequestRange.
+	const auto note_bound_rehomed = [](uint64_t begin, bool was_dropped) {
+		static std::atomic<int64_t> last_report {0};
+		const auto                  now      = static_cast<int64_t>(Now());
+		const auto                  previous = last_report.load(std::memory_order_relaxed);
+		if (previous == 0 || now - previous >= 1'000'000'000) {
+			last_report.store(now, std::memory_order_relaxed);
+			::Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-mirror] {} window {:#x} still had bound blocks when rehomed; ownership dropped so the "
+			    "next request re-promotes and re-uploads it\n",
+			    was_dropped ? "dropped" : "moved", begin));
+		}
+	};
 	const auto apply = [&](std::vector<MirrorWindowTable::Move>& moves, std::vector<uint32_t>& dropped) {
 		for (const auto& move: moves) {
+			const uint64_t window_begin = m_base + (uint64_t {move.window} << bits);
+			if (WindowBound(move.window)) {
+				Disown(window_begin, std::min(window_begin + WindowSize, m_base + m_guest_span));
+				note_bound_rehomed(window_begin, false);
+			}
 			::Log::WriteToConsoleAndLog(fmt::format(
 			    "[kyty-mirror] guest range {:#x}+{:#x}: window {:#x} (no GPU use yet) moved from slot {:#x} to slot {:#x} {}\n", address,
 			    size, m_base + (uint64_t {move.window} << bits), move.from, move.to,
@@ -858,7 +895,9 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin, const Re
 			// The drop removed the guest -> slot translation, so any page ownership recorded for the window must
 			// go too: a later request has to notice the blocks are gone and upload/bind them again.
 			const auto begin = m_base + (uint64_t {window} << bits);
+			const bool bound = WindowBound(window);
 			Disown(begin, std::min(begin + WindowSize, m_base + m_guest_span));
+			if (bound) note_bound_rehomed(begin, true);
 			::Log::WriteToConsoleAndLog(fmt::format(
 			    "[kyty-mirror] guest range {:#x}+{:#x}: dropped window {:#x} from its former slot to admit the range\n",
 			    address, size, begin));

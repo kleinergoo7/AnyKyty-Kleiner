@@ -57,6 +57,7 @@ extern "C" void KernelEnableHostTermination_nid_no_patch();
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #ifdef _WIN32
@@ -745,6 +746,354 @@ std::uint64_t CaptureDrawOrigin(std::span<const std::uint32_t> packet) {
     return origin.caller_return;
 }
 
+// ---------------------------------------------------------------------------
+// L3 builder trace (per-dispatch guest-PC attribution; ENCLOSING_ROUTINES.md
+// §4.3/§3.4). Mechanism, least invasive under this file's ownership:
+//   (a) stub30/39/61 entry interception already exists as the guest builders'
+//       TraceDispatch -> AgcDriverRecordComputePacketOrigin_nid_no_patch
+//       (Cb/DcbFlow/Acb Dispatch.cpp, guest RA via __builtin_return_address).
+//       No guest-PC breakpoint/hook API exists in core/kyty, and the CP decode
+//       loop (mechanism (b) proper) is outside this file, so the per-packet
+//       resolution runs here at the submit seam (SubmitDescriptor/TapSubmit),
+//       the last point owned by this TU that still sees the exact guest
+//       packet identity (same address+words the CP Capture() matches on).
+//   (b) At each submit, walk the submitted stream (outer + INDIRECT_BUFFER
+//       inners, submitScan-shaped guards: depth<=4, 4M-dword budget, mapped-
+//       only dereference, cycle set, malformed stops the walk) tracking the
+//       CS shader data_addr from SET_SH_REG COMPUTE_PGM_LO/HI. Every compute
+//       dispatch encountered yields one record keyed by (submit_serial,
+//       ordinal-in-submit); guest_pc is resolved from the builder ring below
+//       on exact address+count+words match, else 0 (never guessed).
+// Gate: KYTY_BUILDER_TRACE=1 (cached bool; off = one comparison at the record
+// hook and at SubmitDescriptor, zero behavior change). NOTE the guest-side
+// TraceDispatch call itself is gated by KYTY_COMPUTE_DISPATCH_ORIGINS=1 in
+// DispatchTrace.hpp (libSceAgc, outside this TU), so a trace run must set
+// both variables; with only KYTY_BUILDER_TRACE set, records carry guest_pc=0.
+// Output: JSONL to KYTY_BUILDER_TRACE_FILE (default: builder-trace.jsonl
+// alongside KYTY_GPU_BREADCRUMBS_FILE, else in the cwd). Records pass through
+// a bounded in-memory ring flushed at submit completion; when the ring is
+// full (or contended) the record is dropped and counted, never blocking the
+// submit path. `tick` is the command scheduler's CurrentTick sampled at
+// submit time (renderer not started yet => 0); see scripts/l3_trace_join.py
+// for the tick-tolerant breadcrumb join.
+
+inline bool BuilderTraceEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("KYTY_BUILDER_TRACE");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
+enum class BuilderDispatchKind : std::uint8_t { Direct, Indirect, IndirectThreads };
+
+struct BuilderTraceRecord {
+    std::uint64_t tick = 0;
+    std::uint64_t submit_serial = 0;
+    std::uint64_t data_addr = 0;
+    std::uint64_t guest_pc = 0;
+    std::uint32_t ordinal = 0;
+    BuilderDispatchKind kind = BuilderDispatchKind::Direct;
+};
+
+struct BuilderTraceState {
+    std::FILE* file = nullptr;
+    std::once_flag init_once;
+    std::mutex mutex;  // ring + file
+    inline static constexpr std::size_t RingSlots = 65536;
+    std::array<BuilderTraceRecord, RingSlots> ring{};
+    std::uint64_t ring_head = 0;  // accepted pushes (monotonic)
+    std::uint64_t ring_tail = 0;  // flushed pops (monotonic)
+    std::uint64_t reported_dropped = 0;
+    std::atomic<std::uint64_t> serial {0};
+    std::atomic<std::uint64_t> builder_hits {0};
+    std::atomic<std::uint64_t> dropped {0};
+
+    void Init() {
+        std::call_once(init_once, [this] {
+            std::string path;
+            if (const char* value = std::getenv("KYTY_BUILDER_TRACE_FILE"); value != nullptr && *value != '\0') {
+                path = value;
+            } else if (const char* crumbs = std::getenv("KYTY_GPU_BREADCRUMBS_FILE"); crumbs != nullptr && *crumbs != '\0') {
+                path = (std::filesystem::path(crumbs).parent_path() / "builder-trace.jsonl").string();
+            } else {
+                path = "builder-trace.jsonl";
+            }
+            file = std::fopen(path.c_str(), "a");
+        });
+    }
+
+    // Non-blocking push: try_lock + drop-and-count when full/contended.
+    void Push(const BuilderTraceRecord& record) {
+        std::unique_lock lock(mutex, std::try_to_lock);
+        if (!lock.owns_lock() || ring_head - ring_tail >= RingSlots) {
+            dropped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        ring[ring_head % RingSlots] = record;
+        ++ring_head;
+    }
+
+    // Drain at submit completion. Caller holds no locks; blocks only on the
+    // trace mutex itself, never on a full ring.
+    void Flush() {
+        Init();
+        if (file == nullptr) return;
+        std::lock_guard lock(mutex);
+        const auto drops = dropped.load(std::memory_order_relaxed);
+        if (drops > reported_dropped) {
+            std::fprintf(file, "{\"type\":\"summary\",\"dropped\":%llu,\"builder_hits\":%llu}\n",
+                         static_cast<unsigned long long>(drops),
+                         static_cast<unsigned long long>(builder_hits.load(std::memory_order_relaxed)));
+            reported_dropped = drops;
+        }
+        bool wrote = false;
+        while (ring_tail < ring_head) {
+            const auto& record = ring[ring_tail % RingSlots];
+            const char* kind = record.kind == BuilderDispatchKind::Direct         ? "direct"
+                               : record.kind == BuilderDispatchKind::Indirect     ? "indirect"
+                                                                                  : "indirect_threads";
+            std::fprintf(file,
+                         "{\"tick\":%llu,\"submit_serial\":%llu,\"ordinal\":%u,\"kind\":\"%s\","
+                         "\"data_addr\":%llu,\"guest_pc\":%llu}\n",
+                         static_cast<unsigned long long>(record.tick),
+                         static_cast<unsigned long long>(record.submit_serial), record.ordinal, kind,
+                         static_cast<unsigned long long>(record.data_addr),
+                         static_cast<unsigned long long>(record.guest_pc));
+            ++ring_tail;
+            wrote = true;
+        }
+        if (wrote) std::fflush(file);
+    }
+};
+
+BuilderTraceState& BuilderTrace() {
+    static BuilderTraceState trace;
+    return trace;
+}
+
+// Builder-origin ring: guest RA per emitted compute packet, exact-match
+// discipline mirroring ComputeDispatchTrace/RecordDrawOrigin above.
+struct BuilderOrigin {
+    std::uint64_t packet = 0;
+    std::uint64_t caller_return = 0;
+    std::array<std::uint32_t, 5> words {};
+    std::uint32_t count = 0;
+};
+inline constexpr std::size_t BuilderOriginSlots = 65536;
+inline std::array<BuilderOrigin, BuilderOriginSlots> builder_origins;
+inline std::mutex builder_origin_mutex;
+
+void RecordBuilderOrigin(const std::uint32_t* packet, std::uint32_t count, std::uint64_t caller_return) {
+    if (!BuilderTraceEnabled() || packet == nullptr || count < 3 || count > 5) return;
+    BuilderTrace().Init();
+    const auto address = reinterpret_cast<std::uint64_t>(packet);
+    std::lock_guard lock(builder_origin_mutex);
+    auto& origin = builder_origins[static_cast<std::size_t>(((address >> 2) * 0x9e3779b97f4a7c15ull) >> 48) &
+                                    (BuilderOriginSlots - 1)];
+    origin.packet = address;
+    origin.caller_return = caller_return;
+    origin.count = count;
+    origin.words.fill(0);
+    std::copy_n(packet, count, origin.words.begin());
+    BuilderTrace().builder_hits.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t CaptureBuilderOrigin(const std::uint32_t* packet, std::uint32_t count) {
+    if (packet == nullptr || count < 3 || count > 5) return 0;
+    const auto address = reinterpret_cast<std::uint64_t>(packet);
+    std::lock_guard lock(builder_origin_mutex);
+    const auto& origin = builder_origins[static_cast<std::size_t>(((address >> 2) * 0x9e3779b97f4a7c15ull) >> 48) &
+                                    (BuilderOriginSlots - 1)];
+    if (origin.packet != address || origin.count != count) return 0;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        if (origin.words[i] != packet[i]) return 0;
+    }
+    return origin.caller_return;
+}
+
+namespace {
+
+// PM4 constants mirrored from graphics/guest_gpu/pm4.h (kept local so this
+// TU does not grow a new include dependency for a logging-only walk).
+constexpr std::uint32_t kPm4ClearState = 0x12;
+constexpr std::uint32_t kPm4DispatchDirect = 0x15;
+constexpr std::uint32_t kPm4DispatchIndirect = 0x16;
+constexpr std::uint32_t kPm4IndirectBuffer = 0x3F;
+constexpr std::uint32_t kPm4Rewind = 0x59;
+constexpr std::uint32_t kPm4SetShRegIndirect = 0x63;
+constexpr std::uint32_t kPm4SetShReg = 0x76;
+constexpr std::uint32_t kPm4Nop = 0x10;
+constexpr std::uint32_t kPm4RContextState = 0x1A;  // pm4.h R_CONTEXT_STATE
+constexpr std::uint32_t kComputePgmLo = 0x20C;     // pm4.h COMPUTE_PGM_LO
+constexpr std::uint32_t kComputePgmHi = 0x20D;     // pm4.h COMPUTE_PGM_HI
+constexpr std::uint32_t kUseThreadDimensions = 1u << 5u;  // COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS
+constexpr std::uint32_t kWalkMaxDepth = 4;
+constexpr std::uint32_t kWalkBudgetDw = 1u << 22u;
+
+std::uint32_t Pm4PacketSizeDw(std::uint32_t header) {
+    if ((header & 0x3fffff00u) == 0x3fff1000u) return 1u;
+    if ((header >> 30u) == 0u) return ((header >> 16u) & 0x3fffu) + 1u;
+    return ((header >> 16u) & 0x3fffu) + 2u;
+}
+
+struct BuilderTraceWalk {
+    std::uint64_t tick = 0;
+    std::uint64_t serial = 0;
+    std::uint32_t ordinal = 0;
+    std::uint64_t data_addr = 0;
+    bool stopped = false;
+    std::uint32_t budget = kWalkBudgetDw;
+    std::unordered_set<std::uint64_t> visited;
+
+    // Resolve an INDIRECT_BUFFER body {addr_lo, addr_hi, control}; empty span
+    // (and no state change) when unmapped/zero/over-budget/already visited.
+    std::span<const std::uint32_t> ResolveIndirect(const std::uint32_t* body) {
+        const std::uint64_t address = (body[0] & ~0x3ull) | (static_cast<std::uint64_t>(body[1]) << 32u);
+        const std::uint32_t dwords = body[2] & 0xfffffu;
+        if (address == 0 || dwords == 0 || dwords > budget) return {};
+        const std::uint64_t key = ((address >> 2u) * 0x9e3779b97f4a7c15ull) ^ dwords;
+        if (!visited.insert(key).second) return {};
+        const std::uint64_t bytes = static_cast<std::uint64_t>(dwords) * sizeof(std::uint32_t);
+        if (!Libs::LibKernel::Memory::IsFullyMapped(address, static_cast<std::size_t>(bytes))) return {};
+        return {reinterpret_cast<const std::uint32_t*>(address), dwords};
+    }
+
+    void NoteDispatch(const std::uint32_t* packet, std::uint32_t count, BuilderDispatchKind kind) {
+        BuilderTraceRecord record;
+        record.tick = tick;
+        record.submit_serial = serial;
+        record.ordinal = ordinal++;
+        record.kind = kind;
+        record.data_addr = data_addr;
+        record.guest_pc = CaptureBuilderOrigin(packet, count);
+        BuilderTrace().Push(record);
+    }
+
+    void Walk(std::span<const std::uint32_t> commands, std::uint32_t depth) {
+        for (std::size_t position = 0; position < commands.size() && !stopped;) {
+            const std::uint32_t header = commands[position];
+            if (header == 0x80000000u || Pm4PacketSizeDw(header) == 1u) {
+                ++position;
+                continue;
+            }
+            if ((header >> 30u) != 3u) {
+                stopped = true;
+                return;
+            }
+            const std::uint32_t length = Pm4PacketSizeDw(header);
+            if (length < 2u || length > commands.size() - position) {
+                stopped = true;
+                return;
+            }
+            if (length > budget) {
+                stopped = true;
+                return;
+            }
+            budget -= length;
+            const auto* packet = commands.data() + position;
+            const auto body = commands.subspan(position + 1, length - 1);
+            position += length;
+            const std::uint32_t opcode = (header >> 8u) & 0xffu;
+            if (opcode == kPm4Rewind) {
+                stopped = true;
+                return;
+            }
+            if (opcode == kPm4IndirectBuffer) {
+                if (body.size() == 13u) {
+                    // Branch form (submitScan mirror): conditional inner at
+                    // body+10, chained inner at body+7.
+                    if ((body[0] & 0x3u) == 2u && depth < kWalkMaxDepth) {
+                        if (const auto inner = ResolveIndirect(body.data() + 10); !inner.empty())
+                            Walk(inner, depth + 1);
+                    }
+                    commands = ResolveIndirect(body.data() + 7);
+                    position = 0;
+                } else if (body.size() == 3u) {
+                    const bool chain = (body[2] & (1u << 20u)) != 0;
+                    if (chain) {
+                        commands = ResolveIndirect(body.data());
+                        position = 0;
+                    } else if (depth < kWalkMaxDepth) {
+                        if (const auto inner = ResolveIndirect(body.data()); !inner.empty())
+                            Walk(inner, depth + 1);
+                    }
+                } else {
+                    stopped = true;
+                    return;
+                }
+                continue;
+            }
+            switch (opcode) {
+                case kPm4SetShReg: {
+                    if (body.size() >= 2u) {
+                        for (std::size_t i = 1; i < body.size(); ++i) {
+                            const std::uint32_t reg = body[0] + static_cast<std::uint32_t>(i - 1);
+                            if (reg == kComputePgmLo) {
+                                data_addr &= 0xFFFFFF00000000FFull;
+                                data_addr |= static_cast<std::uint64_t>(body[i]) << 8u;
+                            } else if (reg == kComputePgmHi) {
+                                data_addr &= 0xFFFF00FFFFFFFFFFull;
+                                data_addr |= (static_cast<std::uint64_t>(body[i]) & 0xffu) << 40u;
+                            }
+                        }
+                    }
+                    break;
+                }
+                case kPm4SetShRegIndirect:
+                    data_addr = 0;  // staged writes are not decoded here
+                    break;
+                case kPm4ClearState:
+                    data_addr = 0;
+                    break;
+                case kPm4Nop:
+                    if (((header >> 2u) & 0x3fu) == kPm4RContextState) data_addr = 0;
+                    break;
+                case kPm4DispatchDirect:
+                    if (body.size() == 4u) NoteDispatch(packet, 5, BuilderDispatchKind::Direct);
+                    break;
+                case kPm4DispatchIndirect: {
+                    if (header == 0xc0021600u && body.size() == 3u) {
+                        const auto kind = (body[2] & kUseThreadDimensions) != 0
+                                              ? BuilderDispatchKind::IndirectThreads
+                                              : BuilderDispatchKind::Indirect;
+                        NoteDispatch(packet, 4, kind);
+                    } else if (header == 0xc0011600u && body.size() == 2u) {
+                        const auto kind = (body[1] & kUseThreadDimensions) != 0
+                                              ? BuilderDispatchKind::IndirectThreads
+                                              : BuilderDispatchKind::Indirect;
+                        NoteDispatch(packet, 3, kind);
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+    }
+};
+
+void TraceBuilderDispatches(const Packet& descriptor) {
+    if (!BuilderTraceEnabled() || descriptor.addr == nullptr || descriptor.dw_num == 0) return;
+    auto& trace = BuilderTrace();
+    trace.Init();
+    if (trace.file == nullptr) return;
+    try {
+        BuilderTraceWalk walk;
+        walk.serial = trace.serial.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (auto* renderer = state().renderer.load(std::memory_order_acquire))
+            walk.tick = renderer->GetCommandScheduler().CurrentTick();
+        const std::uint64_t outer = reinterpret_cast<std::uint64_t>(descriptor.addr);
+        walk.visited.insert(((outer >> 2u) * 0x9e3779b97f4a7c15ull) ^ descriptor.dw_num);
+        walk.Walk({descriptor.addr, descriptor.dw_num}, 0);
+    } catch (...) {
+        // Tracing must never disturb the submit path.
+    }
+    trace.Flush();
+}
+
+}  // namespace
+
 namespace {
 
 void TapSubmit(const Packet& descriptor, std::uint32_t queue, const void* host_ra) {
@@ -827,6 +1176,9 @@ void SubmitDescriptor(const Packet& descriptor, std::uint32_t queue) {
     CheckGuestRange(descriptor.addr, std::size_t{descriptor.dw_num} * sizeof(std::uint32_t), alignof(std::uint32_t));
     // T0 tap: synchronous snapshot while the guest buffer is validated/live.
     TapSubmit(descriptor, queue, __builtin_return_address(0));
+    // L3 builder trace: per-dispatch guest-PC records for this submit (no-op
+    // single cached-bool check when KYTY_BUILDER_TRACE is off).
+    TraceBuilderDispatches(descriptor);
     const auto commands = std::span<const std::uint32_t>(descriptor.addr, descriptor.dw_num);
 #if !defined(ANYPS5_KYTY_DLL)
     if (auto* recorder = AgcDriver::FrameRecorder::Active()) {
@@ -1087,6 +1439,10 @@ extern "C" void AgcDriverPrepareCommandWrite_nid_no_patch(std::uint64_t address,
 extern "C" void AgcDriverRecordComputePacketOrigin_nid_no_patch(const std::uint32_t* packet, std::uint32_t count,
                                                                 std::uint64_t callerReturn) {
     Libs::Graphics::ComputeDispatchTrace::Record(packet, count, callerReturn);
+    // L3 builder trace: same guest RA, own exact-match ring (no-op when
+    // KYTY_BUILDER_TRACE is off). Guest-side caller is libSceAgc TraceDispatch
+    // (stub30/39/61 builders), gated there by KYTY_COMPUTE_DISPATCH_ORIGINS=1.
+    KytyShim::Entry::RecordBuilderOrigin(packet, count, callerReturn);
 }
 
 // T0 guest-PC origin: guest builders record submit-span origins here; the

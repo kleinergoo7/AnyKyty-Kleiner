@@ -1,0 +1,77 @@
+#version 450
+// Native indirect-args finalization (L3-SUBSYS-1): device-resident model
+// of guest shader 0xd812658aaf373e60 (the count-halver/copy kernel that
+// prepares the ComputeIndirect dispatch args for the 27ee/bbaa consumers),
+// plus an optional 16-byte draw-args record pack whose field values the
+// integrator proves (see argsGen.h / ARGSGEN_SEMANTICS.md).
+//
+// Guest d812 semantics reproduced exactly (lane-uniform, single record):
+//   flags = flag_buffer[flag_offset_words]        (guest: *(s2+4744)+136)
+//   halve = ((flags & 1) != 0) && ((flags & 2) == 0)
+//   lo    = halve ? (counters[counter_off + 4] >> 1)
+//                 :  counters[counter_off + 4]    -> dispatch_lo_buf[lo_off]
+//   if second_enabled (guest: s6 != 0):
+//   hi    = counters[counter_off + 5]              -> dispatch_hi_buf[hi_off]
+// All inputs are read into locals before any store, so a buffer bound in
+// several roles with identical accessed ranges is safe (read-first).
+// Counter word 5 is read only when an enabled output needs it; the draw
+// count word is read only when write_draw is enabled (host validation in
+// argsGen.cpp proves the capacities for exactly the accessed words).
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer CounterBuf { uint counter_words[]; } ctr;
+layout(std430, set = 0, binding = 1) readonly buffer FlagBuf { uint flag_words[]; } flg;
+layout(std430, set = 0, binding = 2) buffer DispatchLoBuf { uint dispatch_lo_words[]; } dlo;
+layout(std430, set = 0, binding = 3) buffer DispatchHiBuf { uint dispatch_hi_words[]; } dhi;
+layout(std430, set = 0, binding = 4) buffer DrawArgsBuf { uvec4 draw_records[]; } drw;
+layout(push_constant) uniform PushConstants {
+	uint counter_offset_words;
+	uint flag_offset_words;
+	uint dispatch_lo_offset_words;
+	uint dispatch_hi_offset_words;
+	uint draw_offset_words; // word offset of the 16B record (record_index*4 + base)
+	uint instances;
+	uint first_vertex;
+	uint first_instance;
+	uint draw_count_word_index; // relative to counter_offset_words
+	uint enables; // bit0 write_lo, bit1 write_hi, bit2 write_draw, bit3 draw_apply_halving
+	uint reserved0;
+	uint reserved1;
+	uint reserved2;
+	uint reserved3;
+	uint reserved4;
+} pc;
+void main() {
+	if (gl_LocalInvocationID.x != 0u) return;
+	uint flags = flg.flag_words[pc.flag_offset_words];
+	bool halve = ((flags & 1u) != 0u) && ((flags & 2u) == 0u);
+	bool write_lo = (pc.enables & 1u) != 0u;
+	bool write_hi = (pc.enables & 2u) != 0u;
+	bool write_draw = (pc.enables & 4u) != 0u;
+	bool draw_halve = (pc.enables & 8u) != 0u;
+	uint c_lo = 0u;
+	uint c_hi = 0u;
+	uint c_draw = 0u;
+	if (write_lo || (write_draw && pc.draw_count_word_index == 4u)) {
+		c_lo = ctr.counter_words[pc.counter_offset_words + 4u];
+	}
+	if (write_hi || (write_draw && pc.draw_count_word_index == 5u)) {
+		c_hi = ctr.counter_words[pc.counter_offset_words + 5u];
+	}
+	if (write_draw && pc.draw_count_word_index != 4u && pc.draw_count_word_index != 5u) {
+		c_draw = ctr.counter_words[pc.counter_offset_words + pc.draw_count_word_index];
+	}
+	if (write_lo) {
+		dlo.dispatch_lo_words[pc.dispatch_lo_offset_words] = halve ? (c_lo >> 1u) : c_lo;
+	}
+	if (write_hi) {
+		dhi.dispatch_hi_words[pc.dispatch_hi_offset_words] = c_hi;
+	}
+	if (write_draw) {
+		uint dw = pc.draw_count_word_index == 4u ? c_lo
+		          : pc.draw_count_word_index == 5u ? c_hi
+		                                            : c_draw;
+		uint count = (draw_halve && halve) ? (dw >> 1u) : dw;
+		drw.draw_records[pc.draw_offset_words >> 2u] =
+		    uvec4(count, pc.instances, pc.first_vertex, pc.first_instance);
+	}
+}

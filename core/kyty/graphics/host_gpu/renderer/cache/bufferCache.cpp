@@ -2674,6 +2674,9 @@ void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_re
 	}
 	m_guest_mirror->Use(vaddr, size);
 	if (m_guest_mirror->Owned(vaddr, size)) {
+		// P6: a window move/drop since the residency word was encoded must
+		// not skip the re-promotion upload marking on this early return.
+		RepairStaleResidencySlots(vaddr, size);
 		return;
 	}
 	m_fresh.clear();
@@ -2702,11 +2705,97 @@ void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_re
 	const auto begin = Common::AlignDown(vaddr, CACHING_PAGESIZE);
 	m_guest_mirror->Own(begin, Common::AlignUp(vaddr + size, CACHING_PAGESIZE) - begin, &m_fresh);
 	const auto block = m_guest_mirror->BlockSize();
+	// P6: blocks re-owned after a Disown (window drop) can carry a stale
+	// residency bit/slot; repair before SetResident(true) so the
+	// promotion (and its CPU-modified re-mark) actually fires for them.
+	RepairStaleResidencySlots(vaddr, size);
 	for (const auto& [first, last]: m_fresh) {
 		SetResident(Common::AlignDown(first, block), Common::AlignUp(last, block), true);
 	}
 	if (!m_fresh.empty()) {
 		m_register_epoch++;
+	}
+}
+
+void BufferCache::RepairStaleResidencySlots(uint64_t vaddr, uint64_t size) {
+	// P6 (EVICTION_AUDIT.md §3): the shader-visible residency word encodes
+	// the flat slot of each 16-block group. A window move/drop (or a
+	// FreeWindow followed by a fresh Place at a different slot) can leave
+	// that encoded slot stale while the residency bit stays set; the
+	// Owned() early return in RequestRange then skips the
+	// SetResident(true)/NotePromotion upload marking and the consumer
+	// reads the recycled slot's previous tenant. Detect resident groups
+	// whose encoded slot differs from the current window translation,
+	// clear and re-set their bits (the 0->1 transition re-fires
+	// NotePromotion, re-marking the pages CPU-modified so the next sync
+	// re-uploads guest backing, and SetResident re-encodes the slot).
+	// Groups are 1 MiB and windows 16 MiB, so one group never straddles a
+	// window boundary and its slot is unambiguous. Unmapped windows
+	// (FlatOffset == UINT64_MAX) are skipped: MapWindows has just placed
+	// the queried range, and other groups keep their previous encoding.
+	if (size == 0 || !GuestRange {vaddr, size}.Valid() || vaddr < m_guest_mirror->Base()) return;
+	const uint64_t block       = MIRROR_BLOCK_SIZE;
+	const uint64_t group_bytes = RESIDENCY_BLOCKS * block;
+	const uint64_t begin       = Common::AlignDown(vaddr, block);
+	const uint64_t end         = Common::AlignUp(vaddr + size, block);
+	uint64_t       repaired    = 0;
+	uint64_t       first       = 0;
+	for (uint64_t at = begin; at < end;) {
+		const uint64_t word        = (GuestOffset(at) / block) / RESIDENCY_BLOCKS;
+		const uint64_t group_begin = GuestAddress(word * group_bytes);
+		const uint64_t piece_begin = std::max(at, group_begin);
+		const uint64_t piece_end   = std::min(end, group_begin + group_bytes);
+		if (word < m_residency_words.size() && piece_begin < piece_end) {
+			const uint32_t bits         = m_residency_words[word];
+			const uint32_t stored_slot  = bits >> RESIDENCY_BLOCKS;
+			const uint64_t offset       = FlatOffset(group_begin);
+			const uint32_t current_slot = offset == UINT64_MAX
+			                                  ? stored_slot
+			                                  : static_cast<uint32_t>(offset >> GuestMirror::WindowBits);
+			// Cheap gate: no resident block of this piece in the group, no repair scan.
+			const uint64_t first_in_group = (piece_begin - group_begin) / block;
+			const uint64_t last_in_group  = (piece_end - group_begin) / block;
+			const uint32_t piece_mask     = ((uint32_t {1} << last_in_group) - 1u) &
+			                                ~((uint32_t {1} << first_in_group) - 1u);
+			if (stored_slot != current_slot && (bits & piece_mask) != 0) {
+				uint64_t run_begin = 0;
+				uint64_t run_end   = 0;
+				bool     in_run    = false;
+				for (uint64_t block_at = piece_begin; block_at < piece_end; block_at += block) {
+					if (IsResident(block_at)) {
+						if (!in_run) {
+							in_run    = true;
+							run_begin = block_at;
+							if (repaired == 0 && first == 0) first = block_at;
+						}
+						run_end = block_at + block;
+					} else if (in_run) {
+						in_run = false;
+						SetResident(run_begin, run_end, false);
+						SetResident(run_begin, run_end, true);
+						repaired += (run_end - run_begin) / block;
+					}
+				}
+				if (in_run) {
+					SetResident(run_begin, run_end, false);
+					SetResident(run_begin, run_end, true);
+					repaired += (run_end - run_begin) / block;
+				}
+			}
+		}
+		at = piece_end;
+	}
+	if (repaired != 0) {
+		static std::atomic<int64_t> last_report {0};
+		const auto                  now      = SteadyNs();
+		const auto                  previous = last_report.load(std::memory_order_relaxed);
+		if (previous == 0 || now - previous >= 1'000'000'000) {
+			last_report.store(now, std::memory_order_relaxed);
+			::Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-mirror] repaired stale residency slot for {} block(s) at {:#x} after window move/drop "
+			    "(re-marked CPU-modified for re-upload)\n",
+			    repaired, first));
+		}
 	}
 }
 
@@ -2816,6 +2905,70 @@ void BufferCache::DrainFaultsOncePerTick() {
 	}
 }
 
+bool BufferCache::DrainFaultsIfRefaulted(std::span<const std::pair<uint64_t, uint64_t>> ranges,
+                                         bool end_exclusive) {
+	// P4-extended (EVICTION_AUDIT.md §10): DrainFaultsOncePerTick at
+	// PrepareShaderBda entry cannot see faults whose refault-ring entry is
+	// produced by a deferred scan that runs after that drain, nor refaults
+	// for spans synced later in the same tick. When a span about to be
+	// uploaded intersects the refault ring, drain the fault buffer inline
+	// (before the upload batch is opened) so CacheFaultedMemory ensures the
+	// contents before the recorded consumer reads them. The once-per-tick
+	// throttle is reset to the current tick after an explicit drain, so a
+	// later DrainFaultsOncePerTick in the same tick does not re-drain an
+	// already-cleared bitmap; a same-tick second explicit call is likewise
+	// a no-op because no GPU execution (hence no new fault bitmap entries)
+	// intervenes within one recording tick. FaultManager::Process defers
+	// the scan to a host operation, so a re-check right after draining may
+	// still see the ring entry; that entry expires on its own and the
+	// deferred scan is what binds/uploads the block.
+	thread_local bool draining_faults = false;
+	if (draining_faults || ranges.empty()) return false;
+	const auto intersects_refault_ring = [&]() {
+		const auto now = SteadyNs();
+		Common::ScopedLock lock {m_refault_mutex};
+		if (m_refault_ring_next == 0) return false;
+		for (const auto& [begin, end, expires]: m_refault_ring) {
+			if (end <= begin || expires <= now) continue;
+			for (const auto& [first, last_or_bytes]: ranges) {
+				const uint64_t last = end_exclusive ? last_or_bytes
+				                                    : (last_or_bytes > UINT64_MAX - first
+				                                           ? UINT64_MAX
+				                                           : first + last_or_bytes);
+				if (last > first && begin < last && first < end) return true;
+			}
+		}
+		return false;
+	};
+	if (!intersects_refault_ring()) return false;
+	const uint64_t tick = m_scheduler.CurrentTick();
+	if (tick != 0 && m_fault_drain_tick.load(std::memory_order_relaxed) == tick) return false;
+	struct DrainGuard {
+		bool& flag;
+		~DrainGuard() { flag = false; }
+	};
+	draining_faults = true;
+	const DrainGuard guard {draining_faults};
+	ProcessFaultBuffer();
+	m_fault_drain_tick.store(tick, std::memory_order_relaxed);
+	const bool still_refaulted = intersects_refault_ring();
+	static std::atomic<int64_t> last_report {0};
+	const auto                  now      = SteadyNs();
+	const auto                  previous = last_report.load(std::memory_order_relaxed);
+	if (previous == 0 || now - previous >= 1'000'000'000) {
+		last_report.store(now, std::memory_order_relaxed);
+		::Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-mirror] drained fault buffer before span sync (refaulted span(s) intersect {} spans; "
+		    "ring still intersected after drain: {})\n",
+		    ranges.size(), still_refaulted));
+	}
+	return true;
+}
+
+bool BufferCache::DrainFaultsIfRefaultedInSpans(std::span<const std::pair<uint64_t, uint64_t>> spans) {
+	return DrainFaultsIfRefaulted(spans, true);
+}
+
 bool BufferCache::SynchronizeRange(uint64_t vaddr, uint64_t size, bool is_written, bool is_texel_buffer) {
 	if (!is_written && !m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
 		if (is_texel_buffer && !NoImageStartsAt(vaddr)) {
@@ -2869,6 +3022,9 @@ void BufferCache::RecordUpload(std::span<const vk::BufferCopy> copies, vk::Buffe
 }
 
 void BufferCache::SynchronizeRanges(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
+	// P4-extended: refaulted ranges must drain before their upload copies
+	// are recorded (once-per-tick throttle reset inside the drain).
+	(void)DrainFaultsIfRefaulted(ranges, false);
 	if (!m_wait_labels.empty()) {
 		for (const auto& [address, bytes]: ranges) MaterializeWaitLabels(address, bytes);
 	}
@@ -3175,6 +3331,60 @@ void BufferCache::CheckMirrorCopies(std::span<const vk::BufferCopy> copies) noex
 	}
 }
 
+void BufferCache::EnsureRangeBoundAfterRequest(uint64_t vaddr, uint64_t size) {
+	// P3 (EVICTION_AUDIT.md §5 F4 minimum viable): after RequestRange a
+	// range can still be unbound when the binder spoiled/starved its bind.
+	// Requested() alone cannot see a spoil (NoteRange sets the bound bit
+	// synchronously and Spoil leaves it set), so the fast path only trusts
+	// Requested when no spoil/starve is pending; a pending bind that has
+	// not spoiled keeps the old behaviour of returning immediately and
+	// letting the submit gate wait for the binder. Only a suspicious
+	// episode (not requested, spoiled, or starved) pays for a Flush +
+	// WaitIdle settle: the binder's Recover grace is time-bounded, a
+	// starved binder is first unblocked by relieving cold blocks, and
+	// retries are bounded before giving up loudly instead of returning an
+	// unbound offset that reads zero / drops writes on sparse memory.
+	if (!m_guest_mirror->Holds(vaddr, size)) return;
+	const auto settled = [this, vaddr, size] {
+		return m_guest_mirror->Requested(vaddr, size) && m_guest_mirror->Ready(vaddr, size);
+	};
+	if (m_guest_mirror->Requested(vaddr, size) && !m_guest_mirror->HasSpoiled() &&
+	    m_guest_mirror->Starved() == 0) {
+		return;
+	}
+	static std::atomic<int64_t> last_report {0};
+	const auto                  report_now = SteadyNs();
+	const auto                  previous   = last_report.load(std::memory_order_relaxed);
+	const bool                  report     = previous == 0 || report_now - previous >= 1'000'000'000;
+	if (report) last_report.store(report_now, std::memory_order_relaxed);
+	for (unsigned attempt = 0; attempt < 3; ++attempt) {
+		if (report && attempt == 0) {
+			::Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-mirror] range {:#x}+{:#x} not bound after request (requested={}, ready={}, spoiled={}, "
+			    "starved={} bytes); relieving and re-requesting instead of returning an unbound offset\n",
+			    vaddr, size, m_guest_mirror->Requested(vaddr, size), m_guest_mirror->Ready(vaddr, size),
+			    m_guest_mirror->HasSpoiled(), m_guest_mirror->Starved()));
+		}
+		if (m_guest_mirror->Starved() != 0) RelieveGuestMirror();
+		m_guest_mirror->Flush();
+		m_guest_mirror->WaitIdle();
+		if (settled()) return;
+		if (m_guest_mirror->HasSpoiled() || m_guest_mirror->Starved() != 0) {
+			RelieveGuestMirror();
+		}
+		RequestRange(vaddr, size);
+		// The next iteration (or the final settle below) Flush+WaitIdles
+		// this re-request, so a bind spoiled again is relieved again
+		// instead of being returned as a pending-but-unbound offset.
+	}
+	m_guest_mirror->Flush();
+	m_guest_mirror->WaitIdle();
+	if (settled()) return;
+	EXIT("[kyty-mirror] range 0x%" PRIx64 "+0x%" PRIx64 " is still not bound after relieving spoiled/starved "
+	     "binds and re-requesting it 3 times; refusing to return an unbound mirror offset\n",
+	     vaddr, size);
+}
+
 std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr, uint64_t size, bool is_written,
                                                                   bool is_texel_buffer, ObtainFrom from, HeapWriteSource writer) {
 	bool authoritative_gpu_dirty = false;
@@ -3208,6 +3418,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 		}
 	}
 	RequestRange(vaddr, size);
+	EnsureRangeBoundAfterRequest(vaddr, size);
 	if (!is_written) {
 		(void)SynchronizeRange(vaddr, size, false, is_texel_buffer);
 		return StorageRange(vaddr);
@@ -3248,6 +3459,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainRangeWithProvenWrites(uint64_t v
 		return ObtainRange(vaddr, size, true, false, ObtainFrom::Any, HeapWriteSource::Shader);
 	}
 	RequestRange(vaddr, size);
+	EnsureRangeBoundAfterRequest(vaddr, size);
 	(void)SynchronizeRange(vaddr, size, false, false);
 
 	for (const auto& range: writes) {
@@ -5539,6 +5751,9 @@ void BufferCache::SynchronizeBuffersInSpans(std::span<const std::pair<uint64_t, 
 	if (spans.empty()) {
 		return;
 	}
+	// P4-extended: drain before the upload batch opens, so the fault
+	// dispatch is recorded ahead of the span uploads in the same stream.
+	(void)DrainFaultsIfRefaultedInSpans(spans);
 	const UploadBatch batch {*this};
 	auto              active = spans;
 	if (spans.size() > 1) {
@@ -5791,6 +6006,12 @@ void BufferCache::SynchronizeBuffersInRanges(const RangeSet& ranges, bool all) {
 }
 
 void BufferCache::SynchronizeBuffersInRange(uint64_t vaddr, uint64_t size) {
+	// P4-extended: single-range path bypasses SynchronizeRanges when the
+	// collected span is unique, so gate here as well.
+	{
+		const std::pair<uint64_t, uint64_t> range {vaddr, size};
+		(void)DrainFaultsIfRefaulted(std::span<const std::pair<uint64_t, uint64_t>> {&range, 1}, false);
+	}
 	constexpr uint64_t MaxGap = 32 * TRACKER_PAGE_SIZE;
 	m_memory_tracker.ForEachCpuDirtySpan(vaddr, size, MaxGap, [&](uint64_t span, uint64_t bytes) {
 		m_span_ranges.clear();
