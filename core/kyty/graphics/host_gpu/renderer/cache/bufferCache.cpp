@@ -582,29 +582,66 @@ void BufferCache::CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vect
 	std::vector<std::pair<uint64_t, uint64_t>> ranges;
 	m_memory_tracker.ForEachDownloadRange<false>(
 	    vaddr, size, [&](uint64_t address, uint64_t bytes) noexcept { ranges.emplace_back(address, bytes); });
-	if (!ranges.empty()) {
-		{
-			std::lock_guard readback_lock(m_readback_state_mutex);
-			for (const auto& [address, bytes]: ranges) {
-				m_memory_tracker.ValidateGpuDirtyPages(m_gpu_modified_ranges, address, bytes,
-				                                       "buffer download");
-				m_gpu_modified_ranges.ForEachInRange(address, bytes, [&](uint64_t start, uint64_t end) {
-					while (start < end) {
-						const auto chunk = m_guest_mirror->ContiguousSize(start, end - start);
-						EXIT_IF(chunk == 0);
-						copies.emplace_back(FlatOffset(start), total_size, chunk);
-						total_size += Common::AlignUp(chunk, 64);
-						start += chunk;
-					}
-				});
-				if (m_gpu_modified_ranges.Subtract(address, bytes)) {
-					NoteGpuModifiedChange(address, bytes, false);
+	{
+		std::lock_guard readback_lock(m_readback_state_mutex);
+		const auto        emit_copies = [&](uint64_t address, uint64_t bytes) {
+			m_gpu_modified_ranges.ForEachInRange(address, bytes, [&](uint64_t start, uint64_t end) {
+				while (start < end) {
+					const auto chunk = m_guest_mirror->ContiguousSize(start, end - start);
+					EXIT_IF(chunk == 0);
+					copies.emplace_back(FlatOffset(start), total_size, chunk);
+					total_size += Common::AlignUp(chunk, 64);
+					start += chunk;
 				}
+			});
+			if (m_gpu_modified_ranges.Subtract(address, bytes)) {
+				NoteGpuModifiedChange(address, bytes, false);
 			}
-			if (reserve_inflight != nullptr && !copies.empty()) {
-				m_inflight_readbacks.push_back(*reserve_inflight);
-			}
+		};
+		for (const auto& [address, bytes]: ranges) {
+			m_memory_tracker.ValidateGpuDirtyPages(m_gpu_modified_ranges, address, bytes,
+			                                       "buffer download");
+			emit_copies(address, bytes);
 		}
+		// F1 (Class R corruption P1): dual-dirty pages (CPU-dirty AND
+		// GPU-modified) are excluded from tracker GPU-dirty by
+		// MarkGpuDirtyUnlessCpuDirty, so the tracker ranges above miss them
+		// and a later CPU upload overwrites fresher GPU bytes with stale
+		// backing (garbage counts -> unbounded consumer loops -> ring
+		// timeout). The authoritative GPU-modified set covers them: download
+		// the segments the tracker did not.
+		std::vector<std::pair<uint64_t, uint64_t>> extras;
+		m_gpu_modified_ranges.ForEachInRange(vaddr, size, [&](uint64_t start, uint64_t end) {
+			std::vector<std::pair<uint64_t, uint64_t>> segs {{start, end}};
+			for (const auto& [tstart, tbytes]: ranges) {
+				const uint64_t tend = tstart + tbytes;
+				std::vector<std::pair<uint64_t, uint64_t>> next;
+				for (const auto& [s, e]: segs) {
+					if (tend <= s || tstart >= e) {
+						next.emplace_back(s, e);
+						continue;
+					}
+					if (s < tstart) next.emplace_back(s, tstart);
+					if (tend < e) next.emplace_back(tend, e);
+				}
+				segs.swap(next);
+				if (segs.empty()) break;
+			}
+			for (const auto& [s, e]: segs) {
+				extras.emplace_back(s, e - s);
+			}
+		});
+		for (const auto& [address, bytes]: extras) {
+			emit_copies(address, bytes);
+		}
+		if (reserve_inflight != nullptr && !copies.empty()) {
+			m_inflight_readbacks.push_back(*reserve_inflight);
+		}
+		for (const auto& [address, bytes]: extras) {
+			ranges.emplace_back(address, bytes);
+		}
+	}
+	if (!ranges.empty()) {
 		for (const auto& [address, bytes]: ranges) {
 			ForgetColorMetadataChecks(address, bytes);
 		}
@@ -2642,6 +2679,12 @@ bool BufferCache::SynchronizeRange(uint64_t vaddr, uint64_t size, bool is_writte
 		}
 		return false;
 	}
+	if (!is_written) {
+		// F1 arbitration: fetch GPU-modified pages (incl. dual-dirty) into
+		// backing first so the upload below cannot overwrite fresher GPU
+		// bytes with stale CPU copies (Class R P1).
+		(void)DownloadMemory<false>(vaddr, size);
+	}
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size = 0;
 	const MemoryTracker::UploadScope upload_scope;
@@ -2679,6 +2722,9 @@ void BufferCache::RecordUpload(std::span<const vk::BufferCopy> copies, vk::Buffe
 void BufferCache::SynchronizeRanges(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
 	if (!m_wait_labels.empty()) {
 		for (const auto& [address, bytes]: ranges) MaterializeWaitLabels(address, bytes);
+	}
+	for (const auto& [address, bytes]: ranges) {
+		(void)DownloadMemory<false>(address, bytes);
 	}
 	if (m_span_copies.size() < ranges.size()) {
 		m_span_copies.resize(ranges.size());
