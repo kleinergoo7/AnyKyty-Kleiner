@@ -912,6 +912,158 @@ std::uint64_t CaptureBuilderOrigin(const std::uint32_t* packet, std::uint32_t co
     return origin.caller_return;
 }
 
+// ---------------------------------------------------------------------------
+// L3 shadow tokens (ENC-IMPL Phase 1, ENCLOSING_ROUTINES_2.md section 10).
+// The stub30 builder (libSceAgc Cb/src/Dispatch.cpp, sceAgcCbDispatch) mints
+// one token per RA-matching 1x1x1 dispatch when KYTY_L3_BUILDER_SHADOW=1,
+// WITHOUT suppressing the PM4 packet (shadow only, Phase 1). The mint gate
+// rechecked here is caller RA == private const AND builder-derived
+// data_addr == expected (env KYTY_L3_BUILDER_SHADOW_DATA_ADDR override,
+// default the run-6768 builder-trace 817d cluster address; data_addr may
+// vary per run/ASLR, the CP-side shader-hash comparison in renderCompute.cpp
+// is the authoritative registry lookup). Tokens enter a bounded FIFO ring
+// (try_lock mint: guest builder threads never block, drops are counted);
+// at the submit seam, TraceBuilderDispatches stamps each queued token with
+// (submit_serial, ordinal) by exact packet address; the CP-side consumer
+// (RenderExecutor::DispatchDirect 817d gate) pops tokens in order and logs
+// alignment against the live dispatch (hash, builder RA, cs data_addr).
+// No suppression happens anywhere in Phase 1.
+inline constexpr std::uint64_t L3ShadowBuilderRa = 0x9330eb6ull;  // private const, keep in sync with prefixScan.h kPrefixScanDominantBuilderRa and Cb/Dispatch.cpp
+
+inline bool L3ShadowEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("KYTY_L3_BUILDER_SHADOW");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
+inline std::uint64_t L3ShadowExpectedDataAddr() {
+    static const std::uint64_t expected = [] {
+        const char* value = std::getenv("KYTY_L3_BUILDER_SHADOW_DATA_ADDR");
+        if (value != nullptr && *value != '\0') {
+            char* end = nullptr;
+            const auto parsed = std::strtoull(value, &end, 0);
+            if (end != value) return static_cast<std::uint64_t>(parsed);
+        }
+        return std::uint64_t{0xa8f5600ull};  // run-6768 817d cluster (private const)
+    }();
+    return expected;
+}
+
+struct L3ShadowToken {
+    std::uint64_t packet_addr = 0;
+    std::uint64_t caller_return = 0;
+    std::uint64_t data_addr = 0;
+    std::uint64_t builder_seq = 0;
+    std::uint64_t submit_serial = 0;  // 0 until stamped at the submit seam
+    std::uint32_t ordinal = 0;        // builder-trace ordinal-in-submit
+    std::uint32_t stamped = 0;
+    std::uint32_t groups[3] = {0, 0, 0};
+};
+
+struct L3ShadowState {
+    inline static constexpr std::size_t RingSlots = 4096;
+    std::array<L3ShadowToken, RingSlots> ring{};
+    std::mutex mutex;  // mint (try_lock) / stamp / consume; never nested inside other EntryGpu locks
+    std::uint64_t ring_head = 0;  // accepted mints (monotonic)
+    std::uint64_t ring_tail = 0;  // consumed pops (monotonic)
+    std::atomic<std::uint64_t> next_seq {0};
+    std::atomic<std::uint64_t> minted {0};
+    std::atomic<std::uint64_t> dropped {0};
+    std::atomic<std::uint64_t> rejected_ra {0};
+    std::atomic<std::uint64_t> rejected_addr {0};
+    std::atomic<std::uint64_t> unresolved {0};
+    std::atomic<std::uint64_t> stamped {0};
+    std::atomic<std::uint64_t> consumed {0};
+};
+
+L3ShadowState& L3Shadow() {
+    static L3ShadowState state;
+    return state;
+}
+
+void L3ShadowRecordToken(const std::uint32_t* packet, std::uint64_t caller_return, std::uint64_t data_addr,
+                         std::uint32_t thread_group_x, std::uint32_t thread_group_y, std::uint32_t thread_group_z) {
+    if (!L3ShadowEnabled() || packet == nullptr) return;
+    auto& state = L3Shadow();
+    if (caller_return != L3ShadowBuilderRa) {
+        state.rejected_ra.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (data_addr == 0) {
+        state.unresolved.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (data_addr != L3ShadowExpectedDataAddr()) {
+        state.rejected_addr.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    L3ShadowToken token;
+    token.packet_addr = reinterpret_cast<std::uint64_t>(packet);
+    token.caller_return = caller_return;
+    token.data_addr = data_addr;
+    token.builder_seq = state.next_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    token.groups[0] = thread_group_x;
+    token.groups[1] = thread_group_y;
+    token.groups[2] = thread_group_z;
+    std::unique_lock lock(state.mutex, std::try_to_lock);
+    if (!lock.owns_lock() || state.ring_head - state.ring_tail >= L3ShadowState::RingSlots) {
+        state.dropped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    state.ring[state.ring_head % L3ShadowState::RingSlots] = token;
+    ++state.ring_head;
+    state.minted.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Stamp the oldest still-queued token for this exact packet address with the
+// submit-seam (submit_serial, ordinal). Called from the builder-trace walk
+// after CaptureBuilderOrigin/Push have released their locks (no nesting).
+void L3ShadowStampToken(std::uint64_t packet_addr, std::uint64_t submit_serial, std::uint32_t ordinal) {
+    if (!L3ShadowEnabled() || packet_addr == 0) return;
+    auto& state = L3Shadow();
+    std::lock_guard lock(state.mutex);
+    for (std::uint64_t index = state.ring_tail; index < state.ring_head; ++index) {
+        auto& token = state.ring[index % L3ShadowState::RingSlots];
+        if (token.packet_addr == packet_addr && token.stamped == 0) {
+            token.submit_serial = submit_serial;
+            token.ordinal = ordinal;
+            token.stamped = 1;
+            state.stamped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
+bool L3ShadowConsumeToken(std::uint64_t* builder_seq, std::uint64_t* submit_serial, std::uint32_t* ordinal,
+                          std::uint64_t* data_addr, std::uint64_t* caller_return, std::uint32_t* stamped) {
+    auto& state = L3Shadow();
+    std::lock_guard lock(state.mutex);
+    if (state.ring_tail >= state.ring_head) return false;
+    const auto& token = state.ring[state.ring_tail % L3ShadowState::RingSlots];
+    if (builder_seq != nullptr) *builder_seq = token.builder_seq;
+    if (submit_serial != nullptr) *submit_serial = token.submit_serial;
+    if (ordinal != nullptr) *ordinal = token.ordinal;
+    if (data_addr != nullptr) *data_addr = token.data_addr;
+    if (caller_return != nullptr) *caller_return = token.caller_return;
+    if (stamped != nullptr) *stamped = token.stamped;
+    state.ring[state.ring_tail % L3ShadowState::RingSlots] = L3ShadowToken{};
+    ++state.ring_tail;
+    state.consumed.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+void L3ShadowCounters(std::uint64_t* minted, std::uint64_t* dropped, std::uint64_t* rejected_addr,
+                      std::uint64_t* unresolved, std::uint64_t* stamped) {
+    auto& state = L3Shadow();
+    if (minted != nullptr) *minted = state.minted.load(std::memory_order_relaxed);
+    if (dropped != nullptr) *dropped = state.dropped.load(std::memory_order_relaxed);
+    if (rejected_addr != nullptr) *rejected_addr = state.rejected_addr.load(std::memory_order_relaxed);
+    if (unresolved != nullptr) *unresolved = state.unresolved.load(std::memory_order_relaxed);
+    if (stamped != nullptr) *stamped = state.stamped.load(std::memory_order_relaxed);
+}
+
 namespace {
 
 // PM4 constants mirrored from graphics/guest_gpu/pm4.h (kept local so this
@@ -968,6 +1120,14 @@ struct BuilderTraceWalk {
         record.data_addr = data_addr;
         record.guest_pc = CaptureBuilderOrigin(packet, count);
         BuilderTrace().Push(record);
+        // L3 shadow token stamp (Phase 1): bind the queued builder token for
+        // this exact packet to (submit_serial, ordinal) at the submit seam.
+        // Sequential after the origin/trace locks above (no lock nesting);
+        // no-ops unless KYTY_L3_BUILDER_SHADOW=1 and RA+data_addr both match.
+        if (L3ShadowEnabled() && kind == BuilderDispatchKind::Direct &&
+            record.guest_pc == L3ShadowBuilderRa && record.data_addr == L3ShadowExpectedDataAddr()) {
+            L3ShadowStampToken(reinterpret_cast<std::uint64_t>(packet), record.submit_serial, record.ordinal);
+        }
     }
 
     void Walk(std::span<const std::uint32_t> commands, std::uint32_t depth) {
@@ -1443,6 +1603,29 @@ extern "C" void AgcDriverRecordComputePacketOrigin_nid_no_patch(const std::uint3
     // KYTY_BUILDER_TRACE is off). Guest-side caller is libSceAgc TraceDispatch
     // (stub30/39/61 builders), gated there by KYTY_COMPUTE_DISPATCH_ORIGINS=1.
     KytyShim::Entry::RecordBuilderOrigin(packet, count, callerReturn);
+}
+
+// L3 shadow tokens (Phase 1, shadow only): mint is called by the stub30
+// builder (libSceAgc Cb/src/Dispatch.cpp) after Emit, never instead of it;
+// consume/counters are called by the CP-side DispatchDirect 817d gate in
+// renderCompute.cpp. All three are no-ops unless KYTY_L3_BUILDER_SHADOW=1.
+extern "C" void AgcDriverL3BuilderShadowRecord_nid_no_patch(const std::uint32_t* packet, std::uint64_t callerReturn,
+                                                            std::uint64_t dataAddr, std::uint32_t threadGroupX,
+                                                            std::uint32_t threadGroupY, std::uint32_t threadGroupZ) {
+    KytyShim::Entry::L3ShadowRecordToken(packet, callerReturn, dataAddr, threadGroupX, threadGroupY, threadGroupZ);
+}
+
+extern "C" bool AgcDriverL3BuilderShadowConsumeNext_nid_no_patch(std::uint64_t* builderSeq,
+                                                                 std::uint64_t* submitSerial, std::uint32_t* ordinal,
+                                                                 std::uint64_t* dataAddr, std::uint64_t* callerReturn,
+                                                                 std::uint32_t* stamped) {
+    return KytyShim::Entry::L3ShadowConsumeToken(builderSeq, submitSerial, ordinal, dataAddr, callerReturn, stamped);
+}
+
+extern "C" void AgcDriverL3BuilderShadowCounters_nid_no_patch(std::uint64_t* minted, std::uint64_t* dropped,
+                                                              std::uint64_t* rejectedAddr, std::uint64_t* unresolved,
+                                                              std::uint64_t* stamped) {
+    KytyShim::Entry::L3ShadowCounters(minted, dropped, rejectedAddr, unresolved, stamped);
 }
 
 // T0 guest-PC origin: guest builders record submit-span origins here; the

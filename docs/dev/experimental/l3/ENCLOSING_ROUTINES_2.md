@@ -444,3 +444,235 @@ exactly on the §1 rows).
 - Prior: `ENCLOSING_ROUTINES.md` §2–§6 (superseded where §4/§5 of that doc
   guessed DCB-vs-ACB and wrapper paths — now resolved to ACB/encl sites
   above), `ENGINE_FUNCTIONS.md` §2/§4 (shader semantics, unchanged).
+
+## 10. ENC-IMPL Phase 1 — shadow token mechanism (implemented, unbuilt)
+
+**Status:** implemented uncommitted in exactly three code files +
+this section. **No build was run by this workstream** (main builds);
+compile correctness is by inspection only (see §10.8 for the specific
+inspection points). **No PM4 suppression anywhere in Phase 1:** the guest
+packet is always emitted and executed exactly as before.
+
+| File | Change |
+|---|---|
+| `core/libs/prx/libSceAgc/Cb/src/Dispatch.cpp` (stub30 builder only) | After the unchanged `Emit`+`TraceDispatch`, when `KYTY_L3_BUILDER_SHADOW=1`, groups are 1×1×1, and the guest RA (computed in-frame) == `<guest-va>` (private const, same value as `kPrefixScanDominantBuilderRa`), mint via weak `AgcDriverL3BuilderShadowRecord_nid_no_patch(packet, RA, derived_data_addr, x, y, z)` |
+| `core/libs/prx/libSceAgcDriver/KytyShim/src/EntryGpu.cpp` | Token ring + gates + counters; extern-C record/consume/counters APIs; stamp hook in `BuilderTraceWalk::NoteDispatch` (submit seam, after `CaptureBuilderOrigin`+`Push` release their locks) setting `(submit_serial, ordinal)` by exact packet address for RA∧data_addr-matching direct dispatches |
+| `core/kyty/graphics/host_gpu/renderer/renderCompute.cpp` (817d region only) | Additive block immediately before the prefix-scan block in the `DispatchDirect` record lambda: for `shader_hash == kPrefixScanGuestShaderHash && rt_pass == 0`, pops one token FIFO and logs alignment. The prefix-scan shadow/replace blocks below it are byte-untouched. `DispatchIndirectThreads` is deliberately not touched (817d enters via stub30/Direct; that arm is fb3c territory) |
+
+### 10.1 Token format
+
+```cpp
+struct L3ShadowToken {              // EntryGpu.cpp, ring of 4096
+    uint64_t packet_addr;           // guest VA of the 5-dw stub30 packet
+    uint64_t caller_return;         // builder RA (private const gate)
+    uint64_t data_addr;             // builder-derived shader guest address
+    uint64_t builder_seq;           // monotonic mint sequence (gaps = drops)
+    uint64_t submit_serial;         // builder-trace serial, 0 = unstamped
+    uint32_t ordinal;               // builder-trace ordinal-in-submit
+    uint32_t stamped;               // 1 once stamped at the submit seam
+    uint32_t groups[3];             // thread groups (1,1,1 by construction)
+};
+```
+
+Required fields `{submit_serial, ordinal, data_addr, RA}` are all present;
+`packet_addr` exists only to bind the stamp at the submit seam;
+`builder_seq` makes FIFO order auditable when mint drops occur.
+
+### 10.2 Builder-side `data_addr` (and the module-registry question)
+
+The stub30 builder does **not** receive `data_addr` as an argument (args
+are ctx + XYZ + modifier). It is derived by a bounded forward PM4 parse of
+`buffer->bottom..packet` tracking the last `SET_SH_REG` `COMPUTE_PGM_LO/HI`
+writes, mirroring `EntryGpu.cpp`'s builder-trace walk and
+`pm4Handlers.cpp`'s decode bit-for-bit (LO → bits 8..39, HI byte → bits
+40..47; `SET_SH_REG_IND`/`CLEAR_STATE`/`R_CONTEXT_STATE` reset to
+unresolved; malformed/non-type-3/oversized (>2^20 dw) prefix → 0). Scan
+cost is paid only for RA∧1×1×1∧env calls.
+
+**No module-registry lookup API is reachable from this guest-side TU**
+(host `PipelineCache`/`ShaderGetMappedData` state belongs to the renderer;
+the established cross-boundary pattern is the `*_nid_no_patch` extern-C
+calls, which carry no registry). The lookup-preferred design therefore
+splits the proof: builder gate = RA ∧ derived `data_addr`; the
+authoritative registry check happens CP-side, where the resolved
+`program.shader_hash` (result of resolving `cs_regs.data_addr` through
+the pipeline cache) and the live `cs_regs.data_addr` itself are compared
+against the token (§10.4). Any constant-based gate is thus only a mint
+filter, never the correctness proof.
+
+Expected-address handling: default private const `0xa8f5600` (run-6768
+cluster, re-verified this stream by counting `builder-trace.jsonl`:
+that RA serves ≥20 `data_addr` clusters, `0xa8f5600` ×1471 — RA alone
+would mint mostly wrong-shader tokens, which is exactly why the
+data_addr conjunct is load-bearing). `data_addr` may vary per run/ASLR:
+override at runtime with `KYTY_L3_BUILDER_SHADOW_DATA_ADDR=<addr>`
+(parsed `strtoull` base 0, read once in EntryGpu). Wrong override →
+`rejected_addr` counter rises and no tokens mint (fail-visible, safe).
+
+### 10.3 Threading analysis
+
+- **Mint (guest builder threads, possibly several):** `try_lock` on the
+  token mutex; contention or a full ring (4096) drops + counts, never
+  blocks the guest thread — same discipline as `BuilderTraceState::Push`.
+- **Stamp (submit thread, `TraceBuilderDispatches`):** blocking lock, but
+  the critical section is a bounded scan of queued tokens (≤4096) and it
+  is taken *sequentially after* the builder-origin/trace locks are
+  released — the token mutex is never nested inside any other EntryGpu
+  lock, and no other lock is taken while holding it. No lock-order cycle
+  exists (token mutex is a leaf).
+- **Consume (CP/renderer thread, serialized by the executor):** blocking
+  lock for one FIFO pop; logging happens after the API returns (lock not
+  held). This thread may wait at most one stamp scan.
+- **Memory visibility:** all ring fields are written/read under the mutex;
+  counters are relaxed atomics. Timeline per token is
+  mint (guest thread) → stamp (submit seam, same guest thread that
+  submits) → consume (renderer thread): happens-before is established by
+  the submit→executor submission path that already orders packet
+  execution, plus the mutex on the ring itself. Packet-address reuse
+  across submits is handled by stamping the *oldest unstamped* queued
+  token with that address only.
+- **Scan race (accepted, documented):** the builder parse reads
+  `bottom..packet` of a buffer its own thread is emitting into; a
+  same-buffer concurrent emitter would already race `Emit`'s cursor.
+  Torn reads degrade to unresolved/dropped tokens (counted), never to a
+  wrong match, because the CP side re-proves hash∧RA∧data_addr.
+
+### 10.4 CP-side consumption and alignment proof
+
+At the existing 817d gate (before, and independent of, the prefix-scan
+block; `rt_pass==0` so generic/RT check passes don't double-consume) the
+consumer pops one token per 817d-hash dispatch and classifies:
+
+```
+[l3-shadow-token] match seq=… serial=… ordinal=… token_data=0x… cp_data=0x…
+    token_ra=0x9330eb6 cp_ra=0x9330eb6 hash=0x817d9d2f8e73938d groups=1x1x1 …
+[l3-shadow-token] MISMATCH reason=unstamped|data_addr|builder_ra|dims seq=… …
+[l3-shadow-token] empty-queue cp_data=… cp_ra=… …        (no token queued)
+[l3-shadow-token] summary matched=… mismatched=… empty=… minted=… dropped=…
+    rejected_addr=… unresolved=… stamped=…                (every 256 pops)
+```
+
+A `match` requires **all of**: token stamped, `token_data ==
+cs_regs.data_addr` (live CP shader address), `token_ra ==
+ComputeDispatchTrace::current.caller_return != 0`, groups 1×1×1, under
+`program.shader_hash == 817d…` (the gate itself). Match logs are sampled
+(first 16, then every 64th); mismatches/empties (first 64, then every
+64th per class) are the interesting signal and must trend to zero —
+any persistent nonzero class falsifies ordinal alignment for that
+class (see §10.6 limitations) and blocks Phase 2.
+
+### 10.5 Phase 2 suppression design (design only, not implemented)
+
+**Tier A (recommended first suppression; submit-seam drop):** builder
+stays emit-always but records the token request as now; at the
+submit-drain injection point — `EntryGpu::SubmitDescriptor`, between
+`TraceBuilderDispatches` (stamp+validate) and `Submit(commands)` — the
+host validates `RA ∧ data_addr ∧ packet-words ∧ ordinal` for tokens in
+this submit, **acks** them (`stamped→acked`, atomic state byte in the
+token, set under the token mutex), and drops the 5-dw packet by
+submitting a host-owned patched copy of the span with that packet
+excised (guest buffer untouched; on any validation failure the packet
+is left in place — safe fallback, counted). CP consumption then records
+the native combined op unconditionally-by-token at the dispatch point.
+
+**Exact synchronization:** ack happens-before CP execution of that
+submit through the normal submit→scheduler→executor path (the ack is
+written before `Submit()` enqueues the stream; consumers only run
+afterwards). No spinning and no guest-thread waiting is involved — the
+builder never waits for an ack in Tier A. Token state machine:
+`minted → stamped (submit walk) → acked (submit drain) → consumed`
+(CP pop; acked-but-unconsumed at shutdown is logged, not acted on).
+
+**Ordering vs surrounding binds:** the stub33/stub34 binds emitted by
+the enclosing routine in the same record iteration are separate stream
+packets and are not touched; excision removes exactly the stub30
+packet's 5 dw at its ordinal position, and the native op is recorded
+into the same Vk command buffer at the same CP stream position — so
+binds-before remain before, binds-after remain after, and the deferred
+barrier/bookkeeping in `DispatchDirect` is unchanged. Per-call deltas
+when Tier A works (PM4_COUNTERS.md §1/§4 wiring assumed):
+`pm4_dispatches −1`, `native_dispatches +1`, guest stream −5 dw;
+submits unchanged (the block is not submit-sole-op).
+
+**Residual Tier-A risk (honest):** the data-dependent prefix-scan gates
+(magic pair, host-verified count, segment identification) are evaluated
+CP-side *after* the packet has been excised; a CP-side gate failure
+then has no guest packet to fall back to. Mitigation required before
+enabling: Phase-1 shadow must first show `rejected_addr=unresolved=
+dropped=0` and mismatch-free alignment over a full gameplay run, and
+Tier A must keep the sampled-shadow oracle (every 64th still executes
+guest) so a gate regression is caught as oracle mismatch, not silent
+corruption. **Tier B (true builder-level drop, packet never generated)**
+is only admissible after Tier A is clean over multiple runs, with the
+same oracle; its ack is by construction retrospective (the builder
+predicts from RA∧data_addr∧dims; the submit-drain ack is an audit that
+can only alarm, not undo) — that asymmetry is why Tier A ranks first.
+
+### 10.6 Validation recipe (main agent / gameplay run)
+
+Env (all four; shadow independent of prefix-scan envs):
+
+```
+KYTY_L3_BUILDER_SHADOW=1 KYTY_BUILDER_TRACE=1 KYTY_COMPUTE_DISPATCH_ORIGINS=1
+KYTY_PREFIXSCAN_SHADOW=1            # optional live oracle, unchanged semantics
+# KYTY_L3_BUILDER_SHADOW_DATA_ADDR=0xa8f5600   # only if the run's cluster differs
+```
+
+Single gameplay run, then check:
+
+1. `game.log`: `[l3-shadow-token] match …` lines appear from the first
+   817d ticks; `token_ra == cp_ra == 0x9330eb6`,
+   `token_data == cp_data`, strictly increasing `(serial, ordinal)`.
+2. `builder-trace.jsonl` join: every matched `(serial, ordinal)` equals
+   the trace row with `data_addr=0xa8f5600` and `guest_pc=0x9330eb6` at
+   that ordinal. **Zero `guest_pc=0` surprises expected** for 817d rows
+   (the §1 ring-miss residual was ~1% in run 6768; any 817d row with
+   `guest_pc=0` must show up correspondingly as one `unstamped`
+   mismatch, 1:1 — a mismatch count exceeding the `guest_pc=0` row
+   count is a mechanism bug, not trace noise).
+3. `[l3-shadow-token] summary`: `dropped=0`, `unresolved=0`,
+   `rejected_addr=0`, `minted == stamped == matched (+mismatched
+   explained)`, `empty=` stable at 0 after warmup.
+4. Counters unchanged vs a shadow-off run: `[kyty-pm4-elim]` deltas
+   zero attributable to this mechanism (Phase 1 suppresses nothing;
+   `pm4_disp`/`native_disp` move only if `KYTY_PREFIXSCAN_*` is also
+   on, via the pre-existing blocks).
+5. Zero-off sanity: `KYTY_L3_BUILDER_SHADOW` unset → no
+   `[l3-shadow-token]` lines, builder/CP behavior identical to before.
+
+### 10.7 Limits of the Phase-1 mechanism (known, by design)
+
+- Consumption is anchored in the `DispatchDirect` record lambda: an
+  817d dispatch taken by the thin/meta paths earlier in `DispatchDirect`
+  or lost to the pipeline-missing early return inside the lambda never
+  pops a token (FIFO then drifts; visible as `empty-queue`/late
+  mismatches, which is the Phase-1 diagnostic working as intended).
+- FIFO assumes builder emission order == CP execution order. Multiple
+  guest queues emitting 817d candidates concurrently would interleave
+  mints; the stamp `(serial, ordinal)` in every log line makes any
+  reordering directly observable.
+- Forward-scan derivation assumes `buffer->bottom` is the start of the
+  current generation's stream; ring-reused buffers that don't restart
+  at `bottom` yield unresolved (counted), not wrong tokens.
+- `submit_serial`/`ordinal` exist only when `KYTY_BUILDER_TRACE=1`
+  (the submit walk that stamps them); shadow-on/trace-off runs log
+  `reason=unstamped` — recipe requires both envs.
+
+### 10.8 Risks / inspection notes for the integrating build
+
+- **Not built by this workstream.** Main must build; watch specifically:
+  (i) weak extern-C declaration syntax in Cb/renderCompute under the
+  MinGW-clang/GCC toolchains (null-address pattern mirrors existing
+  DLL-stub needs; EntryGpu provides the strong definitions, DllHost.cpp
+  intentionally does not — weak+null-check covers DLL mode and the
+  libSceAgc unit tests without editing unowned files);
+  (ii) `PRIx64` format concatenation in the new LOGF lines (same pattern
+  already used at the 817d probe in this function);
+  (iii) the private RA const now exists in three places
+  (`prefixScan.h kPrefixScanDominantBuilderRa`, EntryGpu
+  `L3ShadowBuilderRa`, Cb `kL3ShadowBuilderRa`) — keep in sync on any
+  guest rebase; a drift shows up as `rejected_ra`, never silently.
+- The concurrent fb3c workstream's `visibility.h` include in
+  `renderCompute.cpp` was present in the working tree during this
+  implementation and was not touched.
+

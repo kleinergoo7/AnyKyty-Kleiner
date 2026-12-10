@@ -33,6 +33,7 @@
 #include "graphics/native_backend/resourceBroker/resourceBroker.h"
 #include "graphics/native_backend/production/productionBroker.h"
 #include "graphics/native_backend/prefixScan.h"
+#include "graphics/native_backend/visibility.h"
 #include "graphics/native_backend/argsGen.h"
 #include <unordered_map>
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -59,6 +60,29 @@
 #include <span>
 #include <unordered_map>
 #include <vector>
+
+// L3 shadow tokens (ENC-IMPL Phase 1): implemented host-side in KytyShim
+// EntryGpu.cpp (minted by the stub30 builder, stamped at the submit seam).
+// Declared here (no header owns this ABI) for the DispatchDirect 817d gate.
+// Weak: in DLL mode the shim TU defining these is replaced by DllHost.cpp
+// (no definitions); a null weak address then disables consumption instead
+// of failing the link.
+#if defined(__GNUC__) || defined(__clang__)
+extern "C" __attribute__((weak)) bool AgcDriverL3BuilderShadowConsumeNext_nid_no_patch(
+    std::uint64_t* builderSeq, std::uint64_t* submitSerial, std::uint32_t* ordinal, std::uint64_t* dataAddr,
+    std::uint64_t* callerReturn, std::uint32_t* stamped);
+extern "C" __attribute__((weak)) void AgcDriverL3BuilderShadowCounters_nid_no_patch(
+    std::uint64_t* minted, std::uint64_t* dropped, std::uint64_t* rejectedAddr, std::uint64_t* unresolved,
+    std::uint64_t* stamped);
+#else
+extern "C" bool AgcDriverL3BuilderShadowConsumeNext_nid_no_patch(std::uint64_t* builderSeq,
+                                                                std::uint64_t* submitSerial, std::uint32_t* ordinal,
+                                                                std::uint64_t* dataAddr, std::uint64_t* callerReturn,
+                                                                std::uint32_t* stamped);
+extern "C" void AgcDriverL3BuilderShadowCounters_nid_no_patch(std::uint64_t* minted, std::uint64_t* dropped,
+                                                              std::uint64_t* rejectedAddr, std::uint64_t* unresolved,
+                                                              std::uint64_t* stamped);
+#endif
 
 namespace Libs::Graphics {
 static void NoteLinkedDispatch(const ShaderModule& module, PipelineCache::Pipeline& pipeline) {
@@ -2120,6 +2144,104 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		// replacement additionally requires the ENC2 §6.1 builder RA
 		// (kPrefixScanDominantBuilderRa) via ComputeDispatchTrace::current
 		// (KYTY_COMPUTE_DISPATCH_ORIGINS=1), shadow does not.
+		// ENC-IMPL Phase 1 (ENCLOSING_ROUTINES_2.md section 10): additive
+		// shadow-token consumption for the 817d dispatch. Pops the oldest
+		// builder token (FIFO minted by stub30, stamped at the submit seam)
+		// and logs alignment vs this live dispatch (resolved shader_hash is
+		// the module-registry lookup result; cs_regs.data_addr is the live
+		// guest shader address; ComputeDispatchTrace::current is the CP RA).
+		// Log-only: the guest dispatch and the prefix-scan shadow/replace
+		// blocks below are untouched, and nothing is suppressed (Phase 2
+		// design in the doc). Gated rt_pass==0 so check passes of the same
+		// dispatch do not consume twice. Known Phase-1 limitation: an 817d
+		// dispatch consumed before this record lambda (thin/meta paths in
+		// DispatchDirect) or lost to the pipeline-missing early return above
+		// never reaches here and shows up as empty-queue/mismatch counts.
+		{
+			static const bool l3_shadow_enabled = [] {
+				const char* setting = std::getenv("KYTY_L3_BUILDER_SHADOW");
+				return setting != nullptr && std::string_view(setting) == "1";
+			}();
+			if (l3_shadow_enabled &&
+			    (&AgcDriverL3BuilderShadowConsumeNext_nid_no_patch != nullptr) &&
+			    program.shader_hash == NativeBackend::kPrefixScanGuestShaderHash && rt_pass == 0) {
+				static std::atomic<uint64_t> token_matched {0};
+				static std::atomic<uint64_t> token_mismatched {0};
+				static std::atomic<uint64_t> token_empty {0};
+				uint64_t token_seq = 0, token_serial = 0, token_data = 0, token_ra = 0;
+				uint32_t token_ordinal = 0, token_stamped = 0;
+				const uint64_t cp_ra = ComputeDispatchTrace::current.caller_return;
+				const uint64_t cp_data = cs_regs.cs_regs.data_addr;
+				if (AgcDriverL3BuilderShadowConsumeNext_nid_no_patch(&token_seq, &token_serial, &token_ordinal,
+				                                                     &token_data, &token_ra, &token_stamped)) {
+					const bool        data_match = token_stamped != 0 && token_data == cp_data;
+					const bool        ra_match   = token_stamped != 0 && token_ra != 0 && token_ra == cp_ra;
+					const bool        dims_match = thread_group_x == 1u && thread_group_y == 1u && thread_group_z == 1u;
+					const char*       reason     = token_stamped == 0   ? "unstamped"
+					                                 : !data_match         ? "data_addr"
+					                                 : !ra_match           ? "builder_ra"
+					                                 : !dims_match         ? "dims"
+					                                                     : "";
+					if (reason[0] == '\0') {
+						const uint64_t n = token_matched.fetch_add(1, std::memory_order_relaxed) + 1;
+						if (n <= 16 || n % 64 == 0) {
+							LOGF("[l3-shadow-token] match seq=%llu serial=%llu ordinal=%u token_data=0x%016" PRIx64
+							     " cp_data=0x%016" PRIx64 " token_ra=0x%" PRIx64 " cp_ra=0x%" PRIx64
+							     " hash=0x%016" PRIx64 " groups=%ux%ux%u tick=%llu matched=%llu mismatched=%llu\n",
+							     static_cast<unsigned long long>(token_seq),
+							     static_cast<unsigned long long>(token_serial), token_ordinal, token_data, cp_data,
+							     token_ra, cp_ra, program.shader_hash, thread_group_x, thread_group_y, thread_group_z,
+							     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()),
+							     static_cast<unsigned long long>(n),
+							     static_cast<unsigned long long>(token_mismatched.load(std::memory_order_relaxed)));
+						}
+					} else {
+						const uint64_t n = token_mismatched.fetch_add(1, std::memory_order_relaxed) + 1;
+						if (n <= 64 || n % 64 == 0) {
+							LOGF("[l3-shadow-token] MISMATCH reason=%s seq=%llu serial=%llu ordinal=%u stamped=%u "
+							     "token_data=0x%016" PRIx64 " cp_data=0x%016" PRIx64 " token_ra=0x%" PRIx64
+							     " cp_ra=0x%" PRIx64 " hash=0x%016" PRIx64 " groups=%ux%ux%u tick=%llu matched=%llu mismatched=%llu\n",
+							     reason, static_cast<unsigned long long>(token_seq),
+							     static_cast<unsigned long long>(token_serial), token_ordinal, token_stamped, token_data,
+							     cp_data, token_ra, cp_ra, program.shader_hash, thread_group_x, thread_group_y,
+							     thread_group_z,
+							     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()),
+							     static_cast<unsigned long long>(token_matched.load(std::memory_order_relaxed)),
+							     static_cast<unsigned long long>(n));
+						}
+					}
+					const uint64_t total = token_matched.load(std::memory_order_relaxed) +
+					                       token_mismatched.load(std::memory_order_relaxed);
+					if (total != 0 && total % 256 == 0) {
+						uint64_t minted = 0, dropped = 0, rejected_addr = 0, unresolved = 0, stamped_total = 0;
+						if (&AgcDriverL3BuilderShadowCounters_nid_no_patch != nullptr) {
+							AgcDriverL3BuilderShadowCounters_nid_no_patch(&minted, &dropped, &rejected_addr,
+							                                              &unresolved, &stamped_total);
+						}
+						LOGF("[l3-shadow-token] summary matched=%llu mismatched=%llu empty=%llu minted=%llu "
+						     "dropped=%llu rejected_addr=%llu unresolved=%llu stamped=%llu\n",
+						     static_cast<unsigned long long>(token_matched.load(std::memory_order_relaxed)),
+						     static_cast<unsigned long long>(token_mismatched.load(std::memory_order_relaxed)),
+						     static_cast<unsigned long long>(token_empty.load(std::memory_order_relaxed)),
+						     static_cast<unsigned long long>(minted), static_cast<unsigned long long>(dropped),
+						     static_cast<unsigned long long>(rejected_addr),
+						     static_cast<unsigned long long>(unresolved),
+						     static_cast<unsigned long long>(stamped_total));
+					}
+				} else {
+					const uint64_t n = token_empty.fetch_add(1, std::memory_order_relaxed) + 1;
+					if (n <= 16 || n % 64 == 0) {
+						LOGF("[l3-shadow-token] empty-queue cp_data=0x%016" PRIx64 " cp_ra=0x%" PRIx64
+						     " hash=0x%016" PRIx64 " groups=%ux%ux%u tick=%llu empty=%llu matched=%llu mismatched=%llu\n",
+						     cp_data, cp_ra, program.shader_hash, thread_group_x, thread_group_y, thread_group_z,
+						     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()),
+						     static_cast<unsigned long long>(n),
+						     static_cast<unsigned long long>(token_matched.load(std::memory_order_relaxed)),
+						     static_cast<unsigned long long>(token_mismatched.load(std::memory_order_relaxed)));
+					}
+				}
+			}
+		}
 		bool prefixscan_replaced = false;
 		if (program.shader_hash == NativeBackend::kPrefixScanGuestShaderHash && rt_pass == 0 &&
 		    !op_ts_suspect && NativeBackend::PrefixScanIntegrationEnabled()) {
@@ -3074,8 +3196,748 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
 			                      program.shader_hash);
 		} else {
-			vk_buffer.dispatchIndirect(scratch_buffer->Handle(), scratch_offset);
-			m_context.GetCommandScheduler().NotePm4Dispatch();
+			// L3-C2 VIS-HOOK: native visibility compaction (visibility.{h,cpp})
+			// for guest fb3ca6c727da6121, integrated in DispatchIndirectThreads
+			// behind envs (both default OFF, shadow never suppresses guest):
+			//   KYTY_VISIBILITY_SHADOW=1: every 64th fb3c dispatch additionally
+			//     records the native op into a scratch arena (host-repacked
+			//     candidates + mask uploaded via StreamUpload; output/header
+			//     in a dedicated Download arena) AFTER the guest
+			//     dispatchIndirect, and a deferred op byte-compares the native
+			//     output records + merged AABB against the guest S output span
+			//     (S+16, live records) and A+152 merged span.
+			//   KYTY_VISIBILITY_REPLACE=1: non-sampled dispatches record the
+			//     native op into the REAL buffers (output records at S+16,
+			//     merged at A+152) and suppress the guest dispatch
+			//     (NoteNativeDispatch, no NotePm4Dispatch; op-ts/breadcrumb
+			//     bookkeeping below still runs) ONLY when all module proof
+			//     gates pass (host-downloaded slot scan: count terminator,
+			//     sentinel live mask, live-NaN screen, capacities/alignment/
+			//     disjointness via ValidateVisibilityDesc, subgroup 64), the
+			//     ENC2 builder RA matches (kVisBuilderRa below, via
+			//     ComputeDispatchTrace when KYTY_COMPUTE_DISPATCH_ORIGINS=1;
+			//     RA 0/unknown falls back), AND shadow evidence has
+			//     accumulated >=64 deferred compares with zero mismatches.
+			// Ordering (load-bearing): the host snapshot (SRT + S downloads)
+			// must precede the guest dispatchIndirect record, because
+			// DownloadMemorySync appends its copy at the current record point
+			// and waits the tick -- a post-guest download would read the
+			// post-compaction S, not the staged candidates (same pattern as
+			// the prefix-scan probe). The shadow native record itself is
+			// still recorded after the guest dispatch in stream order.
+			// Offset hypothesis (VISIBILITY.md, to verify from ident logs):
+			// SRT+56=C ticket, +72=S staging, +88=D, +96=E (later SRT dumps
+			// showed +88=0/+96=float on one variant -- D/E are logged as
+			// actuals only, unused here); S slots are 48B with the sentinel
+			// word at +0 (live iff word0 != 30 && != -1), the 24B record at
+			// +16, and an empty (sentinel + +/-inf identity) terminator slot
+			// proving the candidate count. Any failed proof buckets below
+			// and falls back to the guest dispatch unchanged.
+			bool vis_replaced = false;
+			struct VisShadowPlan {
+				bool                        active = false;
+				uint32_t                    count    = 0;
+				uint32_t                    live     = 0;
+				uint64_t                    s_guest  = 0;
+				uint64_t                    srt_guest = 0;
+				uint64_t                    arena_span = 0;
+				uint64_t                    header_off = 0;
+				NativeBackend::VisibilityDesc desc {};
+				vk::DescriptorSet           set = nullptr;
+			};
+			VisShadowPlan vis_plan {};
+			enum VisBucket : uint32_t {
+				VisRaUnknown = 0,
+				VisRaMismatch,
+				VisShadowEvidence,
+				VisSubgroup,
+				VisGeometry,
+				VisPipeline,
+				VisSrtIdent,
+				VisSrtQ72,
+				VisSSegment,
+				VisSReadback,
+				VisCount,
+				VisLiveNaN,
+				VisDescReject,
+				VisArena,
+				VisBucketCount,
+			};
+			static const char* const vis_bucket_names[VisBucketCount] {
+			    "ra-unknown", "ra-mismatch", "shadow-evidence", "invalid-subgroup", "dispatch-geometry",
+			    "pipeline",   "srt-unidentified", "srt-q72-implausible", "s-segment", "s-readback",
+			    "unproven-count", "live-nan", "desc-reject", "arena-span",
+			};
+			static std::atomic<uint64_t>        vis_buckets[VisBucketCount] {};
+			static std::atomic<uint64_t>        vis_reject_buckets[17] {};
+			static std::atomic<uint64_t>        vis_seen {0};
+			static std::atomic<uint64_t>        vis_shadow_compared {0};
+			static std::atomic<uint64_t>        vis_shadow_mismatched {0};
+			static std::atomic<uint64_t>        vis_replaced_ops {0};
+			static std::atomic<uint64_t>        vis_ident_logged {0};
+			static NativeBackend::VisibilityPipeline vis_pipeline {};
+			static NativeBackend::VulkanDispatch     vis_dispatch {};
+			static vk::DescriptorPool                vis_pool = nullptr;
+			static bool                                vis_tried = false;
+			static bool                                vis_failed = false;
+			static Buffer*                             vis_arena = nullptr;
+			// ENC2 fb3c builder RA (private; shadow does not require it).
+			constexpr uint64_t                                  kVisBuilderRa = 0x9357eb9ull;
+			constexpr uint64_t                                  kVisEvidenceMin = 64;
+			auto&                                               vis_cache       = m_context.GetBufferCache();
+			auto&                                               vis_graphics    = m_context.GetGraphics();
+			auto&                                               vis_scheduler   = m_context.GetCommandScheduler();
+			const auto vis_note_fallback =
+			    [&](uint32_t bucket, const char* what,
+			        NativeBackend::VisibilityReject reject = NativeBackend::VisibilityReject::None) -> uint64_t {
+				const uint32_t b = bucket < static_cast<uint32_t>(VisBucketCount)
+				                       ? bucket
+				                       : static_cast<uint32_t>(VisBucketCount) - 1;
+				const uint64_t n = vis_buckets[b].fetch_add(1, std::memory_order_relaxed) + 1;
+				if (reject != NativeBackend::VisibilityReject::None &&
+				    static_cast<uint32_t>(reject) < 17) {
+					vis_reject_buckets[static_cast<uint32_t>(reject)].fetch_add(1, std::memory_order_relaxed);
+				}
+				if (n <= 8) {
+					LOGF("[visibility] fallback bucket=%s reject=%s (%s) tick=%llu n=%llu\n",
+					     vis_bucket_names[b], NativeBackend::VisibilityRejectName(reject), what,
+					     static_cast<unsigned long long>(vis_scheduler.CurrentTick()),
+					     static_cast<unsigned long long>(n));
+				}
+				return n;
+			};
+			const auto vis_record_native = [&](const NativeBackend::VisibilityDesc& vis_desc,
+			                                   vk::DescriptorSet vis_set) {
+				const auto dispatch_copy  = vis_dispatch;
+				const auto pipeline_copy  = vis_pipeline;
+				vk_buffer.RecordRaw([dispatch_copy, pipeline_copy, vis_set, vis_desc](vk::CommandBuffer cmd) {
+					(void)NativeBackend::RecordVisibilityCompact(static_cast<VkCommandBuffer>(cmd), dispatch_copy,
+					                                             pipeline_copy, static_cast<VkDescriptorSet>(vis_set),
+					                                             vis_desc, nullptr);
+				});
+			};
+			static const bool vis_shadow_enabled = [] {
+				const char* setting = std::getenv("KYTY_VISIBILITY_SHADOW");
+				return setting != nullptr && std::string_view(setting) == "1";
+			}();
+			static const bool vis_replace_enabled = [] {
+				const char* setting = std::getenv("KYTY_VISIBILITY_REPLACE");
+				return setting != nullptr && std::string_view(setting) == "1";
+			}();
+			if (program.shader_hash == NativeBackend::kVisibilityGuestShaderHash &&
+			    (vis_shadow_enabled || vis_replace_enabled)) {
+				const uint64_t vis_index = vis_seen.fetch_add(1, std::memory_order_relaxed);
+				if (vis_index % 1000 == 999) {
+					uint64_t fallback_total = 0;
+					for (uint32_t b = 0; b < static_cast<uint32_t>(VisBucketCount); ++b) {
+						fallback_total += vis_buckets[b].load(std::memory_order_relaxed);
+					}
+					LOGF("[visibility] summary seen=%llu shadow_compared=%llu shadow_mismatched=%llu "
+					     "replaced=%llu fallbacks=%llu tick=%llu\n",
+					     static_cast<unsigned long long>(vis_index + 1),
+					     static_cast<unsigned long long>(vis_shadow_compared.load(std::memory_order_relaxed)),
+					     static_cast<unsigned long long>(vis_shadow_mismatched.load(std::memory_order_relaxed)),
+					     static_cast<unsigned long long>(vis_replaced_ops.load(std::memory_order_relaxed)),
+					     static_cast<unsigned long long>(fallback_total),
+					     static_cast<unsigned long long>(vis_scheduler.CurrentTick()));
+				}
+				// Sampled dispatches stay shadow+guest even in replace mode
+				// (live oracle + evidence accumulation); when only replace
+				// is enabled they still sample so evidence can accumulate.
+				const bool sampled_shadow    = (vis_index % 64 == 0);
+				const bool replace_candidate = vis_replace_enabled && !sampled_shadow;
+				if (sampled_shadow || replace_candidate) {
+					const auto vis_once = [&] {
+						const auto vis_ensure_pipeline = [&]() -> bool {
+							if (!vis_tried) {
+								vis_tried = true;
+								const VkDevice device = static_cast<VkDevice>(vis_graphics.device);
+								vis_dispatch            = NativeBackend::LoadVulkanDispatch(
+								    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, device);
+								const auto created = NativeBackend::CreateVisibilityPipeline(
+								    device, vis_dispatch, NativeBackend::kVisibilityRequiredSubgroupSize);
+								if (!created) {
+									vis_failed = true;
+									LOGF("[visibility] pipeline creation failed: %s\n", created.message.c_str());
+								} else {
+									vis_pipeline = created.value;
+									vk::DescriptorPoolSize pool_size {vk::DescriptorType::eStorageBuffer, 8192};
+									vk::DescriptorPoolCreateInfo pool_info {};
+									pool_info.flags            = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet;
+									pool_info.maxSets          = 4096;
+									pool_info.poolSizeCount    = 1;
+									pool_info.pPoolSizes       = &pool_size;
+									if (vis_graphics.device.createDescriptorPool(&pool_info, nullptr, &vis_pool) !=
+									    vk::Result::eSuccess) {
+										vis_failed = true;
+										LOGF("[visibility] descriptor pool creation failed\n");
+									}
+								}
+							}
+							return !vis_failed && vis_pipeline.valid() && vis_pool != nullptr &&
+							       vis_dispatch.cmd_bind_pipeline != nullptr &&
+							       vis_dispatch.cmd_bind_descriptor_sets != nullptr &&
+							       vis_dispatch.cmd_push_constants != nullptr &&
+							       vis_dispatch.cmd_dispatch != nullptr &&
+							       vis_dispatch.cmd_pipeline_barrier != nullptr;
+						};
+						struct VisSeg {
+							bool        ok          = false;
+							vk::Buffer  buffer      = nullptr;
+							uint64_t    host_offset = 0;
+							uint64_t    remaining   = 0;
+						};
+						const auto vis_find_segment = [&](uint64_t guest, uint64_t need) {
+							VisSeg seg;
+							for (uint32_t i = 0; i < descriptor_stage->buffer_sources.size(); ++i) {
+								if (i >= descriptor_stage->buffers.size() ||
+								    descriptor_stage->buffers[i].buffer == nullptr) {
+									continue;
+								}
+								const auto& src = descriptor_stage->buffer_sources[i];
+								if (guest >= src.address && guest - src.address <= src.size &&
+								    need <= src.size - (guest - src.address)) {
+									seg.ok          = true;
+									seg.buffer      = descriptor_stage->buffers[i].buffer;
+									seg.host_offset = descriptor_stage->buffers[i].offset + (guest - src.address);
+									seg.remaining   = src.size - (guest - src.address);
+									return seg;
+								}
+							}
+							return seg;
+						};
+						const auto vis_get_qword = [](const std::vector<uint8_t>& buf, size_t off) -> uint64_t {
+							uint64_t value = 0;
+							if (off + sizeof(uint64_t) <= buf.size()) {
+								std::memcpy(&value, buf.data() + off, sizeof(value));
+							}
+							return value;
+						};
+						const auto vis_plausible_ptr = [](uint64_t value) {
+							return value != 0 && (value & 3u) == 0 && value >= UINT64_C(0x10000000) &&
+							       value < UINT64_C(0x20000000000) && GuestRange {value, 48}.Valid() &&
+							       LibKernel::Memory::IsFullyMapped(value, 48);
+						};
+						const auto vis_alloc_set =
+						    [&](const std::array<vk::DescriptorBufferInfo, 4>& infos) -> vk::DescriptorSet {
+							if (vis_pool == nullptr) return nullptr;
+							vk::DescriptorSetLayout layout {vis_pipeline.set_layout};
+							vk::DescriptorSetAllocateInfo alloc_info {};
+							alloc_info.descriptorPool      = vis_pool;
+							alloc_info.descriptorSetCount  = 1;
+							alloc_info.pSetLayouts         = &layout;
+							vk::DescriptorSet set = nullptr;
+							if (vis_graphics.device.allocateDescriptorSets(&alloc_info, &set) !=
+							    vk::Result::eSuccess) {
+								return nullptr;
+							}
+							std::array<vk::WriteDescriptorSet, 4> writes {};
+							for (uint32_t i = 0; i < 4; ++i) {
+								writes[i].dstSet          = set;
+								writes[i].dstBinding      = i;
+								writes[i].descriptorCount = 1;
+								writes[i].descriptorType  = vk::DescriptorType::eStorageBuffer;
+								writes[i].pBufferInfo     = &infos[i];
+							}
+							vis_graphics.device.updateDescriptorSets(4, writes.data(), 0, nullptr);
+							return set;
+						};
+						// ENC2 RA conjunction (replacement only; shadow needs none).
+						uint64_t vis_ra = 0;
+						if (replace_candidate) {
+							vis_ra = ComputeDispatchTrace::current.caller_return;
+							if (vis_ra == 0) {
+								const uint64_t n =
+								    vis_note_fallback(VisRaUnknown, "origins-off-or-no-match");
+								if (n <= 8) {
+									LOGF("[visibility-replace] ra-gate unknown (0) tick=%llu n=%llu "
+									     "origins=%d\n",
+									     static_cast<unsigned long long>(vis_scheduler.CurrentTick()),
+									     static_cast<unsigned long long>(n),
+									     ComputeDispatchTrace::Enabled() ? 1 : 0);
+								}
+								return;
+							}
+							if (vis_ra != kVisBuilderRa) {
+								const uint64_t n = vis_note_fallback(VisRaMismatch, "ra-gate");
+								if (n <= 8) {
+									LOGF("[visibility-replace] ra-gate miss builder_ra=0x%016" PRIx64
+									     " want=0x%" PRIx64 " tick=%llu n=%llu\n",
+									     vis_ra, kVisBuilderRa,
+									     static_cast<unsigned long long>(vis_scheduler.CurrentTick()),
+									     static_cast<unsigned long long>(n));
+								}
+								return;
+							}
+							if (vis_shadow_compared.load(std::memory_order_relaxed) < kVisEvidenceMin ||
+							    vis_shadow_mismatched.load(std::memory_order_relaxed) != 0) {
+								vis_note_fallback(VisShadowEvidence, "shadow-evidence-gate");
+								return;
+							}
+						}
+						{
+							const uint64_t local_invocations =
+							    uint64_t {std::max(cs_regs.cs_regs.num_thread_x, 1u)} *
+							    uint64_t {std::max(cs_regs.cs_regs.num_thread_y, 1u)} *
+							    uint64_t {std::max(cs_regs.cs_regs.num_thread_z, 1u)};
+							if (local_invocations != NativeBackend::kVisibilityWorkgroupSize) {
+								vis_note_fallback(VisGeometry, "dispatch-geometry");
+								return;
+							}
+						}
+						if (input_info.host_subgroup_size !=
+						    NativeBackend::kVisibilityRequiredSubgroupSize) {
+							vis_note_fallback(VisSubgroup, "host-subgroup-size");
+							return;
+						}
+						if (!vis_ensure_pipeline()) {
+							vis_note_fallback(VisPipeline, "pipeline-or-pool");
+							return;
+						}
+						// SRT A identification: s4/s5 user-data pair (masked-48
+						// and raw forms, resources first then cs sgprs), else a
+						// scored scan of bound sources by q72 plausibility.
+						uint64_t       srt_guest = 0;
+						VisSeg         srt_seg {};
+						const uint64_t kMask48 = UINT64_C(0x0000ffffffffffff);
+						{
+							std::array<uint64_t, 4> candidates {};
+							uint32_t                candidate_count = 0;
+							const auto add_candidate = [&](uint64_t value) {
+								if (value != 0 && (value & 3u) == 0 && candidate_count < 4) {
+									candidates[candidate_count++] = value;
+								}
+							};
+							const auto& user_data = input_info.stage.resources->user_data;
+							const auto  user_word = [&](uint32_t reg, uint32_t& out) -> bool {
+								if (reg < program.user_data_base) return false;
+								const uint64_t index = uint64_t {reg} - program.user_data_base;
+								if (index >= user_data.size()) return false;
+								out = user_data[static_cast<size_t>(index)];
+								return true;
+							};
+							uint32_t s4_lo = 0, s4_hi = 0;
+							if (user_word(4, s4_lo) && user_word(5, s4_hi)) {
+								add_candidate(uint64_t {s4_lo} | (uint64_t {s4_hi & 0xffffu} << 32u));
+								add_candidate(uint64_t {s4_lo} | (uint64_t {s4_hi} << 32u));
+							}
+							add_candidate(uint64_t {cs_regs.cs_user_sgpr.value[4]} |
+							              (uint64_t {cs_regs.cs_user_sgpr.value[5] & 0xffffu} << 32u));
+							add_candidate(uint64_t {cs_regs.cs_user_sgpr.value[4]} |
+							              (uint64_t {cs_regs.cs_user_sgpr.value[5]} << 32u));
+							for (uint32_t i = 0; i < candidate_count && srt_guest == 0; ++i) {
+								const VisSeg seg = vis_find_segment(candidates[i], 136);
+								if (seg.ok) {
+									srt_guest = candidates[i];
+									srt_seg   = seg;
+								}
+							}
+							if (srt_guest == 0) {
+								int32_t best_index = -1;
+								int     best_score = 0;
+								for (uint32_t i = 0; i < descriptor_stage->buffer_sources.size(); ++i) {
+									const auto& src = descriptor_stage->buffer_sources[i];
+									if (src.size < 136 || src.address == 0) continue;
+									const uint64_t bytes = std::min<uint64_t>(src.size, 256);
+									(void)vis_cache.DownloadMemorySync(src.address, bytes);
+									std::vector<uint8_t> head(static_cast<size_t>(bytes));
+									if (!LibKernel::Memory::TryReadBacking(src.address, head.data(), bytes)) {
+										continue;
+									}
+									int score = 0;
+									if (vis_plausible_ptr(vis_get_qword(head, 72) & kMask48)) score += 2;
+									if (vis_plausible_ptr(vis_get_qword(head, 56) & kMask48)) score += 1;
+									if (score > best_score) {
+										best_score = score;
+										best_index = static_cast<int32_t>(i);
+									}
+								}
+								if (best_index >= 0 && best_score >= 2) {
+									srt_guest = descriptor_stage->buffer_sources[static_cast<size_t>(best_index)]
+									                .address;
+									srt_seg = vis_find_segment(srt_guest, 136);
+								}
+							}
+						}
+						if (srt_guest == 0 || !srt_seg.ok) {
+							vis_note_fallback(VisSrtIdent, "srt-identification");
+							return;
+						}
+						const uint64_t srt_bytes = std::min<uint64_t>(srt_seg.remaining, 256);
+						if (srt_bytes < 136) {
+							vis_note_fallback(VisSrtIdent, "srt-too-small");
+							return;
+						}
+						(void)vis_cache.DownloadMemorySync(srt_guest, srt_bytes);
+						std::vector<uint8_t> srt_head(static_cast<size_t>(srt_bytes));
+						if (!LibKernel::Memory::TryReadBacking(srt_guest, srt_head.data(), srt_bytes)) {
+							vis_note_fallback(VisSrtIdent, "srt-readback");
+							return;
+						}
+						const uint64_t q56_raw = vis_get_qword(srt_head, 56);
+						const uint64_t q72_raw = vis_get_qword(srt_head, 72);
+						const uint64_t q88_raw = vis_get_qword(srt_head, 88);
+						const uint64_t q96_raw = vis_get_qword(srt_head, 96);
+						const uint64_t q72_masked = q72_raw & kMask48;
+						{
+							uint32_t w128 = 0;
+							if (srt_bytes >= 132) std::memcpy(&w128, srt_head.data() + 128, sizeof(w128));
+							if (vis_ident_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+								LOGF("[visibility] ident srt=0x%016" PRIx64 " remain=%llu q56=0x%016" PRIx64
+								     "/0x%016" PRIx64 " q72=0x%016" PRIx64 "/0x%016" PRIx64
+								     " q88=0x%016" PRIx64 "/0x%016" PRIx64 " q96=0x%016" PRIx64
+								     "/0x%016" PRIx64 " w128=0x%08" PRIx32 " alt_d88zero=%d tick=%llu\n",
+								     srt_guest, static_cast<unsigned long long>(srt_seg.remaining), q56_raw,
+								     q56_raw & kMask48, q72_raw, q72_masked, q88_raw, q88_raw & kMask48, q96_raw,
+								     q96_raw & kMask48, w128, (q88_raw & kMask48) == 0 ? 1 : 0,
+								     static_cast<unsigned long long>(vis_scheduler.CurrentTick()));
+							}
+						}
+						// S via SRT+72 (masked-48 preferred, raw second; both
+						// fallbacks segment-checked). q88/q96 logged only.
+						uint64_t s_guest = 0;
+						VisSeg   s_seg {};
+						for (const uint64_t candidate : {q72_masked, q72_raw}) {
+							if (candidate == 0 || (candidate & 3u) != 0) continue;
+							const VisSeg seg = vis_find_segment(candidate, 48);
+							if (seg.ok || vis_plausible_ptr(candidate)) {
+								s_guest = candidate;
+								s_seg   = seg;
+								break;
+							}
+						}
+						if (s_guest == 0) {
+							vis_note_fallback(VisSrtQ72, "srt-q72-implausible-or-unmapped");
+							return;
+						}
+						if (!s_seg.ok) {
+							const auto [s_buffer, s_offset] = vis_cache.ObtainRange(s_guest, 48, false);
+							if (s_buffer != nullptr && s_buffer->Handle() != nullptr &&
+							    s_buffer->Capacity(s_offset) >= 48) {
+								s_seg.ok          = true;
+								s_seg.buffer      = s_buffer->Handle();
+								s_seg.host_offset = s_offset;
+								s_seg.remaining   = s_buffer->Capacity(s_offset);
+							}
+						}
+						if (!s_seg.ok) {
+							vis_note_fallback(VisSSegment, "s-segment");
+							return;
+						}
+						// Staged-candidate snapshot (download-first, pre-guest
+						// in stream order) + 48B slot scan derivation.
+						const uint64_t probe_bytes = std::min<uint64_t>(s_seg.remaining, uint64_t {64} << 10u);
+						if (probe_bytes < 48 || !GuestRange {s_guest, probe_bytes}.Valid() ||
+						    !LibKernel::Memory::IsFullyMapped(s_guest, probe_bytes)) {
+							vis_note_fallback(VisSReadback, "s-range");
+							return;
+						}
+						(void)vis_cache.DownloadMemorySync(s_guest, probe_bytes);
+						std::vector<uint32_t> s_words(static_cast<size_t>(probe_bytes / sizeof(uint32_t)));
+						if (!LibKernel::Memory::TryReadBacking(s_guest, s_words.data(),
+						                                       s_words.size() * sizeof(uint32_t))) {
+							vis_note_fallback(VisSReadback, "s-readback");
+							return;
+						}
+						constexpr uint32_t kSlotWords  = 12; // 48B staging slot
+						constexpr uint32_t kRecordWord = 4;  // record at slot+16
+						std::vector<uint32_t> cand_words;
+						std::vector<uint32_t> mask_words;
+						uint32_t              count = 0;
+						uint32_t              live  = 0;
+						bool                  terminated = false;
+						bool                  live_nan   = false;
+						for (uint32_t slot = 0;; ++slot) {
+							const size_t base = static_cast<size_t>(slot) * kSlotWords;
+							if (base + kSlotWords > s_words.size()) break;
+							const uint32_t  word0    = s_words[base];
+							const uint32_t* rec      = &s_words[base + kRecordWord];
+							const bool      sentinel = word0 == 30u || word0 == 0xffffffffu;
+							const bool      inf_identity =
+							    rec[0] == NativeBackend::kVisibilityPosInfBits &&
+							    rec[1] == NativeBackend::kVisibilityPosInfBits &&
+							    rec[2] == NativeBackend::kVisibilityPosInfBits &&
+							    rec[3] == NativeBackend::kVisibilityNegInfBits &&
+							    rec[4] == NativeBackend::kVisibilityNegInfBits &&
+							    rec[5] == NativeBackend::kVisibilityNegInfBits;
+							if (sentinel && inf_identity) {
+								terminated = true;
+								break;
+							}
+							const bool is_live = !sentinel;
+							cand_words.insert(cand_words.end(), rec, rec + NativeBackend::kVisibilityRecordWords);
+							mask_words.push_back(is_live ? 1u : 0u);
+							if (is_live) {
+								++live;
+								for (uint32_t c = 0; c < NativeBackend::kVisibilityRecordWords; ++c) {
+									if (NativeBackend::VisibilityIsNaNBits(rec[c])) live_nan = true;
+								}
+							}
+							++count;
+						}
+						if (!terminated) {
+							vis_note_fallback(VisCount, "no-terminator-in-probe");
+							return;
+						}
+						if (live_nan) {
+							vis_note_fallback(VisLiveNaN, "live-record-nan");
+							return;
+						}
+						// Host inputs for the native op: repacked contiguous
+						// candidates + mask in a StreamUpload allocation
+						// (S slots are 48B-strided; the module reads 24B).
+						const uint64_t cand_bytes    = uint64_t {cand_words.size()} * sizeof(uint32_t);
+						const uint64_t mask_off      = (cand_bytes + 255u) & ~uint64_t {255};
+						const uint64_t stream_total =
+						    std::max<uint64_t>(mask_off + uint64_t {mask_words.size()} * sizeof(uint32_t), 4);
+						std::vector<uint32_t> packed(static_cast<size_t>(stream_total / sizeof(uint32_t)), 0);
+						if (!cand_words.empty()) {
+							std::memcpy(packed.data(), cand_words.data(), cand_bytes);
+						}
+						if (!mask_words.empty()) {
+							std::memcpy(packed.data() + mask_off / sizeof(uint32_t), mask_words.data(),
+							          uint64_t {mask_words.size()} * sizeof(uint32_t));
+						}
+						const auto [stream_buffer, stream_off] =
+						    vis_cache.StreamUpload(packed.data(), stream_total, 256);
+						if (stream_buffer == nullptr || stream_buffer->Handle() == nullptr) {
+							vis_note_fallback(VisPipeline, "stream-upload");
+							return;
+						}
+						NativeBackend::VisibilityDesc vis_desc {};
+						vis_desc.candidate_buffer           = static_cast<VkBuffer>(stream_buffer->Handle());
+						vis_desc.candidate_offset_bytes     = 0;
+						vis_desc.candidate_capacity_records = count;
+						vis_desc.live_mask_buffer           = static_cast<VkBuffer>(stream_buffer->Handle());
+						vis_desc.live_mask_offset_bytes     = mask_off;
+						vis_desc.live_mask_capacity_words   = count;
+						vis_desc.count                      = count;
+						vis_desc.count_source = NativeBackend::VisibilityCountSource::BufferWordHostVerified;
+						vis_desc.live_source =
+						    NativeBackend::VisibilityLiveSource::GuestLivePredicateProvenEqual;
+						vis_desc.live_nan_screened_proven = true;
+						vis_desc.subgroup_size            = NativeBackend::kVisibilityRequiredSubgroupSize;
+						vis_desc.barrier_before           = true;
+						std::array<vk::DescriptorBufferInfo, 4> infos {};
+						infos[0] = {stream_buffer->Handle(), stream_off, stream_total};
+						infos[1] = {stream_buffer->Handle(), stream_off, stream_total};
+						if (sampled_shadow) {
+							if (vis_arena == nullptr) {
+								vis_arena = new Buffer(vis_graphics, vis_scheduler, MemoryUsage::Download, 0,
+								                       AllFlags | vk::BufferUsageFlagBits::eStorageBuffer,
+								                       uint64_t {4} << 20u);
+								if (vis_arena->Handle() == nullptr) {
+									vis_note_fallback(VisArena, "arena-create");
+									return;
+								}
+							}
+							const uint64_t out_bytes   = uint64_t {count} * NativeBackend::kVisibilityRecordBytes;
+							const uint64_t header_off  = (out_bytes + 255u) & ~uint64_t {255};
+							const uint64_t arena_span  = header_off + 64;
+							const uint64_t arena_words = vis_arena->Size() / sizeof(uint32_t);
+							if (arena_span > vis_arena->Size()) {
+								vis_note_fallback(VisArena, "arena-span");
+								return;
+							}
+							vis_desc.output_buffer              = static_cast<VkBuffer>(vis_arena->Handle());
+							vis_desc.output_offset_bytes        = 0;
+							vis_desc.output_capacity_records    = static_cast<uint32_t>(std::min<uint64_t>(
+							    vis_arena->Size() / NativeBackend::kVisibilityRecordBytes, UINT32_MAX));
+							vis_desc.header_buffer              = static_cast<VkBuffer>(vis_arena->Handle());
+							vis_desc.count_offset_bytes         = header_off;
+							vis_desc.merged_offset_bytes        = header_off + 4;
+							vis_desc.header_capacity_words      = static_cast<uint32_t>(std::min<uint64_t>(
+							    arena_words, UINT32_MAX));
+							const NativeBackend::VisibilityReject validation =
+							    NativeBackend::ValidateVisibilityDesc(vis_desc);
+							if (validation != NativeBackend::VisibilityReject::None) {
+								vis_note_fallback(VisDescReject, "shadow-desc", validation);
+								return;
+							}
+							infos[2] = {vis_arena->Handle(), 0, VK_WHOLE_SIZE};
+							infos[3] = {vis_arena->Handle(), 0, VK_WHOLE_SIZE};
+							vk::DescriptorSet set = vis_alloc_set(infos);
+							if (set == nullptr) {
+								vis_note_fallback(VisPipeline, "descriptor-set");
+								return;
+							}
+							vis_plan.active     = true;
+							vis_plan.count      = count;
+							vis_plan.live       = live;
+							vis_plan.s_guest    = s_guest;
+							vis_plan.srt_guest  = srt_guest;
+							vis_plan.arena_span = arena_span;
+							vis_plan.header_off = header_off;
+							vis_plan.desc       = vis_desc;
+							vis_plan.set        = set;
+							return;
+						}
+						// Replacement: native output records at S+16 (guest
+						// output location), merged at A+152; count word at
+						// A+148 (adjacent word -- unproven guest mapping,
+						// flagged risk; see workstream report).
+						if (s_seg.remaining < 16 + uint64_t {count} * NativeBackend::kVisibilityRecordBytes ||
+						    srt_seg.remaining < 176) {
+							vis_note_fallback(VisDescReject, "replace-capacity",
+							                  NativeBackend::VisibilityReject::CountExceedsOutputCapacity);
+							return;
+						}
+						vis_desc.output_buffer           = static_cast<VkBuffer>(s_seg.buffer);
+						vis_desc.output_offset_bytes     = 16;
+						vis_desc.output_capacity_records = static_cast<uint32_t>(std::min<uint64_t>(
+						    (s_seg.remaining - 16) / NativeBackend::kVisibilityRecordBytes, UINT32_MAX));
+						vis_desc.header_buffer         = static_cast<VkBuffer>(srt_seg.buffer);
+						vis_desc.count_offset_bytes    = 148;
+						vis_desc.merged_offset_bytes   = 152;
+						vis_desc.header_capacity_words = static_cast<uint32_t>(
+						    std::min<uint64_t>(srt_seg.remaining / sizeof(uint32_t), UINT32_MAX));
+						const NativeBackend::VisibilityReject validation =
+						    NativeBackend::ValidateVisibilityDesc(vis_desc);
+						if (validation != NativeBackend::VisibilityReject::None) {
+							vis_note_fallback(VisDescReject, "replace-desc", validation);
+							return;
+						}
+						infos[2] = {s_seg.buffer, s_seg.host_offset, s_seg.remaining};
+						infos[3] = {srt_seg.buffer, srt_seg.host_offset, srt_seg.remaining};
+						vk::DescriptorSet set = vis_alloc_set(infos);
+						if (set == nullptr) {
+							vis_note_fallback(VisPipeline, "descriptor-set");
+							return;
+						}
+						vis_record_native(vis_desc, set);
+						{
+							const vk::Device        device = vis_graphics.device;
+							const vk::DescriptorPool pool  = vis_pool;
+							vis_scheduler.DeferHostOperation(
+							    [device, pool, set]() mutable {
+								    const auto freed = device.freeDescriptorSets(pool, 1, &set);
+								    (void)freed;
+							    });
+						}
+						vis_replaced = true;
+						const uint64_t n_replaced = vis_replaced_ops.fetch_add(1, std::memory_order_relaxed) + 1;
+						if (n_replaced <= 8 || n_replaced % 1000 == 0) {
+							LOGF("[visibility-replace] replaced ra=0x%016" PRIx64 " count=%u live=%u tick=%llu "
+							     "total=%llu\n",
+							     vis_ra, count, live,
+							     static_cast<unsigned long long>(vis_scheduler.CurrentTick()),
+							     static_cast<unsigned long long>(n_replaced));
+						}
+					};
+					vis_once();
+				}
+			}
+			if (vis_replaced) {
+				// Guest suppressed; op-ts/breadcrumb/linked bookkeeping
+				// below still runs, via the native counter.
+				m_context.GetCommandScheduler().NoteNativeDispatch();
+			} else {
+				vk_buffer.dispatchIndirect(scratch_buffer->Handle(), scratch_offset);
+				m_context.GetCommandScheduler().NotePm4Dispatch();
+				if (vis_plan.active) {
+					// Shadow: native recorded AFTER the guest dispatch (the
+					// arena is disjoint scratch; guest outputs untouched).
+					vk_buffer.fillBuffer(vis_arena->Handle(), 0, vis_plan.arena_span, 0xdeadbeefu);
+					vis_record_native(vis_plan.desc, vis_plan.set);
+					auto* const       cache_ptr   = &vis_cache;
+					Buffer* const     arena_ptr   = vis_arena;
+					const uint64_t    s_guest     = vis_plan.s_guest;
+					const uint64_t    srt_guest   = vis_plan.srt_guest;
+					const uint32_t    live        = vis_plan.live;
+					const uint32_t    count       = vis_plan.count;
+					const uint64_t    header_off  = vis_plan.header_off;
+					const uint64_t    arena_span  = vis_plan.arena_span;
+					const uint64_t    tick        = vis_scheduler.CurrentTick();
+					const vk::Device  device      = vis_graphics.device;
+					const vk::DescriptorPool pool = vis_pool;
+					vk::DescriptorSet set         = vis_plan.set;
+					vis_scheduler.DeferHostOperation(
+					    [cache_ptr, arena_ptr, s_guest, srt_guest, live, count, header_off, arena_span, tick,
+					     device, pool, set]() mutable {
+						    std::vector<uint32_t> guest_combined;
+						    std::vector<uint32_t> native_combined;
+						    guest_combined.reserve(static_cast<size_t>(live) * 6 + 6);
+						    native_combined.reserve(static_cast<size_t>(live) * 6 + 6);
+						    bool ok = true;
+						    if (live != 0) {
+							    const uint64_t bytes = uint64_t {live} * 24;
+							    ok = cache_ptr->DownloadMemorySync(s_guest + 16, bytes) && ok;
+							    const size_t old = guest_combined.size();
+							    guest_combined.resize(old + static_cast<size_t>(live) * 6);
+							    ok = LibKernel::Memory::TryReadBacking(s_guest + 16,
+							                                           guest_combined.data() + old, bytes) &&
+							         ok;
+						    }
+						    {
+							    std::array<uint32_t, 6> merged {};
+							    ok = cache_ptr->DownloadMemorySync(srt_guest + 152, 24) && ok;
+							    ok = LibKernel::Memory::TryReadBacking(srt_guest + 152, merged.data(), 24) &&
+							         ok;
+							    guest_combined.insert(guest_combined.end(), merged.begin(), merged.end());
+						    }
+						    arena_ptr->Invalidate(0, arena_span);
+						    const uint8_t* mapped = arena_ptr->Mapped().data();
+						    if (live != 0) {
+							    native_combined.resize(static_cast<size_t>(live) * 6);
+							    std::memcpy(native_combined.data(), mapped,
+							              static_cast<size_t>(live) * 6 * sizeof(uint32_t));
+						    }
+						    {
+							    std::array<uint32_t, 6> merged {};
+							    std::memcpy(merged.data(), mapped + header_off + 4, sizeof(merged));
+							    native_combined.insert(native_combined.end(), merged.begin(), merged.end());
+						    }
+						    const uint32_t rec_words = live * 6;
+						    uint32_t       first     = UINT32_MAX;
+						    uint32_t       rec_diff  = 0;
+						    uint32_t       merged_diff = 0;
+						    for (uint32_t i = 0; i < rec_words + 6; ++i) {
+							    if (guest_combined[i] == native_combined[i]) continue;
+							    if (first == UINT32_MAX) first = i;
+							    if (i < rec_words) {
+								    ++rec_diff;
+							    } else {
+								    ++merged_diff;
+							    }
+						    }
+						    const uint64_t n_compared =
+						        vis_shadow_compared.fetch_add(1, std::memory_order_relaxed) + 1;
+						    if (first == UINT32_MAX) {
+							    if (n_compared <= 8) {
+								    LOGF("[visibility-shadow] match count=%u live=%u tick=%llu compared=%llu "
+								         "mismatched=%llu ok=%d\n",
+								         count, live, static_cast<unsigned long long>(tick),
+								         static_cast<unsigned long long>(n_compared),
+								         static_cast<unsigned long long>(
+								             vis_shadow_mismatched.load(std::memory_order_relaxed)),
+								         ok ? 1 : 0);
+							    }
+						    } else {
+							    const uint64_t n_mismatch =
+							        vis_shadow_mismatched.fetch_add(1, std::memory_order_relaxed) + 1;
+							    const bool   in_records = first < rec_words;
+							    const uint32_t region_off = in_records ? first : first - rec_words;
+							    if (n_mismatch <= 64 || n_mismatch % 64 == 0) {
+								    LOGF("[visibility-shadow] MISMATCH region=%s off=%u rec=%u comp=%u "
+								         "count=%u live=%u guest=0x%08x native=0x%08x tick=%llu "
+								         "compared=%llu mismatched=%llu ok=%d dwords_records=%u "
+								         "dwords_merged=%u\n",
+								         in_records ? "records" : "merged", region_off,
+								         in_records ? first / 6 : 0, in_records ? first % 6 : region_off, count,
+								         live, guest_combined[first], native_combined[first],
+								         static_cast<unsigned long long>(tick),
+								         static_cast<unsigned long long>(n_compared),
+								         static_cast<unsigned long long>(n_mismatch), ok ? 1 : 0, rec_diff,
+								         merged_diff);
+							    }
+						    }
+						    if (set != nullptr) {
+							    const auto freed = device.freeDescriptorSets(pool, 1, &set);
+							    (void)freed;
+						    }
+					    });
+				}
+			}
 		}
 		OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, true);
 	}
