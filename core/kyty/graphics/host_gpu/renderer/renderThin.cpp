@@ -335,6 +335,59 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 			ShaderRecompiler::IR::WriteDispatchExtent(&local_shader_data[bound.stage_push.dispatch_thread], groups,
 			                                          m_context.GetBufferCache().GetNullBuffer().BufferDeviceAddress());
 		}
+		{
+			// Workstream B coverage: thin replay must not execute against
+			// skipped-producer data either. Declining falls back to the full
+			// record path (which re-checks at its own site).
+			std::vector<std::pair<uint64_t, uint64_t>> dep_ranges;
+			for (const auto& buf: bound.buffers) {
+				if (buf.address != 0 && buf.size != 0) {
+					dep_ranges.emplace_back(buf.address, buf.size);
+				}
+			}
+			const uint64_t thin_hash =
+			    bound.module != nullptr ? bound.module->info.shader_hash : uint64_t {0};
+			// 817d count probe on the thin path (env KYTY_PREFIXSCAN_PROBE=1).
+			if (thin_hash == 0x817d9d2f8e73938dull) {
+				static const bool probe_enabled =
+				    std::getenv("KYTY_PREFIXSCAN_PROBE") != nullptr &&
+				    std::getenv("KYTY_PREFIXSCAN_PROBE")[0] != '0';
+				if (probe_enabled) {
+					static std::atomic<uint64_t> probe_seen {0};
+					if (probe_seen.fetch_add(1, std::memory_order_relaxed) % 256 == 0) {
+						for (const auto& [addr, sz]: dep_ranges) {
+							if (sz <= 112) continue;
+							(void)m_context.GetBufferCache().DownloadMemorySync(
+							    addr, std::min<uint64_t>(sz, 4096));
+							uint32_t w108 = 0;
+							uint32_t w80  = 0;
+							const bool ok108 =
+							    LibKernel::Memory::TryReadBacking(addr + 108, &w108, sizeof(w108));
+							const bool ok80 =
+							    LibKernel::Memory::TryReadBacking(addr + 80, &w80, sizeof(w80));
+							LOGF("[prefixscan-probe] tick=%llu addr=0x%016" PRIx64 " size=%llu word108=%08x(%d) "
+							     "word80=%08x(%d)\n",
+							     static_cast<unsigned long long>(
+							         m_context.GetCommandScheduler().CurrentTick()),
+							     addr, static_cast<unsigned long long>(sz), w108, ok108 ? 1 : 0, w80,
+							     ok80 ? 1 : 0);
+						}
+					}
+				}
+			}
+			if (!dep_ranges.empty() &&
+			    m_context.GetPipelineCache().SkippedProducerIntersects(dep_ranges)) {
+				static std::atomic<uint32_t> thin_bound_dep_logged {0};
+				if (thin_bound_dep_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+					LOGF("GPU: declined thin-bound dispatch shader 0x%016llx (dependency-blocked: "
+					     "producer skipped)\n",
+					     static_cast<unsigned long long>(thin_hash));
+				}
+				Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
+				                      thin_hash);
+				return false;
+			}
+		}
 		CommitThinDispatch(buffer, bound, cs_regs, group_counts, args_addr, cpu_args, indirect_args,
 		                   local_shader_data, {}, {}, {});
 		return true;
