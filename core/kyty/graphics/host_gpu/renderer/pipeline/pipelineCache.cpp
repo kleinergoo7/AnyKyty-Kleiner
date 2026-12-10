@@ -5057,6 +5057,48 @@ std::chrono::milliseconds PipelineCache::SyncFrameBudgetMs() {
 }
 
 namespace {
+// Per-frame budget for synchronous binary-probe pipeline creation
+// (KYTY_PROBE_FRAME_BUDGET_MS, default 200; 0 = unlimited).
+std::chrono::milliseconds ProbeFrameBudgetMs() {
+	static const std::chrono::milliseconds budget = [] {
+		const char* value = std::getenv("KYTY_PROBE_FRAME_BUDGET_MS");
+		if (value == nullptr || value[0] == '\0') return std::chrono::milliseconds {200};
+		char*                 end      = nullptr;
+		const long long       parsed   = std::strtoll(value, &end, 10);
+		constexpr long long   maxValue = 3600000;
+		if (end == value || *end != '\0' || parsed < 0 || parsed > maxValue) {
+			PipelineCacheLog("probe frame budget: ignoring KYTY_PROBE_FRAME_BUDGET_MS={} "
+			                 "(expected 0..{} ms), using 200 ms",
+			                 value, maxValue);
+			return std::chrono::milliseconds {200};
+		}
+		return std::chrono::milliseconds {parsed};
+	}();
+	return budget;
+}
+}  // namespace
+
+bool PipelineCache::ProbeBudgetLeft(bool graphics) {
+	const auto budget = ProbeFrameBudgetMs();
+	if (budget.count() == 0) return true;
+	const uint64_t frame_key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key;
+	if (frame_key == 0) return true;
+	std::scoped_lock lock(m_sync_budget_mutex);
+	if (frame_key != m_probe_frame_key) {
+		m_probe_frame_key    = frame_key;
+		m_probe_gfx_spent    = {};
+		m_probe_comp_spent   = {};
+	}
+	return (graphics ? m_probe_gfx_spent : m_probe_comp_spent) < budget;
+}
+
+void PipelineCache::NoteProbeSpent(bool graphics, std::chrono::steady_clock::duration spent) {
+	if (ProbeFrameBudgetMs().count() == 0 || spent.count() <= 0) return;
+	std::scoped_lock lock(m_sync_budget_mutex);
+	(graphics ? m_probe_gfx_spent : m_probe_comp_spent) += spent;
+}
+
+namespace {
 // Effective deadline of one sync wait: the earlier of the per-compile and
 // cumulative frame deadlines (either may be absent = unbounded on that axis).
 std::optional<std::chrono::steady_clock::time_point> EffectiveSyncDeadline(
@@ -6598,9 +6640,11 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		}
 	}
 #if defined(ANYPS5_KYTY)
-	if (TakeReleasedGraphics(key)) {
+	if (ProbeBudgetLeft(true) && TakeReleasedGraphics(key)) {
 		Pipeline   created;
+		const auto probe_started = std::chrono::steady_clock::now();
 		const bool reused = CreateGraphicsPipelineNow(created, key, stages, GraphicsProbe::Whole);
+		NoteProbeSpent(true, std::chrono::steady_clock::now() - probe_started);
 		NoteReleasedReuse(reused, "graphics", GraphicsPipelineKeyHash {}(key));
 		if (reused) {
 			created.stored           = true;
@@ -7624,8 +7668,10 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 	lookup_profile.Switch(LookupSeg::CompOther);
 	auto& pipeline = m_compute_pipelines[module.id];
 #if defined(ANYPS5_KYTY)
-	if (TakeReleasedCompute(module.id)) {
+	if (ProbeBudgetLeft(false) && TakeReleasedCompute(module.id)) {
+		const auto probe_started = std::chrono::steady_clock::now();
 		const bool reused = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache);
+		NoteProbeSpent(false, std::chrono::steady_clock::now() - probe_started);
 		NoteReleasedReuse(reused, "compute", module.id);
 		if (reused) {
 			if (ShaderVariantLog()) {
@@ -7644,14 +7690,21 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 			std::scoped_lock lock(m_sync_budget_mutex);
 			binary_miss = m_compute_binary_miss.contains(module.id);
 		}
-		if (!binary_miss && (module.linked_prepared || PipelineBinariesUsable(m_graphics)) &&
-		    FindComputePipeline(m_graphics, pipeline, module, m_driver_cache)) {
-			NoteInstalledComputeReady(module.id, pipeline);
-			NoteUse(pipeline, stages);
-			complete_manifest(false);
-			return &pipeline;
+		bool probed = false;
+		if (!binary_miss && ProbeBudgetLeft(false) &&
+		    (module.linked_prepared || PipelineBinariesUsable(m_graphics))) {
+			const auto probe_started = std::chrono::steady_clock::now();
+			const bool found = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache);
+			NoteProbeSpent(false, std::chrono::steady_clock::now() - probe_started);
+			probed = true;
+			if (found) {
+				NoteInstalledComputeReady(module.id, pipeline);
+				NoteUse(pipeline, stages);
+				complete_manifest(false);
+				return &pipeline;
+			}
 		}
-		if (!binary_miss) {
+		if (!binary_miss && probed) {
 			std::scoped_lock lock(m_sync_budget_mutex);
 			m_compute_binary_miss.insert(module.id);
 		}

@@ -922,6 +922,19 @@ private:
 	// every miss of the same module in one frame is pure waste. Cleared on
 	// frame change alongside m_sync_frame_exhausted.
 	std::unordered_set<uint64_t>               m_compute_binary_miss;
+	// Per-frame budget for synchronous binary-probe pipeline creation
+	// (CreateGraphicsPipelineNow / FindComputePipeline): each probe can cost
+	// tens of ms creating a real VkPipeline, and flood frames issued hundreds
+	// (G7 measured 6.9 s in one 2000-lookup window). Probes are skipped once
+	// the frame's probe spend reaches KYTY_PROBE_FRAME_BUDGET_MS (default
+	// 200 ms, 0 = unlimited) and retry next frame; released entries are only
+	// consumed when actually probed.
+	uint64_t                                   m_probe_frame_key = 0;
+	std::chrono::steady_clock::duration        m_probe_gfx_spent {};
+	std::chrono::steady_clock::duration        m_probe_comp_spent {};
+	[[nodiscard]] bool                         ProbeBudgetLeft(bool graphics);
+	void                                       NoteProbeSpent(bool graphics,
+	                                                        std::chrono::steady_clock::duration spent);
 	[[nodiscard]] bool                         SyncFrameExhaustedFor(uint64_t hash, const char* kind);
 	// Frame key (see BeginSyncFrameWait) of the most recent frame in which a
 	// sync compile was skipped for budget reasons. Indirect-draw arg buffers
