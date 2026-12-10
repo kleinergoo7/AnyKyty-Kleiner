@@ -918,7 +918,7 @@ std::uint64_t CaptureBuilderOrigin(const std::uint32_t* packet, std::uint32_t co
 // L3 shadow tokens (ENC-IMPL Phase 1, ENCLOSING_ROUTINES_2.md section 10;
 // TOKEN-DERIVE rework, section 12). Authority split after TOKEN-DERIVE:
 //   mint   = record-all: the stub30 builder (libSceAgc Cb/src/Dispatch.cpp,
-//            sceAgcCbDispatch) records one token per 1x1x1 dispatch when
+//            sceAgcCbDispatch) records one token per dispatch (record-all) when
 //            KYTY_L3_BUILDER_SHADOW=1, RA and builder-derived data_addr stored
 //            AS-IS. No expected-address (and no RA) rejection at mint: the
 //            baked-in expected constant broke on any layout/session variance
@@ -1082,6 +1082,7 @@ struct L3ShadowState {
     std::atomic<std::uint64_t> stamped {0};
     std::atomic<std::uint64_t> consumed {0};
     std::atomic<std::uint64_t> stale_dropped {0};  // TOKEN-FIX-6792: head drops via DropHeadIfSeq (not consumed-as-matched)
+    std::atomic<std::uint64_t> scan_matched {0};  // TOKEN-SCANPOP: scan-pop consumes (subset of consumed)
     // Phase-2 prep (section 11). suppress_applied is NEVER incremented by
     // this workstream (excision deferred to main; the guest span is always
     // submitted untouched) and exists so summaries/logs state it explicitly.
@@ -1178,8 +1179,28 @@ L3AckLookupResult L3ShadowAckLookupLocked(std::uint64_t serial, std::uint32_t or
 // first-mint call site in L3ShadowRecordToken can reuse the same path.
 void L3ShadowLogTokenCounters();
 
-// TOKEN-DERIVE mint = record-all (section 12): every 1x1x1 stub30 dispatch
-// the builder forwards (Cb/src/Dispatch.cpp already gates on shadow+1x1x1)
+// TOKEN-SCANPOP: tombstone advancement. A scan-consumed token below the
+// head is tombstoned in place (slot cleared to L3ShadowToken{}, i.e.
+// builder_seq == 0 is the dead marker; see L3ShadowConsumeMatchingToken);
+// it keeps occupying its ring slot until ring_tail passes it. Every head
+// path (peek/consume/drop/mint-capacity) calls this first, under the same
+// leaf lock, so the head is always a live token (or the ring is empty)
+// and capacity accounting (ring_head - ring_tail) never counts
+// tombstones below ring_tail. Amortized: each tombstone is passed once.
+// Invariant: slots in [ring_tail, ring_head) with builder_seq == 0 exist
+// only as scan tombstones (head pops clear + advance tail immediately).
+void L3ShadowAdvanceTailLocked(L3ShadowState& state) {  // TOKEN-SCANPOP (caller holds state.mutex)
+    while (state.ring_tail < state.ring_head) {
+        const auto& token = state.ring[state.ring_tail % L3ShadowState::RingSlots];
+        if (token.builder_seq != 0) break;
+        ++state.ring_tail;
+    }
+}
+
+// TOKEN-DERIVE mint = record-all (section 12): every stub30 dispatch
+// the builder forwards (Cb/src/Dispatch.cpp gates on shadow only --
+// TOKEN-GROUP record-all, no 1x1x1 conjunct: builder threadGroup* params
+// are the real thread counts, e.g. 559x1x1, recorded verbatim as groups)
 // is recorded with its RA and builder-derived data_addr AS-IS. Neither the
 // expected address nor the builder RA rejects here any more -- both are
 // counted as telemetry mismatches only (addr_vs_expected_mismatch /
@@ -1213,7 +1234,12 @@ void L3ShadowRecordToken(const std::uint32_t* packet, std::uint64_t caller_retur
     token.groups[1] = thread_group_y;
     token.groups[2] = thread_group_z;
     std::unique_lock lock(state.mutex, std::try_to_lock);
-    if (!lock.owns_lock() || state.ring_head - state.ring_tail >= L3ShadowState::RingSlots) {
+    if (!lock.owns_lock()) {
+        state.dropped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    L3ShadowAdvanceTailLocked(state);  // TOKEN-SCANPOP: free tombstoned head slots before the capacity check (same lock)
+    if (state.ring_head - state.ring_tail >= L3ShadowState::RingSlots) {
         state.dropped.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -1236,7 +1262,7 @@ bool L3ShadowStampToken(std::uint64_t packet_addr, std::uint64_t submit_serial, 
     std::lock_guard lock(state.mutex);
     for (std::uint64_t index = state.ring_tail; index < state.ring_head; ++index) {
         auto& token = state.ring[index % L3ShadowState::RingSlots];
-        if (token.packet_addr == packet_addr && token.stamped == 0) {
+        if (token.builder_seq != 0 && token.packet_addr == packet_addr && token.stamped == 0) {  // TOKEN-SCANPOP: seq==0 tombstones are dead, never re-stamped
             token.submit_serial = submit_serial;
             token.ordinal = ordinal;
             token.stamped = 1;
@@ -1259,6 +1285,7 @@ bool L3ShadowConsumeToken(std::uint64_t* builder_seq, std::uint64_t* submit_seri
                           std::uint64_t* data_addr, std::uint64_t* caller_return, std::uint32_t* stamped) {
     auto& state = L3Shadow();
     std::lock_guard lock(state.mutex);
+    L3ShadowAdvanceTailLocked(state);  // TOKEN-SCANPOP: legacy bare pop must never return a tombstoned head slot
     if (state.ring_tail >= state.ring_head) return false;
     const auto& token = state.ring[state.ring_tail % L3ShadowState::RingSlots];
     if (builder_seq != nullptr) *builder_seq = token.builder_seq;
@@ -1286,14 +1313,17 @@ bool L3ShadowConsumeToken(std::uint64_t* builder_seq, std::uint64_t* submit_seri
 // is empty (ring_tail >= ring_head); on true every non-null out-pointer is
 // filled from the head token (packet_addr, caller_return, data_addr,
 // builder_seq, submit_serial, ordinal, stamped, groups[0..2] via `groups`,
-// an array of 3 uint32_t). No state is mutated and no counter changes: the
-// caller classifies the snapshot against its live dispatch and, only on a
-// match, pops via L3ShadowConsumeIfSeqToken with the peeked builder_seq.
+// an array of 3 uint32_t). No live token is mutated and no counter changes
+// (ring_tail may advance past TOKEN-SCANPOP tombstone slots at the head):
+// the caller classifies the snapshot against its live dispatch and, only
+// on a match, pops via L3ShadowConsumeIfSeqToken with the peeked
+// builder_seq.
 bool L3ShadowPeekToken(std::uint64_t* packet_addr, std::uint64_t* caller_return, std::uint64_t* data_addr,
                        std::uint64_t* builder_seq, std::uint64_t* submit_serial, std::uint32_t* ordinal,
                        std::uint32_t* stamped, std::uint32_t* groups) {
     auto& state = L3Shadow();
     std::lock_guard lock(state.mutex);
+    L3ShadowAdvanceTailLocked(state);  // TOKEN-SCANPOP: head is the first live token, never a tombstone
     if (state.ring_tail >= state.ring_head) return false;
     const auto& token = state.ring[state.ring_tail % L3ShadowState::RingSlots];
     if (packet_addr != nullptr) *packet_addr = token.packet_addr;
@@ -1319,6 +1349,7 @@ bool L3ShadowConsumeIfSeqToken(std::uint64_t expected_builder_seq) {
     if (expected_builder_seq == 0) return false;
     auto& state = L3Shadow();
     std::lock_guard lock(state.mutex);
+    L3ShadowAdvanceTailLocked(state);  // TOKEN-SCANPOP: seq-guard applies to the first live head
     if (state.ring_tail >= state.ring_head) return false;
     const auto& token = state.ring[state.ring_tail % L3ShadowState::RingSlots];
     if (token.builder_seq != expected_builder_seq) return false;
@@ -1344,6 +1375,7 @@ bool L3ShadowDropHeadIfSeqToken(std::uint64_t expected_builder_seq) {
     if (expected_builder_seq == 0) return false;
     auto& state = L3Shadow();
     std::lock_guard lock(state.mutex);
+    L3ShadowAdvanceTailLocked(state);  // TOKEN-SCANPOP: seq-guard applies to the first live head
     if (state.ring_tail >= state.ring_head) return false;
     const auto& token = state.ring[state.ring_tail % L3ShadowState::RingSlots];
     if (token.builder_seq != expected_builder_seq) return false;
@@ -1351,6 +1383,80 @@ bool L3ShadowDropHeadIfSeqToken(std::uint64_t expected_builder_seq) {
     ++state.ring_tail;
     state.stale_dropped.fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+// TOKEN-SCANPOP: scan-pop consume. Under the leaf mutex, scans
+// [ring_tail, ring_head) in ring (FIFO insertion) order for the FIRST
+// (oldest queued) token that is stamped and matches ALL of
+// (data_addr == query_data_addr, caller_return == query_caller_ra,
+// groups == query groups). This breaks head-of-line blocking: a matching
+// token deep in the ring is consumed even when the head is an old
+// unstamped/non-matching token, instead of waiting for K=16 stale-head
+// drops to clear ~4k non-matching tokens one head at a time.
+// Dims domain (TOKEN-GROUP-REVIEW BLOCKER-1): `groups` are the caller's
+// RAW dispatch thread counts and token.groups are the builder's raw
+// threadGroupX/Y/Z recorded verbatim at mint -- both the same domain.
+// Callers must NOT pass converted workgroup_counts (see renderCompute.cpp
+// ENC block: dispatch_threads_num / pre-conversion thread_group_*).
+// On a hit: every non-null out-pointer is filled from the matched token
+// (packet_addr, caller_return, data_addr, builder_seq, submit_serial,
+// ordinal, stamped_data_addr) BEFORE tombstoning; the kind=1 ack is
+// written exactly as in L3ShadowConsumeIfSeqToken (stamped tokens only,
+// suppression enabled only -- the scan predicate already requires
+// stamped, the condition is mirrored verbatim); the slot is tombstoned
+// (cleared to L3ShadowToken{}: builder_seq == 0 dead marker, all identity
+// fields zeroed, so stamp scan (packet_addr==0 / seq==0 guard),
+// peek/consume/drop head paths (tail advancement), the drain candidate
+// lookup ((serial,ordinal) + stamped==0 miss) and later scans
+// (builder_seq==0 skip) all skip it); ring_tail is then advanced past
+// any tombstoned head run. `consumed` increments exactly as on a head
+// pop, plus `scan_matched`. Returns false (no token touched beyond
+// opportunistic tail advancement) when nothing matches, or on a zero
+// query data_addr / caller_ra / null groups (a zero RA can never be a
+// legitimate equality match here; callers gate cp_ra != 0 likewise).
+// Ordering / generation-crossing caveat (MAJOR-3, explicit): FIFO queue
+// order makes the first match the oldest queued match, and if the head
+// matches it IS the first match (scan and peek-then-consume agree). But
+// a deeper match is consumed for the CURRENT live dispatch even though
+// its own dispatch was bypassed/skipped the CP gate entirely (thin/meta/
+// check-pass/pipeline-missing bypasses never reach the ENC block) -- the
+// same caveat the stale-head mechanism carried, now explicit: scan-pop
+// proves (stamped, data, RA, raw dims) equality for this dispatch, not
+// that this live dispatch is the matched token's own dispatch.
+// Cost: one bounded pass over at most RingSlots slots under the leaf
+// lock per attempt (mint try_lock contenders may drop+count meanwhile).
+bool L3ShadowConsumeMatchingToken(std::uint64_t query_data_addr, std::uint64_t query_caller_ra,
+                                  const std::uint32_t* groups, std::uint64_t* packet_addr,
+                                  std::uint64_t* caller_return, std::uint64_t* data_addr,
+                                  std::uint64_t* builder_seq, std::uint64_t* submit_serial,
+                                  std::uint32_t* ordinal, std::uint64_t* stamped_data_addr) {
+    if (query_data_addr == 0 || query_caller_ra == 0 || groups == nullptr) return false;  // TOKEN-SCANPOP
+    auto& state = L3Shadow();
+    std::lock_guard lock(state.mutex);
+    L3ShadowAdvanceTailLocked(state);  // TOKEN-SCANPOP
+    for (std::uint64_t index = state.ring_tail; index < state.ring_head; ++index) {
+        auto& token = state.ring[index % L3ShadowState::RingSlots];
+        if (token.builder_seq == 0) continue;  // TOKEN-SCANPOP: tombstone, already consumed by an earlier scan
+        if (token.stamped == 0) continue;
+        if (token.data_addr != query_data_addr) continue;
+        if (token.caller_return != query_caller_ra) continue;
+        if (token.groups[0] != groups[0] || token.groups[1] != groups[1] || token.groups[2] != groups[2]) continue;
+        if (packet_addr != nullptr) *packet_addr = token.packet_addr;
+        if (caller_return != nullptr) *caller_return = token.caller_return;
+        if (data_addr != nullptr) *data_addr = token.data_addr;
+        if (builder_seq != nullptr) *builder_seq = token.builder_seq;
+        if (submit_serial != nullptr) *submit_serial = token.submit_serial;
+        if (ordinal != nullptr) *ordinal = token.ordinal;
+        if (stamped_data_addr != nullptr) *stamped_data_addr = token.stamped_data_addr;
+        if (token.stamped != 0 && L3SuppressEnabled())
+            L3ShadowAckInsertLocked(token.submit_serial, token.ordinal, token.builder_seq, token.data_addr, 1u);
+        token = L3ShadowToken{};  // TOKEN-SCANPOP: tombstone (builder_seq == 0 dead marker)
+        L3ShadowAdvanceTailLocked(state);  // TOKEN-SCANPOP: reclaim head slot(s) immediately when the match was the head
+        state.consumed.fetch_add(1, std::memory_order_relaxed);
+        state.scan_matched.fetch_add(1, std::memory_order_relaxed);  // TOKEN-SCANPOP
+        return true;
+    }
+    return false;
 }
 
 // NOTE (TOKEN-DERIVE): the third out-param kept its positional slot for the
@@ -1372,7 +1478,9 @@ void L3ShadowCounters(std::uint64_t* minted, std::uint64_t* dropped, std::uint64
 
 // Explicit CP ack (kind=2): reserved for main to call from renderCompute.cpp
 // after BOTH the Phase-1 classification matched (stamped, token_data ==
-// cs_regs.data_addr, token_ra == CP RA, 1x1x1) AND a native op was recorded
+// cs_regs.data_addr, token_ra == CP RA, token raw groups == CP raw
+// dispatch counts -- TOKEN-SCANPOP: raw domain both sides, never the
+// converted workgroup_counts and never a hardcoded 1x1x1) AND a native op was recorded
 // (TryPrefixScanAtDispatchSite / shadow-record outcome). No caller exists in
 // this workstream (renderCompute.cpp is read-only here); the strong symbol
 // below is the plumbing main wires when excision is implemented. No-op
@@ -1452,7 +1560,7 @@ void L3SuppressLogSummary() {
                  "ack_kind1_only=%llu ack_identity_mismatch=%llu ack_present_token_gone=%llu ack_evicted=%llu "
                  "minted=%llu dropped=%llu addr_vs_expected_mismatch=%llu rejected_addr=%llu "
                  "ra_vs_expected_mismatch=%llu rejected_ra=%llu unresolved=%llu stamped=%llu consumed=%llu "
-                 "stale_dropped=%llu candidates_overflow=%llu excision=deferred\n",  // TOKEN-FIX-6792
+                 "stale_dropped=%llu scan_matched=%llu candidates_overflow=%llu excision=deferred\n",  // TOKEN-FIX-6792
                  static_cast<unsigned long long>(state.suppress_would.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.suppress_applied.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(fallbacks),
@@ -1477,6 +1585,7 @@ void L3SuppressLogSummary() {
                  static_cast<unsigned long long>(state.stamped.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.consumed.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.stale_dropped.load(std::memory_order_relaxed)),  // TOKEN-FIX-6792
+                 static_cast<unsigned long long>(state.scan_matched.load(std::memory_order_relaxed)),  // TOKEN-SCANPOP
                  static_cast<unsigned long long>(state.suppress_candidates_overflow.load(std::memory_order_relaxed)));
     std::fflush(stderr);
 }
@@ -1518,12 +1627,13 @@ void L3ShadowLogTokenCounters() {
     std::uint64_t queue_depth = 0;
     {
         std::lock_guard lock(state.mutex);
+        L3ShadowAdvanceTailLocked(state);  // SCANPOP-MINORS: depth excludes head tombstones; interior tombstones still counted until tail passes
         queue_depth = state.ring_head >= state.ring_tail ? state.ring_head - state.ring_tail : 0u;
     }
     std::fprintf(stderr,
                  "[l3-token-counters] minted=%llu dropped=%llu addr_vs_expected_mismatch=%llu rejected_addr=%llu "
                  "ra_vs_expected_mismatch=%llu rejected_ra=%llu unresolved=%llu "
-                 "stamped=%llu consumed=%llu stale_dropped=%llu queue_depth=%llu ack_evicted=%llu ack_kind1_only=%llu "  // TOKEN-FIX-6792
+                 "stamped=%llu consumed=%llu stale_dropped=%llu scan_matched=%llu queue_depth=%llu ack_evicted=%llu ack_kind1_only=%llu "  // TOKEN-FIX-6792
                  "ack_identity_mismatch=%llu ack_present_token_gone=%llu candidates_overflow=%llu "
                  "would_suppress=%llu suppressed=0\n",
                  static_cast<unsigned long long>(state.minted.load(std::memory_order_relaxed)),
@@ -1536,6 +1646,7 @@ void L3ShadowLogTokenCounters() {
                  static_cast<unsigned long long>(state.stamped.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.consumed.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.stale_dropped.load(std::memory_order_relaxed)),  // TOKEN-FIX-6792
+                 static_cast<unsigned long long>(state.scan_matched.load(std::memory_order_relaxed)),  // TOKEN-SCANPOP
                  static_cast<unsigned long long>(queue_depth),
                  static_cast<unsigned long long>(state.ack_evicted.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.suppress_fb_ack_kind1_only.load(std::memory_order_relaxed)),
@@ -1624,7 +1735,7 @@ void L3SuppressDrainDecide(const std::vector<L3StampedCandidate>& candidates) {
             const L3ShadowToken* found = nullptr;
             for (std::uint64_t index = state.ring_tail; index < state.ring_head; ++index) {
                 const auto& token = state.ring[index % L3ShadowState::RingSlots];
-                if (token.stamped != 0 && token.submit_serial == candidate.submit_serial && token.ordinal == candidate.ordinal) {
+                if (token.builder_seq != 0 && token.stamped != 0 && token.submit_serial == candidate.submit_serial && token.ordinal == candidate.ordinal) {  // TOKEN-SCANPOP: tombstones (fields cleared) miss
                     found = &token;
                     break;
                 }
@@ -2704,6 +2815,19 @@ extern "C" bool AgcDriverL3BuilderShadowConsumeIfSeq_nid_no_patch(std::uint64_t 
 // stale_dropped increments). Callers must apply the K=16 stale-head policy.
 extern "C" bool AgcDriverL3BuilderShadowDropHeadIfSeq_nid_no_patch(std::uint64_t builderSeq) {
     return KytyShim::Entry::L3ShadowDropHeadIfSeqToken(builderSeq);
+}
+
+// TOKEN-SCANPOP: strong symbol like PeekNext/ConsumeIfSeq above. Scan-pop
+// consume: first stamped token in ring order matching (dataAddr, callerRa,
+// raw groups) is tombstoned + kind=1 acked exactly as on a ConsumeIfSeq pop.
+// groups are RAW dispatch thread counts (builder threadGroup* domain).
+extern "C" bool AgcDriverL3BuilderShadowConsumeMatching_nid_no_patch(std::uint64_t dataAddr, std::uint64_t callerRa,
+                                                                    const std::uint32_t* groups, std::uint64_t* packetAddr,
+                                                                    std::uint64_t* callerReturn, std::uint64_t* tokenDataAddr,
+                                                                    std::uint64_t* builderSeq, std::uint64_t* submitSerial,
+                                                                    std::uint32_t* ordinal, std::uint64_t* stampedDataAddr) {
+    return KytyShim::Entry::L3ShadowConsumeMatchingToken(dataAddr, callerRa, groups, packetAddr, callerReturn,
+                                                         tokenDataAddr, builderSeq, submitSerial, ordinal, stampedDataAddr);
 }
 
 extern "C" void AgcDriverL3BuilderShadowCounters_nid_no_patch(std::uint64_t* minted, std::uint64_t* dropped,

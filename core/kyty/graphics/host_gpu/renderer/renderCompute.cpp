@@ -82,6 +82,12 @@ extern "C" __attribute__((weak)) bool AgcDriverL3BuilderShadowConsumeIfSeq_nid_n
 // TOKEN-FIX-6792: stale-head drop (strong in EntryGpu.cpp; weak here so
 // DLL mode / an older shim null-skips the drop instead of failing the link).
 extern "C" __attribute__((weak)) bool AgcDriverL3BuilderShadowDropHeadIfSeq_nid_no_patch(std::uint64_t builderSeq);
+// TOKEN-SCANPOP: scan-pop consume (strong in EntryGpu.cpp; weak here so DLL
+// mode / an older shim null-falls-back to peek/classify/consume-if-seq).
+extern "C" __attribute__((weak)) bool AgcDriverL3BuilderShadowConsumeMatching_nid_no_patch(
+    std::uint64_t dataAddr, std::uint64_t callerRa, const std::uint32_t* groups, std::uint64_t* packetAddr,
+    std::uint64_t* callerReturn, std::uint64_t* tokenDataAddr, std::uint64_t* builderSeq,
+    std::uint64_t* submitSerial, std::uint32_t* ordinal, std::uint64_t* stampedDataAddr);
 // KIND2-WIRE: explicit kind=2 ack ("matched AND native op recorded"),
 // strong in EntryGpu.cpp; weak here so DLL mode (null) skips silently.
 extern "C" __attribute__((weak)) void AgcDriverL3BuilderShadowAck_nid_no_patch(
@@ -101,6 +107,11 @@ extern "C" bool AgcDriverL3BuilderShadowPeekNext_nid_no_patch(
 extern "C" bool AgcDriverL3BuilderShadowConsumeIfSeq_nid_no_patch(std::uint64_t builderSeq);
 // TOKEN-FIX-6792: see the weak branch above.
 extern "C" bool AgcDriverL3BuilderShadowDropHeadIfSeq_nid_no_patch(std::uint64_t builderSeq);
+// TOKEN-SCANPOP: see the weak branch above.
+extern "C" bool AgcDriverL3BuilderShadowConsumeMatching_nid_no_patch(
+    std::uint64_t dataAddr, std::uint64_t callerRa, const std::uint32_t* groups, std::uint64_t* packetAddr,
+    std::uint64_t* callerReturn, std::uint64_t* tokenDataAddr, std::uint64_t* builderSeq,
+    std::uint64_t* submitSerial, std::uint32_t* ordinal, std::uint64_t* stampedDataAddr);
 // KIND2-WIRE: see the weak branch above.
 extern "C" void AgcDriverL3BuilderShadowAck_nid_no_patch(std::uint64_t submitSerial, std::uint32_t ordinal,
                                                        std::uint64_t builderSeq, std::uint64_t dataAddr);
@@ -3700,7 +3711,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		// TryPrefixScanAtDispatchSite returns Replaced -- the ENC block
 		// runs BEFORE that call, so the replace decision is unknown at
 		// consume time and no ack may fire there. Set only on a
-		// ConsumeIfSeq match, from the peeked token's own stamped values.
+		// ConsumeIfSeq / TOKEN-SCANPOP scan-pop match, from the matched token's own stamped values.
 		std::uint64_t l3_kind2_seq = 0;
 		std::uint64_t l3_kind2_serial = 0;
 		std::uint64_t l3_kind2_data = 0;
@@ -3741,6 +3752,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			static std::atomic<uint64_t> token_consume_raced {0};  // ENC-M1
 			static std::atomic<uint64_t> token_stale_dropped {0};  // TOKEN-FIX-6792
 			static std::atomic<uint64_t> token_drop_no_symbol {0}; // TOKEN-FIX2 MAJOR-2: K-threshold drop with null DropHeadIfSeq symbol (mirrors token_ack_no_symbol)
+			static std::atomic<uint64_t> token_scan_matched {0};  // TOKEN-SCANPOP (CP-side mirror of EntryGpu scan_matched)
 			// TOKEN-FIX-6792: consecutive-stale tracker for the current head
 			// seq (0 = none; mint seqs start at 1). Reset on seq change, on a
 			// successful pop, and consec reset after any drop attempt; seq cleared only on pop/successful drop (see stale branch).
@@ -3752,11 +3764,75 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			    program.shader_hash == NativeBackend::kPrefixScanGuestShaderHash && rt_pass == 0) {
 				const uint64_t cp_ra = ComputeDispatchTrace::current.caller_return;
 				const uint64_t cp_data = cs_regs.cs_regs.data_addr;
+				// TOKEN-SCANPOP (TOKEN-GROUP-REVIEW BLOCKER-1): dims are RAW builder
+				// thread counts on BOTH sides. token.groups are builder
+				// threadGroupX/Y/Z verbatim (Dispatch.cpp mint; e.g. 559x1x1), but
+				// thread_group_* at this site are CONVERTED workgroup counts when
+				// use_thread_dimensions: workgroup_counts were rewritten by dividing
+				// by num_thread_* above and thread_group_* reassigned from them, so
+				// token.groups vs thread_group_* compares raw against converted
+				// (1x1x1) and real 817d tokens could never match (and dims-stales
+				// were tracker-excluded forever). Raw source:
+				// input_info.dispatch_threads_num, populated from the pre-conversion
+				// thread_group_* right after resolve/fallback iff
+				// use_thread_dimensions (nonzero: zero-sized dispatches return early
+				// in DispatchDirect). When conversion is off it is never written
+				// (stays {0,0,0}) and conversion is identity (no reassignment), so
+				// thread_group_* ARE the raw counts -- the only case they may be
+				// used here. If conversion is on but the raw counts are zero
+				// (unreachable per above), raw dims are unavailable: the scan is
+				// skipped and classify yields "dims" (tracker-excluded) instead of
+				// comparing converted dims. This is the ENC token-groups domain
+				// only; DeferredReplayLiveMatchDrop sig groups (capture sentinel {}
+				// for GPU-args indirect, workgroup_counts otherwise) are a different
+				// identity domain and are deliberately unchanged.
+				const bool raw_dims_available = !use_thread_dimensions ||
+				    (input_info.dispatch_threads_num[0] != 0 && input_info.dispatch_threads_num[1] != 0 &&
+				     input_info.dispatch_threads_num[2] != 0);
+				const uint32_t raw_groups[3] = {
+				    use_thread_dimensions ? input_info.dispatch_threads_num[0] : thread_group_x,
+				    use_thread_dimensions ? input_info.dispatch_threads_num[1] : thread_group_y,
+				    use_thread_dimensions ? input_info.dispatch_threads_num[2] : thread_group_z};
+				// TOKEN-SCANPOP: token_* hoisted so a scan-pop hit (already popped
+				// scan-side, kind=1 ack written there) feeds the exact same classify /
+				// match / stale paths below as a peeked token; peek fills them only
+				// when the scan missed. Scan FIRST (symbol present, cp_ra != 0 -- a
+				// zero RA can never equality-match, raw dims available): first
+				// stamped token in ring order matching (cp_data, cp_ra, raw_groups).
+				// If the head matches it is necessarily that first match, so scan
+				// and peek-then-consume agree; a deeper hit breaks head-of-line
+				// blocking. On a miss the peeked-head stale/K=16 path below runs
+				// unchanged. Null symbol (DLL/older shim): peek sequence unchanged.
+				uint64_t token_packet = 0, token_seq = 0, token_serial = 0, token_data = 0, token_ra = 0;
+				uint32_t token_ordinal = 0, token_stamped = 0;
+				uint32_t token_groups[3] = {0, 0, 0};  // ENC-M1: matched/peeked token dims
+				bool scan_found = false;
+				if (&AgcDriverL3BuilderShadowConsumeMatching_nid_no_patch != nullptr && cp_ra != 0 &&
+				    raw_dims_available) {
+					uint64_t scan_packet = 0, scan_ra = 0, scan_data = 0, scan_stamped_data = 0;
+					scan_found = AgcDriverL3BuilderShadowConsumeMatching_nid_no_patch(
+					    cp_data, cp_ra, raw_groups, &scan_packet, &scan_ra, &scan_data, &token_seq,
+					    &token_serial, &token_ordinal, &scan_stamped_data);
+					if (scan_found) {
+						// SCANPOP-MINORS: invariant -- scan predicate guarantees classify
+						// reason=="" below, so scan_matched fires only with a following
+						// matched; if classify changes, move increment into success block.
+						token_scan_matched.fetch_add(1, std::memory_order_relaxed);
+						token_packet = scan_packet;
+						token_ra = scan_ra;
+						token_data = scan_data;
+						token_stamped = 1;  // scan predicate requires a stamped token
+						token_groups[0] = raw_groups[0];  // equal by the scan predicate
+						token_groups[1] = raw_groups[1];
+						token_groups[2] = raw_groups[2];
+						(void)scan_stamped_data;  // recorded scan-side; match path threads seq/serial/ordinal/data as before
+					}
+				}
 				// ENC-M1: weak-symbol guard (DLL mode: shim TU replaced, peek /
 				// consume-if-seq are null -> consume disabled, counted, never
 				// falls back to the legacy bare pop).
-				if (&AgcDriverL3BuilderShadowPeekNext_nid_no_patch == nullptr ||
-				    &AgcDriverL3BuilderShadowConsumeIfSeq_nid_no_patch == nullptr) {
+				if (!scan_found && (&AgcDriverL3BuilderShadowPeekNext_nid_no_patch == nullptr ||  // TOKEN-SCANPOP: a scan-pop hit needs no peek
+				    &AgcDriverL3BuilderShadowConsumeIfSeq_nid_no_patch == nullptr)) {
 					const uint64_t n = token_no_symbol.fetch_add(1, std::memory_order_relaxed) + 1;
 					if (n <= 16 || n % 64 == 0) {
 						LOGF("[l3-shadow-token] no-symbol peek=%u consume_if_seq=%u hash=0x%016" PRIx64
@@ -3770,30 +3846,28 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 						     static_cast<unsigned long long>(token_stale_head.load(std::memory_order_relaxed)));
 					}
 				} else {
-					uint64_t token_packet = 0, token_seq = 0, token_serial = 0, token_data = 0, token_ra = 0;
-					uint32_t token_ordinal = 0, token_stamped = 0;
-					uint32_t token_groups[3] = {0, 0, 0};  // ENC-M1: peeked token dims
+					// TOKEN-SCANPOP: token_* declared above (scan-populated on a hit, peek-populated on a miss).
 					// ENC-M1: peek only (no pop, kind=1 ack not yet written).
-					if (AgcDriverL3BuilderShadowPeekNext_nid_no_patch(&token_packet, &token_ra, &token_data,
+					if (scan_found || AgcDriverL3BuilderShadowPeekNext_nid_no_patch(&token_packet, &token_ra, &token_data,  // TOKEN-SCANPOP: scan hit skips peek (already popped scan-side)
 					                                                  &token_seq, &token_serial, &token_ordinal,
 					                                                  &token_stamped, token_groups)) {
 						const bool data_match =
 						    token_stamped != 0 && token_data == cp_data;
 						const bool ra_match =
 						    token_stamped != 0 && token_ra != 0 && token_ra == cp_ra;
-						// ENC-M1: token groups vs live dims (no hardcoded 1x1x1).
-						const bool dims_match = token_groups[0] == thread_group_x &&
-						                        token_groups[1] == thread_group_y &&
-						                        token_groups[2] == thread_group_z;
+						// ENC-M1/TOKEN-SCANPOP: token groups vs live RAW counts (no hardcoded 1x1x1, never converted workgroup_counts).
+						const bool dims_match = raw_dims_available &&  // TOKEN-SCANPOP: raw domain (see raw_groups above)
+						    token_groups[0] == raw_groups[0] && token_groups[1] == raw_groups[1] &&
+						    token_groups[2] == raw_groups[2];
 						const char* reason = token_stamped == 0   ? "unstamped"
 						                   : !data_match         ? "data_addr"
 						                   : !ra_match           ? "builder_ra"
 						                   : !dims_match         ? "dims"
 						                                       : "";
 						if (reason[0] == '\0') {
-							// ENC-M1: full match -> pop only if head is still the
+							// ENC-M1: full match -> pop only if head is still the (TOKEN-SCANPOP: scan-pop hit already popped, short-circuits below)
 							// peeked seq (kind=1 ack written by EntryGpu on pop).
-							if (AgcDriverL3BuilderShadowConsumeIfSeq_nid_no_patch(token_seq)) {
+							if (scan_found || AgcDriverL3BuilderShadowConsumeIfSeq_nid_no_patch(token_seq)) {  // TOKEN-SCANPOP: scan hit already popped + kind=1 acked scan-side
 								const uint64_t n =
 								    token_matched.fetch_add(1, std::memory_order_relaxed) + 1;
 								// TOKEN-FIX-6792: successful pop resets the stale tracker.
@@ -3834,7 +3908,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 										    &minted, &dropped, &addr_vs_expected_mismatch, &unresolved, &stamped_total);
 									}
 									LOGF("[l3-shadow-token] summary matched=%llu mismatched=%llu stale_head=%llu empty=%llu disabled=%llu minted=%llu "
-									     "dropped=%llu addr_vs_expected_mismatch=%llu unresolved=%llu stamped=%llu ack_no_symbol=%llu stale_dropped=%llu drop_no_symbol=%llu\n",  // TOKEN-FIX-6792 / TOKEN-FIX2 MAJOR-2 (append-only)
+									     "dropped=%llu addr_vs_expected_mismatch=%llu unresolved=%llu stamped=%llu ack_no_symbol=%llu stale_dropped=%llu drop_no_symbol=%llu scan_matched=%llu\n",  // TOKEN-FIX-6792 / TOKEN-FIX2 MAJOR-2 (append-only)
 									     static_cast<unsigned long long>(
 									         token_matched.load(std::memory_order_relaxed)),
 									     static_cast<unsigned long long>(
@@ -3855,7 +3929,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 									     static_cast<unsigned long long>(
 									         token_stale_dropped.load(std::memory_order_relaxed)),
 									     static_cast<unsigned long long>(
-									         token_drop_no_symbol.load(std::memory_order_relaxed)));  // TOKEN-FIX2 MAJOR-2
+									         token_drop_no_symbol.load(std::memory_order_relaxed)),  // TOKEN-FIX2 MAJOR-2
+									         static_cast<unsigned long long>(token_scan_matched.load(std::memory_order_relaxed)));  // TOKEN-SCANPOP
 								}
 							} else {
 								// ENC-M1: head changed between peek and consume (lost
@@ -3925,10 +4000,15 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 							// the tracker entirely -- no increment, no reset, no seq adoption,
 							// and no drop check (the stale_head count/log above still run on
 							// every stale). The classify above yields "dims" only when
-							// data/ra matched but live groups != token groups; queued tokens
-							// are minted only for 1x1x1 dispatches, so such a live dispatch
-							// could never have minted the queued head, and counting it toward
-							// K could drop a head on dims-only evidence. Decision: PRESERVE
+							// data/ra matched but live RAW groups != token raw groups
+							// (TOKEN-GROUP-REVIEW BLOCKER-1 / TOKEN-SCANPOP: token.groups are
+							// builder threadGroup* verbatim and the live side is the raw
+							// dispatch counts above -- dispatch_threads_num pre-conversion, or
+							// thread_group_* only when conversion is identity; the converted
+							// workgroup_counts are a different domain never compared here), so
+							// such a live dispatch could never have minted the queued head
+							// (the builder records its own threadGroup* verbatim), and counting
+							// it toward K could drop a head on dims-only evidence. Decision: PRESERVE
 							// the count across dims interruptions (not reset) -- dims
 							// dispatches interleaved among mintable-shape stales of the same
 							// seq neither advance nor restart the count, so a later non-dims

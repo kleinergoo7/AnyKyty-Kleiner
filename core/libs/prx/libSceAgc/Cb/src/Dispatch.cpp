@@ -22,7 +22,7 @@
 // Changing that requires re-proving RA+data_addr at this seam -- RA alone
 // is insufficient.
 // TOKEN-DERIVE (ENCLOSING_ROUTINES_2.md section 12): mint is record-all --
-// this builder forwards every 1x1x1 dispatch (shadow on) and EntryGpu
+// this builder forwards every dispatch (shadow on; TOKEN-GROUP record-all) and EntryGpu
 // records RA + derived data_addr as-is; no expected-address gate exists at
 // mint/stamp/drain any more (expected addr is telemetry baseline only,
 // KYTY_L3_BUILDER_SHADOW_DATA_ADDR). The CP-side match in renderCompute.cpp
@@ -117,14 +117,37 @@ std::uint32_t* APS5_VABI sceAgcCbDispatch(CommandBuffer* buf, std::uint32_t thre
     Agc::Command::TraceDispatch(packet, 5, __builtin_extract_return_addr(__builtin_return_address(0)));
     // L3 shadow token (Phase 1): record only, never suppress. RA is computed
     // in this frame (__builtin_return_address of a helper would be wrong).
-    if (L3ShadowEnabled() && threadGroupX == 1u && threadGroupY == 1u && threadGroupZ == 1u) {
+    // TOKEN-GROUP: mint for EVERY CbDispatch when shadow is enabled -- the
+    // former threadGroupX/Y/Z==1x1x1 conjunct is removed. Evidence run 6794:
+    // minted=1, unresolved=10, stamped=0; the guest emits real thread counts
+    // (e.g. 559x1x1) so the builder-side 1x1x1 gate almost never passed, while
+    // CP-side converted groups are 1x1x1 only after the thread-dimensions
+    // rewrite (a different domain from builder threadGroup*). Groups are
+    // recorded as-is: EntryGpu L3ShadowRecordToken stores token.groups[0..2]
+    // verbatim from these params, and the CP match (token_ra == cp_ra,
+    // token_data == cs data_addr, hash == 817d) remains the sole authority.
+    // TOKEN-GROUP ring pressure: record-all now offers every CbDispatch
+    // (25k+/run observed in builder-trace) to EntryGpu's 4096-slot ring.
+    // EntryGpu drops at mint on try_lock failure or a full ring (dropped
+    // counter), so blocking/memory stay bounded, but drain is head-bound:
+    // the first 4096 tokens fill the ring, the head (oldest) is likely
+    // non-817d/unstamped/mismatched, and CP pops only on a full match.
+    // Stale-head drop (K=16) clears a head only after 16 consecutive stale
+    // classifications, which occur only at 817d-hash dispatches, and most
+    // later tokens may still be dropped at mint capacity while unconsumed
+    // tokens occupy the ring (log-only; drops counted at mint).
+    // SCANPOP-MINORS: CP-side scan-pop now leapfrogs stamped matches
+    // (TOKEN-SCANPOP); head-bound behavior remains only for
+    // unstamped/non-matching heads (K=16 stale-drop) and mint-capacity
+    // pressure from interior tombstones.
+    if (L3ShadowEnabled()) {  // TOKEN-GROUP: single cached-bool check first; no behavior change when shadow off
         const auto caller_return =
             reinterpret_cast<std::uintptr_t>(__builtin_extract_return_addr(__builtin_return_address(0)));
-        // Mint for every 1x1x1 dispatch when shadow is enabled; the CP-side
-        // token match (token_ra == cp_ra) is the discriminator. Gating the
-        // mint on the trace-derived RA (0x9330eb6) produced zero tokens:
-        // in this TU the builder frame's return address is the CP-side
-        // caller (0x2f91f70 class), not the trace PC.
+        // TOKEN-GROUP: mint for every dispatch when shadow is enabled; the
+        // CP-side token match (token_ra == cp_ra) is the discriminator.
+        // Gating the mint on the trace-derived RA (0x9330eb6) produced zero
+        // tokens: in this TU the builder frame's return address is the
+        // CP-side caller (0x2f91f70 class), not the trace PC.
         if (true) {
             if (const auto record_token = &AgcDriverL3BuilderShadowRecord_nid_no_patch; record_token != nullptr) {
                 record_token(packet, static_cast<std::uint64_t>(caller_return), DeriveComputeDataAddr(buf, packet),
