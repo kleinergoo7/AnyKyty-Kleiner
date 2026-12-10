@@ -5019,6 +5019,17 @@ void PipelineCache::NoteSyncBudgetExceeded(uint64_t hash, int64_t waited_ms, con
 
 void PipelineCache::DrainAbandonedForegroundCompiles() {
 	if (m_foreground_compile.Cancelled() || !m_foreground_compile.HasAbandoned()) return;
+	// Harvesting destroys/creates driver objects; while this frame's sync
+	// budget is already exhausted that cost only deepens the stall that
+	// trips the guest watchdog. Defer to a later frame (the abandoned
+	// results stay queued in the foreground compiler).
+	{
+		const auto begin = BeginSyncFrameWait(std::chrono::steady_clock::now());
+		if (begin.frame_key != 0 &&
+		    begin.already_ms >= SyncFrameBudgetMs().count()) {
+			return;
+		}
+	}
 	const auto destroy_partial = [this](Pipeline& pipeline) {
 		// Class H round 2: a handle recorded into an unsubmitted deferred
 		// stream stays pinned until its segment submits; never destroy it
@@ -6106,6 +6117,13 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		}
 	}
 	if (!SampledDescriptorBudgetFits(stages)) return nullptr;
+	// Frame-budget segment opened early so the memo check below (right after
+	// the map probe) can fail fast before the released/library probes and
+	// queueing machinery run. Debited by the destructor on every return.
+	const uint64_t budget_hash =
+	    stages[3] != nullptr ? stages[3]->info.shader_hash
+	                         : (stages[0] != nullptr ? stages[0]->info.shader_hash : uint64_t {0});
+	SyncFrameWait frame_wait {this};
 	const bool mesh        = stages[0]->info.stage == ShaderType::Mesh;
 	const auto color_count = targets.color_count;
 
@@ -6351,6 +6369,19 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 			return &found->second;
 		}
 	}
+	// Frame-budget memo (early): fail fast before released/library probes.
+	// Re-check the ready map first: the pipeline may have landed meanwhile.
+	if (SyncFrameExhaustedFor(budget_hash, "graphics-sync")) {
+		bool known_ready = false;
+		{
+			std::scoped_lock lock(m_async_mutex);
+			known_ready = m_async_ready.contains(key);
+		}
+		if (!known_ready) {
+			Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, budget_hash);
+			return nullptr;
+		}
+	}
 #if defined(ANYPS5_KYTY)
 	if (TakeReleasedGraphics(key)) {
 		Pipeline   created;
@@ -6403,43 +6434,16 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	// blocking the execute thread. The pending async entry (and its
 	// queued/running job) is retained, so a later frame hits the ready
 	// path in m_async_ready/the graphics map above.
-	const uint64_t budget_hash =
-	    stages[3] != nullptr ? stages[3]->info.shader_hash
-	                         : (stages[0] != nullptr ? stages[0]->info.shader_hash : uint64_t {0});
 	const auto sync_budget       = SyncCompileBudgetMs();
 	const auto sync_wait_started = std::chrono::steady_clock::now();
-	// Cumulative frame segment for the async wait below; finished before the
-	// foreground compile (which opens its own segment) so no time is double
-	// counted. Returns inside the loop debit via the destructor.
-	SyncFrameWait frame_wait {this};
+	// frame_wait was opened right after the stages were assembled (see the
+	// early memo check). It stays open across the async wait below and is
+	// finished before the foreground compile (which opens its own segment)
+	// so no time is double counted. Returns inside the loop debit via the
+	// destructor.
 	const std::optional<std::chrono::steady_clock::time_point> sync_deadline = EffectiveSyncDeadline(
 	    sync_budget.count() > 0 ? std::optional {sync_wait_started + sync_budget} : std::nullopt,
 	    frame_wait.Deadline());
-	// Frame-budget memo: this pipeline already exhausted the frame budget, so
-	// re-lookup would only repeat the same miss (wait + harvest scan) hundreds
-	// of times. Fail fast unless it landed in the ready map meanwhile.
-	if (SyncFrameExhaustedFor(budget_hash, "graphics-sync")) {
-		bool known_ready = false;
-		{
-			std::scoped_lock lock(m_async_mutex);
-			known_ready = m_async_ready.contains(key);
-		}
-		if (!known_ready) {
-			if (auto found = m_graphics_pipelines.find(key);
-			    found != m_graphics_pipelines.end() && found->second.pipeline_layout != nullptr &&
-			    found->second.pipeline != nullptr) {
-				m_last_graphics_key      = key;
-				m_last_graphics_pipeline = &found->second;
-				if (!found->second.use_noted) {
-					NoteUse(found->second, stages);
-				}
-				NoteFloatModes(found->second, key, command.GetShaders());
-				return &found->second;
-			}
-			Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, budget_hash);
-			return nullptr;
-		}
-	}
 	if (m_async_handoff || ready_only) {
 #if defined(ANYPS5_KYTY)
 		if (allow_async && m_async_threads.empty()) {
