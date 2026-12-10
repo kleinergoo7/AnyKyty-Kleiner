@@ -6191,9 +6191,10 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		return m_last_graphics_pipeline;
 	}
 	if (auto found = m_graphics_pipelines.find(key); found != m_graphics_pipelines.end()) {
-		if (found->second.pipeline_layout == nullptr) {
-			// Poisoned empty entry (see GetComputePipeline D5581 fix): erase
-			// and fall through to recompile.
+		if (found->second.pipeline_layout == nullptr || found->second.pipeline == nullptr) {
+			// Poisoned empty/partial entry (see GetComputePipeline D5581 fix;
+			// a null VkPipeline handle here crashed RADV at draw time -
+			// Class H): erase and fall through to recompile.
 			if (m_last_graphics_pipeline == &found->second) m_last_graphics_pipeline = nullptr;
 			m_graphics_pipelines.erase(found);
 		} else {
@@ -6991,7 +6992,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 
 	const ShaderModule* const stages[] = {&module};
 	if (auto found = m_compute_pipelines.find(module.id); found != m_compute_pipelines.end()) {
-		if (found->second.pipeline_layout == nullptr) {
+		if (found->second.pipeline_layout == nullptr || found->second.pipeline == nullptr) {
 			// Poisoned empty entry (default-inserted before a deferred/failed
 			// compile returned): erase and fall through to recompile instead
 			// of serving an empty pipeline to CommitBindings (D5581).

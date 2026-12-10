@@ -3856,7 +3856,14 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				}
 			}
 		}
-		if (!native_done) {
+		const bool pipeline_null = pipeline.pipeline == nullptr;
+		if (pipeline_null) {
+			static std::atomic<uint32_t> null_pipeline_logged {0};
+			if (null_pipeline_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+				LOGF("GPU: skipped draw with null pipeline handle (Class H guard)\n");
+			}
+		}
+		if (!native_done && !pipeline_null) {
 			vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 		}
 		m_context.NoteFirstGuestCommand(false);
@@ -3882,10 +3889,12 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				vk_buffer.drawMeshTasksEXT(mesh_groups, count, 1);
 			});
 		} else if (args_buffer.first == nullptr) {
-			if (!native_done) {
+			if (!native_done && !pipeline_null) {
 				RenderExecutor::EmitDrawPrimitives(ucfg, vk_buffer, draw, emit.vertex_offset, emit.first_instance,
 				                                   tess_max_indices);
 			}
+		} else if (pipeline_null) {
+			// Class H guard: never emit draws with a null pipeline bound.
 		} else if (validate_tess) {
 			const auto command_size = draw.indexed ? sizeof(vk::DrawIndexedIndirectCommand)
 			                                      : sizeof(vk::DrawIndirectCommand);
