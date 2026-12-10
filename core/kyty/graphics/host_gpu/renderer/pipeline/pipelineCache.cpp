@@ -5003,8 +5003,20 @@ bool PipelineCache::SyncFrameExhaustedFor(uint64_t hash, const char* kind) {
 	return m_sync_frame_exhausted.contains(key);
 }
 
+bool PipelineCache::AnySyncBudgetSkipThisFrame() {
+	if (SyncFrameBudgetMs().count() == 0) return false;
+	const uint64_t key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key;
+	return key != 0 && m_sync_skip_frame_key.load(std::memory_order_relaxed) == key;
+}
+
 void PipelineCache::NoteSyncBudgetExceeded(uint64_t hash, int64_t waited_ms, const char* kind,
                                            int64_t frame_waited_ms, bool frame_exceeded) {
+	if (frame_exceeded) {
+		const uint64_t frame_key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key;
+		if (frame_key != 0) {
+			m_sync_skip_frame_key.store(frame_key, std::memory_order_relaxed);
+		}
+	}
 	const uint64_t key = SyncBudgetKey(hash, kind, frame_exceeded);
 	bool           first   = false;
 	{

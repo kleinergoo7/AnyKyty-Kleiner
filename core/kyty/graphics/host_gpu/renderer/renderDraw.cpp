@@ -2749,15 +2749,40 @@ void RenderExecutor::EmitValidatedIndirectDraws(CommandRecorder vk_buffer, bool 
 			LOGF("GPU: skipped zero-count indirect command %u\n", i);
 			continue;
 		}
-		if (count > kMaxIndirectVertexCount) {
-			LOGF("GPU: clamped indirect command %u count %u -> %u (sanity bound)\n", i, count,
-			     kMaxIndirectVertexCount);
-			count = kMaxIndirectVertexCount;
+		// Class R (E3): when no real geometry/index bound applies, the sanity
+		// caps are the only bound left. Clamping a garbage command to them
+		// still emits up to 2^24 vertices x 2^16 instances, which wedges the
+		// GPU (ring timeout) when the args buffer was never written by its
+		// producer (e.g. producer dispatch skipped under the frame budget) and
+		// holds stale data. Such args are not credible: skip the command
+		// (logged) instead of clamping it into a wedging draw. Commands that
+		// were clamped to a real buffer bound above are not affected.
+		const bool geometry_bounded = indexed ? index_capacity != 0 : geometry_vertex_bound != 0;
+		// Class R (E3 follow-up): garbage args can also land WITHIN the sanity
+		// caps (validation run input-0x70726f6738 wedged with no sanity skip
+		// firing). When any sync compile was budget-skipped this frame, the
+		// compute producer of unbounded indirect args may not have run, so
+		// the buffer contents are stale garbage of arbitrary magnitude within
+		// caps. Distrust unbounded commands for the rest of the frame (they
+		// re-validate next frame once the producer has run); geometry-bounded
+		// commands keep the path above. Logged per command.
+		if (!geometry_bounded && m_context.GetPipelineCache().AnySyncBudgetSkipThisFrame()) {
+			LOGF("GPU: skipped indirect command %u count %u instances %u (unbounded args in a "
+			     "frame with budget-skipped producer compiles; stale/unwritten args?)\n",
+			     i, count, instances);
+			continue;
+		}
+		if (!geometry_bounded && count > kMaxIndirectVertexCount) {
+			LOGF("GPU: skipped indirect command %u count %u (exceeds sanity bound %u, no "
+			     "geometry bound; stale/unwritten args?)\n",
+			     i, count, kMaxIndirectVertexCount);
+			continue;
 		}
 		if (instances > kMaxIndirectInstanceCount) {
-			LOGF("GPU: clamped indirect command %u instances %u -> %u (sanity bound)\n", i, instances,
-			     kMaxIndirectInstanceCount);
-			instances = kMaxIndirectInstanceCount;
+			LOGF("GPU: skipped indirect command %u instances %u (exceeds sanity bound %u; "
+			     "stale/unwritten args?)\n",
+			     i, instances, kMaxIndirectInstanceCount);
+			continue;
 		}
 		if (indexed) {
 			vk_buffer.drawIndexed(count, instances, first, vertex_offset, first_instance);
@@ -3959,6 +3984,16 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				}
 				if (count == 0 || instances == 0) {
 					LOGF("GPU: skipped zero-count tessellation indirect command %u\n", i);
+					continue;
+				}
+				// Class R (E3): tessellation bounds the per-command count above
+				// but never bounded instances; garbage args (producer skipped,
+				// stale buffer) could emit an unbounded instance multiplier.
+				// Same sanity bound as EmitValidatedIndirectDraws.
+				if (instances > (1u << 16)) {
+					LOGF("GPU: skipped tessellation indirect command %u instances %u "
+					     "(exceeds sanity bound %u; stale/unwritten args?)\n",
+					     i, instances, 1u << 16);
 					continue;
 				}
 				if (count > tess_max_indices) {

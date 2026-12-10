@@ -142,3 +142,105 @@ Falsifiability: if E2 logs a huge raw vertexCount *and* an INVALID count word on
   (frame budget) while consumer indirect draw still emitted against a
   stale/unwritten args buffer -> GPU-side garbage counts -> wedge. Audit
   E3 delegated (indirect emit paths + producer/consumer sync).
+
+## E3 audit outcome (2026-12-10, workstream E3)
+
+**Ranked root cause — two defects in series, both in owned `renderDraw.cpp`:**
+
+1. **Upstream (data): producer-side args never written / stale slot read.**
+   The wedge run's own log proves the fatal datum:
+   `game.log:48367-48368,48372-48373` — `clamped indirect command 0 count
+   3129026584 (0xba812818) -> 16777216`, `instances 1061678867 (0x3f47ef13)
+   -> 65536`, emitted twice (the 3506 draw then the wedged 02de draw, same
+   args address, cf. E2's shared `0x106c007b80` slot), interleaved with the
+   RADV CS-cancel/GPUVM fault and the device-loss report at `:48375`.
+   The values are float-like garbage, not a previous valid command
+   (`180/1` in E2) and not zeros (6737's mirror state). Wedge run had
+   **6865 skipped operations** (`frame-profile.txt:1`; `no-pipeline`
+   dispatches incl. `a2c2ef490b824ac3`, `286c7bdec0ac9ddb`) and 540
+   `kyty-sync-budget` lines — the frame-budget machinery skips producer
+   dispatches (`pipelineCache.cpp:5020-5023` "draw/dispatch skipped this
+   frame") while the consumer draw, whose pipeline is ready, still emits.
+   `ReadMemory` (`bufferCache.cpp:1029-1050`) only waits on a
+   *pending-guest-write fence for that range*; a skipped producer leaves no
+   fence, so the host validates whatever stale bytes the mirror slot holds.
+   6737 (24061 skipped ops) read zeros through the same code path → skipped
+   as zero-count (`renderDraw.cpp:2748`), hence no wedge there. Which exact
+   dispatch writes `0x106c007b80` was not identifiable from breadcrumbs
+   (no addresses recorded); tick 53824 shows the preceding dispatches
+   (`dfb6…/af6e…` 160×90, ComputeIndirect `27ee…/bbaa…`, plane-walk
+   `01a4…`) — producer identity is not needed for the fix below.
+2. **Proximate (validation): sanity *clamp* emits a wedging draw.**
+   `EmitValidatedIndirectDraws` (`renderDraw.cpp:2663`) host-reads every
+   command and re-emits it as a direct `vkCmdDraw` — host validation *does*
+   run on this path this submit. But with `geometry_vertex_bound==0` (all
+   6120 E2DIAG family lines in 6737; family VS binds no stride-sized vertex
+   buffers, `renderDraw.cpp:3980-3987` yields 0) and `index_capacity==0`,
+   the only remaining bounds were the sanity caps, applied as *clamps*:
+   garbage was rewritten to 2^24 vertices × 2^16 instances and emitted —
+   a guaranteed ring timeout at this PS's cost. `geometry_bound=0` means
+   **unbounded** in this helper (`:2727` guards `bound != 0`), not
+   clamp-to-zero. Across *all* phase-8 gameplay logs, the only
+   sanity-clamp firings anywhere are these two wedge commands — no
+   legitimate draw ever exceeded the caps.
+
+**Emit-arm coverage audit** (all indirect arms):
+
+| Arm | Site | Host-validated? |
+|---|---|---|
+| Normal indirect (family) | `renderDraw.cpp:3988-3996` → `EmitValidatedIndirectDraws` | Yes — ReadMemory + direct re-emit; geometry bound usually 0 for this VS → sanity-only (defect 2, fixed) |
+| Thin indirect | `renderThin.cpp:1502-1503` | Yes, same helper, but geometry/index passed as literal `0,0` → sanity-only (covered by the same fix; thin needs its own bound plumbing — follow-up) |
+| Tessellation indirect | `renderDraw.cpp:3900-3987` | Yes — count clamped to real `tess_max_indices`, but **instances never bounded** (fixed: sanity skip added) |
+| Mesh-as-compute | `renderDraw.cpp:3776` `drawIndirect` | GPU-side, but args written by the same-submit writer compute with barrier at `:3747-3754`, count = host `record_count`; not the family path (no Mesh breadcrumb flag) — accepted |
+| Mesh-task | `renderDraw.cpp:3872-3881,3541-3550` | Host count `min(emit.count, ReadMemory(count_address))` — validated |
+| Table XPR | `tableXpr.inc:1999-2003` `drawIndirect{,Indexed}` | **No host validation at all** — direct GPU indirect on mirror args. Not reachable for this wedge (family is non-indexed → "unstorable: not indexed" at `renderDraw.cpp:4071-4075`; and the wedge log shows validated-path clamp lines). Latent unvalidated arm for its owner — do not extend table eligibility to this family without validation |
+| `EmitIndirectDrawPrimitives` | `renderDraw.cpp:2644-2661` | Unvalidated GPU indirect (`drawIndirectCount` etc.) but **dead code** — no caller in tree. Owner should delete |
+
+Barrier/flush hypothesis (iii) excluded for the validated path: the
+producer→draw dependency is discharged host-side by `ReadMemory`'s
+fence wait/flush (`bufferCache.cpp:1038-1050`), and H2's replay rebind
+covers the bind/draw split a flush can introduce (CLASS_H §9). Hypothesis
+(ii) (GPU-side direct indirect bypassing clamp) excluded for the family
+by the clamp log lines themselves. Hypothesis (iv) mirror staleness is
+real but downstream: the mirror faithfully returned stale slot contents
+(floats vs zeros across runs = different slot histories); PaceGuestMirror
+eviction (`bufferCache.cpp:4741`) only changes *which* stale bytes are
+seen. Residual risk after the fix: garbage that happens to fall *within*
+the sanity caps (e.g. count=10^7, instances=1) still emits — host-side
+validation cannot distinguish it from a legitimate large draw; the
+durable upstream fix is G2–G5 NOT skipping producer dispatches whose
+output is consumed by a later draw in the same tick (or tracking
+args-range provenance in BufferCache), which is that workstream's file
+set, not E3's.
+
+**Fix implemented (owned file only, `renderDraw.cpp`):**
+- `EmitValidatedIndirectDraws` (`:2752-2771`): commands exceeding the
+  sanity caps are now **skipped + logged** instead of clamped to the caps,
+  when no real geometry/index bound clamped them first (geometry-bounded
+  commands unaffected; instances cap applies unconditionally — no real
+  instance bound exists in this helper). Covers normal + thin arms.
+- Tessellation arm (`:3975-3984`): added the same instances sanity skip.
+
+No change to `renderThin.cpp`: its defect was the same helper's clamp;
+its literal `0,0` bounds remain a noted follow-up (panic-free: now
+sanity-skipped rather than wedge-clamped).
+
+**Build:** `kyty_gpu_bundle` only, noble flock on
+`noble-linux-pristine/build.lock`, binds `AnyKyty-Kleiner:/work/src` +
+`noble-linux-pristine:/work/linux-pristine` + `noble-ccache:/ccache`:
+**exit 0** (`renderDraw.cpp` recompiled, 5/5 steps; one pre-existing
+warning at `:2553`, untouched). Log:
+`/mnt/hdd/anykyty-test/phase8-20261208/integration/classr-e3-build.log`.
+Not committed/pushed; no GPU/game run by E3.
+
+**Validation recipe for main:** deploy the rebuilt PRX and re-run the
+wedge input `input-0x70726f6736` (same profile/env as the original run).
+Expect: the tick-53826-equivalent burst logs
+`GPU: skipped indirect command 0 count 3129026584 (exceeds sanity bound
+16777216, no geometry bound; stale/unwritten args?)` (and/or the instances
+variant) for the 3506/02de pair, **zero `ring gfx timeout` in the kernel
+log**, no device-loss hang file, and the run continues past the burst
+(guest watchdog/frame-profile termination as in 6737 is acceptable —
+that is Class G, not Class R). Control: `input-0x65316435` (E2, sane
+args 180/1) must be unchanged — no `skipped indirect command … sanity`
+lines for the family and identical E2DIAG counts.

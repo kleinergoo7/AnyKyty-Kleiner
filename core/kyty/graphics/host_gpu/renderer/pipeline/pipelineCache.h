@@ -917,6 +917,16 @@ private:
 	// Cleared when the frame key changes in BeginSyncFrameWait.
 	std::unordered_set<uint64_t>               m_sync_frame_exhausted;
 	[[nodiscard]] bool                         SyncFrameExhaustedFor(uint64_t hash, const char* kind);
+	// Frame key (see BeginSyncFrameWait) of the most recent frame in which a
+	// sync compile was skipped for budget reasons. Indirect-draw arg buffers
+	// are typically written by a compute dispatch earlier in the same frame;
+	// if that producer was skipped, the args the consumer reads are stale
+	// garbage (Class R). RenderExecutor queries this to distrust unbounded
+	// indirect args for the rest of such a frame.
+	std::atomic<uint64_t>                      m_sync_skip_frame_key {0};
+public:
+	[[nodiscard]] bool                         AnySyncBudgetSkipThisFrame();
+private:
 	uint64_t                                   m_sync_frame_key = 0;
 	std::chrono::steady_clock::duration        m_sync_frame_waited {};
 	std::chrono::steady_clock::time_point      m_sync_frame_window_start {};
