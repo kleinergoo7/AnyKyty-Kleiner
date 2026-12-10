@@ -852,8 +852,26 @@ private:
 		Pipeline    pipeline;
 		const char* route                = nullptr;
 		bool        driver_cache_written = true;
+		// Harvest identity for a compile whose waiter stopped waiting on the
+		// sync budget (ForegroundCompile abandoned result): key/stages serve
+		// the graphics maps, compute_module (module id, 0 = graphics) and
+		// compute_stage serve the compute map on a later lookup.
+		GraphicsPipelineKey                key {};
+		std::array<const ShaderModule*, 4> stages {};
+		uint64_t                           compute_module = 0;
+		const ShaderModule*                compute_stage  = nullptr;
+		bool                               harvestable    = false;
 	};
 	ForegroundCompile<ForegroundPipeline> m_foreground_compile;
+	// Frame-budget fallback for synchronous pipeline waits on the execute
+	// thread (KYTY_SYNC_COMPILE_BUDGET_MS, default 2000, 0 = unlimited).
+	// NoteSyncBudgetExceeded logs once per (kind, pipeline hash).
+	[[nodiscard]] static std::chrono::milliseconds SyncCompileBudgetMs();
+	void                                       NoteSyncBudgetExceeded(uint64_t hash, int64_t waited_ms,
+	                                                                  const char* kind);
+	void                                       DrainAbandonedForegroundCompiles();
+	std::mutex                                 m_sync_budget_mutex;
+	std::unordered_set<uint64_t>               m_sync_budget_logged;
 	std::chrono::steady_clock::time_point m_use_logged {};
 	std::optional<std::stop_callback<std::function<void()>>> m_cancel_on_stop;
 	bool m_compile_workers_stopped = false;
@@ -1526,11 +1544,15 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
                             vk::PipelineCache                          driver_cache,
-                            bool*                                      restored = nullptr);
+                            bool*                                      restored = nullptr,
+                            std::chrono::steady_clock::time_point      compile_deadline =
+                                std::chrono::steady_clock::time_point::max());
 enum class ComputePipelineCacheMode { Full, Lookup, KnownMiss, Probe };
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderModule& module, vk::PipelineCache driver_cache,
-                            ComputePipelineCacheMode cache_mode = ComputePipelineCacheMode::Full);
+                            ComputePipelineCacheMode              cache_mode = ComputePipelineCacheMode::Full,
+                            std::chrono::steady_clock::time_point compile_deadline =
+                                std::chrono::steady_clock::time_point::max());
 vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                                  const ShaderModule& module, vk::PipelineCache driver_cache,
                                  ComputePipelineCacheMode cache_mode,

@@ -2942,6 +2942,9 @@ void PipelineCache::StopCompileWorkers() {
 	CancelCompileWaits();
 	m_foreground_compile.Join();
 	for (const auto& abandoned: m_foreground_compile.TakeAbandoned()) {
+		if (abandoned.pipeline.mesh_compute_pipeline != nullptr) {
+			m_graphics.device.destroyPipeline(abandoned.pipeline.mesh_compute_pipeline, nullptr);
+		}
 		MemoryTelemetry::Destroy(m_graphics.device, abandoned.pipeline.pipeline);
 		m_graphics.device.destroyPipelineLayout(abandoned.pipeline.pipeline_layout, nullptr);
 		m_graphics.device.destroyDescriptorSetLayout(abandoned.pipeline.descriptor_set_layout, nullptr);
@@ -4841,6 +4844,111 @@ void PipelineCache::EaseMemoryWhileWaiting(std::unique_lock<std::mutex>& lock) {
 #endif
 }
 
+std::chrono::milliseconds PipelineCache::SyncCompileBudgetMs() {
+	// Parsed once: KYTY_SYNC_COMPILE_BUDGET_MS (default 2000; 0 = unlimited,
+	// preserving the previous unbounded waits).
+	static const std::chrono::milliseconds budget = [] {
+		const char* value = std::getenv("KYTY_SYNC_COMPILE_BUDGET_MS");
+		if (value == nullptr || value[0] == '\0') return std::chrono::milliseconds {2000};
+		char*                 end      = nullptr;
+		const long long       parsed   = std::strtoll(value, &end, 10);
+		constexpr long long   maxValue = 3600000;
+		if (end == value || *end != '\0' || parsed < 0 || parsed > maxValue) {
+			PipelineCacheLog("sync pipeline budget: ignoring KYTY_SYNC_COMPILE_BUDGET_MS={} "
+			                 "(expected 0..{} ms), using 2000 ms",
+			                 value, maxValue);
+			return std::chrono::milliseconds {2000};
+		}
+		return std::chrono::milliseconds {parsed};
+	}();
+	return budget;
+}
+
+void PipelineCache::NoteSyncBudgetExceeded(uint64_t hash, int64_t waited_ms, const char* kind) {
+	uint64_t kind_hash = 1469598103934665603ull;
+	for (const char* p = kind; *p != '\0'; ++p) {
+		kind_hash = (kind_hash ^ static_cast<uint8_t>(*p)) * 1099511628211ull;
+	}
+	const uint64_t key = hash ^ (kind_hash << 1u);
+	bool           first   = false;
+	{
+		std::scoped_lock lock(m_sync_budget_mutex);
+		first = m_sync_budget_logged.insert(key).second;
+	}
+	if (!first) return;
+	PipelineCacheLog("[kyty-sync-budget] {} 0x{:016x} waited {} ms exceeds budget {} ms; "
+	                 "draw/dispatch skipped this frame, compile continues in background",
+	                 kind, hash, waited_ms, SyncCompileBudgetMs().count());
+}
+
+void PipelineCache::DrainAbandonedForegroundCompiles() {
+	if (m_foreground_compile.Cancelled() || !m_foreground_compile.HasAbandoned()) return;
+	const auto destroy_partial = [this](Pipeline& pipeline) {
+		if (pipeline.mesh_compute_pipeline != nullptr) {
+			m_graphics.device.destroyPipeline(pipeline.mesh_compute_pipeline, nullptr);
+		}
+		MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
+		m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+		m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+		m_graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
+		pipeline = {};
+	};
+	for (auto& abandoned: m_foreground_compile.TakeAbandoned()) {
+		auto& pipeline = abandoned.pipeline;
+		if (!abandoned.harvestable || pipeline.pipeline == nullptr || pipeline.pipeline_layout == nullptr) {
+			destroy_partial(pipeline);
+			continue;
+		}
+		if (abandoned.compute_module != 0) {
+			auto found = m_compute_pipelines.find(abandoned.compute_module);
+			if (found != m_compute_pipelines.end() && found->second.pipeline != nullptr &&
+			    found->second.pipeline_layout != nullptr) {
+				// A ready pipeline already won; destroy the duplicate.
+				destroy_partial(pipeline);
+				continue;
+			}
+			auto& ready = m_compute_pipelines[abandoned.compute_module];
+			ready       = std::move(pipeline);
+#if defined(ANYPS5_KYTY)
+			NoteInstalledComputeReady(abandoned.compute_module, ready);
+			if (abandoned.compute_stage != nullptr) {
+				const ShaderModule* const stages[] = {abandoned.compute_stage};
+				NoteUse(ready, stages);
+			}
+#endif
+			PipelineCacheLog("[kyty-sync-budget] harvested abandoned compute pipeline module={} shader=0x{:016x}",
+			                 abandoned.compute_module,
+			                 abandoned.compute_stage != nullptr ? abandoned.compute_stage->info.shader_hash : uint64_t {0});
+			continue;
+		}
+		auto&          map    = pipeline.native_bindings ? m_native_graphics_pipelines : m_graphics_pipelines;
+		auto           found  = map.find(abandoned.key);
+		const uint64_t hash   = abandoned.stages[3] != nullptr   ? abandoned.stages[3]->info.shader_hash
+		                        : abandoned.stages[0] != nullptr ? abandoned.stages[0]->info.shader_hash
+		                                                         : uint64_t {0};
+		if (found != map.end() && found->second.pipeline != nullptr && found->second.pipeline_layout != nullptr) {
+			destroy_partial(pipeline);
+			continue;
+		}
+		auto& ready            = map[abandoned.key];
+		ready                  = std::move(pipeline);
+		if (!pipeline.native_bindings) {
+			m_last_graphics_key      = abandoned.key;
+			m_last_graphics_pipeline = &ready;
+		}
+#if defined(ANYPS5_KYTY)
+		if (ready.native_bindings) {
+			StoreNativePipeline(abandoned.key, abandoned.stages);
+		} else {
+			StorePipeline(abandoned.key);
+		}
+		NoteUse(ready, abandoned.stages);
+#endif
+		PipelineCacheLog("[kyty-sync-budget] harvested abandoned graphics pipeline key={:016x} shader=0x{:016x}",
+		                 GraphicsPipelineKeyHash {}(abandoned.key), hash);
+	}
+}
+
 bool PipelineCache::WaitGraphicsPipeline(std::unique_lock<std::mutex>& lock, const GraphicsPipelineKey& key,
                                          std::optional<std::chrono::steady_clock::time_point> until) {
 	const auto finished = [&] { return m_foreground_compile.Cancelled() || m_async_stopping || !m_async_pending_graphics.contains(key); };
@@ -5824,6 +5932,10 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, module != nullptr ? module->info.shader_hash : 0);
 		return nullptr;
 	}
+	// A sync compile abandoned at the budget on an earlier frame kept
+	// running in the background; harvest it so this lookup hits the ready
+	// path instead of compiling a second copy.
+	DrainAbandonedForegroundCompiles();
 	const auto* colors        = targets.colors;
 	const auto& depth         = targets.depth;
 	const auto  vertex_info   = state.VertexStages();
@@ -6142,6 +6254,17 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	const uint64_t stall_hash = stages[3] != nullptr ? stages[3]->info.shader_hash : stages[0]->info.shader_hash;
 	std::optional<GuestClockHold> async_wait_hold;
 #endif
+	// Frame budget for the synchronous waits below: once exceeded, stop
+	// blocking the execute thread. The pending async entry (and its
+	// queued/running job) is retained, so a later frame hits the ready
+	// path in m_async_ready/the graphics map above.
+	const uint64_t budget_hash =
+	    stages[3] != nullptr ? stages[3]->info.shader_hash
+	                         : (stages[0] != nullptr ? stages[0]->info.shader_hash : uint64_t {0});
+	const auto sync_budget       = SyncCompileBudgetMs();
+	const auto sync_wait_started = std::chrono::steady_clock::now();
+	const std::optional<std::chrono::steady_clock::time_point> sync_deadline =
+	    sync_budget.count() > 0 ? std::optional {sync_wait_started + sync_budget} : std::nullopt;
 	if (m_async_handoff || ready_only) {
 #if defined(ANYPS5_KYTY)
 		if (allow_async && m_async_threads.empty()) {
@@ -6177,6 +6300,28 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 				NoteFloatModes(ready, key, command.GetShaders());
 				return &ready;
 			}
+			if (sync_deadline && std::chrono::steady_clock::now() >= *sync_deadline) {
+				lock.unlock();
+				DrainAbandonedForegroundCompiles();
+				if (auto found = m_graphics_pipelines.find(key);
+				    found != m_graphics_pipelines.end() && found->second.pipeline_layout != nullptr &&
+				    found->second.pipeline != nullptr) {
+					m_last_graphics_key      = key;
+					m_last_graphics_pipeline = &found->second;
+					if (!found->second.use_noted) {
+						NoteUse(found->second, stages);
+					}
+					NoteFloatModes(found->second, key, command.GetShaders());
+					return &found->second;
+				}
+				NoteSyncBudgetExceeded(budget_hash,
+				                       std::chrono::duration_cast<std::chrono::milliseconds>(
+				                           std::chrono::steady_clock::now() - sync_wait_started)
+				                           .count(),
+				                       "graphics-sync");
+				Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, budget_hash);
+				return nullptr;
+			}
 			if (ready_only) {
 #if defined(ANYPS5_KYTY)
 				if (!m_async_stopping && m_async_pending_graphics.contains(key) &&
@@ -6199,7 +6344,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 						stall.emplace(*this, "graphics-wait", stall_hash, "generic");
 						stall->Stages(stages);
 					}
-					WaitGraphicsPipeline(lock, key, std::nullopt);
+					WaitGraphicsPipeline(lock, key, sync_deadline);
 					continue;
 				}
 				const bool released = m_released_graphics.erase(key) != 0;
@@ -6364,7 +6509,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 #endif
 			}
 			if (m_manifest_warm) WantManifestGraphics(key);
-			WaitGraphicsPipeline(lock, key, std::nullopt);
+			WaitGraphicsPipeline(lock, key, sync_deadline);
 		}
 	}
 	auto& pipeline = m_graphics_pipelines[key];
@@ -6414,30 +6559,71 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 
 bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,
                                             const std::array<const ShaderModule*, 4>& stages) {
-	auto compiled = m_foreground_compile.Run([this, key, stages, native = pipeline.native_bindings] {
-		NoteDriverCacheWritten(false);
-		ForegroundPipeline created;
-		created.pipeline.native_bindings = native;
+	const auto        started   = std::chrono::steady_clock::now();
+	const auto        budget    = SyncCompileBudgetMs();
+	const auto        deadline  = budget.count() > 0 ? started + budget : std::chrono::steady_clock::time_point::max();
+	const uint64_t    hash      = stages[3] != nullptr ? stages[3]->info.shader_hash
+	                                                   : (stages[0] != nullptr ? stages[0]->info.shader_hash : 0);
+	bool              timed_out = false;
+	auto              compiled  = m_foreground_compile.RunUntil(
+	    [this, key, stages, deadline, native = pipeline.native_bindings] {
+		    NoteDriverCacheWritten(false);
+		    ForegroundPipeline created;
+		    created.pipeline.native_bindings = native;
+		    created.key                      = key;
+		    created.stages                   = stages;
+		    created.harvestable              = true;
 #if defined(ANYPS5_KYTY)
-		PipelineRouteNote() = nullptr;
-		if (!CreateGraphicsPipelineFast(created.pipeline, key, stages)) {
-			const auto whole = std::chrono::steady_clock::now();
-			bool restored = false;
-			CreatePipelineInternal(m_graphics, created.pipeline, key, stages, m_driver_cache, &restored);
-			if (!restored) NoteWholeGraphicsCompile(stages, whole);
-		}
+		    PipelineRouteNote() = nullptr;
+		    if (!CreateGraphicsPipelineFast(created.pipeline, key, stages)) {
+			    const auto whole = std::chrono::steady_clock::now();
+			    bool       restored = false;
+			    CreatePipelineInternal(m_graphics, created.pipeline, key, stages, m_driver_cache, &restored,
+			                           deadline);
+			    if (!restored) NoteWholeGraphicsCompile(stages, whole);
+		    }
 #else
-		CreatePipelineInternal(m_graphics, created.pipeline, key, stages, m_driver_cache);
+		    CreatePipelineInternal(m_graphics, created.pipeline, key, stages, m_driver_cache, nullptr, deadline);
 #endif
 #if defined(ANYPS5_KYTY)
-		created.route = PipelineRouteNote();
+		    created.route = PipelineRouteNote();
 #endif
-		created.driver_cache_written = ConsumeDriverCacheWritten();
-		return created;
-	});
+		    created.driver_cache_written = ConsumeDriverCacheWritten();
+		    return created;
+	    },
+	    deadline, &timed_out);
 	if (!compiled) {
-		const auto* module = stages[3] != nullptr ? stages[3] : stages[0];
-		Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, module != nullptr ? module->info.shader_hash : 0);
+		if (timed_out) {
+			NoteSyncBudgetExceeded(hash,
+			                       std::chrono::duration_cast<std::chrono::milliseconds>(
+			                           std::chrono::steady_clock::now() - started)
+			                           .count(),
+			                       "graphics-sync");
+			Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, hash);
+		} else {
+			Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, hash);
+		}
+		return false;
+	}
+	if (compiled->pipeline.pipeline == nullptr || compiled->pipeline.pipeline_layout == nullptr) {
+		// Clean failure (e.g. mesh-as-compute preparation refused/aborted at
+		// the deadline in CreatePipelineInternal): destroy any partial
+		// handles instead of serving an empty pipeline; the caller skips
+		// the draw (counted) and a later lookup retries.
+		auto& partial = compiled->pipeline;
+		if (partial.mesh_compute_pipeline != nullptr) {
+			m_graphics.device.destroyPipeline(partial.mesh_compute_pipeline, nullptr);
+		}
+		DestroyPreparedPipeline(partial);
+		if (budget.count() > 0 &&
+		    std::chrono::steady_clock::now() - started >= budget) {
+			NoteSyncBudgetExceeded(hash,
+			                       std::chrono::duration_cast<std::chrono::milliseconds>(
+			                           std::chrono::steady_clock::now() - started)
+			                           .count(),
+			                       "graphics-sync");
+		}
+		Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, hash);
 		return false;
 	}
 #if defined(ANYPS5_KYTY)
@@ -6800,6 +6986,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 		Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, module != nullptr ? module->info.shader_hash : 0);
 		return nullptr;
 	}
+	DrainAbandonedForegroundCompiles();
 	const auto& module = *input_info.stage.module;
 
 	const ShaderModule* const stages[] = {&module};
@@ -6824,6 +7011,12 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 	const auto complete_manifest = [&](bool compiled) {
 		if (stolen_manifest_compile) CompleteQueuedManifestCompute(*stolen_manifest_compile, compiled);
 	};
+	// Same frame budget as graphics: on expiry the pending entry and its
+	// queued/running job are retained for a later frame's ready path.
+	const auto sync_budget       = SyncCompileBudgetMs();
+	const auto sync_wait_started = std::chrono::steady_clock::now();
+	const std::optional<std::chrono::steady_clock::time_point> sync_deadline =
+	    sync_budget.count() > 0 ? std::optional {sync_wait_started + sync_budget} : std::nullopt;
 	if (m_async_handoff) {
 		std::unique_lock lock(m_async_mutex);
 		for (;;) {
@@ -6931,10 +7124,32 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 #endif
 			}
 			if (m_manifest_warm) WantManifestCompute(module.id);
+			if (sync_deadline && std::chrono::steady_clock::now() >= *sync_deadline) {
+				lock.unlock();
+				DrainAbandonedForegroundCompiles();
+				if (auto found = m_compute_pipelines.find(module.id);
+				    found != m_compute_pipelines.end() && found->second.pipeline != nullptr &&
+				    found->second.pipeline_layout != nullptr) {
+					if (!found->second.use_noted) {
+						NoteUse(found->second, stages);
+					}
+					return &found->second;
+				}
+				NoteSyncBudgetExceeded(module.info.shader_hash,
+				                       std::chrono::duration_cast<std::chrono::milliseconds>(
+				                           std::chrono::steady_clock::now() - sync_wait_started)
+				                           .count(),
+				                       "compute-sync");
+				Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, module.info.shader_hash);
+				return nullptr;
+			}
 			// One bounded nap, then re-evaluate the owner liveness above. A
 			// vanished job keeps m_async_pending_compute set, so waiting only
 			// for that flag would still wedge the render thread.
-			if (!m_async_finished.wait_for(lock, WaitEasePeriod, [&] {
+			const auto wake_by = sync_deadline ? std::min(std::chrono::steady_clock::now() + WaitEasePeriod,
+			                                              *sync_deadline)
+			                                   : std::chrono::steady_clock::now() + WaitEasePeriod;
+			if (!m_async_finished.wait_until(lock, wake_by, [&] {
 				    return m_foreground_compile.Cancelled() || m_async_stopping || !m_async_pending_compute.contains(module.id);
 			    })) {
 				EaseMemoryWhileWaiting(lock);
@@ -6994,19 +7209,55 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 		LogRuntimePipelineMiss("compute", "sync", module.id, module.info.shader_hash);
 		LogComputeDispatchOrigin(module, "sync");
 #endif
-		auto compiled = m_foreground_compile.Run([this, &module] {
-			NoteDriverCacheWritten(false);
-			ForegroundPipeline created;
+		const auto budget    = SyncCompileBudgetMs();
+		const auto deadline  = budget.count() > 0 ? std::chrono::steady_clock::now() + budget
+		                                          : std::chrono::steady_clock::time_point::max();
+		bool       timed_out = false;
+		auto       compiled  = m_foreground_compile.RunUntil(
+		    [this, &module, deadline] {
+			    NoteDriverCacheWritten(false);
+			    ForegroundPipeline created;
+			    created.compute_module = module.id;
+			    created.compute_stage  = &module;
+			    created.harvestable    = true;
 #if defined(ANYPS5_KYTY)
-			CreatePipelineInternal(m_graphics, created.pipeline, module, m_driver_cache, ComputePipelineCacheMode::Full);
+			    CreatePipelineInternal(m_graphics, created.pipeline, module, m_driver_cache,
+			                           ComputePipelineCacheMode::Full, deadline);
 #else
-			CreatePipelineInternal(m_graphics, created.pipeline, module, m_driver_cache);
+			    CreatePipelineInternal(m_graphics, created.pipeline, module, m_driver_cache,
+			                           ComputePipelineCacheMode::Full, deadline);
 #endif
-			created.driver_cache_written = ConsumeDriverCacheWritten();
-			return created;
-		});
+			    created.driver_cache_written = ConsumeDriverCacheWritten();
+			    return created;
+		    },
+		    deadline, &timed_out);
 		if (!compiled) {
-			Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, module.info.shader_hash);
+			if (timed_out) {
+				NoteSyncBudgetExceeded(module.info.shader_hash,
+				                       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count(),
+				                       "compute-sync");
+				Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, module.info.shader_hash);
+			} else {
+				Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, module.info.shader_hash);
+			}
+			complete_manifest(false);
+			m_compute_pipelines.erase(module.id);
+			return nullptr;
+		}
+		if (compiled->pipeline.pipeline == nullptr || compiled->pipeline.pipeline_layout == nullptr) {
+			// Clean failure (creation aborted at the deadline before any
+			// driver call): destroy partials, count the skip, retry later.
+			auto& partial = compiled->pipeline;
+			if (partial.mesh_compute_pipeline != nullptr) {
+				m_graphics.device.destroyPipeline(partial.mesh_compute_pipeline, nullptr);
+			}
+			DestroyPreparedPipeline(partial);
+			if (budget.count() > 0 && std::chrono::steady_clock::now() >= deadline) {
+				NoteSyncBudgetExceeded(module.info.shader_hash,
+				                       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count(),
+				                       "compute-sync");
+			}
+			Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, module.info.shader_hash);
 			complete_manifest(false);
 			m_compute_pipelines.erase(module.id);
 			return nullptr;

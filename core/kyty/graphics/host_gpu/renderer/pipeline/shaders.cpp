@@ -1788,7 +1788,14 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
                             vk::PipelineCache                          driver_cache,
-                            bool*                                      restored) {
+                            bool*                                      restored,
+                            std::chrono::steady_clock::time_point      compile_deadline) {
+	// Sync-budget abort (foreground route only; other callers pass the
+	// default unbounded deadline): if the budget already expired before
+	// creation starts, fail cleanly with an untouched pipeline so the
+	// caller falls back instead of serving an empty pipeline. A driver
+	// call already in flight is not interrupted.
+	if (std::chrono::steady_clock::now() >= compile_deadline) return;
 	GraphicsPipelineState state(graphics, key, stages, true);
 	state.ApplyLayout(pipeline);
 	// Creation-time validation (D5581_FIX.md). This route is void and its
@@ -1801,6 +1808,12 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	if (state.mesh_as_compute) {
 		// The whole/library paths would build an invalid mesh pipeline from a
 		// GLCompute module; keep the readback path in the internal creation route.
+		// Budget check at the mesh-as-compute preparation boundary: if the
+		// sync budget expired during layout/state setup, fail cleanly
+		// before PrepareMeshFallback starts any driver call (the caller
+		// destroys the layout handles and falls back). Once preparation
+		// has started it runs to completion in the background worker.
+		if (std::chrono::steady_clock::now() >= compile_deadline) return;
 		auto setup = PrepareMeshFallback(graphics, pipeline, key, stages, driver_cache);
 		if (!setup.valid) return;
 		std::array<const ShaderModule*, 4> readback_stages = stages;
@@ -1964,7 +1977,8 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
                             vk::PipelineCache                          driver_cache,
-                            bool*                                      restored) {
+                            bool*                                      restored,
+                            std::chrono::steady_clock::time_point) {
 	if (restored != nullptr) *restored = false;
 	const auto& rendering     = key.rendering;
 	const auto& vertex_input  = key.vertex_input;
@@ -2378,7 +2392,10 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderModule& module, vk::PipelineCache driver_cache,
-                            ComputePipelineCacheMode cache_mode) {
+                            ComputePipelineCacheMode              cache_mode,
+                            std::chrono::steady_clock::time_point compile_deadline) {
+	// Clean budget abort before any driver call (see graphics route above).
+	if (std::chrono::steady_clock::now() >= compile_deadline) return;
 	const auto result = CreateComputePipeline(graphics, pipeline, module, driver_cache, cache_mode);
 	if (result != vk::Result::eSuccess) {
 		EXIT("vkCreateComputePipelines failed: %s, cs 0x%016" PRIx64 "\n", vk::to_string(result).c_str(),

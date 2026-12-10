@@ -27,6 +27,19 @@ public:
 
 	template <class Function>
 	std::optional<Result> Run(Function&& compile) {
+		return RunUntil(std::forward<Function>(compile), std::chrono::steady_clock::time_point::max());
+	}
+
+	// Bounded wait: if the deadline passes before the job finishes (and
+	// without a Cancel), the caller stops waiting and the job is marked
+	// abandoned; the worker still runs it to completion in the background
+	// and its result lands in TakeAbandoned() for later harvest/destruction.
+	// *timed_out (when given) is set only for this deadline expiry, never
+	// for a Cancel, so callers can tell a budget expiry from a shutdown.
+	template <class Function>
+	std::optional<Result> RunUntil(Function&& compile, std::chrono::steady_clock::time_point deadline,
+	                               bool* timed_out = nullptr) {
+		if (timed_out != nullptr) *timed_out = false;
 		auto job     = std::make_shared<Job>();
 		job->compile = std::forward<Function>(compile);
 		std::unique_lock lock(m_mutex);
@@ -38,13 +51,27 @@ public:
 			++m_active_workers;
 			m_workers.emplace_back([this] { Work(); });
 		}
-		m_changed.wait(lock, [&] { return job->finished || Cancelled(); });
+		const auto done = [&] { return job->finished || Cancelled(); };
+		if (deadline == std::chrono::steady_clock::time_point::max()) {
+			m_changed.wait(lock, done);
+		} else {
+			m_changed.wait_until(lock, deadline, done);
+		}
 		if (!job->finished) {
 			job->abandoned = true;
+			if (!Cancelled() && deadline != std::chrono::steady_clock::time_point::max() &&
+			    std::chrono::steady_clock::now() >= deadline && timed_out != nullptr) {
+				*timed_out = true;
+			}
 			return std::nullopt;
 		}
 		if (job->error) std::rethrow_exception(job->error);
 		return std::move(job->result);
+	}
+
+	[[nodiscard]] bool HasAbandoned() {
+		std::lock_guard lock(m_mutex);
+		return !m_abandoned.empty();
 	}
 
 	[[nodiscard]] bool Cancelled() const { return m_cancelled.load(std::memory_order_acquire); }
