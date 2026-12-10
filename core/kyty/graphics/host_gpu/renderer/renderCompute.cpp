@@ -3647,6 +3647,23 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 							vis_note_fallback(VisSReadback, "s-readback");
 							return;
 						}
+						{
+							static std::atomic<uint32_t> s_dump_logged {0};
+							if (s_dump_logged.fetch_add(1, std::memory_order_relaxed) < 4 && s_words.size() >= 48) {
+								LOGF("[visibility] s-dump s=0x%016" PRIx64 " words=%08x %08x %08x %08x %08x %08x "
+								     "%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x "
+								     "%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x "
+								     "%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+								     s_guest, s_words[0], s_words[1], s_words[2], s_words[3], s_words[4], s_words[5],
+								     s_words[6], s_words[7], s_words[8], s_words[9], s_words[10], s_words[11],
+								     s_words[12], s_words[13], s_words[14], s_words[15], s_words[16], s_words[17],
+								     s_words[18], s_words[19], s_words[20], s_words[21], s_words[22], s_words[23],
+								     s_words[24], s_words[25], s_words[26], s_words[27], s_words[28], s_words[29],
+								     s_words[30], s_words[31], s_words[32], s_words[33], s_words[34], s_words[35],
+								     s_words[36], s_words[37], s_words[38], s_words[39], s_words[40], s_words[41],
+								     s_words[42], s_words[43], s_words[44], s_words[45], s_words[46], s_words[47]);
+							}
+						}
 						constexpr uint32_t kSlotWords  = 12; // 48B staging slot
 						constexpr uint32_t kRecordWord = 4;  // record at slot+16
 						std::vector<uint32_t> cand_words;

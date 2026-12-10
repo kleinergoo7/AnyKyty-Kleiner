@@ -17,15 +17,12 @@
 // replaced by host/DllHost.cpp, which does not define this symbol, and the
 // libSceAgc unit tests may link without the shim; a null weak address then
 // means "no host consumer" and the mint is skipped.
-#if defined(__GNUC__) || defined(__clang__)
-extern "C" __attribute__((weak)) void AgcDriverL3BuilderShadowRecord_nid_no_patch(
-    const std::uint32_t* packet, std::uint64_t callerReturn, std::uint64_t dataAddr, std::uint32_t threadGroupX,
-    std::uint32_t threadGroupY, std::uint32_t threadGroupZ);
-#else
+// Strong declaration: the guest loader resolves AgcDriver*_nid_no_patch by
+// NID across PRX boundaries (same as AgcDriverRecordComputePacketOrigin);
+// a weak undefined symbol stays null at runtime and the mint never fires.
 extern "C" void AgcDriverL3BuilderShadowRecord_nid_no_patch(const std::uint32_t* packet, std::uint64_t callerReturn,
                                                             std::uint64_t dataAddr, std::uint32_t threadGroupX,
                                                             std::uint32_t threadGroupY, std::uint32_t threadGroupZ);
-#endif
 
 namespace {
 
