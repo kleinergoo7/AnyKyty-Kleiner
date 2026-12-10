@@ -996,15 +996,252 @@ public:
 	                                                             uint64_t producer_module = 0);
 	[[nodiscard]] bool                         SkippedProducerIntersects(
 	                                            std::span<const std::pair<uint64_t, uint64_t>> ranges);
+	// DEFER-REPLAY: vector sibling of SkippedProducerIntersects -- distinct
+	// (producer_hash, producer_module) keys whose live skipped ranges
+	// intersect `ranges`, in first-encounter order. Same lock/prune path and
+	// early returns as the bool version; used only to stamp blocked_by on
+	// consumer captures (renderCompute.cpp).
+	[[nodiscard]] std::vector<std::pair<uint64_t, uint64_t>> SkippedProducerKeysIntersecting(
+	                                            std::span<const std::pair<uint64_t, uint64_t>> ranges);
 	// Wider window (in guest flips) for cross-frame staleness: a producer
 	// skipped in flip F leaves its output buffer unwritten for F..F+n, and
 	// consumers in those flips still read garbage (Class R 673b/673c).
 	[[nodiscard]] bool                         AnySyncBudgetSkipWithinFlips(uint32_t flips);
+	// ------------------------------------------------------------------
+	// DEFER-EXEC (dependency-aware deferred execution, PipelineCache only):
+	// a producer dispatch skipped for budget (or a consumer dep-blocked on
+	// it) used to DROP its work for that submission (fake completion),
+	// corrupting downstream consumers (Amendment 2: skipping is temporary
+	// containment only). Deferred producers are queued here instead: the
+	// drain point takes due entries (TakeReadyDeferredProducers), drives
+	// prioritized compilation (WantDeferredCompute outranks normal demand;
+	// see WantManifestCompute), and replays the dispatch once the pipeline
+	// exists (NoteProducerReplayed). Pipeline appearance alone releases
+	// nothing (DEFER-FIX/B1): MarkProducerReady (hooked into
+	// NoteInstalledComputeReady) only transitions matching entries
+	// PendingCompile -> ReadyToReplay. Erasure and the Workstream-B
+	// skipped-range release happen only when the caller confirms the
+	// replay via NoteProducerReplayed. Entries expire after a bounded
+	// number of ticks (counted + logged, never silent) measured from
+	// their last activity tick (last_tick: re-noted, re-granted, or
+	// drain-granted producers keep their window), and the queue is
+	// bounded with LRU eviction (counted as dropped).
+	// NoteProducerSkipped already auto-notes here, so existing
+	// registration sites need no change; explicit NoteDeferredProducer is
+	// for skip sites that never reached NoteProducerSkipped.
+	enum class DeferredProducerState : uint8_t {
+		PendingCompile,	 // pipeline not yet present: compile has priority
+		ReadyToReplay,	 // pipeline present: replay the skipped dispatch
+	};
+	struct DeferredProducer {
+		uint64_t                            shader_hash = 0;
+		uint64_t                            module_id   = 0;
+		// Guest (address, size) ranges the skipped dispatch would have
+		// written; same element type as NoteProducerSkipped's span.
+		std::vector<std::pair<uint64_t, uint64_t>> ranges;
+		uint64_t                                     first_tick      = 0;
+		uint64_t                                     last_tick       = 0;
+		uint64_t                                     first_frame_key = 0;
+		uint64_t                                     last_frame_key  = 0;
+		uint32_t                                     attempts = 0;  // TakeReady grants
+		uint32_t                                     blocks   = 0;  // re-skips/taints noted
+		DeferredProducerState                        state    = DeferredProducerState::PendingCompile;
+	};
+	struct DeferredProducerCounters {
+		uint64_t queued      = 0;  // new entries admitted
+		uint64_t dropped     = 0;  // LRU evictions + unkeyed (hash==module==0) rejects
+		uint64_t expired     = 0;  // tick-cap expiries (pipeline never appeared)
+		uint64_t released    = 0;  // entries erased on replay-confirmed release only
+		                    // (NoteProducerReplayed success; == replayed)
+		uint64_t replayed    = 0;  // entries replayed by the caller (NoteProducerReplayed)
+		uint64_t marked_ready = 0;  // PendingCompile -> ReadyToReplay transitions via
+		                    // MarkProducerReady* only (lazy pipeline-present
+		                    // promotions in prune/take/note are not counted)
+		size_t   live        = 0;
+	};
+	struct DeferredProducerKey {
+		uint64_t shader_hash = 0;
+		uint64_t module_id   = 0;
+		bool operator==(const DeferredProducerKey&) const = default;
+	};
+	struct DeferredProducerKeyHash {
+		[[nodiscard]] size_t operator()(const DeferredProducerKey& key) const noexcept {
+			uint64_t mix = key.module_id ^ (key.shader_hash * 0x9e3779b97f4a7c15ull);
+			mix ^= mix >> 29u;
+			mix *= 0xbf58476d1ce4e5b9ull;
+			mix ^= mix >> 32u;
+			return static_cast<size_t>(mix);
+		}
+	};
+	// Queue a skipped/blocked producer. Returns false (counted dropped)
+	// only when both ids are 0 (nothing to prioritize or release by).
+	// If the producer pipeline is already present and no entry is queued,
+	// nothing is admitted (returns true): there is no missing producer to
+	// compile (taint-propagation notes after a successful lookup).
+	// Re-noting an existing entry refreshes its last_tick (the tick-expiry
+	// basis) and merges ranges, so continuously re-skipped producers keep
+	// prioritization like the Workstream-B registry refresh.
+	// frame_key==0 divergence (intentional, DEFER-FIX/M4): unlike
+	// NoteProducerSkipped/SkippedProducerIntersects, which early-return
+	// when no frame identity exists, this API (and TakeReady/Want below)
+	// still operates with the deferred tick frozen at its last observed
+	// value (tick expiry inert; capacity eviction still bounds the
+	// queue). Parity early-return was rejected as not behavior-safe:
+	// DEFER-DRAIN's key-0 path (sync budget disabled) depends on
+	// TakeReadyDeferredProducers granting entries without frame identity.
+	[[nodiscard]] bool                     NoteDeferredProducer(
+	                                            uint64_t shader_hash, uint64_t producer_module,
+	                                            std::span<const std::pair<uint64_t, uint64_t>> ranges);
+	// Drain point: prune expired (skipped when the tick is unchanged
+	// since the last prune), then return up to `budget` due entries
+	// (copies; entries stay queued until replay/expiry/eviction --
+	// MarkProducerReady no longer removes them).
+	// Order: ReadyToReplay first, then oldest first_tick, most blocks,
+	// most ranges. PendingCompile entries returned here get attempts++
+	// and last_tick refreshed (also their tick-expiry basis).
+	// budget==0 returns empty (still prunes).
+	[[nodiscard]] std::vector<DeferredProducer> TakeReadyDeferredProducers(size_t budget);
+	// Prioritization query for compile-demand sites: true while a deferred
+	// entry for this producer is live (not tick-expired). Never prunes or
+	// erases. Preconditions (DEFER-FIX/M1+M2): must NOT be called with
+	// m_sync_budget_mutex held (it resolves BeginSyncFrameWait before
+	// taking that mutex), and execute-thread only (see the queue comment
+	// below: the mutex does not protect m_compute_pipelines).
+	// Side effects (mutating query, documented DELIBERATELY): resolves
+	// the frame key via BeginSyncFrameWait (frame rollover, memo clears,
+	// DEFER-DRAIN hook) and advances the deferred tick when the frame
+	// key is new, exactly like the other deferred entry points. A
+	// tentative-tick (non-advancing) variant was rejected: frames
+	// observed only through Want would stop counting toward tick
+	// expiry, changing expiry outcomes versus the advancing form.
+	[[nodiscard]] bool                     WantDeferredCompute(uint64_t module_id);
+	[[nodiscard]] bool                     WantDeferredCompute(uint64_t shader_hash, uint64_t producer_module);
+	[[nodiscard]] bool                     HasDeferredProducer(uint64_t shader_hash, uint64_t producer_module = 0);
+	// Pipeline-appearance transition (DEFER-FIX/B1): matching deferred
+	// entries go PendingCompile -> ReadyToReplay ONLY. No entry is
+	// erased, no Workstream-B skipped range is released, and released++
+	// does not move (marked_ready++ instead, per transitioned entry).
+	// Matching uses the shared DeferredProducerMatches helper (exact
+	// (hash,module) when both are non-zero; hash-only wildcard when
+	// module==0; module-only wildcard when hash==0). Returns entries
+	// transitioned by this call (already-Ready entries are not counted).
+	// ByModule is the install-site funnel (NoteInstalledComputeReady
+	// knows only the module id). Must not be called with
+	// m_sync_budget_mutex held; execute-thread only (M2).
+	uint32_t                               MarkProducerReady(uint64_t shader_hash, uint64_t producer_module = 0);
+	uint32_t                               MarkProducerReadyByModule(uint64_t producer_module);
+	// Caller actually re-executed the skipped dispatch. Success path
+	// (DEFER-FIX/B1): matching deferred entries are erased
+	// (replayed++/released++ per entry), and Workstream-B skipped
+	// ranges are erased ONLY for an exact (hash,module) query matching
+	// both entry fields AND whose frame_key != the current frame key
+	// (mirrors SkippedProducerLiveLocked's same-frame-always-live
+	// guard). A hash-only (hash,0) or module-only (0,module) wildcard
+	// replay may erase/count deferred entries but must NOT erase
+	// skipped ranges (the specific module whose dispatch replayed is
+	// unproven) -- those ranges expire lazily via
+	// SkippedProducerLiveLocked or a later exact replay. Call after
+	// successful replay only; must not be called with
+	// m_sync_budget_mutex held; execute-thread only (M1/M2).
+	// Returns entries erased (0 = no replay confirmed for this key).
+	uint32_t                               NoteProducerReplayed(uint64_t shader_hash, uint64_t producer_module = 0);
+	[[nodiscard]] DeferredProducerCounters GetDeferredProducerCounters() const;
+	// DEFER-DRAIN frame-boundary trigger: resolves the current frame key via
+	// BeginSyncFrameWait, whose post-resolution hook performs the drain at
+	// most once per distinct frame key (once per call when no frame identity
+	// exists, e.g. KYTY_SYNC_FRAME_BUDGET_MS=0). A non-empty queue grants up
+	// to KYTY_DEFERRED_DRAIN_BUDGET (default 8, clamped 0..64; 0 disables)
+	// prioritized entries via TakeReadyDeferredProducers; the grant plus
+	// WantDeferredCompute is the prioritized-compile signal -- nothing is
+	// compiled synchronously here, and ReadyToReplay entries are only
+	// counted/logged (replayed++ stays with the future renderCompute replay
+	// wiring via NoteProducerReplayed). Empty queue: O(1) atomic fast path.
+	// Precondition: m_sync_budget_mutex must NOT be held by the caller (same
+	// precondition as BeginSyncFrameWait and the other deferred API).
+	void                                   DrainDeferredProducersOncePerFrame();
 private:
 	uint64_t                                   m_sync_frame_key = 0;
 	std::chrono::steady_clock::duration        m_sync_frame_waited {};
 	std::chrono::steady_clock::time_point      m_sync_frame_window_start {};
 	uint64_t                                   m_sync_frame_fallback_serial = 0;
+	// DEFER-EXEC queue (see public API above). Queue state is guarded by
+	// m_sync_budget_mutex, same as m_skipped_producer_ranges. The
+	// pipeline-presence probe also reads m_compute_pipelines, but that
+	// map is NOT protected by m_sync_budget_mutex (DEFER-FIX/M2): the
+	// mutex serializes queue state only. Safety rests on execute-thread
+	// confinement, which is load-bearing -- every current caller of the
+	// deferred API runs on the execute thread, the only thread that
+	// mutates m_compute_pipelines (async installs land in
+	// m_async_ready_compute and are moved into the map on the execute
+	// thread), exactly like SkippedProducerLiveLocked. Do not call the
+	// deferred API from worker threads without a separate design.
+	// Tick = count of distinct frame keys observed by the deferred API
+	// (flip/profile/fallback keys from BeginSyncFrameWait); frozen when
+	// no frame identity exists, so expiry then never fires (eviction
+	// still bounds the queue). Capacity/expiry from env, parsed once in
+	// pipelineCache.cpp: KYTY_DEFERRED_PRODUCER_MAX_ENTRIES (default
+	// 4096) and KYTY_DEFERRED_PRODUCER_MAX_TICKS (default 64, mirroring
+	// SkippedProducerMaxFlips; 0 = tick expiry disabled). No auxiliary
+	// index is kept (DEFER-FIX/M3 deferred): scans are O(live), bounded
+	// by capacity, and prune runs only on tick change.
+	static constexpr size_t                    DeferredProducerRangeCap = 128;
+	[[nodiscard]] static size_t              DeferredProducerCapacity();
+	[[nodiscard]] static uint64_t            DeferredProducerMaxTicks();
+	// DEFER-DRAIN: KYTY_DEFERRED_DRAIN_BUDGET (default 8, clamped 0..64;
+	// 0 disables the frame-boundary drain). Parsed once in pipelineCache.cpp.
+	[[nodiscard]] static size_t              DeferredDrainBudget();
+	// Drain for an already-resolved frame key (0 = identity unavailable).
+	// Called from BeginSyncFrameWait after m_sync_budget_mutex is released;
+	// never call with that mutex held. Runs at most once per distinct
+	// non-zero key; key 0 runs at most once per call. The in-progress flag
+	// (set under the mutex, cleared after TakeReadyDeferredProducers, which
+	// re-enters BeginSyncFrameWait) makes the nested hook a lock-free no-op.
+	void                                   DrainDeferredProducersForFrame(uint64_t frame_key);
+	std::unordered_map<DeferredProducerKey, DeferredProducer, DeferredProducerKeyHash>
+	                                         m_deferred_producers;
+	uint64_t                                 m_deferred_tick             = 0;
+	uint64_t                                 m_deferred_frame_key        = 0;
+	// Tick of the last full prune (DEFER-FIX/M3); UINT64_MAX until the
+	// first prune so the first call always runs.
+	uint64_t                                 m_deferred_last_prune_tick  = UINT64_MAX;
+	std::atomic<uint64_t>                    m_deferred_queued {0}, m_deferred_dropped {0},
+	                                             m_deferred_expired {0}, m_deferred_released {0},
+	                                             m_deferred_replayed {0}, m_deferred_marked_ready {0};
+	std::atomic<size_t>                      m_deferred_live {0};
+	// DEFER-DRAIN once-per-frame state. Updated under m_sync_budget_mutex;
+	// atomic so the already-drained / drain-in-progress cases are lock-free
+	// O(1) skips on every BeginSyncFrameWait call.
+	std::atomic<uint64_t>                    m_deferred_drain_frame_key {0};
+	std::atomic<bool>                        m_deferred_drain_in_progress {false};
+	uint64_t                               AdvanceDeferredTickLocked(uint64_t frame_key);
+	[[nodiscard]] bool                       DeferredPipelinePresentLocked(uint64_t module_id) const;
+	[[nodiscard]] bool                       DeferredExpiredLocked(const DeferredProducer& entry,
+	                                                                 uint64_t tick) const;
+	// Erases tick-expired entries (m_sync_budget_mutex held); returns them
+	// for throttled logging after unlocking.
+	[[nodiscard]] std::vector<DeferredProducer> PruneExpiredDeferredLocked(uint64_t tick);
+	// Queue/refresh one entry (mutex held). `evicted` counts LRU drops.
+	[[nodiscard]] bool                       NoteDeferredProducerLocked(
+	                                            uint64_t shader_hash, uint64_t producer_module,
+	                                            std::span<const std::pair<uint64_t, uint64_t>> ranges,
+	                                            uint64_t frame_key, uint64_t tick, uint32_t& evicted);
+	// Shared deferred-entry match (DEFER-FIX/M6): the one predicate for
+	// Mark transitions, replay count+erase, and Want scans. Exact
+	// (hash,module) keying when both query ids are non-zero; a zero
+	// query id is a wildcard for that axis only (hash-only (hash,0)
+	// matches any module for the hash; module-only (0,module) matches
+	// any hash for the module); both zero matches nothing. Stored
+	// (hash,0)/(0,module) entries therefore match only wildcard queries
+	// on their zero axis; an exact (both non-zero) query never matches
+	// a stored entry that has a zero on either axis.
+	[[nodiscard]] static bool              DeferredProducerMatches(uint64_t entry_hash, uint64_t entry_module,
+	                                                                 uint64_t query_hash, uint64_t query_module);
+	// Install-time transition only (B1): PendingCompile -> ReadyToReplay
+	// for matching entries; never erases entries or skipped ranges.
+	uint32_t                               MarkProducerReadyLocked(uint64_t shader_hash, uint64_t producer_module);
+	void                                   LogDeferredExpired(const std::vector<DeferredProducer>& expired,
+	                                                           uint64_t max_ticks);
+	void                                   LogDeferredEvicted(uint32_t evicted, size_t capacity);
 	std::chrono::steady_clock::time_point m_use_logged {};
 	std::optional<std::stop_callback<std::function<void()>>> m_cancel_on_stop;
 	bool m_compile_workers_stopped = false;

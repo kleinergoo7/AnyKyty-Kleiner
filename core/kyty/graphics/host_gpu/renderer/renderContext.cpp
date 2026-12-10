@@ -1783,6 +1783,28 @@ void RenderContext::RunGarbageCollector() {
 			m_indirect_write_tables.NoteWrites(pages);
 		});
 		m_command_scheduler.DeferOperation([this] { m_buffer_cache.EndIndirectWrites(); });
+		// S3: RunGarbageCollector below evicts/gives back blocks in this same
+		// pass, and the F2 pin test reads the registration this scan performs
+		// (BufferCache-level NoteGpuWrites + NoteWrites above). Force the
+		// just-queued scan to run now instead of at a later Pop: Wait submits
+		// the current tick before waiting (the discipline Process with
+		// before_eviction=true uses), then Pop runs the freed deferred scan
+		// and EndIndirectWrites inline, in FIFO order. FaultManager has no
+		// BufferCache-level accessor and bufferCache.* is main-owned, so this
+		// forces the existing async drain through the scheduler; the
+		// FaultManager::ProcessWriteBufferBeforeEviction sync mode is for
+		// main's BufferCache wrapper (PaceGuestMirror path). In a deferred
+		// operation waiting would be unsafe, so registration stays async.
+		if (m_command_scheduler.Active() && m_command_scheduler.Recording() &&
+		    !CommandScheduler::InDeferredOperation()) {
+			m_command_scheduler.Wait(m_command_scheduler.CurrentTick());
+			m_command_scheduler.PopPendingOperations();
+		}
+	} else if (!CommandScheduler::InDeferredOperation()) {
+		// No new writes since the last drain, but an earlier GC's deferred
+		// scan may still be queued; running already-free pending operations
+		// here (no wait) registers it before eviction if its tick completed.
+		m_command_scheduler.PopPendingOperations();
 	}
 	m_texture_cache.ProcessDownloadImages();
 	m_texture_cache.RunGarbageCollector();

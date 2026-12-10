@@ -1476,6 +1476,14 @@ bool PipelineCache::QueueLateCompute(const ShaderModule& module) {
 		std::scoped_lock lock(m_async_mutex);
 		if (m_claimed_compute.contains(module.id) || m_async_pending_compute.contains(module.id)) return true;
 	}
+	// DEFER-EXEC: a live deferred producer bypasses the large-compute FIFO
+	// below; returning false lets the caller compile it on the foreground
+	// path instead of queueing it and skipping this dispatch. No lock is
+	// held here, satisfying WantDeferredCompute's precondition (it resolves
+	// BeginSyncFrameWait, which takes m_sync_budget_mutex, before taking
+	// that mutex itself). Exact (hash, module) first; the module-only form
+	// also matches entries noted without a hash.
+	if (WantDeferredCompute(module.info.shader_hash, module.id) || WantDeferredCompute(module.id)) return false;
 	{
 		std::scoped_lock lock(state.mutex);
 		if (state.HoldsLargeCompute(module.id) || state.large_compute_running.contains(module.id)) return true;
@@ -1490,6 +1498,14 @@ bool PipelineCache::QueueLateCompute(const ShaderModule& module) {
 
 bool PipelineCache::WantManifestCompute(uint64_t module_id) {
 	if (m_manifest == nullptr) return false;
+	// DEFER-EXEC: a live deferred producer outranks manifest promotion and
+	// large-FIFO demand. Checked before state.mutex; no demand token is
+	// minted because a deferred hit alone does not prove a manifest job
+	// exists for this module to consume it. Callers never hold
+	// m_sync_budget_mutex here (WantDeferredCompute resolves
+	// BeginSyncFrameWait before taking it); callers holding m_async_mutex
+	// keep the established m_async_mutex -> m_sync_budget_mutex order.
+	if (WantDeferredCompute(module_id)) return true;
 	auto&            state = *m_manifest;
 	std::scoped_lock lock(state.mutex);
 	const auto       want = state.compute_promotion.Ask(module_id);

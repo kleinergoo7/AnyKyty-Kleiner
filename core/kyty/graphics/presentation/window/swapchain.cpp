@@ -33,6 +33,8 @@
 #include "graphics/native_backend/backend/vulkanBackend.h"
 #include "graphics/native_backend/resourceBroker/resourceBroker.h"
 #include "graphics/native_backend/production/productionBroker.h"
+#include "graphics/native_backend/production/templateStore.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 
 #include <algorithm>
 #include <array>
@@ -469,8 +471,9 @@ public:
 	[[nodiscard]] Status CheckExtent() const;
 	[[nodiscard]] Status AcquireNextImage(CommandScheduler& scheduler, bool repeat);
 	[[nodiscard]] bool   PrepareSystemOverlay();
-	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
-	                               const Presenter::Layer& overlay, bool draw_system_overlay);
+	void     RecordPresentCommands(CommandScheduler& scheduler, CommandBuffer& command,
+	                               Presenter::Frame* source, const Presenter::Layer& overlay,
+	                               bool draw_system_overlay);
 	uint64_t Submit(CommandScheduler& scheduler);
 	[[nodiscard]] Status Present(bool repeat = false);
 	bool RecordCapture(CommandBuffer& command, uint64_t frame) {
@@ -507,6 +510,14 @@ private:
 	void DrawLayer(vk::CommandBuffer command, const Presenter::Layer& layer,
 	               const vk::Rect2D& rect);
 	bool NativeCompositeEnsure();
+	// SWAP-S2: borrowed-stack revalidation, per-backing destroy sequence
+	// (Invalidate -> Unregister -> Prune, BROKER_INTEGRATION section D) and
+	// stale-handle refresh-once helpers for NativeCompositeState.
+	[[nodiscard]] bool NativeCompositeBorrowedStackCurrent();
+	void               NativeCompositeDestroyBacking(uint64_t backing_id);
+	bool               NativeCompositeRefreshEntry(uint64_t vaddr, const char* name, uint64_t& backing_id,
+	                                               NativeBackend::ResourceHandle& handle);
+	bool               NativeCompositeRefreshStaleHandles();
 
 	WindowContext&   m_window;
 	PresentCapture   m_capture;
@@ -550,12 +561,55 @@ private:
 	// Experimental RAGE-native composite PoC (Phase 2, COMPOSITE_POC.md §3):
 	// env-gated (KYTY_NATIVE_BACKEND_COMPOSITE), plain-blit arm only, frozen
 	// path untouched on any failure. Lazily created on first eligible frame.
+	// SWAP-S2: sentinel guest ranges that never pass through BufferCache, so
+	// no BufferCache destroy site notifies the broker about them; the
+	// lifetimes of these registrations are owned here (Destroy/refresh).
+	static constexpr uint64_t kNativeCompositeSrcVaddr   = 0xB100000000ull;
+	static constexpr uint64_t kNativeCompositeDstVaddr   = 0xB200000000ull;
+	static constexpr uint64_t kNativeCompositeDstStride  = 16ull << 20;
+	static constexpr uint64_t kNativeCompositeRangeSize  = 64ull << 20;
 	struct NativeCompositeState {
 		// Shared production stack borrowed from RenderContext when available;
 		// owned_stack keeps the fallback stack alive otherwise.
+		// borrowed_stack is the borrowed ProductionBrokerStack* (nullptr on
+		// the owned path); backing/broker are raw pointers into whichever
+		// stack is in use and are revalidated against the current
+		// RenderContext stack on entry (SWAP-S2/BROKER-S1 pattern) before
+		// any use, because the borrowed stack can die while this state
+		// survives (RenderContext replaced underneath a live presenter).
 		std::unique_ptr<NativeBackend::ProductionBrokerStack>   owned_stack;
+		NativeBackend::ProductionBrokerStack*                   borrowed_stack = nullptr;
 		NativeBackend::MemoryTrackerBackingStore*               backing = nullptr;
 		NativeBackend::ResourceBroker*                          broker = nullptr;
+		// SWAP-S3: snapshot of the adopted stack's timeline_valid() at
+		// adoption (borrowed: shared->timeline_valid(); owned fallback:
+		// owned_stack->timeline_valid()). Recorded only: timeline validity
+		// never gates adoption itself (the owned fallback is
+		// timeline-invalid yet valid() and arms today, and no handoff is
+		// armed in the composite path). It is the fail-closed gate point
+		// for any future SignalPoint/WaitFor/AcceptHandoff mapping; see
+		// NativeCompositeTimelineUsable() and the adoption site in
+		// NativeCompositeEnsure(). Refreshed (value only) by
+		// NativeCompositeBorrowedStackCurrent() once stack identity is
+		// verified; cleared with borrowed_stack on state reset/teardown.
+		bool                                                      timeline_usable = false;
+		// LIFETIME-M3: VkDevice the backend/pool/sampler were built for
+		// (VK_NULL_HANDLE = none), part of the adoption identity
+		// revalidated in NativeCompositeBorrowedStackCurrent(): a
+		// backend built for a previous VkDevice must never be destroyed
+		// or dereferenced through the current one. Set once at adoption
+		// from m_window.graphic_ctx.device (both borrowed and owned
+		// arms converge on the same creating device) before the backend
+		// is constructed, so every failure path that retains a backend
+		// also retains its creating-device tag.
+		VkDevice                                                  device_tag = VK_NULL_HANDLE; // LIFETIME-M3
+		// SWAP-TEMPLATE: template store owned by this state (not by the
+		// RenderContext stack) on both borrowed- and owned-stack paths.
+		// Declared before `backend` so state reset destroys the backend
+		// first (reverse declaration order) and the store it borrows
+		// outlives every backend use. A later shared-store variant can
+		// replace this member with a pointer to one shared instance.
+		NativeBackend::TemplateStore                              template_store;
 		std::unique_ptr<NativeBackend::VulkanBackend>             backend;
 		NativeBackend::CompositePipeline                          pipeline{};
 		bool                                                   failed = false;
@@ -568,6 +622,13 @@ private:
 		vk::Sampler                                            sampler = nullptr;
 	};
 	std::unique_ptr<NativeCompositeState> m_native_composite;
+	// SWAP-S3: the single gate for any future handoff arming on the
+	// composite path. Callers must fail closed when this is false; today
+	// no handoff exists here, so it is consulted only at adoption (to
+	// log broker-only mode) and deliberately not an adoption condition.
+	[[nodiscard]] static bool NativeCompositeTimelineUsable(const NativeCompositeState& state) noexcept {
+		return state.timeline_usable;
+	}
 	vk::DescriptorSetLayout        m_fsr_descriptors     = nullptr;
 	vk::PipelineLayout             m_easu_layout         = nullptr;
 	vk::Pipeline                   m_easu_pipeline       = nullptr;
@@ -849,7 +910,7 @@ void Swapchain::ReleaseRetired() {
 
 void Swapchain::Destroy(bool wait_queue) {
 	if (m_handle == nullptr && m_image_acquired.empty() && m_render_complete.empty() &&
-	    m_image_views.empty()) {
+	    m_image_views.empty() && m_native_composite == nullptr) { // LIFETIME-M3 (m4): retained native state always gets teardown below
 		return;
 	}
 	auto& graphics = m_window.graphic_ctx;
@@ -868,9 +929,47 @@ void Swapchain::Destroy(bool wait_queue) {
 	}
 	if (m_native_composite != nullptr) {
 		auto& native = *m_native_composite;
-		if (native.backend != nullptr) native.backend->DestroyCompositePipeline(native.pipeline);
-		if (native.pool != nullptr) graphics.device.destroyDescriptorPool(native.pool, nullptr);
-		if (native.sampler != nullptr) graphics.device.destroySampler(native.sampler, nullptr);
+		// LIFETIME-FIX3 MAJOR-2: branch on the creating device exactly as
+		// NativeCompositeBorrowedStackCurrent()/Ensure do (same cast
+		// compare). Same device: destroy through the current device as
+		// before. Different device: the backend/pool/sampler belong to a
+		// dead VkDevice -- destroying them through graphics.device (or
+		// letting ~VulkanBackend run at the reset below) is invalid.
+		if (native.device_tag == static_cast<VkDevice>(graphics.device)) { // LIFETIME-FIX3 MAJOR-2: same device -- destroy as today
+			if (native.backend != nullptr) native.backend->DestroyCompositePipeline(native.pipeline);
+			if (native.pool != nullptr) graphics.device.destroyDescriptorPool(native.pool, nullptr);
+			if (native.sampler != nullptr) graphics.device.destroySampler(native.sampler, nullptr);
+		} else { // LIFETIME-FIX3 MAJOR-2: different (dead) device -- skip ALL Vulkan destroys (mirror Ensure detach)
+			// LIFETIME-FIX3 MAJOR-2: release() leaks the backend
+			// intentionally BEFORE the reset below, so ~VulkanBackend
+			// cannot run DestroyCompositePipeline on the dead device
+			// (same accepted-cost leak as Ensure). The Vulkan fields are
+			// nulled without destroying them; the backing-id calls below
+			// are kept in both branches (NativeCompositeDestroyBacking
+			// revalidates via NativeCompositeBorrowedStackCurrent, which
+			// is false on device mismatch, so they no-op here).
+			(void)native.backend.release(); // LIFETIME-FIX3 MAJOR-2: intentional leak, pre-reset (as Ensure)
+			native.pipeline = {}; // LIFETIME-FIX3 MAJOR-2: nulled without DestroyCompositePipeline (dead device)
+			native.pool     = nullptr; // LIFETIME-FIX3 MAJOR-2: nulled without destroyDescriptorPool (dead device)
+			native.sampler  = nullptr; // LIFETIME-FIX3 MAJOR-2: nulled without destroySampler (dead device)
+		} // LIFETIME-FIX3 MAJOR-2
+		// SWAP-S2: the sentinel ranges (0xB1.../0xB2...) never pass through
+		// BufferCache, so no BufferCache destroy site notifies the broker
+		// about them. Run the destroy sequence here -- this is the single
+		// teardown/resize point (~Swapchain and Recreate both land in
+		// Destroy) -- then clear the cached ids/handles. No-op when the
+		// borrowed stack is gone/replaced (NativeCompositeDestroyBacking
+		// revalidates before touching broker/backing).
+		NativeCompositeDestroyBacking(native.src_backing);
+		native.src_backing = 0;
+		native.src_handle  = {};
+		for (std::size_t i = 0; i < native.dst_backings.size(); ++i) {
+			NativeCompositeDestroyBacking(native.dst_backings[i]);
+			native.dst_backings[i] = 0;
+			if (i < native.dst_handles.size()) native.dst_handles[i] = {};
+		}
+		native.dst_backings.clear();
+		native.dst_handles.clear();
 		m_native_composite.reset();
 	}
 	MemoryTelemetry::Destroy(graphics.device, m_overlay_pipeline);
@@ -1675,27 +1774,231 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 }
 
 
+// SWAP-S2 helpers. NativeCompositeState caches raw broker/backing pointers
+// into the RenderContext production stack (or its owned fallback stack).
+// Those pointers are never dereferenced here until revalidated by pointer
+// comparison against the current stack: if the borrowed stack died or was
+// replaced, borrowed_stack/backing/broker may already dangle, so identity
+// is checked first and valid()/broker()/backing_store() are only called on
+// the current, known-live stack object (or the owned stack, which the
+// state itself keeps alive).
+bool Swapchain::NativeCompositeBorrowedStackCurrent() {
+	if (m_native_composite == nullptr) return false;
+	auto& state = *m_native_composite;
+	// LIFETIME-M3: a device mismatch makes the adoption non-current on
+	// both arms (backend/pool/sampler belong to the tagged device).
+	const bool device_current =
+	    state.device_tag == static_cast<VkDevice>(m_window.graphic_ctx.device); // LIFETIME-M3
+	if (state.borrowed_stack != nullptr) {
+		auto* shared = m_window.render_context != nullptr
+		                   ? m_window.render_context->GetNativeBroker()
+		                   : nullptr;
+		// shared == borrowed_stack implies shared is the (non-null) borrowed
+		// object; comparing shared->broker()/backing_store() against the
+		// cached raw pointers catches a same-address stack replacement.
+		const bool current = shared == state.borrowed_stack && shared->valid() && device_current && // LIFETIME-M3
+		                     state.broker == shared->broker() &&
+		                     state.backing == shared->backing_store();
+		// SWAP-S3: stack identity verified -- refresh the timeline flag
+		// (value update only). A timeline-validity change alone never
+		// makes the stack non-current, so it cannot churn recreate; it
+		// only moves the flag the future handoff gate will consult.
+		if (current) state.timeline_usable = shared->timeline_valid();
+		return current;
+	}
+	if (state.owned_stack == nullptr) return false;
+	const bool current = state.owned_stack->valid() && device_current && // LIFETIME-M3
+	                     state.broker == state.owned_stack->broker() &&
+	                     state.backing == state.owned_stack->backing_store();
+	if (current) state.timeline_usable = state.owned_stack->timeline_valid();
+	return current;
+}
+
+// Destroy sequence for one cached sentinel backing id, exactly per
+// BROKER_INTEGRATION section D (same sequence as
+// BufferCache::NotifyBrokerRangeDestroyed, but driven by the cached opaque
+// token instead of a (vaddr, size) lookup): InvalidateBackingResource ->
+// UnregisterGuestRange -> PruneDetachedOverlay. Guards: id 0 skips, a
+// stale/absent broker stack makes the whole call a no-op (the broker and
+// backing store die with their stack, so their registries die too), and a
+// null broker/backing skips only its own steps. Each step takes and
+// releases at most one leaf mutex, sequentially, never nested, and nothing
+// here calls back into Swapchain/BufferCache.
+void Swapchain::NativeCompositeDestroyBacking(uint64_t backing_id) {
+	if (backing_id == 0 || m_native_composite == nullptr) return;
+	if (!NativeCompositeBorrowedStackCurrent()) return;
+	auto& state = *m_native_composite;
+	if (state.broker != nullptr) (void)state.broker->InvalidateBackingResource(backing_id);
+	if (state.backing != nullptr) (void)state.backing->UnregisterGuestRange(backing_id);
+	if (state.broker != nullptr) (void)state.broker->PruneDetachedOverlay(backing_id);
+}
+
+// Erase-and-re-register one used entry (src or dst[m_image_index]): run the
+// destroy sequence on its cached backing id, clear the cached id/handle,
+// then register the same sentinel range afresh (the sequence unregistered
+// it, so RegisterGuestRange mints a new monotonic token instead of
+// returning the live one) and attach it. On attach failure the fresh
+// backing id stays cached (handle invalid) so teardown still unregisters
+// it; the caller falls through to the frozen path.
+bool Swapchain::NativeCompositeRefreshEntry(uint64_t vaddr, const char* name, uint64_t& backing_id,
+                                            NativeBackend::ResourceHandle& handle) {
+	if (m_native_composite == nullptr || !NativeCompositeBorrowedStackCurrent()) return false;
+	auto& state = *m_native_composite;
+	if (state.backing == nullptr || state.broker == nullptr) return false;
+	NativeCompositeDestroyBacking(backing_id);
+	backing_id = 0;
+	handle     = {};
+	NativeBackend::MemoryTrackerBackingStore::GuestRangeDescriptor descriptor{};
+	descriptor.vaddr     = vaddr;
+	descriptor.size      = kNativeCompositeRangeSize;
+	descriptor.kind      = NativeBackend::ResourceKind::Image;
+	descriptor.residency = NativeBackend::ResidencyTier::DeviceLocal;
+	descriptor.name      = name;
+	const uint64_t fresh = state.backing->RegisterGuestRange(std::move(descriptor));
+	if (fresh == 0) return false;
+	backing_id            = fresh;
+	const auto attached   = state.broker->AttachResource(fresh);
+	if (!attached) return false;
+	handle = attached.value;
+	return true;
+}
+
+// Refresh-once for the entries a composite pass actually uses (src plus
+// dst[m_image_index]). A BeginPass failure most often means a cached handle
+// went stale (overlay invalidated or backing range vanished without this
+// file being notified -- e.g. the shared stack was rebuilt under us), which
+// Lookup detects (and lazily invalidates). Refresh exactly the stale
+// entries; if neither handle looks stale the failure was something else,
+// so refresh both used entries anyway, per the SWAP-S2 spec (destroy +
+// erase + re-register once, then retry once, then fall back).
+bool Swapchain::NativeCompositeRefreshStaleHandles() {
+	if (m_native_composite == nullptr || !NativeCompositeBorrowedStackCurrent()) return false;
+	auto& state = *m_native_composite;
+	if (state.broker == nullptr || state.backing == nullptr) return false;
+	if (m_image_index >= state.dst_backings.size() || m_image_index >= state.dst_handles.size()) {
+		return false;
+	}
+	const bool src_stale = !state.src_handle.valid() || !state.broker->Lookup(state.src_handle).has_value();
+	const bool dst_stale = !state.dst_handles[m_image_index].valid() ||
+	                       !state.broker->Lookup(state.dst_handles[m_image_index]).has_value();
+	const bool refresh_src = src_stale || !dst_stale;
+	const bool refresh_dst = dst_stale || !src_stale;
+	const uint64_t dst_vaddr = kNativeCompositeDstVaddr + m_image_index * kNativeCompositeDstStride;
+	bool         ok          = true;
+	if (refresh_src) ok = NativeCompositeRefreshEntry(kNativeCompositeSrcVaddr, "native.composite.src",
+	                                                  state.src_backing, state.src_handle) && ok;
+	if (refresh_dst) ok = NativeCompositeRefreshEntry(dst_vaddr, "native.composite.dst",
+	                                                  state.dst_backings[m_image_index],
+	                                                  state.dst_handles[m_image_index]) && ok;
+	return ok;
+}
+
 bool Swapchain::NativeCompositeEnsure() {
 	if (!NativeBackend::CompositeEnabledFromEnv()) return false;
-	if (m_native_composite != nullptr) return !m_native_composite->failed;
+	if (m_native_composite != nullptr) {
+		auto& existing = *m_native_composite;
+		if (existing.failed) return false;
+		if (NativeCompositeBorrowedStackCurrent()) return true;
+		// SWAP-S2/BROKER-S1 revalidation: the cached broker/backing pointers
+		// no longer belong to the current RenderContext stack (borrowed
+		// stack replaced/destroyed underneath us), so they must not be
+		// dereferenced -- no broker destroy sequence is possible or needed
+		// (the old stack took its registries with it). Same device: tear
+		// down only the Vulkan side, exactly as Destroy() does, reset,
+		// and fall through to recreate against the current stack.
+		// Different device (LIFETIME-M3): skip every Vulkan destroy --
+		// see the else branch below.
+		auto& graphics = m_window.graphic_ctx;
+		if (existing.device_tag == static_cast<VkDevice>(graphics.device)) { // LIFETIME-M3: same device -- destroy as today, then fall through to recreate
+			if (existing.backend != nullptr) existing.backend->DestroyCompositePipeline(existing.pipeline);
+			if (existing.pool != nullptr) graphics.device.destroyDescriptorPool(existing.pool, nullptr);
+			if (existing.sampler != nullptr) graphics.device.destroySampler(existing.sampler, nullptr);
+			// SWAP-S3: clear the timeline flag with the borrowed-stack
+			// identity before the state (and the flag with it) is destroyed.
+			existing.timeline_usable = false;
+			existing.borrowed_stack  = nullptr;
+			m_native_composite.reset();
+		} else { // LIFETIME-M3: different (dead) device -- skip ALL Vulkan destroys
+			// LIFETIME-M3: release() leaks the backend intentionally
+			// (accepted cost) BEFORE any state reset, so neither this
+			// branch nor a later Destroy()/~Swapchain state reset can
+			// run ~VulkanBackend and destroy its owned composite
+			// pipeline on the dead device. The leaked backend is never
+			// dereferenced again. Vulkan fields are nulled without
+			// destroying them; the non-device aspects of the reset
+			// above are preserved (timeline flag and borrowed-stack
+			// identity cleared). failed is latched in this retained,
+			// detached state, consistent with the existing failed
+			// semantics (the existing.failed early return above and
+			// the fail() path below): this Swapchain stays on the
+			// frozen present path until Destroy() (see the
+			// LIFETIME-M3/m4 guard) resets this per-Swapchain state
+			// and a fresh state replaces it on recreate -- unlike the
+			// process-static compute/draw states, this latch is not a
+			// process-wide wedge.
+			Log::WriteToConsoleAndLog( // LIFETIME-M3
+			    "native-backend composite: disabled (stale adoption on replaced device); frozen present path unchanged\n"); // LIFETIME-M3
+			(void)existing.backend.release(); // LIFETIME-M3: intentional leak, see above
+			existing.pipeline       = {}; // LIFETIME-M3: nulled without DestroyCompositePipeline (dead device)
+			existing.pool           = nullptr; // LIFETIME-M3: nulled without destroyDescriptorPool (dead device)
+			existing.sampler        = nullptr; // LIFETIME-M3: nulled without destroySampler (dead device)
+			existing.sets.clear(); // LIFETIME-M3: descriptor-set handles dropped with the dead pool
+			existing.timeline_usable = false; // LIFETIME-M3 (SWAP-S3: cleared with borrowed_stack)
+			existing.borrowed_stack  = nullptr; // LIFETIME-M3
+			existing.backing         = nullptr; // LIFETIME-M3: detached -- never dereferenced (also nulls the borrowed-arm identity)
+			existing.broker          = nullptr; // LIFETIME-M3
+			existing.owned_stack.reset(); // LIFETIME-M3: form-3 owned stack teardown is CPU-side only (no Vulkan destroys)
+			existing.src_backing     = 0; // LIFETIME-M3: sentinel registrations die with their (dead/replaced) stack; no destroy sequence possible or needed
+			existing.src_handle      = {}; // LIFETIME-M3
+			existing.dst_backings.clear(); // LIFETIME-M3
+			existing.dst_handles.clear(); // LIFETIME-M3
+			existing.failed          = true; // LIFETIME-M3: latched in the retained detached state (existing failed semantics)
+			return false; // LIFETIME-M3: frozen present path; fresh state replaces this one on Destroy/recreate
+		} // LIFETIME-M3
+	}
 	auto state = std::make_unique<NativeCompositeState>();
 	auto fail = [&](const char* what) {
 		Log::WriteToConsoleAndLog(fmt::format("native-backend composite: disabled ({}); frozen present path unchanged\n", what));
 		state->failed = true;
+		state->timeline_usable = false; // SWAP-S3: a failed adoption never reports usable
 		m_native_composite = std::move(state);
 		return false;
 	};
 	auto& graphics = m_window.graphic_ctx;
 	const auto device = static_cast<VkDevice>(graphics.device);
+	state->device_tag = device; // LIFETIME-M3: creating device for both arms (backend below is built on exactly this device)
 	if (auto* shared = m_window.render_context ? m_window.render_context->GetNativeBroker() : nullptr;
 	    shared != nullptr && shared->valid()) {
+		state->borrowed_stack = shared;
 		state->backing = shared->backing_store();
 		state->broker = shared->broker();
+		state->timeline_usable = shared->timeline_valid(); // SWAP-S3, borrowed arm
 	} else {
 		state->owned_stack = NativeBackend::CreateProductionBrokerStack(nullptr, nullptr, nullptr);
 		if (!state->owned_stack || !state->owned_stack->valid()) return fail("broker stack");
 		state->backing = state->owned_stack->backing_store();
 		state->broker = state->owned_stack->broker();
+		// SWAP-S3, owned-fallback arm: the null-timeline form-3 stack
+		// reports timeline_valid()==false here. That is recorded, not
+		// fatal -- see the gate note below.
+		state->timeline_usable = state->owned_stack->timeline_valid();
+	}
+	// SWAP-S3: the ONE place a future handoff would arm from this state.
+	// TODO(main)/follow-up: when a SignalPoint/WaitFor/AcceptHandoff
+	// mapping is added to the composite path, gate it here on
+	// NativeCompositeTimelineUsable(*state) and fail closed (stay on
+	// the frozen/broker-only path) when it is false. No handoff is
+	// armed today, so timeline-invalid adoption proceeds (broker-only
+	// mode) and the flag is NOT added to the adoption conditions above:
+	// doing so would only fall through to the equally timeline-invalid
+	// owned fallback, which arms today.
+	if (!NativeCompositeTimelineUsable(*state)) {
+		static bool logged_timeline_unusable = false; // once per process, in-file pattern
+		if (!logged_timeline_unusable) {
+			logged_timeline_unusable = true;
+			Log::WriteToConsoleAndLog(
+			    "[kyty-native] composite broker adopted without usable timeline (broker-only mode)\n");
+		}
 	}
 	state->backend = std::make_unique<NativeBackend::VulkanBackend>(
 	    device, NativeBackend::LoadVulkanDispatch(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, device),
@@ -1703,16 +2006,16 @@ bool Swapchain::NativeCompositeEnsure() {
 	const auto register_range = [&](std::uint64_t vaddr, const char* name) {
 		NativeBackend::MemoryTrackerBackingStore::GuestRangeDescriptor descriptor{};
 		descriptor.vaddr = vaddr;
-		descriptor.size = 64ull << 20;
+		descriptor.size = kNativeCompositeRangeSize;
 		descriptor.kind = NativeBackend::ResourceKind::Image;
 		descriptor.residency = NativeBackend::ResidencyTier::DeviceLocal;
 		descriptor.name = name;
 		return state->backing->RegisterGuestRange(std::move(descriptor));
 	};
-	state->src_backing = register_range(0xB100000000ull, "native.composite.src");
+	state->src_backing = register_range(kNativeCompositeSrcVaddr, "native.composite.src");
 	if (state->src_backing == 0) return fail("source registration");
 	for (std::size_t i = 0; i < m_images.size(); ++i) {
-		const auto backing = register_range(0xB200000000ull + i * (16ull << 20), "native.composite.dst");
+		const auto backing = register_range(kNativeCompositeDstVaddr + i * kNativeCompositeDstStride, "native.composite.dst");
 		if (backing == 0) return fail("swapchain registration");
 		state->dst_backings.push_back(backing);
 	}
@@ -1730,9 +2033,112 @@ bool Swapchain::NativeCompositeEnsure() {
 	const auto props = graphics.GetPhysicalDeviceProperties();
 	desc.device_tag = fmt::format("vendor:{:x} device:{:x}", props.vendorID, props.deviceID);
 	desc.driver_tag = fmt::format("vendor:{:x} driver:{:x}", props.vendorID, props.driverVersion);
+	// SWAP-TEMPLATE: wire the state-owned template store into the fresh
+	// backend exactly once, at construction and before pipeline creation
+	// (creation is what saves templates; the backend's store fields are
+	// unsynchronized, so this is construction-time only -- the
+	// HasTemplateStore guard plus the fresh make_unique above make a
+	// second call impossible on this backend). Path: KYTY_TEMPLATE_STORE_PATH
+	// override, else a fixed name under PipelineCacheDirectory() (the same
+	// KYTY_PIPELINE_CACHE_DIR-aware helper the pipeline cache uses; the
+	// compute arm will use its own fixed name or a shared store -- keep
+	// separate files unless feature tags are aligned, since load-time
+	// stamp validation rejects a whole shared file on any mismatch).
+	// LoadFromDisk runs once here: an absent file (first run) or a
+	// corrupt/mismatched one leaves the fresh store empty and
+	// save-on-create below repopulates it; only a pre-existing file that
+	// fails to load is logged, once per process (in-file static pattern).
+	std::filesystem::path template_path; // TEMPLATE-FIX-B: hoisted so the post-create save check below can name the store path
+	if (!state->backend->HasTemplateStore()) {
+		const auto                      template_stamp    = ShaderStoreBuildStamp();
+		const char*                     template_override = std::getenv("KYTY_TEMPLATE_STORE_PATH"); // TEMPLATE-PATH
+		if (template_override != nullptr && template_override[0] != '\0') { // TEMPLATE-PATH
+			template_path = std::filesystem::path(template_override); // TEMPLATE-PATH
+			// TEMPLATE-FIX-B (M3 + minor1, composite arm): exact derivation rules for the env override --
+			//   1. Existing directory (std::filesystem::is_directory, error_code overload): the env
+			//      names a directory, so the store is "<dir>/templates.composite.bin".
+			//   2. Empty filename (trailing '/', not an existing directory): use stem "templates"
+			//      under the parent path, i.e. "<parent>/templates.composite.bin" after rule 3.
+			//   3. Otherwise already-derived iff stem == "composite" or stem ends with ".composite"
+			//      (std::string::ends_with is C++20; project sets CXX_STANDARD 20 -- TEMPLATE-FIX-B2 minor4). If not
+			//      already-derived, insert ".composite" before the final extension (append when
+			//      there is none). Substring containment is NOT used: "composite-compute.bin"
+			//      derives to "composite-compute.composite.bin" in this arm and
+			//      "composite-compute.compute.bin" in the compute arm (always distinct), while
+			//      "templates.composite.bin" stays unchanged here. Rules 1-2 fall through to
+			//      rule 3, which leaves both resulting names unchanged.
+			// TEMPLATE-FIX-B2 (minors 1-3): rule 1 also when is_directory fails with
+			//      permission_denied; rule 3 also treats extension == ".composite" as
+			//      already-derived (leading-dot files: ".store" derives once to
+			//      ".store.composite", re-feeding it stays unchanged); extension "." is
+			//      no extension ("store." -> "store.composite") and stem "." or ".."
+			//      (e.g. "foo/.") is treated as stem "templates".
+			std::error_code template_dir_error; // TEMPLATE-FIX-B
+			const bool template_is_dir = std::filesystem::is_directory(template_path, template_dir_error); // TEMPLATE-FIX-B2 (minor1)
+			if (template_is_dir || template_dir_error == std::errc::permission_denied) { // TEMPLATE-FIX-B2 (minor1: permission-denied counts as directory; other errors fall through)
+				template_path /= "templates.composite.bin"; // TEMPLATE-FIX-B
+			} else if (template_path.filename().empty()) { // TEMPLATE-FIX-B
+				template_path = template_path.parent_path() / "templates.bin"; // TEMPLATE-FIX-B
+			} // TEMPLATE-FIX-B
+			{ // TEMPLATE-FIX-B rule 3 (stem-suffix derivation); TEMPLATE-FIX-B2 (minors 2-4)
+				const std::string suffix_str     = ".composite"; // TEMPLATE-FIX-B
+				const std::string raw_stem_str   = template_path.stem().string(); // TEMPLATE-FIX-B2 (minor3)
+				const std::string stem_str       = (raw_stem_str == "." || raw_stem_str == "..") ? "templates" : raw_stem_str; // TEMPLATE-FIX-B2 (minor3: degenerate stem "."/".." -> "templates")
+				const std::string extension_str  = template_path.extension().string(); // TEMPLATE-FIX-B2 (minors 2-3)
+				const bool        already_derived = // TEMPLATE-FIX-B2 (minors 2+4)
+				    stem_str == "composite" || // TEMPLATE-FIX-B
+				    stem_str.ends_with(suffix_str) || // TEMPLATE-FIX-B2 (minor4: C++20 ends_with, safe for short stems; == check above still needed for stem==arm)
+				    extension_str == suffix_str; // TEMPLATE-FIX-B2 (minor2: leading-dot filename whose extension is the suffix, e.g. ".store.composite", stays unchanged)
+				if (!already_derived) // TEMPLATE-FIX-B
+					template_path = template_path.parent_path() / // TEMPLATE-FIX-B
+					                (stem_str + suffix_str + (extension_str == "." ? std::string{} : extension_str)); // TEMPLATE-FIX-B2 (minor3: trailing-dot extension "." is no extension)
+			} // TEMPLATE-FIX-B
+		} else { // TEMPLATE-PATH
+			template_path = PipelineCacheDirectory() / "native-composite-templates.bin"; // TEMPLATE-PATH
+		} // TEMPLATE-PATH
+		if (template_path.has_parent_path()) {
+			std::error_code ignored;
+			std::filesystem::create_directories(template_path.parent_path(), ignored);
+		}
+		NativeBackend::TemplateStoreExpectations expectations{};
+		expectations.device_tag          = desc.device_tag;
+		expectations.driver_tag          = desc.driver_tag;
+		expectations.feature_set_tag     = desc.feature_set_tag;
+		expectations.feature_set_version = desc.feature_set_version;
+		expectations.recompiler_stamp    = template_stamp;
+		std::error_code exists_error;
+		const bool      template_file_existed = std::filesystem::exists(template_path, exists_error);
+		if (const auto loaded = state->template_store.LoadFromDisk(template_path, expectations);
+		    !loaded.ok && template_file_existed) {
+			static bool logged_template_load_failure = false;
+			if (!logged_template_load_failure) {
+				logged_template_load_failure = true;
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "native-backend composite: template store load failed ({}); starting empty, frozen composite path unchanged\n",
+				    loaded.mismatches.empty() ? std::string{"<no mismatch detail>"}
+				                              : NativeBackend::DescribeTemplateStoreMismatch(loaded.mismatches.front())));
+			}
+		}
+		state->backend->SetTemplateStore(&state->template_store, template_path, template_stamp);
+	}
 	const auto created = state->backend->CreateCompositePipeline(desc);
 	if (!created) return fail("pipeline creation");
 	state->pipeline = created.value;
+	// TEMPLATE-FIX-B (minor2): a template-store save failure during pipeline creation is
+	// otherwise silent (creation still succeeds by backend design); surface it once per
+	// process for this arm, naming the store path. No behavior change otherwise.
+	if (state->backend->HasTemplateStore() && !template_path.empty() && // TEMPLATE-FIX-B
+	    !state->backend->LastTemplateStoreSave().ok) {                     // TEMPLATE-FIX-B
+		static std::atomic<bool> logged_template_save_failure = false; // TEMPLATE-FIX-B2 (minor5: atomic once-log, mirror vulkanBackend.cpp:144)
+		if (!logged_template_save_failure.exchange(true, std::memory_order_relaxed)) { // TEMPLATE-FIX-B2 (minor5)
+			const auto& save_result = state->backend->LastTemplateStoreSave(); // TEMPLATE-FIX-B
+			Log::WriteToConsoleAndLog(fmt::format(        // TEMPLATE-FIX-B
+			    "native-backend composite: template store save failed ({}); templates not persisted to {}, native composite path unchanged\n", // TEMPLATE-FIX-B
+			    save_result.mismatches.empty() ? std::string{"<no mismatch detail>"} // TEMPLATE-FIX-B
+			                                   : NativeBackend::DescribeTemplateStoreMismatch(save_result.mismatches.front()), // TEMPLATE-FIX-B
+			    template_path.string())); // TEMPLATE-FIX-B
+		} // TEMPLATE-FIX-B
+	} // TEMPLATE-FIX-B
 	vk::SamplerCreateInfo sampler_info {};
 	sampler_info.magFilter = vk::Filter::eLinear;
 	sampler_info.minFilter = vk::Filter::eLinear;
@@ -1766,8 +2172,9 @@ bool Swapchain::NativeCompositeEnsure() {
 	return true;
 }
 
-void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
-                                      const Presenter::Layer& overlay, bool draw_system_overlay) {
+void Swapchain::RecordPresentCommands(CommandScheduler& scheduler, CommandBuffer& command,
+                                      Presenter::Frame* source, const Presenter::Layer& overlay,
+                                      bool draw_system_overlay) {
 	command.InvalidateDynamicState();
 	auto       vk_command      = command.Handle();
 	const bool convert_source =
@@ -1809,18 +2216,38 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		                vk::AccessFlagBits2::eShaderRead);
 		NativeBackend::PassDesc pass_desc {};
 		pass_desc.id = {1};
-		pass_desc.usages = {
-		    {native.src_handle, NativeBackend::AccessMode::Read, NativeBackend::PipelineStageAbstract::FragmentShader},
-		    {native.dst_handles[m_image_index], NativeBackend::AccessMode::Write,
-		     NativeBackend::PipelineStageAbstract::ColorAttachmentOutput}};
-		if (native.backend->BeginPass(pass_desc)) {
+		// SWAP-S2 stale-handle guard: BeginPass internally Acquires the
+		// declared handles, so its failure with cached handles means a
+		// handle may be stale. Destroy-sequence + erase + re-register the
+		// used entries (src, dst[m_image_index]) exactly once and retry
+		// BeginPass once (pass_desc.usages is rebuilt from the refreshed
+		// handles); only a second failure -- or a failed refresh -- falls
+		// through. A RecordCompositeDraw failure after a successful
+		// BeginPass is not an acquire failure: EndPass already ran, so it
+		// takes the existing fall-through with no retry, as before. On
+		// the first-try success path the recorded calls are unchanged.
+		for (int attempt = 0; attempt < 2; ++attempt) {
+			pass_desc.usages = {
+			    {native.src_handle, NativeBackend::AccessMode::Read, NativeBackend::PipelineStageAbstract::FragmentShader},
+			    {native.dst_handles[m_image_index], NativeBackend::AccessMode::Write,
+			     NativeBackend::PipelineStageAbstract::ColorAttachmentOutput}};
+			if (!native.backend->BeginPass(pass_desc)) {
+				if (attempt == 0 && NativeCompositeRefreshStaleHandles()) continue;
+				break;
+			}
 			const auto recorded = native.backend->RecordCompositeDraw(
 			    static_cast<VkCommandBuffer>(vk_command.Direct()), native.pipeline,
 			    {m_images[m_image_index], m_image_views[m_image_index], VK_IMAGE_LAYOUT_UNDEFINED,
 			     VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, m_extent.width, m_extent.height,
 			     static_cast<VkDescriptorSet>(native.sets[m_image_index])});
 			native.backend->EndPass();
-			if (recorded) return;
+			if (recorded) {
+				// PM4-elim: mark this scheduler's next QueueSubmit (the
+				// present submit that immediately follows) as native.
+				scheduler.NoteNativeComposite();
+				return;
+			}
+			break;
 		}
 		// Fall through: nothing was recorded on the failure paths above and
 		// the source transit is layout-safe for the frozen path below.
@@ -2256,7 +2683,7 @@ bool Presenter::Impl::Present(bool (*flip_ready)(void*), void* context, uint64_t
 			        ) &&
 			       swapchain.PrepareSystemOverlay();
 		}();
-		swapchain.RecordPresentCommands(command, layers[0].frame, layers[1],
+		swapchain.RecordPresentCommands(present_scheduler, command, layers[0].frame, layers[1],
 		                                draw_system_overlay);
 		const bool capturing = frame_number != 0 && swapchain.RecordCapture(command, frame_number);
 		const auto tick = swapchain.Submit(present_scheduler);

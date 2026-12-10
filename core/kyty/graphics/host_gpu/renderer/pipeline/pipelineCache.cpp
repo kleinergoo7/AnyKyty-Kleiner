@@ -71,6 +71,7 @@
 #include <cstring>
 #include <deque>
 #include <fmt/format.h>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -1977,8 +1978,16 @@ bool PipelineCache::CanCoverEmptyComputePipeline(const ShaderModule& empty, cons
 
 void PipelineCache::NoteInstalledComputeReady(uint64_t module_id, const Pipeline& pipeline) {
 	if (!pipeline.pipeline || !pipeline.pipeline_layout) return;
-	std::lock_guard lock(m_async_mutex);
-	m_installed_compute_ready.insert(module_id);
+	{
+		std::lock_guard lock(m_async_mutex);
+		m_installed_compute_ready.insert(module_id);
+	}
+	// DEFER-EXEC: single funnel for compute pipeline appearance (foreground
+	// install, binary probe, abandoned harvest). Transition matching
+	// deferred entries to ReadyToReplay by module (B1: no erase, no
+	// skipped-range release here); taken AFTER releasing
+	// m_async_mutex -- sequential, not nested under it.
+	(void)MarkProducerReadyByModule(module_id);
 }
 
 thread_local ComputeServeMiss t_compute_serve_miss;
@@ -5131,7 +5140,12 @@ PipelineCache::SyncFrameBegin PipelineCache::BeginSyncFrameWait(std::chrono::ste
                                                                 int64_t budget_ms_override) {
 	const auto budget = budget_ms_override >= 0 ? std::chrono::milliseconds {budget_ms_override}
 	                                            : SyncFrameBudgetMs();
-	if (budget.count() == 0) return {};
+	if (budget.count() == 0) {
+		// No frame identity on this axis: the DEFER-DRAIN hook still runs
+		// (once per call, key 0) behind its empty-queue fast path.
+		DrainDeferredProducersForFrame(0);
+		return {};
+	}
 	// Frame identity, in preference order: guest flip number (constant within
 	// a frame, changes at the flip), FrameProfile open frame (only while
 	// profiling), else a serialised window anchored at the first sync wait
@@ -5139,6 +5153,8 @@ PipelineCache::SyncFrameBegin PipelineCache::BeginSyncFrameWait(std::chrono::ste
 	constexpr uint64_t FlipTag     = uint64_t {1} << 63u;
 	constexpr uint64_t ProfileTag  = uint64_t {1} << 62u;
 	constexpr uint64_t FallbackTag = uint64_t {1} << 61u;
+	SyncFrameBegin     begin;
+	{
 	std::scoped_lock   lock(m_sync_budget_mutex);
 	uint64_t           key = 0;
 #if defined(ANYPS5_KYTY)
@@ -5169,10 +5185,17 @@ PipelineCache::SyncFrameBegin PipelineCache::BeginSyncFrameWait(std::chrono::ste
 	const auto already_ms = static_cast<int64_t>(
 	    std::chrono::duration_cast<std::chrono::milliseconds>(m_sync_frame_waited).count());
 	const auto remaining = std::max<int64_t>(budget.count() - already_ms, 0);
-	return {.frame_key = key,
-	        .already_ms = already_ms,
-	        .budget_ms = budget.count(),
-	        .deadline = now + std::chrono::milliseconds {remaining}};
+	begin                = SyncFrameBegin {.frame_key = key,
+	                                         .already_ms = already_ms,
+	                                         .budget_ms = budget.count(),
+	                                         .deadline = now + std::chrono::milliseconds {remaining}};
+	}  // m_sync_budget_mutex released: frame identity is resolved, so the
+	   // DEFER-DRAIN hook may re-enter the queue domain safely (its
+	   // TakeReadyDeferredProducers calls back into this function; the
+	   // in-progress flag makes that nested hook a no-op). Draining inside
+	   // the lock above would deadlock on the non-recursive mutex.
+	DrainDeferredProducersForFrame(begin.frame_key);
+	return begin;
 }
 
 void PipelineCache::DebitSyncFrameWait(uint64_t frame_key, std::chrono::steady_clock::time_point from,
@@ -5324,9 +5347,18 @@ void PipelineCache::NoteProducerSkipped(std::span<const std::pair<uint64_t, uint
 	const uint64_t frame_key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key;
 	if (frame_key == 0) return;
 	std::vector<uint64_t> capped;
+	// DEFER-EXEC: auto-note the deferred queue under the same lock/run so
+	// every existing registration site queues prioritized compilation
+	// without call-site changes (consumers stay dep-blocked meanwhile).
+	std::vector<DeferredProducer> deferred_expired;
+	uint32_t                      deferred_evicted = 0;
 	{
 		std::scoped_lock lock(m_sync_budget_mutex);
 		capped = PruneSkippedProducersLocked(frame_key);
+		const uint64_t tick = AdvanceDeferredTickLocked(frame_key);
+		deferred_expired    = PruneExpiredDeferredLocked(tick);
+		(void)NoteDeferredProducerLocked(producer_hash, producer_module, ranges, frame_key, tick,
+		                                 deferred_evicted);
 		const uint64_t flip = SkippedProducerFlipOf(frame_key);
 		for (const auto& [address, size]: ranges) {
 			if (size == 0) continue;
@@ -5350,6 +5382,8 @@ void PipelineCache::NoteProducerSkipped(std::span<const std::pair<uint64_t, uint
 		}
 	}
 	LogSkippedProducerCapExpiry(capped, SkippedProducerMaxFlips);
+	LogDeferredExpired(deferred_expired, DeferredProducerMaxTicks());
+	LogDeferredEvicted(deferred_evicted, DeferredProducerCapacity());
 }
 
 bool PipelineCache::SkippedProducerIntersects(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
@@ -5375,6 +5409,509 @@ bool PipelineCache::SkippedProducerIntersects(std::span<const std::pair<uint64_t
 	}
 	LogSkippedProducerCapExpiry(capped, SkippedProducerMaxFlips);
 	return blocked;
+}
+
+// DEFER-REPLAY: additive sibling of SkippedProducerIntersects above (bool
+// version unchanged). Same early returns, lock, and prune path; collects
+// every distinct intersecting (producer_hash, producer_module) key instead
+// of stopping at the first hit.
+std::vector<std::pair<uint64_t, uint64_t>> PipelineCache::SkippedProducerKeysIntersecting(
+    std::span<const std::pair<uint64_t, uint64_t>> ranges) {
+	std::vector<std::pair<uint64_t, uint64_t>> keys;
+	if (ranges.empty() || !DepBlockEnabled()) return keys;
+	const uint64_t frame_key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key;
+	if (frame_key == 0) return keys;
+	std::vector<uint64_t> capped;
+	{
+		std::scoped_lock lock(m_sync_budget_mutex);
+		capped = PruneSkippedProducersLocked(frame_key);
+		for (const auto& [address, size]: ranges) {
+			if (size == 0 || address > UINT64_MAX - size) continue;
+			const uint64_t end = address + size;
+			for (const auto& entry: m_skipped_producer_ranges) {
+				if (address < entry.address + entry.size && entry.address < end) {
+					const std::pair<uint64_t, uint64_t> key {entry.producer_hash, entry.producer_module};
+					if (std::ranges::find(keys, key) == keys.end()) keys.push_back(key);
+				}
+			}
+		}
+	}
+	LogSkippedProducerCapExpiry(capped, SkippedProducerMaxFlips);
+	return keys;
+}
+
+// ---------------------------------------------------------------------
+// DEFER-EXEC deferred-producer queue (see pipelineCache.h). Queue state
+// is guarded by m_sync_budget_mutex, mirroring the Workstream-B registry
+// above; no new lock, no lock-order change. The real nested edge is
+// m_async_mutex -> m_sync_budget_mutex via Want*: GetComputePipeline
+// holds m_async_mutex while calling WantManifestCompute ->
+// WantDeferredCompute (which resolves BeginSyncFrameWait, then takes
+// m_sync_budget_mutex). NoteInstalledComputeReady is NOT that edge: it
+// releases m_async_mutex before calling MarkProducerReadyByModule, a
+// sequential (non-nested) acquisition.
+size_t PipelineCache::DeferredProducerCapacity() {
+	static const size_t capacity = [] {
+		const char* value = std::getenv("KYTY_DEFERRED_PRODUCER_MAX_ENTRIES");
+		if (value == nullptr || value[0] == '\0') return size_t {4096};
+		char*               end      = nullptr;
+		const auto          parsed   = std::strtoull(value, &end, 10);
+		constexpr unsigned long long maxValue = 65536;
+		if (end == value || *end != '\0' || parsed < 16 || parsed > maxValue) {
+			PipelineCacheLog("deferred producer queue: ignoring KYTY_DEFERRED_PRODUCER_MAX_ENTRIES={} "
+			                 "(expected 16..{}), using 4096",
+			                 value, maxValue);
+			return size_t {4096};
+		}
+		return static_cast<size_t>(parsed);
+	}();
+	return capacity;
+}
+
+uint64_t PipelineCache::DeferredProducerMaxTicks() {
+	static const uint64_t max_ticks = [] {
+		const char* value = std::getenv("KYTY_DEFERRED_PRODUCER_MAX_TICKS");
+		if (value == nullptr || value[0] == '\0') return uint64_t {SkippedProducerMaxFlips};
+		char*               end      = nullptr;
+		const auto          parsed   = std::strtoull(value, &end, 10);
+		constexpr unsigned long long maxValue = 1000000;
+		if (end == value || *end != '\0' || parsed > maxValue) {
+			PipelineCacheLog("deferred producer queue: ignoring KYTY_DEFERRED_PRODUCER_MAX_TICKS={} "
+			                 "(expected 0..{}), using {}",
+			                 value, maxValue, SkippedProducerMaxFlips);
+			return uint64_t {SkippedProducerMaxFlips};
+		}
+		return static_cast<uint64_t>(parsed);
+	}();
+	return max_ticks;
+}
+
+size_t PipelineCache::DeferredDrainBudget() {
+	// Parsed once: KYTY_DEFERRED_DRAIN_BUDGET (default 8; 0 disables the
+	// frame-boundary drain; valid values are clamped to 64).
+	static const size_t budget = [] {
+		const char* value = std::getenv("KYTY_DEFERRED_DRAIN_BUDGET");
+		if (value == nullptr || value[0] == '\0') return size_t {8};
+		char*               end    = nullptr;
+		const auto          parsed = std::strtoull(value, &end, 10);
+		if (end == value || *end != '\0' || value[0] == '-') {
+			PipelineCacheLog("deferred producer drain: ignoring KYTY_DEFERRED_DRAIN_BUDGET={} "
+			                 "(expected 0..64), using 8",
+			                 value);
+			return size_t {8};
+		}
+		return static_cast<size_t>(std::min<unsigned long long>(parsed, 64));
+	}();
+	return budget;
+}
+
+uint64_t PipelineCache::AdvanceDeferredTickLocked(uint64_t frame_key) {
+	if (frame_key != 0 && frame_key != m_deferred_frame_key) {
+		m_deferred_frame_key = frame_key;
+		++m_deferred_tick;
+	}
+	return m_deferred_tick;
+}
+
+bool PipelineCache::DeferredPipelinePresentLocked(uint64_t module_id) const {
+	if (module_id == 0) return false;
+	const auto found = m_compute_pipelines.find(module_id);
+	return found != m_compute_pipelines.end() && found->second.pipeline != nullptr &&
+	       found->second.pipeline_layout != nullptr;
+}
+
+bool PipelineCache::DeferredProducerMatches(uint64_t entry_hash, uint64_t entry_module, uint64_t query_hash,
+                                            uint64_t query_module) {
+	// Shared match (M6): exact (hash,module) when both query ids are
+	// non-zero; a zero query id wildcards only its own axis; (0,0)
+	// matches nothing. Stored (hash,0)/(0,module) entries match only
+	// wildcard queries on their zero axis.
+	if (query_hash == 0 && query_module == 0) return false;
+	if (query_hash != 0 && entry_hash != query_hash) return false;
+	if (query_module != 0 && entry_module != query_module) return false;
+	return true;
+}
+
+bool PipelineCache::DeferredExpiredLocked(const DeferredProducer& entry, uint64_t tick) const {
+	const uint64_t max_ticks = DeferredProducerMaxTicks();
+	// Expiry basis is last_tick (M4), not first_tick: re-noting (and
+	// TakeReady grants) refresh last_tick, mirroring the
+	// Workstream-B registry memo refresh, so continuously re-skipped
+	// producers keep prioritization instead of expiring mid-stream.
+	return max_ticks != 0 && tick >= entry.last_tick && tick - entry.last_tick >= max_ticks &&
+	       !DeferredPipelinePresentLocked(entry.module_id);
+}
+
+std::vector<PipelineCache::DeferredProducer> PipelineCache::PruneExpiredDeferredLocked(uint64_t tick) {
+	// M3 cheap subset: within one tick the expiry outcome cannot change
+	// (only pipeline presence could, and a newly-present pipeline only
+	// suppresses expiry), so skip the O(live) scan entirely. The
+	// pipeline-present ReadyToReplay promotions this loop also performs
+	// are redone lazily by every state observer (TakeReady/Note) before
+	// the state is read, so skipping them here is unobservable.
+	if (tick == m_deferred_last_prune_tick) return {};
+	m_deferred_last_prune_tick = tick;
+	std::vector<DeferredProducer> expired;
+	for (auto it = m_deferred_producers.begin(); it != m_deferred_producers.end();) {
+		if (DeferredExpiredLocked(it->second, tick)) {
+			expired.push_back(std::move(it->second));
+			it = m_deferred_producers.erase(it);
+			continue;
+		}
+		if (DeferredPipelinePresentLocked(it->second.module_id)) {
+			it->second.state = DeferredProducerState::ReadyToReplay;
+		}
+		++it;
+	}
+	if (!expired.empty()) {
+		m_deferred_expired.fetch_add(expired.size(), std::memory_order_relaxed);
+		m_deferred_live.store(m_deferred_producers.size(), std::memory_order_relaxed);
+	}
+	return expired;
+}
+
+bool PipelineCache::NoteDeferredProducerLocked(uint64_t shader_hash, uint64_t producer_module,
+                                               std::span<const std::pair<uint64_t, uint64_t>> ranges,
+                                               uint64_t frame_key, uint64_t tick, uint32_t& evicted) {
+	if (shader_hash == 0 && producer_module == 0) {
+		m_deferred_dropped.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	const DeferredProducerKey key {shader_hash, producer_module};
+	const auto                found = m_deferred_producers.find(key);
+	if (found != m_deferred_producers.end()) {
+		auto& entry = found->second;
+		entry.last_tick       = tick;
+		entry.last_frame_key  = frame_key;
+		entry.blocks++;
+		for (const auto& range: ranges) {
+			if (range.second == 0 || range.first > UINT64_MAX - range.second) continue;
+			if (entry.ranges.size() >= DeferredProducerRangeCap) break;
+			if (std::ranges::find(entry.ranges, range) == entry.ranges.end()) entry.ranges.push_back(range);
+		}
+		if (DeferredPipelinePresentLocked(producer_module)) {
+			entry.state = DeferredProducerState::ReadyToReplay;
+		}
+		return true;
+	}
+	// Pipeline already present and no entry queued (e.g. the auto-note in
+	// NoteProducerSkipped fired by taint propagation after a successful
+	// lookup): nothing is missing, so nothing is deferred. The caller
+	// still owns replaying any specific lost dispatch record it kept.
+	if (DeferredPipelinePresentLocked(producer_module)) return true;
+	if (m_deferred_producers.size() >= DeferredProducerCapacity()) {
+		// LRU victim: least recently noted, then oldest, then least blocking.
+		auto victim = m_deferred_producers.begin();
+		for (auto it = std::next(victim); it != m_deferred_producers.end(); ++it) {
+			const auto& candidate = it->second;
+			const auto& current   = victim->second;
+			if (candidate.last_tick < current.last_tick ||
+			    (candidate.last_tick == current.last_tick && candidate.first_tick < current.first_tick) ||
+			    (candidate.last_tick == current.last_tick && candidate.first_tick == current.first_tick &&
+			     candidate.blocks < current.blocks)) {
+				victim = it;
+			}
+		}
+		m_deferred_producers.erase(victim);
+		m_deferred_dropped.fetch_add(1, std::memory_order_relaxed);
+		evicted++;
+	}
+	DeferredProducer entry;
+	entry.shader_hash      = shader_hash;
+	entry.module_id        = producer_module;
+	entry.first_tick       = tick;
+	entry.last_tick        = tick;
+	entry.first_frame_key  = frame_key;
+	entry.last_frame_key   = frame_key;
+	entry.blocks           = 1;
+	entry.state            = DeferredPipelinePresentLocked(producer_module)
+	                             ? DeferredProducerState::ReadyToReplay
+	                             : DeferredProducerState::PendingCompile;
+	for (const auto& range: ranges) {
+		if (range.second == 0 || range.first > UINT64_MAX - range.second) continue;
+		if (entry.ranges.size() >= DeferredProducerRangeCap) break;
+		if (std::ranges::find(entry.ranges, range) == entry.ranges.end()) entry.ranges.push_back(range);
+	}
+	m_deferred_producers.emplace(key, std::move(entry));
+	m_deferred_queued.fetch_add(1, std::memory_order_relaxed);
+	m_deferred_live.store(m_deferred_producers.size(), std::memory_order_relaxed);
+	return true;
+}
+
+void PipelineCache::LogDeferredExpired(const std::vector<DeferredProducer>& expired, uint64_t max_ticks) {
+	if (expired.empty()) return;
+	const auto& first = expired.front();
+	PipelineCacheLog("[kyty-defer] expired {} deferred producer(s) after {} ticks without the producer "
+	                 "pipeline appearing (first shader=0x{:016x} module={} ranges={}; cumulative_expired={}); "
+	                 "a re-skip re-registers (dependency stays blocked meanwhile)",
+	                 expired.size(), max_ticks, first.shader_hash, first.module_id, first.ranges.size(),
+	                 m_deferred_expired.load(std::memory_order_relaxed));
+}
+
+void PipelineCache::LogDeferredEvicted(uint32_t evicted, size_t capacity) {
+	if (evicted == 0) return;
+	PipelineCacheLog("[kyty-defer] evicted {} deferred producer(s) (LRU, capacity={}; cumulative_dropped={}); "
+	                 "evicted producers lose prioritized compile until re-skipped",
+	                 evicted, capacity, m_deferred_dropped.load(std::memory_order_relaxed));
+}
+
+bool PipelineCache::NoteDeferredProducer(uint64_t shader_hash, uint64_t producer_module,
+                                         std::span<const std::pair<uint64_t, uint64_t>> ranges) {
+	// M3: warm the env statics before locking (magic-static init and any
+	// first-touch parse log must not happen under m_sync_budget_mutex).
+	(void)DeferredProducerCapacity();
+	(void)DeferredProducerMaxTicks();
+	// frame_key==0: no early return (documented divergence, M4 -- see
+	// header): tick stays frozen, admission still bounds via eviction.
+	const uint64_t frame_key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key;
+	bool           admitted  = false;
+	uint32_t       evicted   = 0;
+	std::vector<DeferredProducer> expired;
+	{
+		std::scoped_lock lock(m_sync_budget_mutex);
+		const uint64_t tick = AdvanceDeferredTickLocked(frame_key);
+		expired                 = PruneExpiredDeferredLocked(tick);
+		admitted                = NoteDeferredProducerLocked(shader_hash, producer_module, ranges, frame_key, tick,
+		                                                     evicted);
+	}
+	LogDeferredExpired(expired, DeferredProducerMaxTicks());
+	LogDeferredEvicted(evicted, DeferredProducerCapacity());
+	return admitted;
+}
+
+std::vector<PipelineCache::DeferredProducer> PipelineCache::TakeReadyDeferredProducers(size_t budget) {
+	std::vector<DeferredProducer> taken;
+	(void)DeferredProducerCapacity();
+	(void)DeferredProducerMaxTicks();
+	// frame_key==0: still grants (M4 documented divergence; DEFER-DRAIN's
+	// key-0 path relies on this). Tick is frozen, so grants refresh
+	// last_tick to the frozen tick without extending any expiry window.
+	const uint64_t frame_key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key;
+	std::vector<DeferredProducer> expired;
+	{
+		std::scoped_lock lock(m_sync_budget_mutex);
+		const uint64_t tick = AdvanceDeferredTickLocked(frame_key);
+		expired             = PruneExpiredDeferredLocked(tick);
+		std::vector<DeferredProducer*> ordered;
+		ordered.reserve(m_deferred_producers.size());
+		for (auto& [key, entry]: m_deferred_producers) {
+			(void)key;
+			if (DeferredPipelinePresentLocked(entry.module_id)) {
+				entry.state = DeferredProducerState::ReadyToReplay;
+			}
+			ordered.push_back(&entry);
+		}
+		std::ranges::sort(ordered, [](const DeferredProducer* a, const DeferredProducer* b) {
+			const auto ready = [](const DeferredProducer* e) {
+				return e->state == DeferredProducerState::ReadyToReplay ? 0 : 1;
+			};
+			if (ready(a) != ready(b)) return ready(a) < ready(b);
+			if (a->first_tick != b->first_tick) return a->first_tick < b->first_tick;
+			if (a->blocks != b->blocks) return a->blocks > b->blocks;
+			if (a->ranges.size() != b->ranges.size()) return a->ranges.size() > b->ranges.size();
+			return a->shader_hash < b->shader_hash;
+		});
+		for (auto* entry: ordered) {
+			if (taken.size() >= budget) break;
+			if (entry->state == DeferredProducerState::PendingCompile) {
+				entry->attempts++;
+				// Grant refreshes the tick-expiry basis (last_tick, M4):
+				// actively granted producers are not expired mid-drain.
+				entry->last_tick = tick;
+			}
+			taken.push_back(*entry);
+		}
+	}
+	LogDeferredExpired(expired, DeferredProducerMaxTicks());
+	return taken;
+}
+
+bool PipelineCache::WantDeferredCompute(uint64_t shader_hash, uint64_t producer_module) {
+	if (shader_hash == 0 && producer_module == 0) return false;
+	(void)DeferredProducerMaxTicks();
+	// Preconditions (M1/M2, see header): caller must not hold
+	// m_sync_budget_mutex, and must be on the execute thread.
+	// BeginSyncFrameWait takes m_sync_budget_mutex itself: resolve the
+	// frame key BEFORE acquiring it here (same pattern as the callers in
+	// NoteProducerSkipped/SkippedProducerIntersects). This query is
+	// deliberately tick-advancing (AdvanceDeferredTickLocked below):
+	// BeginSyncFrameWait may roll the frame and fire the DEFER-DRAIN
+	// hook, and a new frame key advances the deferred tick exactly as
+	// in Note/Take. A tentative (non-advancing) tick was rejected --
+	// frames observed only via Want would stop counting toward expiry.
+	const uint64_t   frame_key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key;
+	std::scoped_lock lock(m_sync_budget_mutex);
+	const uint64_t   tick = AdvanceDeferredTickLocked(frame_key);
+	if (producer_module != 0 && shader_hash != 0) {
+		const auto found = m_deferred_producers.find({shader_hash, producer_module});
+		if (found != m_deferred_producers.end() && !DeferredExpiredLocked(found->second, tick)) {
+			return true;
+		}
+	}
+	for (const auto& [key, entry]: m_deferred_producers) {
+		(void)key;
+		if (DeferredProducerMatches(entry.shader_hash, entry.module_id, shader_hash, producer_module) &&
+		    !DeferredExpiredLocked(entry, tick))
+			return true;
+	}
+	return false;
+}
+
+bool PipelineCache::WantDeferredCompute(uint64_t module_id) {
+	return WantDeferredCompute(0, module_id);
+}
+
+bool PipelineCache::HasDeferredProducer(uint64_t shader_hash, uint64_t producer_module) {
+	return WantDeferredCompute(shader_hash, producer_module);
+}
+
+uint32_t PipelineCache::MarkProducerReadyLocked(uint64_t shader_hash, uint64_t producer_module) {
+	// B1(a): install-time transition ONLY. No deferred entry is erased
+	// and no Workstream-B skipped range is released here: the skipped
+	// dispatch has not re-run yet, so releasing its ranges now would
+	// let consumers execute against stale data (and would make
+	// ReadyToReplay / NoteProducerReplayed unreachable). Entries
+	// persist until replay, tick expiry, or eviction.
+	uint32_t transitioned = 0;
+	for (auto& [key, entry]: m_deferred_producers) {
+		(void)key;
+		if (entry.state == DeferredProducerState::PendingCompile &&
+		    DeferredProducerMatches(entry.shader_hash, entry.module_id, shader_hash, producer_module)) {
+			entry.state = DeferredProducerState::ReadyToReplay;
+			transitioned++;
+		}
+	}
+	if (transitioned != 0) {
+		m_deferred_marked_ready.fetch_add(transitioned, std::memory_order_relaxed);
+	}
+	return transitioned;
+}
+
+uint32_t PipelineCache::MarkProducerReady(uint64_t shader_hash, uint64_t producer_module) {
+	if (shader_hash == 0 && producer_module == 0) return 0;
+	std::scoped_lock lock(m_sync_budget_mutex);
+	return MarkProducerReadyLocked(shader_hash, producer_module);
+}
+
+uint32_t PipelineCache::MarkProducerReadyByModule(uint64_t producer_module) {
+	if (producer_module == 0) return 0;
+	std::scoped_lock lock(m_sync_budget_mutex);
+	return MarkProducerReadyLocked(0, producer_module);
+}
+
+uint32_t PipelineCache::NoteProducerReplayed(uint64_t shader_hash, uint64_t producer_module) {
+	if (shader_hash == 0 && producer_module == 0) return 0;
+	// Resolve the current frame key before locking (BeginSyncFrameWait
+	// takes m_sync_budget_mutex itself; see WantDeferredCompute). The
+	// skipped-range erase below is gated on it (B1(b)).
+	const uint64_t frame_key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key;
+	uint32_t       matched   = 0;
+	{
+		std::scoped_lock lock(m_sync_budget_mutex);
+		// One shared predicate for count+erase (M6). Wildcard queries
+		// (hash,0)/(0,module) erase/count deferred entries here; the
+		// skipped-range release below stays exact-only (B1(c)).
+		for (auto it = m_deferred_producers.begin(); it != m_deferred_producers.end();) {
+			if (DeferredProducerMatches(it->second.shader_hash, it->second.module_id, shader_hash,
+			                            producer_module)) {
+				it = m_deferred_producers.erase(it);
+				matched++;
+				continue;
+			}
+			++it;
+		}
+		if (matched == 0) return 0;
+		// Replay-confirmed release: the only path that moves
+		// released++/replayed++ (B1 counters stay honest).
+		m_deferred_replayed.fetch_add(matched, std::memory_order_relaxed);
+		m_deferred_released.fetch_add(matched, std::memory_order_relaxed);
+		m_deferred_live.store(m_deferred_producers.size(), std::memory_order_relaxed);
+		// B1(b)+(c): dependency release only on this confirmed-replay
+		// path, only for an exact (hash,module) query matching both
+		// skipped-entry fields, and only across frames -- same-frame
+		// entries stay live exactly as SkippedProducerLiveLocked
+		// treats them (their consumers this frame must remain gated
+		// until the prune sees a later frame). When no frame identity
+		// exists (frame_key==0) no entry can be proven same-frame, so
+		// the cross-frame condition holds for all registered ranges.
+		if (shader_hash != 0 && producer_module != 0) {
+			std::erase_if(m_skipped_producer_ranges, [&](const SkippedProducerRange& entry) {
+				return entry.producer_hash == shader_hash && entry.producer_module == producer_module &&
+				       entry.frame_key != frame_key;
+			});
+		}
+	}
+	return matched;
+}
+
+PipelineCache::DeferredProducerCounters PipelineCache::GetDeferredProducerCounters() const {
+	return {.queued       = m_deferred_queued.load(std::memory_order_relaxed),
+	        .dropped      = m_deferred_dropped.load(std::memory_order_relaxed),
+	        .expired      = m_deferred_expired.load(std::memory_order_relaxed),
+	        .released     = m_deferred_released.load(std::memory_order_relaxed),
+	        .replayed     = m_deferred_replayed.load(std::memory_order_relaxed),
+	        .marked_ready = m_deferred_marked_ready.load(std::memory_order_relaxed),
+	        .live         = m_deferred_live.load(std::memory_order_relaxed)};
+}
+
+void PipelineCache::DrainDeferredProducersForFrame(uint64_t frame_key) {
+	// Empty-queue fast path first: one relaxed atomic load, no lock, no
+	// allocation. This is the steady state on every BeginSyncFrameWait call.
+	if (m_deferred_live.load(std::memory_order_relaxed) == 0) return;
+	const size_t budget = DeferredDrainBudget();
+	if (budget == 0) return;
+	// Lock-free once-per-frame / re-entrancy skips (mirrors the locked
+	// recheck below, which is authoritative under concurrency).
+	if (m_deferred_drain_in_progress.load(std::memory_order_relaxed)) return;
+	if (frame_key != 0 && frame_key == m_deferred_drain_frame_key.load(std::memory_order_relaxed)) return;
+	{
+		std::scoped_lock lock(m_sync_budget_mutex);
+		if (m_deferred_drain_in_progress.load(std::memory_order_relaxed)) return;
+		if (frame_key != 0 && frame_key == m_deferred_drain_frame_key.load(std::memory_order_relaxed)) return;
+		if (m_deferred_producers.empty()) return;
+		m_deferred_drain_in_progress.store(true, std::memory_order_relaxed);
+	}
+	// Grant only: TakeReadyDeferredProducers (ReadyToReplay first, then
+	// oldest; PendingCompile entries get attempts++) is the prioritized-
+	// compile signal via WantDeferredCompute. Nothing is compiled
+	// synchronously here, and ReadyToReplay entries are NOT replayed or
+	// confirmed here (NoteProducerReplayed belongs to the future
+	// renderCompute replay wiring, which retains the dispatch records this
+	// cache deliberately does not store).
+	const std::vector<DeferredProducer> taken = TakeReadyDeferredProducers(budget);
+	size_t                              ready_to_replay = 0;
+	size_t                              pending_compile = 0;
+	for (const auto& entry: taken) {
+		if (entry.state == DeferredProducerState::ReadyToReplay) {
+			ready_to_replay++;
+		} else {
+			pending_compile++;
+		}
+	}
+	{
+		std::scoped_lock lock(m_sync_budget_mutex);
+		if (frame_key != 0) m_deferred_drain_frame_key.store(frame_key, std::memory_order_relaxed);
+		m_deferred_drain_in_progress.store(false, std::memory_order_relaxed);
+	}
+	if (taken.empty()) return;
+	const auto counters = GetDeferredProducerCounters();
+	PipelineCacheLog("[kyty-defer] drain taken={} ready_to_replay={} pending_compile={} live={} "
+	                 "budget={} frame_key=0x{:016x}; counters queued={} dropped={} expired={} "
+	                 "released={} replayed={} marked_ready={}; grant only (prioritized compile via "
+	                 "WantDeferredCompute, no synchronous compile or replay here)",
+	                 taken.size(), ready_to_replay, pending_compile, counters.live, budget, frame_key,
+	                 counters.queued, counters.dropped, counters.expired, counters.released, counters.replayed,
+	                 counters.marked_ready);
+}
+
+void PipelineCache::DrainDeferredProducersOncePerFrame() {
+	if (m_deferred_live.load(std::memory_order_relaxed) == 0) return;
+	if (DeferredDrainBudget() == 0) return;
+	// The drain itself runs in BeginSyncFrameWait's post-resolution hook
+	// (after m_sync_budget_mutex is released there, and on its key-less
+	// budget==0 path), so resolving the frame key here is the whole public
+	// trigger. Precondition: m_sync_budget_mutex not held by the caller.
+	(void)BeginSyncFrameWait(std::chrono::steady_clock::now());
 }
 
 void PipelineCache::NoteSyncBudgetExceeded(uint64_t hash, int64_t waited_ms, const char* kind,
@@ -7652,6 +8189,10 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 					PipelineCacheLog("[kyty-variant] ready-pipeline stage=CS module={:016x}", module.id);
 				}
 #endif
+				// DEFER-EXEC: async-ready install bypasses
+				// NoteInstalledComputeReady; transition to ReadyToReplay
+				// by module here too (B1: no erase/release at install).
+				(void)MarkProducerReadyByModule(module.id);
 				NoteUse(ready, stages);
 				return &ready;
 			}

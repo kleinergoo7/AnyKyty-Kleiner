@@ -37,6 +37,7 @@
 #include "kernel/memory.h"
 #include "libs/agc.h"
 #include "libs/errno.h"
+#include "prx/libc/include/CrashText.hpp"
 
 #include <fmt/ranges.h>
 #include <xxhash.h>
@@ -71,6 +72,25 @@ static thread_local bool              g_gpu_thread        = false;
 static thread_local bool              g_cp_thread         = false;
 static thread_local GuestGpu*         g_gpu_state         = nullptr;
 static std::atomic<uint32_t>          g_deferred_labels {0};
+
+#if defined(ANYPS5_KYTY)
+// Watchdog snapshot mirror: TU-static copy of GuestGpu::m_blocked_slots,
+// written by RecordBlockedWait (the sole writer of the member slots) under
+// the same odd/even seqlock protocol, one slot per queue. It lets the
+// free-function accessor at the end of this file (called from libc's
+// fatal-signal handler) read blocked waits with atomics only, without
+// dereferencing a GuestGpu instance whose lifetime a signal cannot pin.
+// 57 = QueueCount (1 graphics + 7 compute pipes x 8 queues); a
+// static_assert in RecordBlockedWait pins this size to QueueCount.
+struct BlockedWaitMirrorSlot {
+	std::atomic_uint64_t sequence {0};
+	std::atomic_uint64_t address {0};
+	std::atomic_uint64_t reference {0};
+	std::atomic_uint64_t mask {0};
+	std::atomic_uint64_t shape {0};
+};
+static std::array<BlockedWaitMirrorSlot, 57> g_blocked_wait_mirror;
+#endif
 
 #if defined(ANYPS5_KYTY)
 namespace {
@@ -240,6 +260,21 @@ void GuestGpu::Shutdown() {
 	if (m_thread.joinable()) {
 		m_thread.join();
 	}
+#if defined(ANYPS5_KYTY)
+	// No live GPU after shutdown: clear the watchdog mirror (GPU thread is
+	// joined, so no concurrent RecordBlockedWait can race this) so a late
+	// snapshot reports valid=0 instead of a stale blocked wait.
+	for (auto& mirror : g_blocked_wait_mirror) {
+		const auto sequence = mirror.sequence.load(std::memory_order_relaxed);
+		mirror.sequence.store(sequence + 1, std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_release);
+		mirror.address.store(0, std::memory_order_relaxed);
+		mirror.reference.store(0, std::memory_order_relaxed);
+		mirror.mask.store(0, std::memory_order_relaxed);
+		mirror.shape.store(0, std::memory_order_relaxed);
+		mirror.sequence.store(sequence + 2, std::memory_order_release);
+	}
+#endif
 	Scout::Stop();
 	m_shutdown_complete = true;
 }
@@ -1481,6 +1516,100 @@ static bool HasWaitImage(TextureCache& textures, uint64_t address, uint32_t byte
 	return textures.IsRegionRegistered(address, bytes);
 }
 
+#if defined(ANYPS5_KYTY)
+namespace {
+// [kyty-label-wait] diagnostic: name the label a guest WAIT_REG_MEM has been
+// blocked on (PROGRESSION_ANALYSIS.md section 7, H-E). Emits nothing for
+// prompt waits: a wait is only considered once it exceeds the threshold, and
+// per-address emits are then capped to the first few, then one per period.
+// The existing [kyty-labels] lines are a 10 s writer-side aggregate emitted
+// from LogLabelSummary with no wait context in scope, so they cannot carry
+// these fields; hence a separate grep-friendly tag.
+constexpr int64_t  SlowLabelWaitThresholdNs = 100'000'000;
+constexpr int64_t  SlowLabelWaitPeriodNs    = 5'000'000'000;
+constexpr uint64_t SlowLabelWaitFirstEmits  = 3;
+constexpr size_t   SlowLabelWaitMaxTracked  = 4096;
+
+struct SlowLabelWaitThrottle {
+	int64_t  last_emit_ns = 0;
+	uint64_t emits        = 0;
+};
+std::mutex                                       g_slow_label_wait_mutex;
+std::unordered_map<uint64_t, SlowLabelWaitThrottle> g_slow_label_waits;
+
+int64_t SlowLabelClockNs(std::chrono::steady_clock::time_point now) {
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+}
+
+bool SlowLabelWaitMayEmit(uint64_t address, int64_t now_ns) {
+	std::lock_guard lock(g_slow_label_wait_mutex);
+	auto            it = g_slow_label_waits.find(address);
+	if (it == g_slow_label_waits.end()) {
+		if (g_slow_label_waits.size() >= SlowLabelWaitMaxTracked) g_slow_label_waits.clear();
+		it = g_slow_label_waits.emplace(address, SlowLabelWaitThrottle {}).first;
+	}
+	auto& throttle = it->second;
+	if (throttle.emits >= SlowLabelWaitFirstEmits && now_ns - throttle.last_emit_ns < SlowLabelWaitPeriodNs) {
+		return false;
+	}
+	throttle.emits++;
+	throttle.last_emit_ns = now_ns;
+	return true;
+}
+
+const char* SlowLabelWaitResult(Pm4Execution::WaitResult result) {
+	using Result = Pm4Execution::WaitResult;
+	switch (result) {
+		case Result::Pending: return "pending";
+		case Result::Retry: return "retry";
+		case Result::Failed: return "failed";
+		case Result::Passed: return "passed";
+	}
+	return "unknown";
+}
+
+void MaybeLogSlowLabelWait(const std::shared_ptr<Pm4Execution::WaitProbe>& probe, uint32_t queue,
+                           Pm4Execution::WaitResult result) {
+	if (!probe->condition.wait || probe->slow_wait_started == std::chrono::steady_clock::time_point {}) return;
+	const auto now       = std::chrono::steady_clock::now();
+	const auto now_ns    = SlowLabelClockNs(now);
+	const auto waited_ns = now_ns - SlowLabelClockNs(probe->slow_wait_started);
+	if (waited_ns < SlowLabelWaitThresholdNs) return;
+	if (probe->slow_wait_emitted &&
+	    now_ns - SlowLabelClockNs(probe->slow_wait_last_emit) < SlowLabelWaitPeriodNs) {
+		return;
+	}
+	if (!SlowLabelWaitMayEmit(probe->condition.address, now_ns)) return;
+	probe->slow_wait_emitted    = true;
+	probe->slow_wait_last_emit  = now;
+	const auto& condition       = probe->condition;
+	::Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-label-wait] event=slow addr=0x{:016x} bytes={} func={} ref=0x{:016x} mask=0x{:016x} "
+	    "observed=0x{:016x} observed_valid={} queue={} dep_tick={} exec_seq={} waited_ms={:.1f} result={}\n",
+	    condition.address, condition.bytes, condition.function, condition.reference, condition.mask,
+	    probe->slow_wait_observed, probe->slow_wait_observed_valid ? 1 : 0, queue, probe->dependency_tick,
+	    probe->execution_sequence, static_cast<double>(waited_ns) / 1e6, SlowLabelWaitResult(result)));
+}
+
+void MaybeLogSlowLabelWaitDone(const std::shared_ptr<Pm4Execution::WaitProbe>& probe, uint32_t queue,
+                               const char* result = "passed") {
+	if (!probe->condition.wait || !probe->slow_wait_emitted ||
+	    probe->slow_wait_started == std::chrono::steady_clock::time_point {}) {
+		return;
+	}
+	const auto now       = std::chrono::steady_clock::now();
+	const auto waited_ns = SlowLabelClockNs(now) - SlowLabelClockNs(probe->slow_wait_started);
+	const auto& condition = probe->condition;
+	::Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-label-wait] event=done addr=0x{:016x} bytes={} func={} ref=0x{:016x} mask=0x{:016x} "
+	    "observed=0x{:016x} observed_valid={} queue={} dep_tick={} exec_seq={} waited_ms={:.1f} result={}\n",
+	    condition.address, condition.bytes, condition.function, condition.reference, condition.mask,
+	    probe->slow_wait_observed, probe->slow_wait_observed_valid ? 1 : 0, queue, probe->dependency_tick,
+	    probe->execution_sequence, static_cast<double>(waited_ns) / 1e6, result));
+}
+} // namespace
+#endif
+
 void CommandProcessor::RecordWaitPoint(uint64_t address, uint32_t bytes, uint64_t tick) {
 	GetScheduler().RecordLabelWaitBarrier();
 	if (tick != 0) m_renderer.GetBufferCache().NoteWaitLabel(address, bytes, tick);
@@ -1516,6 +1645,10 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 				Common::FrameProfile::Count(Counter::LabelGpuDma);
 			}
 			probe->dependency_tick = std::max(probe->dependency_tick, label->tick);
+#if defined(ANYPS5_KYTY)
+			probe->slow_wait_observed       = label->value;
+			probe->slow_wait_observed_valid = true;
+#endif
 			probe->result.store(Result::Passed, std::memory_order_release);
 			if (notifier != nullptr) notifier->NotifyLabelProgress();
 			return;
@@ -1619,6 +1752,10 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 	uint64_t value = 0;
 	const void* source = cached && !image ? LibKernel::Memory::FindBackingPointer(address, bytes) : nullptr;
 	CopyFromGuest(&value, source ? source : reinterpret_cast<const void*>(address), bytes);
+#if defined(ANYPS5_KYTY)
+	probe->slow_wait_observed       = value;
+	probe->slow_wait_observed_valid = true;
+#endif
 	const bool passed = TestWaitRegMemValue(value, reference, mask, function);
 	if (wait && !passed && !probe->flushed && scheduler.Active()) {
 		Common::FrameProfile::Count(Counter::LabelSubmitHost);
@@ -1645,6 +1782,9 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 			SuspendPm4();
 			return std::nullopt;
 		}
+#if defined(ANYPS5_KYTY)
+		MaybeLogSlowLabelWaitDone(probe, m_pipeline != nullptr ? m_pipeline->m_current_queue : 0, "exec_done");
+#endif
 		probe.reset();
 	}
 	if (!probe || probe->condition != condition) {
@@ -1731,6 +1871,9 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 					if (wait && !ready) {
 						probe = std::make_shared<Pm4Execution::WaitProbe>();
 						probe->condition = condition;
+#if defined(ANYPS5_KYTY)
+						probe->slow_wait_started = std::chrono::steady_clock::now();
+#endif
 						probe->execution_sequence = required;
 						m_pipeline->NotifyAfterExecution(required);
 						Common::FrameProfile::Count(Counter::CpWaitExecution);
@@ -1742,14 +1885,23 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 		}
 		probe = std::make_shared<Pm4Execution::WaitProbe>();
 		probe->condition = condition;
+#if defined(ANYPS5_KYTY)
+		probe->slow_wait_started = std::chrono::steady_clock::now();
+#endif
 		probe->dependency_tick = m_label_dependency_tick;
 	} else {
 		const auto previous = probe->result.load(std::memory_order_acquire);
 		if (previous == Result::Passed || (previous == Result::Failed && !wait)) {
+#if defined(ANYPS5_KYTY)
+			MaybeLogSlowLabelWaitDone(probe, m_pipeline != nullptr ? m_pipeline->m_current_queue : 0);
+#endif
 			m_label_dependency_tick = probe->dependency_tick;
 			probe.reset();
 			return previous == Result::Passed;
 		}
+#if defined(ANYPS5_KYTY)
+		MaybeLogSlowLabelWait(probe, m_pipeline != nullptr ? m_pipeline->m_current_queue : 0, previous);
+#endif
 		const bool other_progress = previous == Result::Failed && probe->compare_valid && g_gpu_state != nullptr &&
 		                            g_gpu_state->ProgressEpoch() != probe->sampled_progress_epoch;
 		if (previous == Result::Pending ||
@@ -1769,6 +1921,9 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 	}
 	const auto sampled = probe->result.load(std::memory_order_acquire);
 	if (sampled == Result::Passed || (sampled == Result::Failed && !wait)) {
+#if defined(ANYPS5_KYTY)
+		MaybeLogSlowLabelWaitDone(probe, m_pipeline != nullptr ? m_pipeline->m_current_queue : 0);
+#endif
 		m_label_dependency_tick = probe->dependency_tick;
 		probe.reset();
 		return sampled == Result::Passed;
@@ -1814,6 +1969,9 @@ template void CommandProcessor::WaitRegMem<uint64_t>(uint32_t, const uint64_t*, 
 
 void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) {
 	if (signal) {
+#if defined(ANYPS5_KYTY)
+		ClearMemSemaphoreWait();
+#endif
 		*counter = write ? 1u : *counter + 1u;
 		YieldIfWaitedOn(reinterpret_cast<uint64_t>(counter), sizeof(*counter));
 	} else if (*counter == 0) {
@@ -1825,12 +1983,85 @@ void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) 
 			g_gpu_state->NoteBlockedWait(reinterpret_cast<uint64_t>(counter), sizeof(*counter));
 #endif
 		}
+#if defined(ANYPS5_KYTY)
+		LogSlowMemSemaphoreWait(reinterpret_cast<uint64_t>(counter),
+		                        m_pipeline != nullptr ? m_pipeline->m_current_queue : 0);
+#endif
 		SuspendPm4();
 	} else {
 		(*counter)--;
+#if defined(ANYPS5_KYTY)
+		LogMemSemaphoreWaitDone(reinterpret_cast<uint64_t>(counter),
+		                        m_pipeline != nullptr ? m_pipeline->m_current_queue : 0);
+#endif
 		m_renderer.CollectHotPageWrites();
 	}
 }
+
+#if defined(ANYPS5_KYTY)
+// [kyty-label-wait] MemSemaphore waits have no WaitProbe: the packet retries
+// from ProcessPm4 with the cursor unadvanced, re-entering MemSemaphore on
+// every ThreadRun poll (~1 ms ExternalLabelPollUs while idle-blocked, sooner
+// on label progress). Instance state therefore lives in Pm4Execution (see
+// commandProcessor.h) and is cleared on signal/decrement, the only ways this
+// packet completes in MemSemaphore. The counter is definitionally 0 at the
+// suspend point, so observed=0x0/observed_valid=1 costs no new guest read;
+// ref/mask/func mirror the NoteBlockedWait record above (0/~0/6, 8 bytes).
+// Throttling reuses the LABEL-DIAG per-address map and its 100 ms threshold /
+// first-3-then-5 s semantics; the helpers below only format and emit.
+void CommandProcessor::ClearMemSemaphoreWait() {
+	if (g_current_execution == nullptr) return;
+	auto& execution                         = *g_current_execution;
+	execution.m_mem_semaphore_wait_address  = 0;
+	execution.m_mem_semaphore_wait_started  = {};
+	execution.m_mem_semaphore_wait_last_emit = {};
+	execution.m_mem_semaphore_wait_emitted  = false;
+}
+
+void CommandProcessor::LogSlowMemSemaphoreWait(uint64_t address, uint32_t queue) {
+	if (g_current_execution == nullptr) return;
+	auto&      execution = *g_current_execution;
+	const auto now       = std::chrono::steady_clock::now();
+	if (execution.m_mem_semaphore_wait_address != address ||
+	    execution.m_mem_semaphore_wait_started == std::chrono::steady_clock::time_point {}) {
+		ClearMemSemaphoreWait();
+		execution.m_mem_semaphore_wait_address = address;
+		execution.m_mem_semaphore_wait_started = now;
+		return;
+	}
+	const auto now_ns    = SlowLabelClockNs(now);
+	const auto waited_ns = now_ns - SlowLabelClockNs(execution.m_mem_semaphore_wait_started);
+	if (waited_ns < SlowLabelWaitThresholdNs) return;
+	if (execution.m_mem_semaphore_wait_emitted &&
+	    now_ns - SlowLabelClockNs(execution.m_mem_semaphore_wait_last_emit) < SlowLabelWaitPeriodNs) {
+		return;
+	}
+	if (!SlowLabelWaitMayEmit(address, now_ns)) return;
+	execution.m_mem_semaphore_wait_emitted   = true;
+	execution.m_mem_semaphore_wait_last_emit = now;
+	::Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-label-wait] event=slow kind=mem_semaphore addr=0x{:016x} bytes=8 func=6 ref=0x{:016x} mask=0x{:016x} "
+	    "observed=0x{:016x} observed_valid=1 queue={} waited_ms={:.1f} result=blocked\n",
+	    address, uint64_t {0}, ~uint64_t {0}, uint64_t {0}, queue,
+	    static_cast<double>(waited_ns) / 1e6));
+}
+
+void CommandProcessor::LogMemSemaphoreWaitDone(uint64_t address, uint32_t queue) {
+	if (g_current_execution == nullptr) return;
+	auto& execution = *g_current_execution;
+	if (execution.m_mem_semaphore_wait_address == address && execution.m_mem_semaphore_wait_emitted &&
+	    execution.m_mem_semaphore_wait_started != std::chrono::steady_clock::time_point {}) {
+		const auto waited_ns = SlowLabelClockNs(std::chrono::steady_clock::now()) -
+		                       SlowLabelClockNs(execution.m_mem_semaphore_wait_started);
+		::Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-label-wait] event=done kind=mem_semaphore addr=0x{:016x} bytes=8 func=6 ref=0x{:016x} mask=0x{:016x} "
+		    "observed=0x{:016x} observed_valid=1 queue={} waited_ms={:.1f} result=passed\n",
+		    address, uint64_t {0}, ~uint64_t {0}, uint64_t {0}, queue,
+		    static_cast<double>(waited_ns) / 1e6));
+	}
+	ClearMemSemaphoreWait();
+}
+#endif
 
 void CommandProcessor::WriteData(uint64_t address, const uint32_t* src, uint32_t dw_num,
                                  uint32_t write_control) {
@@ -2378,6 +2609,21 @@ void GuestGpu::RecordBlockedWait(uint64_t address, uint64_t reference, uint64_t 
 	slot.mask.store(mask, std::memory_order_relaxed);
 	slot.shape.store(function | (uint64_t {bytes} << 32u), std::memory_order_relaxed);
 	slot.sequence.store(sequence + 2, std::memory_order_release);
+	// Publish the same update to the watchdog snapshot mirror (see
+	// g_blocked_wait_mirror). Same seqlock protocol, same queue index.
+	static_assert(g_blocked_wait_mirror.size() == QueueCount,
+	              "watchdog mirror must cover every GuestGpu queue");
+	if (m_current_queue < g_blocked_wait_mirror.size()) {
+		auto&          mirror  = g_blocked_wait_mirror[m_current_queue];
+		const auto     mirror_sequence = mirror.sequence.load(std::memory_order_relaxed);
+		mirror.sequence.store(mirror_sequence + 1, std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_release);
+		mirror.address.store(address, std::memory_order_relaxed);
+		mirror.reference.store(reference, std::memory_order_relaxed);
+		mirror.mask.store(mask, std::memory_order_relaxed);
+		mirror.shape.store(function | (uint64_t {bytes} << 32u), std::memory_order_relaxed);
+		mirror.sequence.store(mirror_sequence + 2, std::memory_order_release);
+	}
 }
 
 size_t GuestGpu::BlockedWaits(BlockedWait* waits, size_t capacity) const {
@@ -4403,4 +4649,47 @@ bool GuestGpu::IsCommandProcessorThread() noexcept {
 	return g_cp_thread;
 }
 
+} // namespace Libs::Graphics
+
+#if defined(ANYPS5_KYTY)
+// Watchdog snapshot accessor for libc's fatal-signal handler (declared in
+// prx/libc/include/CrashText.hpp). Plain free function: libc cannot reach
+// KytyShim::Entry::Gpu(), and this TU cannot be included from libc.
+// Reads only the TU-static mirror atomics (see g_blocked_wait_mirror):
+// lock-free seqlock reads mirroring BlockedWaits, bounded to 3 attempts
+// per queue. Returns the lowest-index queue with a seqlock-consistent,
+// non-zero blocked wait; otherwise a zeroed snapshot with valid=0. No
+// locks, allocations, or logging, so it is async-signal-safe to call.
+extern "C" crash_text::BlockedWaitSnapshot KytyBlockedWaitSnapshot_nid_no_patch() {
+	crash_text::BlockedWaitSnapshot snapshot {};
+	for (std::size_t queue = 0; queue < Libs::Graphics::g_blocked_wait_mirror.size(); queue++) {
+		const auto& slot = Libs::Graphics::g_blocked_wait_mirror[queue];
+		for (int attempt = 0; attempt < 3; attempt++) {
+			const auto before = slot.sequence.load(std::memory_order_acquire);
+			if ((before & 1u) != 0) {
+				continue;
+			}
+			const auto address   = slot.address.load(std::memory_order_relaxed);
+			const auto reference = slot.reference.load(std::memory_order_relaxed);
+			const auto mask      = slot.mask.load(std::memory_order_relaxed);
+			const auto shape     = slot.shape.load(std::memory_order_relaxed);
+			std::atomic_thread_fence(std::memory_order_acquire);
+			if (slot.sequence.load(std::memory_order_relaxed) != before) {
+				continue;
+			}
+			if (address == 0) {
+				break;
+			}
+			snapshot.address   = address;
+			snapshot.reference = reference;
+			snapshot.mask      = mask;
+			snapshot.function  = static_cast<uint32_t>(shape);
+			snapshot.bytes     = static_cast<uint32_t>(shape >> 32u);
+			snapshot.queue     = static_cast<uint32_t>(queue);
+			snapshot.valid     = 1;
+			return snapshot;
+		}
+	}
+	return snapshot;
 }
+#endif

@@ -97,6 +97,7 @@ public:
 		return target;
 	}
 
+	// LIFETIME-FIX6: CopyUnchecked contract -- caller must have successfully Reserved in the same operation; after a caught Reserve/NextChunk throw, restart from Reserve (do not call Unchecked with m_current possibly null/intact-prev).
 	template <typename T>
 	[[nodiscard]] T* CopyUnchecked(const T* source, size_t count) {
 		static_assert(std::is_trivially_copyable_v<T>);
@@ -126,6 +127,7 @@ public:
 		m_commands++;
 	}
 
+	// LIFETIME-FIX6: RecordUnchecked contract -- caller must have successfully Reserved in the same operation; after a caught Reserve/NextChunk throw, restart from Reserve (do not call Unchecked with m_current possibly null/intact-prev).
 	template <typename F>
 	void RecordUnchecked(F&& function) {
 		using Callable = std::decay_t<F>;
@@ -148,6 +150,8 @@ public:
 	template <typename T>
 	[[nodiscard]] T* RecordSpecial(RecordKind kind) {
 		static_assert(std::is_trivially_copyable_v<T> && alignof(T) <= Alignment);
+		static_assert(std::is_nothrow_default_constructible_v<T> && // LIFETIME-FIX5 MINOR-3: payload is constructed in-place after the entry store is visible; a throwing/non-trivial payload would leave a torn record (mirrors Record's trivially-destructible assert at Record above)
+		              std::is_trivially_destructible_v<T>); // LIFETIME-FIX5 MINOR-3
 		constexpr auto size = RoundUp(sizeof(Entry) + sizeof(T));
 		auto*          record = static_cast<Entry*>(Allocate(size));
 		record->fn            = nullptr;
@@ -326,11 +330,16 @@ public:
 		if (pipeline == nullptr) {
 			return;
 		}
-		PinStreamPipeline(pipeline);
-		auto* record       = m_stream->RecordSpecial<CommandStream::BindRecord>(
-            CommandStream::RecordKind::BindPipeline);
-		record->pipeline   = pipeline;
-		record->bind_point = bind_point;
+		// BUILD-FIX-1: pin-before-record order preserved for segment tracking.
+		// Under -fno-exceptions (kyty_gpu) a RecordSpecial allocation failure
+		// is process-fatal (std::terminate/bad_alloc handler), so no pin-leak
+		// window exists to clean up -- the LIFETIME-FIX4 R2 catch was dead
+		// code and uncompilable here. Success path is unchanged.
+		PinStreamPipeline(pipeline); // BUILD-FIX-1
+		auto* record       = m_stream->RecordSpecial<CommandStream::BindRecord>( // BUILD-FIX-1
+		    CommandStream::RecordKind::BindPipeline); // BUILD-FIX-1
+		record->pipeline   = pipeline; // BUILD-FIX-1
+		record->bind_point = bind_point; // BUILD-FIX-1
 	}
 	void bindDescriptorSets(vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
 	                        uint32_t first_set, uint32_t set_count,

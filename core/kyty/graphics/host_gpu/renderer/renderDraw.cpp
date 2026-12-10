@@ -41,7 +41,9 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/native_backend/adapter/memoryTrackerBacking.h"
 #include "graphics/native_backend/backend/vulkanBackend.h"
+#include "graphics/native_backend/meshlet.h" // MESH-SHADOW probe (ValidateMeshletDesc only)
 #include "graphics/native_backend/resourceBroker/resourceBroker.h"
+#include "graphics/native_backend/production/productionBroker.h"
 #include <unordered_map>
 #include <map>
 #include "loader/systemContent.h"
@@ -2931,9 +2933,37 @@ namespace {
 // Env-gated by KYTY_NATIVE_BACKEND_DRAW (default off); any failure falls
 // back to the frozen bind+EmitDrawPrimitives path with nothing recorded.
 struct NativeDrawState {
-	std::unique_ptr<NativeBackend::MemoryTrackerBackingStore> backing;
-	std::unique_ptr<NativeBackend::ResourceBroker>            broker;
+	// DRAW-UNIFY: shared production stack borrowed from RenderContext when
+	// available (compute/swapchain pattern); owned_stack keeps the fallback
+	// stack alive otherwise. backing/broker are non-owning pointers into
+	// whichever stack is active (same spellings as the old owned
+	// unique_ptrs, so the DRAW-S2 record helpers are unchanged). backend is
+	// declared after owned_stack so it is destroyed first at exit.
+	std::unique_ptr<NativeBackend::ProductionBrokerStack>    owned_stack;
+	NativeBackend::ProductionBrokerStack*                    borrowed_stack = nullptr;
+	NativeBackend::MemoryTrackerBackingStore*                backing = nullptr;
+	NativeBackend::ResourceBroker*                           broker = nullptr;
+	// LIFETIME-M4 (m2, COMPUTE-S3/SWAP-S3 parity): snapshot of the
+	// adopted stack's timeline_valid() at adoption (borrowed:
+	// shared->timeline_valid(); owned fallback:
+	// owned_stack->timeline_valid()). Recorded only, never gated on:
+	// NativeDrawRecord uses broker DeclareUsage/Acquire (BeginPass)
+	// and the abstract broker mint in EndPass, but never
+	// signals/waits an ITimeline (no SignalPoint/WaitFor/AcceptHandoff
+	// and no LastSyncPoint consumption -- the mint is discarded), so
+	// timeline validity never gates adoption or recording today
+	// (draw is broker-only like compute). It is the fail-closed gate
+	// point for a future timeline mapping; see
+	// NativeDrawTimelineUsable() and the adoption site in
+	// NativeDrawEnsure(). Refreshed (value only) by
+	// NativeDrawBorrowedStackCurrent() once stack identity is
+	// verified; cleared with borrowed_stack on reset/fail paths.
+	bool                                                      timeline_usable = false; // LIFETIME-M4 (m2)
 	std::unique_ptr<NativeBackend::VulkanBackend>             backend;
+	// VkDevice the backend was built for (0 = none); part of the adoption
+	// identity revalidated in NativeDrawEnsure, so a recreated
+	// RenderContext/device can never be paired with a stale backend.
+	std::uintptr_t                                           device_tag = 0;
 	bool                                                      tried = false;
 	bool                                                      failed = false;
 	std::mutex                                                mutex;
@@ -2941,8 +2971,30 @@ struct NativeDrawState {
 		std::uint64_t address = 0;
 		std::uint64_t size = 0;
 		auto operator<=>(const TargetKey&) const = default;
+		bool operator==(const TargetKey&) const = default;
 	};
-	std::map<TargetKey, NativeBackend::ResourceHandle> handles;
+	struct HandleEntry {
+		NativeBackend::ResourceHandle handle{};
+		std::uint64_t                 last_use = 0;
+	};
+	// DRAW-S2: bound on cached target handles (evict least-recently-used;
+	// see NativeDrawMakeRoomForHandle). 256 >> the <=9 targets of one draw
+	// and matches the native_backend stored-steps cap precedent.
+	static constexpr size_t kMaxHandles = 256;
+	std::map<TargetKey, HandleEntry> handles;
+	uint64_t                         handle_sequence = 0; // LRU stamp counter, under mutex
+	// Borrowed-pointer note (DRAW-UNIFY, SWAP-S2 pattern): backing/broker
+	// may point into a RenderContext-owned stack that dies while this
+	// process-static state survives, so they are NOT stable like the old
+	// owned trio: NativeDrawEnsure revalidates the adoption identity
+	// (borrowed_stack pointer first, via the live RenderContext, never
+	// dereferencing the borrowed stack) on every entry and resets +
+	// recreates on mismatch before any broker/backing use. The only other
+	// raw capture is backend.get() in the RecordRaw replay lambda in
+	// NativeDrawRecord; a backend reset therefore happens only here,
+	// under state.mutex, outside any pass, at RenderContext re-entry
+	// (previous recordings already submitted). The adopted backing/broker
+	// pointers are null-rechecked per record there.
 };
 
 NativeDrawState& NativeDrawStateInstance() {
@@ -2950,20 +3002,187 @@ NativeDrawState& NativeDrawStateInstance() {
 	return state;
 }
 
-bool NativeDrawEnsure(GraphicContext& graphics) {
+// LIFETIME-M4 (m2, COMPUTE-S3/SWAP-S3 parity): the single gate for any
+// future handoff arming on the draw path. Callers must fail closed when
+// this is false; today no ITimeline signal/wait/handoff exists here, so
+// it is consulted only at adoption (to log broker-only mode) and
+// deliberately not an adoption or Record condition.
+[[nodiscard]] static bool NativeDrawTimelineUsable(const NativeDrawState& state) noexcept { // LIFETIME-M4 (m2)
+	return state.timeline_usable; // LIFETIME-M4 (m2)
+}
+
+// DRAW-S2 destroy sequence for one cached handle, exact BROKER-S2 order
+// (BufferCache::NotifyBrokerRangeDestroyed): InvalidateBackingResource ->
+// UnregisterGuestRange -> PruneDetachedOverlay on handle.backing_id.
+// Result codes are ignored, as at the BROKER-S2 sites: an already
+// invalidated/unregistered/pruned entry is precisely the stale case this
+// runs for. Caller holds state.mutex; broker/backing mutexes are leaves
+// here (no nested acquisition, no call back into this file's state).
+static void NativeDrawDestroyHandle(NativeDrawState& state, const NativeBackend::ResourceHandle& handle) {
+	if (!handle.valid()) return;
+	const std::uint64_t backing_id = handle.backing_id;
+	if (state.broker != nullptr) (void)state.broker->InvalidateBackingResource(backing_id);
+	if (state.backing != nullptr) (void)state.backing->UnregisterGuestRange(backing_id);
+	if (state.broker != nullptr) (void)state.broker->PruneDetachedOverlay(backing_id);
+}
+
+// DRAW-S2 map bound: evict least-recently-used entries (with the destroy
+// sequence above) until a new registration fits. Never evicts a handle in
+// `in_use` (targets of the draw currently being built) nor a handle the
+// broker reports held (ref_count != 0 or mid-handoff), and evicts nothing
+// while a pass is active. Handles are otherwise borrowed per draw only:
+// NativeDrawRecord holds state.mutex and the broker tokens from
+// BeginPass(Acquire) to EndPass(Release) within one call, and the
+// RecordRaw replay lambda captures no handle, so between draws every
+// cached handle has ref_count == 0 and eviction cannot disturb a
+// recorded draw. Returns false when no victim is evictable; the caller
+// then takes the existing fallback instead of growing the map.
+static bool NativeDrawMakeRoomForHandle(NativeDrawState& state,
+                                        std::span<const NativeDrawState::TargetKey> in_use) {
+	if (state.backend != nullptr && state.backend->InPass()) {
+		return state.handles.size() < NativeDrawState::kMaxHandles;
+	}
+	while (state.handles.size() >= NativeDrawState::kMaxHandles) {
+		auto victim = state.handles.end();
+		for (auto it = state.handles.begin(); it != state.handles.end(); ++it) {
+			if (std::find(in_use.begin(), in_use.end(), it->first) != in_use.end()) continue;
+			if (state.broker != nullptr) {
+				const auto info = state.broker->Lookup(it->second.handle);
+				if (info.has_value() && (info->ref_count != 0 || info->in_handoff)) continue;
+			}
+			if (victim == state.handles.end() || it->second.last_use < victim->second.last_use) {
+				victim = it;
+			}
+		}
+		if (victim == state.handles.end()) return false;
+		const auto handle = victim->second.handle;
+		state.handles.erase(victim);
+		NativeDrawDestroyHandle(state, handle);
+	}
+	return true;
+}
+
+// DRAW-UNIFY (SWAP-S2 borrowed-stack revalidation, pointer-identity
+// first): the borrowed stack may have died/been replaced while this
+// process-static state survives, so borrowed_stack/backing/broker may
+// already dangle. Compare against the CURRENT RenderContext stack first
+// and only dereference shared (known-live, context-owned) or owned_stack
+// (kept alive by this state) after that compare passes; the broker/
+// backing pointer compares also catch a same-address stack replacement.
+// The device_tag compare additionally rejects a backend built for a
+// previous VkDevice. Caller holds state.mutex.
+static bool NativeDrawBorrowedStackCurrent(NativeDrawState& state, RenderContext& context) {
+	auto* const shared = context.GetNativeBroker();
+	const bool  device_current =
+	    state.device_tag == reinterpret_cast<std::uintptr_t>(
+	                            static_cast<VkDevice>(context.GetGraphics().device));
+	if (state.borrowed_stack != nullptr) {
+		const bool current = shared == state.borrowed_stack && shared->valid() && device_current &&
+		                     state.broker == shared->broker() && state.backing == shared->backing_store();
+		// LIFETIME-M4 (m2): stack identity verified -- refresh the
+		// timeline flag (value update only). A timeline-validity change
+		// alone never makes the stack non-current, so it cannot churn
+		// recreate; it only moves the flag the future gate will consult.
+		if (current) state.timeline_usable = shared->timeline_valid(); // LIFETIME-M4 (m2)
+		return current;
+	}
+	if (shared != nullptr && shared->valid()) return false; // owned fallback predates the now-available shared stack: migrate
+	if (state.owned_stack == nullptr) return false;
+	const bool current = state.owned_stack->valid() && device_current &&
+	                     state.broker == state.owned_stack->broker() &&
+	                     state.backing == state.owned_stack->backing_store();
+	// LIFETIME-M4 (m2): owned-stack identity verified -- refresh value only.
+	if (current) state.timeline_usable = state.owned_stack->timeline_valid(); // LIFETIME-M4 (m2)
+	return current;
+}
+
+bool NativeDrawEnsure(RenderContext& context) {
+	auto& graphics = context.GetGraphics();
 	auto& state = NativeDrawStateInstance();
 	std::lock_guard lock(state.mutex);
+	if (state.tried && !state.failed) {
+		if (NativeDrawBorrowedStackCurrent(state, context)) return true;
+		// Stale adoption: the cached broker/backing pointers no longer
+		// belong to the live RenderContext stack (borrowed stack
+		// replaced/destroyed, or device changed) and must not be
+		// dereferenced -- no broker destroy sequence is possible or
+		// needed (the old stack took its registries with it; on the
+		// owned-fallback path the stack is ours and dies with the
+		// reset below). Drop the handle cache without touching the old
+		// broker/backing, reset the backend (its destructor touches
+		// only its owned-pipeline lists -- empty for adopted guest
+		// pipelines -- and never the broker, so this is safe even when
+		// the borrowed broker is already gone) -- except on a different
+		// device (LIFETIME-M4): there the tagged device is dead and no
+		// destructor may run on it, so the backend is leaked via
+		// release() instead of reset() (uniform rule; also guards any
+		// future owned pipeline). Then fall through and recreate
+		// against the current stack.
+		state.handles.clear();
+		if (state.device_tag != reinterpret_cast<std::uintptr_t>( // LIFETIME-M4: release only on device mismatch
+		        static_cast<VkDevice>(graphics.device))) { // LIFETIME-M4
+			(void)state.backend.release(); // LIFETIME-M4: intentional leak -- ~VulkanBackend must never run on the dead device; never dereferenced again
+		} else { // LIFETIME-M4: same device -- reset unchanged
+			state.backend.reset(); // LIFETIME-M4
+		} // LIFETIME-M4
+		state.owned_stack.reset();
+		state.borrowed_stack = nullptr;
+		state.timeline_usable = false; // LIFETIME-M4 (m2: cleared with borrowed_stack on teardown)
+		state.backing        = nullptr;
+		state.broker         = nullptr;
+		state.device_tag     = 0;
+		state.tried          = false;
+	}
 	if (state.tried) return !state.failed;
 	state.tried = true;
 	const auto fail = [&](const char* what) {
 		Log::WriteToConsoleAndLog(
 		    fmt::format("rage-native draw: disabled ({}); frozen draw path unchanged\n", what));
-		state.failed = true;
+		state.failed          = true;
+		state.timeline_usable = false; // LIFETIME-M4 (m2: a failed adoption never reports usable)
 		return false;
 	};
-	state.backing = std::make_unique<NativeBackend::MemoryTrackerBackingStore>(nullptr, nullptr);
-	state.broker = std::make_unique<NativeBackend::ResourceBroker>(*state.backing);
+	// Adopt the RenderContext production stack exactly like the compute
+	// arm (NativeComputeEnsure); owned form-3 fallback over null queries
+	// only when no shared stack exists.
+	if (auto* shared = context.GetNativeBroker(); shared != nullptr && shared->valid()) {
+		state.borrowed_stack = shared;
+		state.backing = shared->backing_store();
+		state.broker = shared->broker();
+		state.timeline_usable = shared->timeline_valid(); // LIFETIME-M4 (m2, borrowed arm)
+	} else {
+		state.owned_stack = NativeBackend::CreateProductionBrokerStack(nullptr, nullptr, nullptr);
+		if (!state.owned_stack || !state.owned_stack->valid()) return fail("broker stack");
+		state.backing = state.owned_stack->backing_store();
+		state.broker = state.owned_stack->broker();
+		// LIFETIME-M4 (m2, owned-fallback arm): the null-timeline form-3
+		// stack reports timeline_valid()==false here. That is recorded,
+		// not fatal -- see the gate note below.
+		state.timeline_usable = state.owned_stack->timeline_valid(); // LIFETIME-M4 (m2)
+	}
+	// LIFETIME-M4 (m2): the ONE place a future handoff would arm from
+	// this state. TODO(main)/follow-up: when a
+	// SignalPoint/WaitFor/AcceptHandoff mapping is added to the draw
+	// path, gate NativeDrawRecord entry on
+	// NativeDrawTimelineUsable(state) and fail closed (stay on the
+	// frozen draw path) when it is false. Verified: Record today only
+	// does broker DeclareUsage/Acquire via BeginPass plus the abstract
+	// broker mint in EndPass (discarded, never consumed here); no
+	// ITimeline signal/wait or handoff is armed, so timeline-invalid
+	// adoption proceeds (broker-only mode) and the flag is NOT added
+	// to the adoption conditions above: doing so would only fall
+	// through to the equally timeline-invalid owned fallback, which
+	// draws today.
+	if (!NativeDrawTimelineUsable(state)) { // LIFETIME-M4 (m2)
+		static bool logged_timeline_unusable = false; // LIFETIME-M4 (m2: once per process, in-file pattern)
+		if (!logged_timeline_unusable) {
+			logged_timeline_unusable = true;
+			Log::WriteToConsoleAndLog(
+			    "[kyty-native] draw broker adopted without usable timeline (broker-only mode)\n"); // LIFETIME-M4 (m2)
+		}
+	}
 	const auto device = static_cast<VkDevice>(graphics.device);
+	state.device_tag = reinterpret_cast<std::uintptr_t>(device);
 	state.backend = std::make_unique<NativeBackend::VulkanBackend>(
 	    device, NativeBackend::LoadVulkanDispatch(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, device),
 	    *state.broker);
@@ -2976,7 +3195,15 @@ bool NativeDrawRecord(CommandBuffer& buffer, const PipelineCache::Pipeline& pipe
                       const DrawCallInfo& draw, const DrawEmitInfo& emit) {
 	auto& state = NativeDrawStateInstance();
 	std::lock_guard lock(state.mutex);
-	if (state.broker == nullptr || state.backend == nullptr) return false;
+	if (state.backing == nullptr || state.broker == nullptr || state.backend == nullptr) return false;
+	// LIFETIME-M4 (m1): revalidate the adoption before any
+	// broker/backing/backend dereference (same accessor and
+	// under-mutex calling convention as NativeDrawEnsure above -- this
+	// function takes no lock itself, so no recursive lock). Mismatch
+	// only refuses this draw (frozen fallback); the reset/recreate
+	// decision stays in NativeDrawEnsure.
+	if (!NativeDrawBorrowedStackCurrent(state, buffer.GetContext())) return false; // LIFETIME-M4 (m1)
+	static std::atomic<uint32_t> native_draw_stale_logged {0};
 	// Adopt the live pipeline (no ownership transfer).
 	NativeBackend::GraphicsPipelineDesc desc {};
 	desc.pipeline = static_cast<VkPipeline>(pipeline.pipeline);
@@ -3010,43 +3237,108 @@ bool NativeDrawRecord(CommandBuffer& buffer, const PipelineCache::Pipeline& pipe
 	// Broker-stage render targets (v1: accounting only, see DRAW_HOOKUP.md §4.1).
 	NativeBackend::PassDesc pass_desc {};
 	pass_desc.id = {1};
-	const auto attach = [&](std::uint64_t address, std::uint64_t size, bool depth) {
-		const NativeDrawState::TargetKey key{address, size};
-		auto it = state.handles.find(key);
-		if (it == state.handles.end()) {
-			NativeBackend::MemoryTrackerBackingStore::GuestRangeDescriptor descriptor {};
-			descriptor.vaddr = address;
-			descriptor.size = size;
-			descriptor.kind = NativeBackend::ResourceKind::Image;
-			descriptor.residency = NativeBackend::ResidencyTier::DeviceLocal;
-			descriptor.name = depth ? "native.draw.depth" : "native.draw.color";
-			const auto backing = state.backing->RegisterGuestRange(std::move(descriptor));
-			if (backing == 0) return NativeBackend::ResourceHandle{};
-			const auto attached = state.broker->AttachResource(backing);
-			if (!attached) return NativeBackend::ResourceHandle{};
-			it = state.handles.emplace(key, attached.value).first;
-		}
-		return it->second;
+	// DRAW-S2: collect targets up front so a stale-handle retry can
+	// rebuild the identical usage list, and register/lookup under the
+	// map bound. The success path builds the same usages in the same
+	// order and records exactly as before.
+	struct TargetRef {
+		std::uint64_t                          address = 0;
+		std::uint64_t                          size = 0;
+		bool                                   depth = false;
+		NativeBackend::PipelineStageAbstract stage = NativeBackend::PipelineStageAbstract::ColorAttachmentOutput;
 	};
+	std::vector<TargetRef> target_refs;
 	for (std::uint32_t i = 0; i < targets.color_count; ++i) {
 		const auto address = targets.colors[i].desc.info.data.address;
 		const auto size = static_cast<std::uint64_t>(targets.colors[i].desc.info.data.size);
 		if (address == 0 || size == 0) return false;
-		const auto handle = attach(address, size, false);
-		if (!handle.valid()) return false;
-		pass_desc.usages.push_back(
-		    {handle, NativeBackend::AccessMode::Write, NativeBackend::PipelineStageAbstract::ColorAttachmentOutput});
+		target_refs.push_back(
+		    {address, size, false, NativeBackend::PipelineStageAbstract::ColorAttachmentOutput});
 	}
 	if (targets.depth.image_id) {
 		const auto address = targets.depth.desc.info.data.address;
 		const auto size = static_cast<std::uint64_t>(targets.depth.desc.info.data.size);
 		if (address == 0 || size == 0) return false;
-		const auto handle = attach(address, size, true);
-		if (!handle.valid()) return false;
-		pass_desc.usages.push_back(
-		    {handle, NativeBackend::AccessMode::Write, NativeBackend::PipelineStageAbstract::DepthStencilAttachment});
+		target_refs.push_back(
+		    {address, size, true, NativeBackend::PipelineStageAbstract::DepthStencilAttachment});
 	}
-	if (!state.backend->BeginPass(pass_desc)) return false;
+	std::vector<NativeDrawState::TargetKey> in_use_keys;
+	const auto attach = [&](std::uint64_t address, std::uint64_t size, bool depth) {
+		const NativeDrawState::TargetKey key{address, size};
+		auto it = state.handles.find(key);
+		if (it != state.handles.end() &&
+		    state.broker->Lookup(it->second.handle).has_value()) {
+			it->second.last_use = ++state.handle_sequence;
+			in_use_keys.push_back(key);
+			return it->second.handle;
+		}
+		if (it != state.handles.end()) {
+			// Cached handle no longer Lookup-live: its range was
+			// invalidated/vanished underneath the cache (e.g. a
+			// BROKER-S2 exact-match destroy). Drop it with the destroy
+			// sequence and re-register once below, instead of failing
+			// BeginPass on this target forever.
+			const auto stale = it->second.handle;
+			state.handles.erase(it);
+			NativeDrawDestroyHandle(state, stale);
+			if (native_draw_stale_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+				LOGF("rage-native draw: stale handle for addr=0x%010" PRIx64 " size=%" PRIu64
+				     " dropped and re-registered\n",
+				     address, size);
+			}
+			it = state.handles.end();
+		}
+		if (!NativeDrawMakeRoomForHandle(state, in_use_keys)) {
+			return NativeBackend::ResourceHandle{};
+		}
+		NativeBackend::MemoryTrackerBackingStore::GuestRangeDescriptor descriptor {};
+		descriptor.vaddr = address;
+		descriptor.size = size;
+		descriptor.kind = NativeBackend::ResourceKind::Image;
+		descriptor.residency = NativeBackend::ResidencyTier::DeviceLocal;
+		descriptor.name = depth ? "native.draw.depth" : "native.draw.color";
+		const auto backing = state.backing->RegisterGuestRange(std::move(descriptor));
+		if (backing == 0) return NativeBackend::ResourceHandle{};
+		const auto attached = state.broker->AttachResource(backing);
+		if (!attached) return NativeBackend::ResourceHandle{};
+		state.handles.emplace(key, NativeDrawState::HandleEntry{attached.value, ++state.handle_sequence});
+		in_use_keys.push_back(key);
+		return attached.value;
+	};
+	const auto build_pass = [&]() {
+		pass_desc.usages.clear();
+		in_use_keys.clear();
+		for (const auto& ref: target_refs) {
+			const auto handle = attach(ref.address, ref.size, ref.depth);
+			if (!handle.valid()) return false;
+			pass_desc.usages.push_back({handle, NativeBackend::AccessMode::Write, ref.stage});
+		}
+		return true;
+	};
+	if (!build_pass()) return false;
+	if (!state.backend->BeginPass(pass_desc)) {
+		// DRAW-S2: retry once only when a cached handle went stale
+		// between the Lookup above and BeginPass/Acquire (state.mutex
+		// does not stop the broker stack's own destroy notification).
+		// Unrelated failures keep the existing fallback and must not
+		// destroy still-live entries.
+		if (state.backend->InPass()) return false;
+		bool dropped_stale = false;
+		for (const auto& ref: target_refs) {
+			const NativeDrawState::TargetKey key{ref.address, ref.size};
+			auto it = state.handles.find(key);
+			if (it == state.handles.end()) continue;
+			if (state.broker->Lookup(it->second.handle).has_value()) continue;
+			const auto stale = it->second.handle;
+			state.handles.erase(it);
+			NativeDrawDestroyHandle(state, stale);
+			dropped_stale = true;
+		}
+		if (!dropped_stale) return false;
+		(void)state.broker->ClearPassUsage(pass_desc.id);
+		if (!build_pass()) return false;
+		if (!state.backend->BeginPass(pass_desc)) return false;
+	}
 	struct BoundDraw {
 		NativeBackend::VulkanBackend* backend = nullptr;
 		VkPipeline                    pipeline = VK_NULL_HANDLE;
@@ -3058,19 +3350,79 @@ bool NativeDrawRecord(CommandBuffer& buffer, const PipelineCache::Pipeline& pipe
 	const BoundDraw bound{state.backend.get(), desc.pipeline, desc.layout, draw.indexed, draw.index_count,
 	                      draw.instance_count, static_cast<std::uint32_t>(emit.vertex_offset),
 	                      emit.first_instance, emit.vertex_offset};
-	buffer.Handle().RecordRaw([bound](vk::CommandBuffer c) {
-		if (bound.indexed) {
-			bound.backend->DrawIndexedBoundReplay(static_cast<VkCommandBuffer>(c), bound.pipeline, bound.layout,
-			                                      bound.count, bound.instance_count, 0, bound.vertex_offset,
-			                                      bound.first_instance);
-		} else {
-			bound.backend->DrawBoundReplay(static_cast<VkCommandBuffer>(c), bound.pipeline, bound.layout,
-			                               bound.count, bound.instance_count, bound.first,
-			                               bound.first_instance);
-		}
-	});
-	state.backend->EndPass();
-	return true;
+	// LIFETIME-M1: RecordRaw stores `bound` BY VALUE in the CommandStream
+	// chunk and runs it later on the scheduler thread. bound already
+	// holds pipeline/layout as handle VALUES copied from desc at record
+	// time (never references into the guest PipelineCache entry), plus
+	// backend* and the draw scalars. What the native path lacked vs the
+	// frozen path (vk_buffer.bindPipeline in ExecutePreparedDraw, which
+	// pins inside CommandRecorder::bindPipeline) is the lifetime pin:
+	// take it now so pipeline-cache destroy paths that consult
+	// StreamPipelinePinned cannot destroy this guest pipeline while the
+	// stream segment is unsubmitted. backend* residual invariant, as
+	// for compute: owned by process-static state, reset only in
+	// NativeDrawEnsure under state.mutex at RenderContext re-entry after
+	// prior recordings were submitted (drain-before-reentry; state.mutex
+	// covers recording here, not scheduler replay). DrawBoundReplay needs
+	// `this` (dispatch/template validation), so backend* cannot be
+	// removed without editing vulkanBackend (out of scope here).
+	// LIFETIME-FIX3 MAJOR-1: the LIFETIME-M1 form pinned here and released
+	// inside the replay lambda -- i.e. while the draw was being recorded
+	// into the replay command buffer, BEFORE the segment submit -- so a
+	// pipeline-cache destroy between replay and submit could free the
+	// pipeline under the submitted work. Stream mode (recorder not
+	// direct, CommandRecorder::IsDirect) now emits a real BindRecord via
+	// bindPipeline BEFORE RecordRaw instead: that pins at record time,
+	// Replay pushes the handle into segment_pins, and the scheduler
+	// unpins it only after SubmitRecorded -- the same post-submit
+	// lifetime the frozen bindPipeline path gets. The extra bind is
+	// semantics-neutral: DrawBoundReplay re-binds the identical pipeline
+	// at replay and ReplayBindState then holds that same value (graphics
+	// bind point) for re-emission on a fresh buffer, so no other state
+	// is polluted. Direct mode keeps Pin + lambda-unpin (RecordRaw runs
+	// the lambda immediately, so the pair stays balanced).
+	// BUILD-FIX-1: kyty_gpu compiles with -fno-exceptions, so allocation
+	// failure (pin map insert, RecordSpecial/RecordRaw allocation, EndPass
+	// message allocation) is process-fatal (std::terminate/bad_alloc
+	// handler) with no cleanup window -- the LIFETIME-FIX3/4/5/6 try/catch
+	// unpin/EndPass cleanup was dead code and uncompilable here. The
+	// straight-line form below preserves the success path exactly: same
+	// pin/bind order, same RecordRaw replay call, direct unpin last in
+	// the immediately-run lambda, stream pin transferred to segment_pins
+	// via the BindRecord (no unpin in the stream lambda), then the same
+	// unconditional EndPass() with its status ignored, then return true.
+	const auto recorder = buffer.Handle(); // LIFETIME-FIX3 MAJOR-1
+	const bool direct   = recorder.IsDirect(); // LIFETIME-FIX3 MAJOR-1: exact mode query (commandRecorder.h)
+	if (direct) { // BUILD-FIX-1
+		PinStreamPipeline(pipeline.pipeline); // BUILD-FIX-1: direct mode only, released by the lambda below
+		recorder.RecordRaw([bound](vk::CommandBuffer c) { // BUILD-FIX-1: bound by value; runs immediately in direct mode
+			if (bound.indexed) {
+				bound.backend->DrawIndexedBoundReplay(static_cast<VkCommandBuffer>(c), bound.pipeline, bound.layout,
+				                                      bound.count, bound.instance_count, 0, bound.vertex_offset,
+				                                      bound.first_instance);
+			} else {
+				bound.backend->DrawBoundReplay(static_cast<VkCommandBuffer>(c), bound.pipeline, bound.layout,
+				                               bound.count, bound.instance_count, bound.first,
+				                               bound.first_instance);
+			}
+			UnpinStreamPipeline(vk::Pipeline {bound.pipeline}); // BUILD-FIX-1: last step, balances the pin above
+		}); // BUILD-FIX-1
+	} else { // BUILD-FIX-1
+		recorder.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline); // BUILD-FIX-1: pins + BindRecord, unpinned post-submit via segment_pins
+		recorder.RecordRaw([bound](vk::CommandBuffer c) { // BUILD-FIX-1: bound by value; stored, replayed on the scheduler thread, no unpin (segment_pins owns the pin until post-submit)
+			if (bound.indexed) {
+				bound.backend->DrawIndexedBoundReplay(static_cast<VkCommandBuffer>(c), bound.pipeline, bound.layout,
+				                                      bound.count, bound.instance_count, 0, bound.vertex_offset,
+				                                      bound.first_instance);
+			} else {
+				bound.backend->DrawBoundReplay(static_cast<VkCommandBuffer>(c), bound.pipeline, bound.layout,
+				                               bound.count, bound.instance_count, bound.first,
+				                               bound.first_instance);
+			}
+		}); // BUILD-FIX-1
+	} // BUILD-FIX-1
+	state.backend->EndPass(); // BUILD-FIX-1: status ignored as on the former success path; no swallow try under -fno-exceptions
+	return true; // BUILD-FIX-1
 }
 
 } // namespace
@@ -3312,6 +3664,157 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
 	PrepareGraphicsBindings(stages, std::span {m_draw_targets->colors, m_draw_targets->color_count});
+	// MESH-SHADOW (L3-C4 Step 1, classification ONLY): env
+	// KYTY_MESHLET_SHADOW=1 (default OFF). One hook here, upstream of all
+	// three guest mesh dispatch branches below (split-layer
+	// drawMeshTasksEXT, mesh-as-compute vk dispatch + readback, and the
+	// native mesh / mesh-task draws in the else branch), so each draw is
+	// classified exactly once. This block NEVER suppresses, retargets or
+	// otherwise alters the guest dispatch: it reads only already-prepared
+	// metadata (shader hashes, dims, bound buffer addresses/sizes -- no
+	// guest contents are read) and, on the narrow structurally-identified
+	// candidate path only, calls the pure host-side
+	// NativeBackend::ValidateMeshletDesc (no Vulkan calls, no record, no
+	// allocation). Prior audit (MESHLET.md SS3): guest mesh programs are
+	// full transform/cull programs with no separable payload decode, so
+	// they must classify as guest buckets, not as native candidates.
+	// Draws that never reach here (null-pipeline early return above,
+	// zero-primitive early return) never dispatch and are not counted.
+	if (mesh_active) {
+		static const bool meshlet_shadow_enabled = [] {
+			const char* setting = std::getenv("KYTY_MESHLET_SHADOW");
+			return setting != nullptr && std::string_view(setting) == "1";
+		}();
+		if (meshlet_shadow_enabled) {
+			using namespace NativeBackend;
+			// Bucket indices: 0=guest mesh-as-compute (transform/cull
+			// fallback), 2=guest mesh-task, 3=no structural candidate
+			// (native mesh without >=3 distinct aligned bound buffers),
+			// 32+reject=module verdict per MeshletReject, 50=module
+			// accepted a candidate (still shadow: guest dispatch below
+			// runs unchanged). Index 1 intentionally unused.
+			static std::atomic<uint64_t> meshlet_shadow_total {0};
+			static std::atomic<uint64_t> meshlet_shadow_buckets[64] {};
+			static const PreparedBindings meshlet_shadow_empty_stage {};
+			const uint64_t              shadow_index = meshlet_shadow_total.fetch_add(1, std::memory_order_relaxed) + 1;
+			const PreparedBindings*     mesh_stage   = stage_count > 0 && descriptor_stages[0] != nullptr
+			                                               ? descriptor_stages[0]
+			                                               : &meshlet_shadow_empty_stage;
+			const auto&                 mesh_sources = mesh_stage->buffer_sources;
+			MeshletReject module_reject = MeshletReject::None;
+			bool          candidate     = false;
+			uint32_t      bucket        = 0;
+			if (mesh_task) {
+				bucket = 2;
+			} else if (mesh_as_compute) {
+				bucket = 0;
+			} else {
+				// Native (non-task) mesh only: a candidate needs, from
+				// metadata alone, >=3 distinct 4-aligned bound buffers of
+				// >=16 B with host handles present and subgroup 64. Role
+				// assignment / probe constants below exist solely to let
+				// ValidateMeshletDesc reach its provenance check
+				// (count_source=Unknown must reject before any
+				// capacity/overlap semantics); they assert NOTHING about
+				// guest buffer contents or the native payload format.
+				const bool have_handles = mesh_stage->buffers.size() >= 3 &&
+				                          mesh_stage->buffers[0].buffer != nullptr &&
+				                          mesh_stage->buffers[1].buffer != nullptr &&
+				                          mesh_stage->buffers[2].buffer != nullptr;
+				const bool distinct_aligned = mesh_sources.size() >= 3 && mesh_sources[0].address != 0 &&
+				                              mesh_sources[0].address != mesh_sources[1].address &&
+				                              mesh_sources[0].address != mesh_sources[2].address &&
+				                              mesh_sources[1].address != mesh_sources[2].address &&
+				                              mesh_sources[0].size >= 16 && mesh_sources[1].size >= 16 &&
+				                              mesh_sources[2].size >= 16 &&
+				                              (mesh_sources[0].address & 3u) == 0 &&
+				                              (mesh_sources[1].address & 3u) == 0 &&
+				                              (mesh_sources[2].address & 3u) == 0 &&
+				                              (mesh_sources[0].size & 3u) == 0 &&
+				                              (mesh_sources[1].size & 3u) == 0 &&
+				                              (mesh_sources[2].size & 3u) == 0;
+				candidate = have_handles && distinct_aligned && mesh.host_subgroup_size == 64u;
+				if (!candidate) {
+					bucket = 3;
+				} else {
+					MeshletDesc desc {};
+					desc.header_buffer           = static_cast<VkBuffer>(mesh_stage->buffers[0].buffer);
+					desc.header_capacity_words   = static_cast<uint32_t>(mesh_sources[0].size / sizeof(uint32_t));
+					desc.src_vertex_buffer       = static_cast<VkBuffer>(mesh_stage->buffers[1].buffer);
+					desc.src_vertex_capacity_words = static_cast<uint32_t>(mesh_sources[1].size / sizeof(uint32_t));
+					desc.src_index_buffer        = static_cast<VkBuffer>(mesh_stage->buffers[2].buffer);
+					desc.src_index_capacity_words = static_cast<uint32_t>(mesh_sources[2].size / sizeof(uint32_t));
+					desc.dst_vertex_buffer       = desc.src_vertex_buffer;
+					desc.dst_vertex_capacity_words = desc.src_vertex_capacity_words;
+					desc.dst_index_buffer        = desc.src_index_buffer;
+					desc.dst_index_capacity_words = desc.src_index_capacity_words;
+					desc.status_buffer           = desc.header_buffer;
+					desc.status_capacity_words   = 1;
+					desc.meshlet_count           = 0; // deliberately not mesh_groups: never a proven count
+					desc.vertex_stride_words     = 1; // probe constant, not a guest claim
+					desc.corners                 = 3; // probe constant, not a guest claim
+					desc.count_source            = MeshletCountSource::Unknown;
+					desc.subgroup_size           = 64;
+					module_reject                = ValidateMeshletDesc(desc);
+					bucket                       = module_reject == MeshletReject::None
+					                                   ? 50u
+					                                   : 32u + static_cast<uint32_t>(module_reject);
+				}
+			}
+			const uint64_t bucket_n = meshlet_shadow_buckets[bucket].fetch_add(1, std::memory_order_relaxed) + 1;
+			if (bucket_n <= 8 || shadow_index % 256 == 0) {
+				const char* route  = mesh_task ? "mesh-task" : mesh_as_compute ? "mesh-as-compute" : "native-mesh";
+				const char* bname  = bucket == 0   ? "guest-mesh-as-compute"
+				                     : bucket == 2 ? "guest-mesh-task"
+				                     : bucket == 3 ? "no-structural-candidate"
+				                     : bucket == 50
+				                                 ? "module-accepted-shadow"
+				                                 : "module-reject";
+				char buf_text[320] = {};
+				size_t buf_len     = 0;
+				for (uint32_t i = 0; i < std::min<uint32_t>(4u, static_cast<uint32_t>(mesh_sources.size())); ++i) {
+					const int written = std::snprintf(buf_text + buf_len, sizeof(buf_text) - buf_len,
+					                                  " b%u=0x%016" PRIx64 ":%llu", i,
+					                                  static_cast<uint64_t>(mesh_sources[i].address),
+					                                  static_cast<unsigned long long>(mesh_sources[i].size));
+					if (written <= 0 || static_cast<size_t>(written) >= sizeof(buf_text) - buf_len) break;
+					buf_len += static_cast<size_t>(written);
+				}
+				LOGF("[meshlet-shadow] route=%s bucket=%s candidate=%d module_reject=%s "
+				     "hash=0x%016" PRIx64 " ps_hash=0x%016" PRIx64
+				     " groups=%u instances=%u indexed=%d index_count=%u indirect_count=%u"
+				     " maxv=%u maxp=%u ppg=%u vpg=%u wave=%u subgroup=%u bufs=%zu%s"
+				     " idx_addr=0x%016" PRIx64 " idx_elem=%u tick=%llu n=%llu total=%llu\n",
+				     route, bname, candidate ? 1 : 0, MeshletRejectName(module_reject),
+				     state.vertex_info[0].stage.module->info.shader_hash,
+				     state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : uint64_t {0},
+				     mesh_groups, draw.instance_count, draw.indexed ? 1 : 0, draw.index_count,
+				     emit.indirect.count, mesh.max_vertices, mesh.max_primitives, mesh.primitives_per_group,
+				     mesh.vertices_per_group, mesh.wave_size, mesh.host_subgroup_size, mesh_sources.size(),
+				     buf_text, static_cast<uint64_t>(index_source.address), index_source.guest_element_size,
+				     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()),
+				     static_cast<unsigned long long>(bucket_n),
+				     static_cast<unsigned long long>(shadow_index));
+			}
+			if (shadow_index % 256 == 0) {
+				LOGF("[meshlet-shadow] summary total=%llu guest_mesh_as_compute=%llu "
+				     "guest_mesh_task=%llu no_candidate=%llu module_accepted=%llu\n",
+				     static_cast<unsigned long long>(shadow_index),
+				     static_cast<unsigned long long>(meshlet_shadow_buckets[0].load(std::memory_order_relaxed)),
+				     static_cast<unsigned long long>(meshlet_shadow_buckets[2].load(std::memory_order_relaxed)),
+				     static_cast<unsigned long long>(meshlet_shadow_buckets[3].load(std::memory_order_relaxed)),
+				     static_cast<unsigned long long>(meshlet_shadow_buckets[50].load(std::memory_order_relaxed)));
+				for (uint32_t r = 0; r < 18; ++r) {
+					const uint64_t n = meshlet_shadow_buckets[32u + r].load(std::memory_order_relaxed);
+					if (n != 0) {
+						LOGF("[meshlet-shadow] summary module_reject=%s count=%llu\n",
+						     MeshletRejectName(static_cast<MeshletReject>(r)),
+						     static_cast<unsigned long long>(n));
+					}
+				}
+			}
+		}
+	}
 	if (state.ps_active && AgcDriver::FrameCaptureHook::Active()) {
 		using namespace AgcDriver::FrameCaptureHook;
 		const auto& program   = state.ps_input_info.stage.module->info;
@@ -3873,7 +4376,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		    !pipeline.split_sets && m_draw_targets->color_count >= 1 &&
 		    rendering.num_color_attachments >= 1 && pipeline.pipeline != nullptr &&
 		    pipeline.pipeline_layout != nullptr &&
-		    NativeDrawEnsure(m_context.GetGraphics())) {
+		    NativeDrawEnsure(m_context)) {
 			native_done = NativeDrawRecord(buffer, pipeline, *m_draw_targets, draw, emit);
 			if (native_done) {
 				m_context.GetCommandScheduler().NoteNativeDraw();

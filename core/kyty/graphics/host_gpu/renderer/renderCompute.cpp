@@ -54,11 +54,13 @@
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem> // TEMPLATE-FIX-B2 (minor7: direct include for the std::filesystem derivation below)
 #include <fmt/format.h>
 #include <limits>
 #include <mutex>
 #include <span>
 #include <unordered_map>
+#include <unordered_set> // DEFER3-FIX (MINOR-1): confirmed-key set storage
 #include <vector>
 
 // L3 shadow tokens (ENC-IMPL Phase 1): implemented host-side in KytyShim
@@ -71,6 +73,19 @@
 extern "C" __attribute__((weak)) bool AgcDriverL3BuilderShadowConsumeNext_nid_no_patch(
     std::uint64_t* builderSeq, std::uint64_t* submitSerial, std::uint32_t* ordinal, std::uint64_t* dataAddr,
     std::uint64_t* callerReturn, std::uint32_t* stamped);
+// ENC-M1: peek-then-consume-if-seq (replaces the bare ConsumeNext pop at the
+// DispatchDirect site below; ConsumeNext decl kept for compatibility).
+extern "C" __attribute__((weak)) bool AgcDriverL3BuilderShadowPeekNext_nid_no_patch(
+    std::uint64_t* packetAddr, std::uint64_t* callerReturn, std::uint64_t* dataAddr, std::uint64_t* builderSeq,
+    std::uint64_t* submitSerial, std::uint32_t* ordinal, std::uint32_t* stamped, std::uint32_t* groups);
+extern "C" __attribute__((weak)) bool AgcDriverL3BuilderShadowConsumeIfSeq_nid_no_patch(std::uint64_t builderSeq);
+// TOKEN-FIX-6792: stale-head drop (strong in EntryGpu.cpp; weak here so
+// DLL mode / an older shim null-skips the drop instead of failing the link).
+extern "C" __attribute__((weak)) bool AgcDriverL3BuilderShadowDropHeadIfSeq_nid_no_patch(std::uint64_t builderSeq);
+// KIND2-WIRE: explicit kind=2 ack ("matched AND native op recorded"),
+// strong in EntryGpu.cpp; weak here so DLL mode (null) skips silently.
+extern "C" __attribute__((weak)) void AgcDriverL3BuilderShadowAck_nid_no_patch(
+    std::uint64_t submitSerial, std::uint32_t ordinal, std::uint64_t builderSeq, std::uint64_t dataAddr);
 extern "C" __attribute__((weak)) void AgcDriverL3BuilderShadowCounters_nid_no_patch(
     std::uint64_t* minted, std::uint64_t* dropped, std::uint64_t* rejectedAddr, std::uint64_t* unresolved,
     std::uint64_t* stamped);
@@ -79,6 +94,16 @@ extern "C" bool AgcDriverL3BuilderShadowConsumeNext_nid_no_patch(std::uint64_t* 
                                                                 std::uint64_t* submitSerial, std::uint32_t* ordinal,
                                                                 std::uint64_t* dataAddr, std::uint64_t* callerReturn,
                                                                 std::uint32_t* stamped);
+// ENC-M1: see the weak branch above.
+extern "C" bool AgcDriverL3BuilderShadowPeekNext_nid_no_patch(
+    std::uint64_t* packetAddr, std::uint64_t* callerReturn, std::uint64_t* dataAddr, std::uint64_t* builderSeq,
+    std::uint64_t* submitSerial, std::uint32_t* ordinal, std::uint32_t* stamped, std::uint32_t* groups);
+extern "C" bool AgcDriverL3BuilderShadowConsumeIfSeq_nid_no_patch(std::uint64_t builderSeq);
+// TOKEN-FIX-6792: see the weak branch above.
+extern "C" bool AgcDriverL3BuilderShadowDropHeadIfSeq_nid_no_patch(std::uint64_t builderSeq);
+// KIND2-WIRE: see the weak branch above.
+extern "C" void AgcDriverL3BuilderShadowAck_nid_no_patch(std::uint64_t submitSerial, std::uint32_t ordinal,
+                                                       std::uint64_t builderSeq, std::uint64_t dataAddr);
 extern "C" void AgcDriverL3BuilderShadowCounters_nid_no_patch(std::uint64_t* minted, std::uint64_t* dropped,
                                                               std::uint64_t* rejectedAddr, std::uint64_t* unresolved,
                                                               std::uint64_t* stamped);
@@ -331,11 +356,46 @@ struct NativeComputeState {
 	// Shared production stack borrowed from RenderContext when available;
 	// owned_stack keeps the fallback stack alive otherwise. backing/broker
 	// are non-owning pointers into whichever stack is active.
+	// BROKER-S1: borrowed_stack is the borrowed ProductionBrokerStack*
+	// (nullptr on the owned path), recorded at adoption so the cached
+	// broker/backing pointers can be revalidated by pointer identity
+	// against the live RenderContext stack before any dereference
+	// (SWAP-S2 pattern): this state is process-lifetime, so the borrowed
+	// stack can die underneath it when the RenderContext is recreated.
 	std::unique_ptr<NativeBackend::ProductionBrokerStack>    owned_stack;
+	NativeBackend::ProductionBrokerStack*                    borrowed_stack = nullptr; // BROKER-S1
+	// COMPUTE-S3: snapshot of the adopted stack's timeline_valid() at
+	// adoption (borrowed: shared->timeline_valid(); owned fallback:
+	// owned_stack->timeline_valid()). Recorded only: NativeComputeRecordFill
+	// uses broker DeclareUsage/Acquire (BeginPass) and the abstract
+	// broker mint in EndPass, but never signals/waits an ITimeline
+	// (no BrokerTimelineSync SignalPoint/WaitFor/AcceptHandoff and no
+	// LastSyncPoint consumption), so timeline validity never gates
+	// adoption or fill today (SWAP-S3 pattern). It is the fail-closed
+	// gate point for a future timeline mapping; see
+	// NativeComputeTimelineUsable() and the adoption site in
+	// NativeComputeEnsure(). Refreshed (value only) by
+	// NativeComputeBorrowedStackCurrent() once stack identity is
+	// verified; cleared with borrowed_stack on reset/fail paths.
+	bool                                                      timeline_usable = false; // COMPUTE-S3
 	NativeBackend::MemoryTrackerBackingStore*                backing = nullptr;
 	NativeBackend::ResourceBroker*                           broker = nullptr;
+	// COMPUTE-TEMPLATE: template store owned by this state (not by the
+	// borrowed/owned stack) on both paths. Declared before `backend` so
+	// state destruction (reverse declaration order) destroys the backend
+	// first and the borrowed store outlives every backend use; on the
+	// BROKER-S1 mismatch-reset below the backend is reset explicitly
+	// while this member survives untouched (its lifetime is the
+	// process-static state's), so a recreated backend is re-pointed at
+	// the same store (template_store_loaded guards one LoadFromDisk).
+	NativeBackend::TemplateStore                              template_store;
+	bool                                                      template_store_loaded = false; // COMPUTE-TEMPLATE
 	std::unique_ptr<NativeBackend::VulkanBackend>             backend;
 	NativeBackend::ComputePipeline                            pipeline{};
+	// BROKER-S1: VkDevice the backend/pool were built for (0 = none), part
+	// of the adoption identity: pipeline/pool destruction on a stale
+	// adoption is only safe on that same (still-live) device.
+	std::uintptr_t                                           device_tag = 0; // BROKER-S1
 	bool                                                     tried = false;
 	bool                                                     failed = false;
 	vk::DescriptorPool                                     pool = nullptr;
@@ -349,28 +409,164 @@ NativeComputeState& NativeComputeStateInstance() {
 	return state;
 }
 
+// COMPUTE-S3: the single gate for any future handoff arming on the
+// compute-fill path. Callers must fail closed when this is false; today
+// no ITimeline signal/wait/handoff exists here, so it is consulted only
+// at adoption (to log broker-only mode) and deliberately not an
+// adoption or RecordFill condition.
+[[nodiscard]] static bool NativeComputeTimelineUsable(const NativeComputeState& state) noexcept { // COMPUTE-S3
+	return state.timeline_usable; // COMPUTE-S3
+}
+
+// BROKER-S1 (SWAP-S2 borrowed-stack revalidation, pointer-identity
+// first): the borrowed stack may have died/been replaced while this
+// process-static state survives, so borrowed_stack/backing/broker may
+// already dangle. Compare against the CURRENT RenderContext stack first
+// and only dereference shared (known-live, context-owned) or owned_stack
+// (kept alive by this state) after that compare passes; the broker/
+// backing pointer compares also catch a same-address stack replacement.
+// The device_tag compare additionally rejects a backend built for a
+// previous VkDevice. Caller holds state.mutex.
+static bool NativeComputeBorrowedStackCurrent(NativeComputeState& state, RenderContext& context) { // BROKER-S1
+	auto* const shared        = context.GetNativeBroker(); // BROKER-S1
+	const bool  device_current = // BROKER-S1
+	    state.device_tag == reinterpret_cast<std::uintptr_t>(
+	                            static_cast<VkDevice>(context.GetGraphics().device));
+	if (state.borrowed_stack != nullptr) {
+		// shared == borrowed_stack implies shared is the (non-null)
+		// borrowed object; neither borrowed_stack nor the cached
+		// broker/backing pointers are dereferenced before this holds.
+		const bool current = shared == state.borrowed_stack && shared->valid() && device_current && // BROKER-S1
+		                     state.broker == shared->broker() && state.backing == shared->backing_store(); // BROKER-S1
+		// COMPUTE-S3: stack identity verified -- refresh the timeline
+		// flag (value update only). A timeline-validity change alone
+		// never makes the stack non-current, so it cannot churn
+		// recreate; it only moves the flag the future gate will consult.
+		if (current) state.timeline_usable = shared->timeline_valid(); // COMPUTE-S3
+		return current; // BROKER-S1
+	}
+	if (state.owned_stack == nullptr) return false;
+	const bool current = state.owned_stack->valid() && device_current && // BROKER-S1
+	                     state.broker == state.owned_stack->broker() && // BROKER-S1
+	                     state.backing == state.owned_stack->backing_store(); // BROKER-S1
+	// COMPUTE-S3: owned-stack identity verified -- refresh value only.
+	if (current) state.timeline_usable = state.owned_stack->timeline_valid(); // COMPUTE-S3
+	return current; // BROKER-S1
+}
+
 bool NativeComputeEnsure(RenderContext& context) {
 	auto& graphics = context.GetGraphics();
 	auto& state = NativeComputeStateInstance();
 	std::lock_guard lock(state.mutex);
+	// BROKER-S1: revalidate a previous adoption against the live stack
+	// before the tried-fast-path returns success. On mismatch the cached
+	// broker/backing pointers must not be dereferenced -- no broker
+	// destroy sequence is possible or needed (a dead borrowed stack took
+	// its registries with it; on the owned path the stack is ours and
+	// dies with the reset below).
+	if (state.tried && !state.failed) { // BROKER-S1
+		if (NativeComputeBorrowedStackCurrent(state, context)) return true; // BROKER-S1
+		// Stale adoption. Backend/pool destruction dispatches on the VkDevice
+		// they were created on, so it is only safe when that device is still
+		// the live current device (RenderContext/stack replaced underneath
+		// a live device): destroy pipeline and pool via the current --
+		// identical -- device, then reset the backend (its destructor
+		// touches only its owned-pipeline lists, empty after the explicit
+		// destroy, and never the broker, so a dead borrowed broker is
+		// safe) and the owned stack, and fall through to recreate against
+		// the current stack. On a different device the old device is gone
+		// and no destroy/reset is safe (the backend destructor would
+		// destroy its owned compute pipeline through the dead device):
+		// LIFETIME-M2 leaks the backend via release() instead -- it is
+		// never destroyed or dereferenced again -- nulls the Vulkan
+		// fields without destroying them, clears the adoption identity,
+		// and falls through to recreate on the current device
+		// (draw-style recovery), instead of latching failed=true as a
+		// permanent process wedge. The frozen FillBuffer path covers
+		// this call only if the recreate below fails.
+		if (state.device_tag != 0 && // BROKER-S1
+		    state.device_tag == reinterpret_cast<std::uintptr_t>(static_cast<VkDevice>(graphics.device))) {
+			state.handles.clear(); // BROKER-S1
+			if (state.backend != nullptr) {
+				state.backend->DestroyComputePipeline(state.pipeline); // BROKER-S1
+			}
+			if (state.pool != nullptr) {
+				graphics.device.destroyDescriptorPool(state.pool, nullptr); // BROKER-S1
+			}
+			state.backend.reset(); // BROKER-S1
+			state.owned_stack.reset(); // BROKER-S1
+			state.borrowed_stack = nullptr; // BROKER-S1
+			state.timeline_usable = false; // COMPUTE-S3: cleared with borrowed_stack on teardown
+			state.backing        = nullptr; // BROKER-S1
+			state.broker         = nullptr; // BROKER-S1
+			state.pipeline       = {}; // BROKER-S1
+			state.pool           = nullptr; // BROKER-S1
+			state.sets_used      = 0; // BROKER-S1
+			state.device_tag     = 0; // BROKER-S1
+			state.tried          = false; // BROKER-S1
+		} else { // BROKER-S1 / LIFETIME-M2: different (dead) device -- no destroys, no backend reset
+			Log::WriteToConsoleAndLog( // LIFETIME-M2
+			    "native-backend compute: stale adoption on replaced device; leaking old backend and recreating on current device\n"); // LIFETIME-M2
+			state.handles.clear(); // LIFETIME-M2
+			(void)state.backend.release(); // LIFETIME-M2: intentional leak -- ~VulkanBackend would destroy its owned pipeline on the dead device; never dereferenced again
+			state.owned_stack.reset(); // LIFETIME-M2: form-3 owned stack teardown is CPU-side only (no Vulkan destroys)
+			state.borrowed_stack    = nullptr; // LIFETIME-M2
+			state.timeline_usable   = false; // LIFETIME-M2 (COMPUTE-S3: cleared with borrowed_stack on teardown)
+			state.backing           = nullptr; // LIFETIME-M2
+			state.broker            = nullptr; // LIFETIME-M2
+			state.pipeline          = {}; // LIFETIME-M2: nulled without DestroyComputePipeline (dead device)
+			state.pool              = nullptr; // LIFETIME-M2: nulled without destroyDescriptorPool (dead device)
+			state.sets_used         = 0; // LIFETIME-M2
+			state.device_tag        = 0; // LIFETIME-M2
+			state.tried             = false; // LIFETIME-M2: fall through to recreate; no permanent wedge
+		} // BROKER-S1 / LIFETIME-M2
+	} // BROKER-S1
 	if (state.tried) return !state.failed;
 	state.tried = true;
 	const auto fail = [&](const char* what) {
 		Log::WriteToConsoleAndLog(
 		    fmt::format("native-backend compute: disabled ({}); frozen fill path unchanged\n", what));
-		state.failed = true;
+		state.failed          = true;
+		state.timeline_usable = false; // COMPUTE-S3: a failed adoption never reports usable
 		return false;
 	};
 	if (auto* shared = context.GetNativeBroker(); shared != nullptr && shared->valid()) {
+		state.borrowed_stack = shared; // BROKER-S1
 		state.backing = shared->backing_store();
 		state.broker = shared->broker();
+		state.timeline_usable = shared->timeline_valid(); // COMPUTE-S3, borrowed arm
 	} else {
+		state.borrowed_stack = nullptr; // BROKER-S1
 		state.owned_stack = NativeBackend::CreateProductionBrokerStack(nullptr, nullptr, nullptr);
 		if (!state.owned_stack || !state.owned_stack->valid()) return fail("broker stack");
 		state.backing = state.owned_stack->backing_store();
 		state.broker = state.owned_stack->broker();
+		// COMPUTE-S3, owned-fallback arm: the null-timeline form-3 stack
+		// reports timeline_valid()==false here. That is recorded, not
+		// fatal -- see the gate note below.
+		state.timeline_usable = state.owned_stack->timeline_valid(); // COMPUTE-S3
+	}
+	// COMPUTE-S3: the ONE place a future handoff would arm from this state.
+	// TODO(main)/follow-up: when a SignalPoint/WaitFor/AcceptHandoff
+	// mapping is added to the compute-fill path, gate NativeComputeRecordFill
+	// entry on NativeComputeTimelineUsable(state) and fail closed (stay on
+	// the frozen FillBuffer path) when it is false. Verified 2026-12-10:
+	// RecordFill today only does broker DeclareUsage/Acquire via BeginPass
+	// plus the abstract broker mint in EndPass (stored as LastSyncPoint and
+	// never consumed here); no ITimeline signal/wait or handoff is armed, so
+	// timeline-invalid adoption proceeds (broker-only mode) and the flag is
+	// NOT added to the adoption conditions above: doing so would only fall
+	// through to the equally timeline-invalid owned fallback, which fills today.
+	if (!NativeComputeTimelineUsable(state)) { // COMPUTE-S3
+		static bool logged_timeline_unusable = false; // COMPUTE-S3: once per process, in-file pattern (separate from swapchain's static; dual-log possible if both arms adopt timeline-invalid)
+		if (!logged_timeline_unusable) {
+			logged_timeline_unusable = true;
+			Log::WriteToConsoleAndLog(
+			    "[kyty-native] compute broker adopted without usable timeline (broker-only mode)\n"); // COMPUTE-S3
+		}
 	}
 	const auto device = static_cast<VkDevice>(graphics.device);
+	state.device_tag = reinterpret_cast<std::uintptr_t>(device); // BROKER-S1
 	state.backend = std::make_unique<NativeBackend::VulkanBackend>(
 	    device, NativeBackend::LoadVulkanDispatch(VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, device),
 	    *state.broker);
@@ -379,9 +575,127 @@ bool NativeComputeEnsure(RenderContext& context) {
 	const auto props = graphics.GetPhysicalDeviceProperties();
 	desc.device_tag = fmt::format("vendor:{:x} device:{:x}", props.vendorID, props.deviceID);
 	desc.driver_tag = fmt::format("vendor:{:x} driver:{:x}", props.vendorID, props.driverVersion);
+	// COMPUTE-TEMPLATE (mirror SWAP-TEMPLATE in swapchain.cpp): wire the
+	// state-owned template store into the fresh backend exactly once, at
+	// construction and before pipeline creation (creation is what saves
+	// templates via PersistPipelineTemplate; the backend's store fields
+	// are unsynchronized, so this is construction-time only -- the
+	// HasTemplateStore guard plus the fresh make_unique above make a
+	// second call impossible on this backend). Path: the same
+	// KYTY_TEMPLATE_STORE_PATH env override as the composite arm
+	// (shared env, separate default file below), else a fixed name
+	// under PipelineCacheDirectory(). Expectations are taken verbatim
+	// from the compute desc CreateComputePipeline will consume:
+	// desc.device_tag/driver_tag as formatted above, and the desc's
+	// feature_set_tag/version (the "compute-baseline"/1 defaults
+	// MakeComputeCommandTemplate/MakeComputeTemplateKey carry into the
+	// template key -- this caller sets neither). LoadFromDisk runs only
+	// on the first wire in this process (template_store_loaded): after a
+	// BROKER-S1 same-device mismatch-reset a NEW backend is created here
+	// and must be re-wired, but the store member survives the reset and
+	// is NOT reloaded (a reload would replace its contents). An absent
+	// file (first run) or a corrupt/mismatched one leaves the store
+	// empty and save-on-create repopulates it; only a pre-existing file
+	// that fails to load is logged, once per process. Stamp==0 is
+	// tolerated (SetTemplateStore warns once).
+	std::filesystem::path template_path; // TEMPLATE-FIX-B: hoisted so the post-create save check below can name the store path
+	if (!state.backend->HasTemplateStore()) {
+		const auto                      template_stamp    = ShaderStoreBuildStamp();
+		const char*                     template_override = std::getenv("KYTY_TEMPLATE_STORE_PATH"); // TEMPLATE-PATH
+		if (template_override != nullptr && template_override[0] != '\0') { // TEMPLATE-PATH
+			template_path = std::filesystem::path(template_override); // TEMPLATE-PATH
+			// TEMPLATE-FIX-B (M3 + minor1, compute arm): exact derivation rules for the env override --
+			//   1. Existing directory (std::filesystem::is_directory, error_code overload): the env
+			//      names a directory, so the store is "<dir>/templates.compute.bin".
+			//   2. Empty filename (trailing '/', not an existing directory): use stem "templates"
+			//      under the parent path, i.e. "<parent>/templates.compute.bin" after rule 3.
+			//   3. Otherwise already-derived iff stem == "compute" or stem ends with ".compute"
+			//      (std::string::ends_with is C++20; project sets CXX_STANDARD 20 -- TEMPLATE-FIX-B2 minor4). If not
+			//      already-derived, insert ".compute" before the final extension (append when
+			//      there is none). Substring containment is NOT used: "composite-compute.bin"
+			//      derives to "composite-compute.compute.bin" in this arm and
+			//      "composite-compute.composite.bin" in the composite arm (always distinct), while
+			//      "templates.composite.bin" stays unchanged in the composite arm (so it derives
+			//      to "templates.composite.compute.bin" here). Rules 1-2 fall through to rule 3,
+			//      which leaves both resulting names unchanged.
+			// TEMPLATE-FIX-B2 (minors 1-3): rule 1 also when is_directory fails with
+			//      permission_denied; rule 3 also treats extension == ".compute" as
+			//      already-derived (leading-dot files: ".store" derives once to
+			//      ".store.compute", re-feeding it stays unchanged); extension "." is
+			//      no extension ("store." -> "store.compute") and stem "." or ".."
+			//      (e.g. "foo/.") is treated as stem "templates".
+			std::error_code template_dir_error; // TEMPLATE-FIX-B
+			const bool template_is_dir = std::filesystem::is_directory(template_path, template_dir_error); // TEMPLATE-FIX-B2 (minor1)
+			if (template_is_dir || template_dir_error == std::errc::permission_denied) { // TEMPLATE-FIX-B2 (minor1: permission-denied counts as directory; other errors fall through)
+				template_path /= "templates.compute.bin"; // TEMPLATE-FIX-B
+			} else if (template_path.filename().empty()) { // TEMPLATE-FIX-B
+				template_path = template_path.parent_path() / "templates.bin"; // TEMPLATE-FIX-B
+			} // TEMPLATE-FIX-B
+			{ // TEMPLATE-FIX-B rule 3 (stem-suffix derivation); TEMPLATE-FIX-B2 (minors 2-4)
+				const std::string suffix_str     = ".compute"; // TEMPLATE-FIX-B
+				const std::string raw_stem_str   = template_path.stem().string(); // TEMPLATE-FIX-B2 (minor3)
+				const std::string stem_str       = (raw_stem_str == "." || raw_stem_str == "..") ? "templates" : raw_stem_str; // TEMPLATE-FIX-B2 (minor3: degenerate stem "."/".." -> "templates")
+				const std::string extension_str  = template_path.extension().string(); // TEMPLATE-FIX-B2 (minors 2-3)
+				const bool        already_derived = // TEMPLATE-FIX-B2 (minors 2+4)
+				    stem_str == "compute" || // TEMPLATE-FIX-B
+				    stem_str.ends_with(suffix_str) || // TEMPLATE-FIX-B2 (minor4: C++20 ends_with, safe for short stems; == check above still needed for stem==arm)
+				    extension_str == suffix_str; // TEMPLATE-FIX-B2 (minor2: leading-dot filename whose extension is the suffix, e.g. ".store.compute", stays unchanged)
+				if (!already_derived) // TEMPLATE-FIX-B
+					template_path = template_path.parent_path() / // TEMPLATE-FIX-B
+					                (stem_str + suffix_str + (extension_str == "." ? std::string{} : extension_str)); // TEMPLATE-FIX-B2 (minor3: trailing-dot extension "." is no extension)
+			} // TEMPLATE-FIX-B
+		} else { // TEMPLATE-PATH
+			template_path = PipelineCacheDirectory() / "native-compute-templates.bin"; // TEMPLATE-PATH
+		} // TEMPLATE-PATH
+		if (template_path.has_parent_path()) {
+			std::error_code ignored;
+			std::filesystem::create_directories(template_path.parent_path(), ignored);
+		}
+		const bool load_template_store = !state.template_store_loaded && state.template_store.empty();
+		state.template_store_loaded    = true; // first wire in this process; later backends skip the load
+		if (load_template_store) {
+			NativeBackend::TemplateStoreExpectations expectations{};
+			expectations.device_tag          = desc.device_tag;
+			expectations.driver_tag          = desc.driver_tag;
+			expectations.feature_set_tag     = desc.feature_set_tag;
+			expectations.feature_set_version = desc.feature_set_version;
+			expectations.recompiler_stamp    = template_stamp;
+			std::error_code exists_error;
+			const bool      template_file_existed = std::filesystem::exists(template_path, exists_error);
+			if (const auto loaded = state.template_store.LoadFromDisk(template_path, expectations);
+			    !loaded.ok && template_file_existed) {
+				static bool logged_template_load_failure = false;
+				if (!logged_template_load_failure) {
+					logged_template_load_failure = true;
+					Log::WriteToConsoleAndLog(fmt::format(
+					    "native-backend compute: template store load failed ({}); starting empty, frozen fill path unchanged\n",
+					    loaded.mismatches.empty() ? std::string{"<no mismatch detail>"}
+					                              : NativeBackend::DescribeTemplateStoreMismatch(loaded.mismatches.front())));
+				}
+			}
+		}
+		state.backend->SetTemplateStore(&state.template_store, template_path, template_stamp);
+	}
 	const auto created = state.backend->CreateComputePipeline(desc);
 	if (!created) return fail("pipeline creation");
 	state.pipeline = created.value;
+	// TEMPLATE-FIX-B (minor2): a template-store save failure during pipeline creation is
+	// otherwise silent (creation still succeeds by backend design); surface it once per
+	// process for this arm, naming the store path. No behavior change otherwise.
+	if (state.backend->HasTemplateStore() && !template_path.empty() && // TEMPLATE-FIX-B
+	    !state.backend->LastTemplateStoreSave().ok) {                    // TEMPLATE-FIX-B
+		static bool logged_template_save_failure = false; // TEMPLATE-FIX-B once per process, in-file pattern
+		if (!logged_template_save_failure) {              // TEMPLATE-FIX-B
+			logged_template_save_failure = true;          // TEMPLATE-FIX-B
+			const auto&       save_result = state.backend->LastTemplateStoreSave(); // TEMPLATE-FIX-B
+			const std::string save_detail = save_result.mismatches.empty() // TEMPLATE-FIX-B
+			                                  ? std::string{"<no mismatch detail>"} // TEMPLATE-FIX-B
+			                                  : NativeBackend::DescribeTemplateStoreMismatch(save_result.mismatches.front()); // TEMPLATE-FIX-B
+			const std::string save_path = template_path.string(); // TEMPLATE-FIX-B
+			LOGF("native-backend compute: template store save failed (%s); templates not persisted to %s, native compute path unchanged\n", // TEMPLATE-FIX-B
+			     save_detail.c_str(), save_path.c_str()); // TEMPLATE-FIX-B
+		} // TEMPLATE-FIX-B
+	} // TEMPLATE-FIX-B
 	vk::DescriptorPoolSize pool_size {};
 	pool_size.type = vk::DescriptorType::eStorageBuffer;
 	pool_size.descriptorCount = 4096;
@@ -401,6 +715,17 @@ bool NativeComputeRecordFill(CommandBuffer& command, Buffer& dst, std::uint64_t 
 	auto& state = NativeComputeStateInstance();
 	std::lock_guard lock(state.mutex);
 	if (state.broker == nullptr || state.backend == nullptr || !state.pipeline.valid()) return false;
+	// BROKER-S1: the sole call site gates on NativeComputeEnsure first,
+	// but revalidate here too (separate lock acquisition) before any
+	// broker/backing/backend dereference, so a stack/device replacement
+	// between Ensure and here -- or a future ungated caller -- can never
+	// record through dangling pointers. Mismatch only refuses this fill
+	// (frozen fallback); the reset/fail-closed decision stays in Ensure.
+	if (!NativeComputeBorrowedStackCurrent(state, command.GetContext())) return false; // BROKER-S1
+	// COMPUTE-S3: deliberately NOT gated on NativeComputeTimelineUsable()
+	// here -- this path signals/waits no ITimeline point (see adoption
+	// TODO in NativeComputeEnsure); gate this entry only when such a
+	// mapping lands.
 	if (state.sets_used >= 4096) return false;
 	auto& graphics = command.GetContext().GetGraphics();
 	auto handle_it = state.handles.find(addr);
@@ -417,43 +742,121 @@ bool NativeComputeRecordFill(CommandBuffer& command, Buffer& dst, std::uint64_t 
 		if (!attached) return false;
 		handle_it = state.handles.emplace(addr, attached.value).first;
 	}
-	vk::DescriptorSetLayout layout {state.pipeline.set_layout};
-	vk::DescriptorSetAllocateInfo alloc_info {};
-	alloc_info.descriptorPool = state.pool;
-	alloc_info.descriptorSetCount = 1;
-	alloc_info.pSetLayouts = &layout;
-	vk::DescriptorSet set = nullptr;
-	if (graphics.device.allocateDescriptorSets(&alloc_info, &set) != vk::Result::eSuccess) return false;
-	++state.sets_used;
-	vk::DescriptorBufferInfo buffer_info {};
-	buffer_info.buffer = dst.Handle();
-	buffer_info.offset = dst_offset;
-	buffer_info.range = size;
-	vk::WriteDescriptorSet write {};
-	write.dstSet = set;
-	write.descriptorType = vk::DescriptorType::eStorageBuffer;
-	write.descriptorCount = 1;
-	write.pBufferInfo = &buffer_info;
-	graphics.device.updateDescriptorSets(1, &write, 0, nullptr);
+	// LIFETIME-FIX3 MINOR-2: BeginPass/elements/validation now run BEFORE
+	// descriptor-set allocation. Verified against the previous order:
+	// pass_desc.usages carries only the broker handle (BeginPass consumes
+	// no descriptor set) and ValidateComputeFillTemplate takes only the
+	// pipeline while pass_usages_ is populated, so neither needs the set
+	// allocated or updated first; updateDescriptorSets (moved below,
+	// after validation) is a plain device call whose set is only consumed
+	// by the replay lambda further down. The sets_used>=4096 guard above
+	// still caps total allocations, but the elements/validation failures
+	// below now return without burning a pool slot (previously
+	// ++sets_used had already consumed one before those checks).
 	NativeBackend::PassDesc pass_desc {};
 	pass_desc.id = {1};
 	pass_desc.usages = {{handle_it->second, NativeBackend::AccessMode::ReadWrite,
 	                     NativeBackend::PipelineStageAbstract::ComputeShader}};
 	if (!state.backend->BeginPass(pass_desc)) return false;
 	const auto elements = static_cast<std::uint32_t>(size / sizeof(std::uint32_t));
-	if (elements == 0 || set == nullptr) {
+	if (elements == 0) { // LIFETIME-FIX3 MINOR-2: former set==nullptr arm dropped (allocation below is success-checked at alloc)
 		state.backend->EndPass();
 		return false;
 	}
+	// TEMPLATE-FIX-A: host-record template validation. This must run NOW,
+	// while the pass begun above is still active (BeginPass populated
+	// pass_usages_), and BEFORE the RecordRaw registration below: the
+	// replay lambda runs later on the scheduler thread, after EndPass()
+	// has cleared pass usages, and its RecordComputeFillReplay twin
+	// deliberately skips validation -- calling the validating
+	// RecordComputeFill there would spuriously fail MissingBinding.
+	// On failure, end the pass and refuse the native fill; the caller's
+	// frozen FillBuffer fallback handles it. With no template store
+	// configured the wrapper is a no-op success (unchanged behavior).
+	const NativeBackend::BackendStatus template_status = // TEMPLATE-FIX-A2: capture status for the once-per-process log below
+	    state.backend->ValidateComputeFillTemplate(state.pipeline); // TEMPLATE-FIX-A2
+	if (!template_status) { // TEMPLATE-FIX-A
+		static bool logged_template_validation_failure = false; // TEMPLATE-FIX-A2: once per process, in-file pattern (cf. template load/save failure logs above)
+		if (!logged_template_validation_failure) { // TEMPLATE-FIX-A2
+			logged_template_validation_failure = true; // TEMPLATE-FIX-A2
+			const std::string status_detail = // TEMPLATE-FIX-A2: pre-bound string, passed as %s arg (no format injection)
+			    template_status.message.empty() ? std::string{"<no status detail>"} : template_status.message; // TEMPLATE-FIX-A2
+			LOGF("native-backend compute: template validation failed (%s); frozen fill path unchanged\n", // TEMPLATE-FIX-A2
+			     status_detail.c_str()); // TEMPLATE-FIX-A2
+		} // TEMPLATE-FIX-A2
+		state.backend->EndPass(); // TEMPLATE-FIX-A
+		return false; // TEMPLATE-FIX-A
+	} // TEMPLATE-FIX-A
+	// LIFETIME-FIX3 MINOR-2: descriptor-set allocation + update, moved
+	// here from before BeginPass (success path records the identical set
+	// content; only the allocation timing relative to the checks above
+	// changed). Allocation failure must EndPass first in this order --
+	// previously it returned before any pass was begun.
+	vk::DescriptorSetLayout layout {state.pipeline.set_layout}; // LIFETIME-FIX3 MINOR-2
+	vk::DescriptorSetAllocateInfo alloc_info {}; // LIFETIME-FIX3 MINOR-2
+	alloc_info.descriptorPool = state.pool; // LIFETIME-FIX3 MINOR-2
+	alloc_info.descriptorSetCount = 1; // LIFETIME-FIX3 MINOR-2
+	alloc_info.pSetLayouts = &layout; // LIFETIME-FIX3 MINOR-2
+	vk::DescriptorSet set = nullptr; // LIFETIME-FIX3 MINOR-2
+	if (graphics.device.allocateDescriptorSets(&alloc_info, &set) != vk::Result::eSuccess) { // LIFETIME-FIX3 MINOR-2
+		state.backend->EndPass(); // LIFETIME-FIX3 MINOR-2
+		return false; // LIFETIME-FIX3 MINOR-2
+	} // LIFETIME-FIX3 MINOR-2
+	++state.sets_used; // LIFETIME-FIX3 MINOR-2
+	vk::DescriptorBufferInfo buffer_info {}; // LIFETIME-FIX3 MINOR-2
+	buffer_info.buffer = dst.Handle(); // LIFETIME-FIX3 MINOR-2
+	buffer_info.offset = dst_offset; // LIFETIME-FIX3 MINOR-2
+	buffer_info.range = size; // LIFETIME-FIX3 MINOR-2
+	vk::WriteDescriptorSet write {}; // LIFETIME-FIX3 MINOR-2
+	write.dstSet = set; // LIFETIME-FIX3 MINOR-2
+	write.descriptorType = vk::DescriptorType::eStorageBuffer; // LIFETIME-FIX3 MINOR-2
+	write.descriptorCount = 1; // LIFETIME-FIX3 MINOR-2
+	write.pBufferInfo = &buffer_info; // LIFETIME-FIX3 MINOR-2
+	graphics.device.updateDescriptorSets(1, &write, 0, nullptr); // LIFETIME-FIX3 MINOR-2
 	// RecordComputeFill validates all inputs before recording; those inputs
 	// are fixed here, so success is deterministic in both direct and stream
-	// modes. The stream stores the callable by value: capture scalars only.
-	auto* const backend = state.backend.get();
-	const auto* const pipeline = &state.pipeline;
-	const auto vk_set = static_cast<VkDescriptorSet>(set);
-	command.Handle().RecordRaw([backend, pipeline, vk_set, elements, value](vk::CommandBuffer c) {
-		backend->RecordComputeFillReplay(static_cast<VkCommandBuffer>(c), *pipeline, vk_set, elements, value);
-	});
+	// modes.
+	// LIFETIME-M1: RecordRaw stores this callable BY VALUE in the
+	// CommandStream chunk (CommandStream::Record, commandRecorder.h) and
+	// runs it later on the scheduler thread at replay, so it must not
+	// capture pointers/references into `state` or locals. Capture
+	// inventory after this fix: backend* (residual invariant below), the
+	// three ComputePipeline HANDLE values copied at record time, the
+	// pool-owned VkDescriptorSet handle value, and the elements/value
+	// scalars. The whole ComputePipeline cannot be captured by value
+	// (its TemplateKey holds std::strings, violating Record's
+	// trivially-copyable static_assert), so the lambda reconstructs a
+	// local ComputePipeline from the handle values; the replay twin
+	// (require_pass==false) uses only valid()+pipeline+layout (template
+	// validation is skipped there; bound_compute_pipeline_ readers use
+	// only valid()/pipeline handle), so recorded Vulkan calls unchanged.
+	// LIFETIME-M1: backend* residual invariant -- the backend is owned by
+	// this process-static state and reset only in NativeComputeEnsure's
+	// mismatch-reset under state.mutex (held by this function while
+	// recording). state.mutex does NOT cover scheduler replay, so safety
+	// additionally relies on drain-before-reentry: Ensure runs at
+	// RenderContext re-entry after prior stream chunks were drained/
+	// submitted, so no replay lambda can still be pending when
+	// backend/pool/pipeline are destroyed there. The descriptor set
+	// (pool-owned handle) rests on the same invariant: state.pool is
+	// destroyed only in that reset, never mid-recording. backend* cannot
+	// be dropped without editing vulkanBackend (out of scope here):
+	// RecordComputeFillReplay needs `this` (dispatch_/bound pipeline).
+	auto* const backend = state.backend.get(); // LIFETIME-M1
+	const auto pipeline_set_layout = state.pipeline.set_layout; // LIFETIME-M1: handle by value
+	const auto pipeline_layout = state.pipeline.layout; // LIFETIME-M1: handle by value
+	const auto pipeline_handle = state.pipeline.pipeline; // LIFETIME-M1: handle by value
+	const auto vk_set = static_cast<VkDescriptorSet>(set); // LIFETIME-M1: handle by value
+	command.Handle().RecordRaw(
+	    [backend, pipeline_set_layout, pipeline_layout, pipeline_handle, vk_set, elements, value](
+	        vk::CommandBuffer c) { // LIFETIME-M1: all captures by value
+		    NativeBackend::ComputePipeline pipeline {}; // LIFETIME-M1
+		    pipeline.set_layout = pipeline_set_layout; // LIFETIME-M1
+		    pipeline.layout = pipeline_layout; // LIFETIME-M1
+		    pipeline.pipeline = pipeline_handle; // LIFETIME-M1
+		    backend->RecordComputeFillReplay(static_cast<VkCommandBuffer>(c), pipeline, vk_set, elements,
+		                                     value); // LIFETIME-M1
+	    }); // LIFETIME-M1
 	state.backend->EndPass();
 	vk::MemoryBarrier barrier {};
 	barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
@@ -909,17 +1312,234 @@ static std::span<const std::pair<uint64_t, uint64_t>> ProducerRangesOf(const Pre
 	return ranges;
 }
 
-static std::span<const std::pair<uint64_t, uint64_t>> ProducerRangesOf(
-    const std::vector<ShaderRecompiler::IR::DescriptorValue>& buffers) {
-	static thread_local std::vector<std::pair<uint64_t, uint64_t>> ranges;
-	ranges.clear();
-	for (const auto& value: buffers) {
-		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(value);
-		if (descriptor.Base48() != 0 && descriptor.GetSize() != 0) {
-			ranges.emplace_back(descriptor.Base48(), descriptor.GetSize());
+// BDA-S4-FIX (M1): the former ProducerRangesOf(vector<DescriptorValue>)
+// overload was deleted here -- grep showed no callers (only the
+// PreparedBindings overload above is used), and it called
+// DecodeNativeDescriptor unguarded (dword_count < 4 would EXIT_IF).
+
+// BDA-S4-FIX (m5): single named cap for taint-range vector size. The cap
+// applies to the TOTAL ranges vector (pre-existing bound/window ranges
+// plus extended appends on top of them), so the extended budget is
+// kTaintMaxRangesTotal minus however many ranges already exist.
+static constexpr size_t kTaintMaxRangesTotal = 512; // BDA-S4-FIX
+
+// BDA-S4 taint-range extension: append one extended range (guest-valid,
+// 256 MiB clip, exact dedup, kTaintMaxRangesTotal total cap enforced
+// here). Returns false when the cap is reached so callers can stop
+// enumerating.
+static bool AppendTaintRange(std::vector<std::pair<uint64_t, uint64_t>>& ranges, uint64_t address, uint64_t size) {
+	static constexpr uint64_t MaxRangeBytes = uint64_t {256} * 1024 * 1024;
+	if (ranges.size() >= kTaintMaxRangesTotal) return false;
+	size = std::min(size, MaxRangeBytes);
+	if (!GuestRange {address, size}.Valid()) return true;
+	const std::pair candidate {address, size};
+	if (std::ranges::find(ranges, candidate) != ranges.end()) return true;
+	ranges.push_back(candidate);
+	return ranges.size() < kTaintMaxRangesTotal;
+}
+
+// BDA-S4: extended stage ranges beyond bound buffers + DMA windows, in
+// spec order (self-sized head, dma_tables, dma_record_tables, indirect
+// write tables last). Every guest read goes through TryReadBacking; no
+// new locks are added here and the context is never mutated.
+// BDA-S4-FIX (m6): MappedRanges internally shared-locks
+// m_mapped_ranges_mutex (RenderContext::MappedRanges); precondition:
+// callers hold m_context.GetMutex() (a different mutex), and this helper
+// is never called with the mapped-ranges mutex held exclusively -- so
+// the internal shared lock cannot self-deadlock. The mapped-range and
+// gpu-modified queries below are otherwise read-only.
+// producer_side gates only the self-sized written flag and selects the
+// indirect-table address source (resources decode vs buffer_sources).
+static void AppendExtendedStageRanges(RenderContext& context, const ShaderStageRuntime& stage,
+                                      const PreparedBindings* bindings, bool producer_side,
+                                      std::vector<std::pair<uint64_t, uint64_t>>& ranges) {
+	if (stage.module == nullptr || stage.resources == nullptr) return;
+	const auto& program = stage.module->info;
+	const auto& user    = stage.resources->user_data;
+	const auto  user_word = [&](uint32_t reg, uint32_t& value) {
+		const auto index = static_cast<uint64_t>(reg) - program.user_data_base;
+		if (reg < program.user_data_base || index >= user.size()) return false;
+		value = user[index];
+		return true;
+	};
+	const auto user_base = [&](uint32_t reg, uint64_t& base) {
+		const auto index = static_cast<uint64_t>(reg) - program.user_data_base;
+		if (reg < program.user_data_base || index + 1u >= user.size()) return false;
+		base = user[index] | (static_cast<uint64_t>(user[index + 1u]) << 32u);
+		return true;
+	};
+	auto& buffer_cache = context.GetBufferCache();
+
+	// Self-sized buffers (phase 1: mapped head only). Producer registrations
+	// only include buffers this stage is proven to write.
+	for (const auto& buffer: program.info.self_sized_buffers) {
+		if (producer_side && !buffer.written) continue;
+		uint32_t low = 0;
+		uint32_t high = 0;
+		if (!user_word(buffer.base_low_register, low) || !user_word(buffer.base_high_register, high)) {
+			continue;
+		}
+		const auto base = low | (static_cast<uint64_t>(high & 0xffffu) << 32u);
+		if (base == 0) continue;
+		RangeSet mapped;
+		context.MappedRanges(base, RenderContext::SelfSizedHeaderBytes, mapped);
+		mapped.ForEach([&](uint64_t begin, uint64_t end) {
+			AppendTaintRange(ranges, begin, end - begin);
+		});
+		if (ranges.size() >= kTaintMaxRangesTotal) return; // BDA-S4-FIX (m5)
+	}
+
+	// dma_tables: fresh 12B-entry decode over the offset_bits submask
+	// enumeration (mirrors SynchronizeDmaReach), wave-record reach on top
+	// of each target. GPU-modified or unreadable entries are skipped.
+	for (const auto& table: program.info.dma_tables) {
+		uint64_t base = 0;
+		if (!user_base(table.base_register, base)) continue;
+		// BDA-S4-FIX (m1): checked-add for (base & ~3) + immediate
+		// (immediate is int64_t and may be negative); a wrapping sum
+		// would alias a low guest address, so skip the table instead.
+		const auto aligned = base & ~uint64_t {3};
+		uint64_t   entries = 0;
+		if (table.immediate >= 0) {
+			const auto imm = static_cast<uint64_t>(table.immediate);
+			if (aligned > UINT64_MAX - imm) continue;
+			entries = aligned + imm;
+		} else {
+			const auto mag = static_cast<uint64_t>(-(table.immediate + 1)) + 1u; // INT64_MIN-safe
+			if (aligned < mag) continue;
+			entries = aligned - mag;
+		}
+		uint32_t   enumerated = 0;
+		for (uint32_t offset = table.offset_bits;; offset = (offset - 1u) & table.offset_bits) {
+			const bool last = offset == 0;
+			if (enumerated >= 4096u) break;
+			++enumerated;
+			const auto address = entries + offset;
+			if (!GuestRange {address, 12}.Valid() || buffer_cache.IsRegionGpuModified(address, 12)) {
+				if (last) break;
+				continue;
+			}
+			ShaderBufferResource descriptor {};
+			if (!LibKernel::Memory::TryReadBacking(address, descriptor.fields, 12)) {
+				if (last) break;
+				continue;
+			}
+			if (descriptor.Base48() != 0 && descriptor.NumRecords() != 0) {
+				const auto stride = static_cast<uint64_t>(descriptor.Stride());
+				const auto wanted = descriptor.GetSize() + std::max<uint64_t>(stride, 4u) * 64u;
+				AppendTaintRange(ranges, descriptor.Base48(), wanted);
+				if (ranges.size() >= kTaintMaxRangesTotal) return; // BDA-S4-FIX (m5)
+			}
+			if (last) break;
 		}
 	}
-	return ranges;
+
+	// dma_record_tables: targets of the strided 12B entries in the record
+	// buffer. The parent descriptor needs only its first 3 dwords
+	// (address + count) for the table extent, so decode those 12B directly.
+	for (const auto& table: program.info.dma_record_tables) {
+		if (table.stride < 12u) continue;
+		const auto& buffers = stage.resources->buffers;
+		if (table.buffer >= buffers.size()) continue;
+		const auto& value = buffers[table.buffer];
+		if (value.dword_count < 3u) continue;
+		ShaderBufferResource records {};
+		std::memcpy(records.fields, value.dwords.data(), 3u * sizeof(uint32_t));
+		const auto first = records.Base48();
+		const auto bytes = records.GetSize();
+		if (first == 0 || bytes == 0 || !GuestRange {first, bytes}.Valid()) continue;
+		// BDA-S4-FIX (M2a): whole-table check kept as a fast path, plus a
+		// per-entry check below before each entry is read (defense in
+		// depth: the per-entry verdict is the one consulted at read time).
+		if (buffer_cache.IsRegionGpuModified(first, bytes)) continue;
+		uint64_t examined = 0;
+		for (uint64_t offset = table.offset; offset + 12u <= bytes && examined < 4096u;
+		     offset += table.stride, ++examined) {
+			if (buffer_cache.IsRegionGpuModified(first + offset, 12)) continue; // BDA-S4-FIX (M2a)
+			ShaderBufferResource target {};
+			if (!LibKernel::Memory::TryReadBacking(first + offset, target.fields, 12)) continue;
+			if (target.Base48() == 0 || target.NumRecords() == 0) continue;
+			AppendTaintRange(ranges, target.Base48(), target.GetSize());
+			if (ranges.size() >= kTaintMaxRangesTotal) return; // BDA-S4-FIX (m5)
+		}
+	}
+
+	// Indirect write tables: full 16B V# entries, read in stack chunks.
+	// Consumer side prefers the resolved buffer_sources extent; producer
+	// side decodes resources->buffers[ri] (guarded to a full descriptor).
+	for (uint32_t ri = 0; ri < program.info.buffers.size(); ++ri) {
+		const auto& resource = program.info.buffers[ri];
+		if (!resource.indirect_write_table) continue;
+		uint64_t table_address = 0;
+		uint64_t table_size    = 0;
+		bool     resolved      = false; // BDA-S4-FIX (m2)
+		if (!producer_side && bindings != nullptr && resource.descriptor_index != UINT32_MAX &&
+		    resource.descriptor_index < bindings->buffer_sources.size()) {
+			const auto& source = bindings->buffer_sources[resource.descriptor_index];
+			table_address      = source.address;
+			table_size         = source.size;
+			resolved           = true; // BDA-S4-FIX (m2): resolved extent, even 0x0, is authoritative
+		}
+		// BDA-S4-FIX (m2): consumer side may fall back to the raw resources
+		// decode only when there is no resolved extent because
+		// bindings == nullptr or descriptor_index == UINT32_MAX. A 0x0
+		// buffer_sources extent (FindBuffers nulling an invalid/oversized
+		// descriptor) must NOT be resurrected via raw decode -- the
+		// table_address/table_size == 0 check below then skips it. The
+		// producer path above is unchanged (producer_side always allows
+		// the raw decode). A consumer descriptor_index beyond
+		// buffer_sources also gets no fallback and is skipped below.
+		const bool allow_raw_fallback = producer_side || bindings == nullptr ||
+		                                resource.descriptor_index == UINT32_MAX; // BDA-S4-FIX (m2)
+		if (!resolved && allow_raw_fallback && ri < stage.resources->buffers.size()) {
+			const auto& value = stage.resources->buffers[ri];
+			if (value.dword_count >= 4u) {
+				const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(value);
+				table_address         = descriptor.Base48();
+				table_size            = descriptor.GetSize();
+			}
+		}
+		if (table_address == 0 || table_size == 0 || resource.indirect_table_offset >= table_size) {
+			continue;
+		}
+		const auto entries_address = table_address + resource.indirect_table_offset;
+		// BDA-S4-FIX (B1): clamp examined entries to 4096 (mirror
+		// dma_record_tables); without this an all-invalid/dup table of a
+		// 256 MiB buffer would enumerate ~16.7M entries.
+		const auto count         = std::min<uint64_t>(
+		    (table_size - resource.indirect_table_offset) / sizeof(ShaderBufferResource), 4096u);
+		const auto entries_bytes = count * sizeof(ShaderBufferResource);
+		if (count == 0 || !GuestRange {entries_address, entries_bytes}.Valid()) continue;
+		for (uint64_t first = 0; first < count;) {
+			const auto chunk = std::min<uint64_t>(count - first, 64u); // 64 entries == 1 KiB
+			const auto address     = entries_address + first * sizeof(ShaderBufferResource);
+			const auto chunk_bytes = chunk * sizeof(ShaderBufferResource);
+			// BDA-S4-FIX (M2b): per-chunk GPU-modified check over the chunk
+			// extent only; a modified chunk skips just itself (the whole-
+			// extent skip is gone, so clean chunks still contribute).
+			if (buffer_cache.IsRegionGpuModified(address, chunk_bytes)) {
+				first += chunk;
+				continue;
+			}
+			std::array<ShaderBufferResource, 64> entries {};
+			if (!LibKernel::Memory::TryReadBacking(address, entries.data(), chunk_bytes)) {
+				first += chunk; // BDA-S4-FIX (m4): unreadable chunk -> next chunk, not break
+				continue;
+			}
+			bool capped = false;
+			for (uint64_t i = 0; i < chunk; ++i) {
+				const auto range = IndirectWriteTables::TargetRange(entries[i]);
+				if (range.size == 0) continue;
+				AppendTaintRange(ranges, range.address, range.size);
+				if (ranges.size() >= kTaintMaxRangesTotal) { // BDA-S4-FIX (m5)
+					capped = true;
+					break;
+				}
+			}
+			if (capped) return;
+			first += chunk;
+		}
+	}
 }
 
 // Consumer-side dependency ranges (Workstream B v2): bound buffer sources
@@ -933,12 +1553,17 @@ static std::span<const std::pair<uint64_t, uint64_t>> ProducerRangesOf(
 // Producer-side ranges for a skipped dispatch: decoded bound buffers plus
 // DMA-window reaches (BDA-written outputs are not in buffer_sources; fb3c
 // producers write through BDA pointers - B4b).
-static std::span<const std::pair<uint64_t, uint64_t>> ProducerRangesOfStage(const ShaderStageRuntime& stage) {
+static std::span<const std::pair<uint64_t, uint64_t>> ProducerRangesOfStage(RenderContext&              context,
+                                                                           const ShaderStageRuntime& stage) {
 	static thread_local std::vector<std::pair<uint64_t, uint64_t>> ranges;
 	ranges.clear();
 	if (stage.module == nullptr || stage.resources == nullptr) return ranges;
 	const auto& program = stage.module->info;
 	for (const auto& value: stage.resources->buffers) {
+		// BDA-S4-FIX (M1): guard before DecodeNativeDescriptor (EXIT_IF on
+		// <4 dwords); records with <4 dwords are skipped here (the
+		// extended helper adds record-table parents' targets separately).
+		if (value.dword_count < 4u) continue;
 		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(value);
 		if (descriptor.Base48() != 0 && descriptor.GetSize() != 0) {
 			ranges.emplace_back(descriptor.Base48(), descriptor.GetSize());
@@ -962,10 +1587,12 @@ static std::span<const std::pair<uint64_t, uint64_t>> ProducerRangesOfStage(cons
 			ranges.emplace_back(first, buffer_base + window.last - first);
 		}
 	}
+	AppendExtendedStageRanges(context, stage, nullptr, true, ranges);
 	return ranges;
 }
 
-static std::span<const std::pair<uint64_t, uint64_t>> ConsumerRangesOf(const ShaderStageRuntime& stage,
+static std::span<const std::pair<uint64_t, uint64_t>> ConsumerRangesOf(RenderContext&              context,
+                                                                       const ShaderStageRuntime& stage,
                                                                        const PreparedBindings&   bindings,
                                                                        uint64_t extra_addr = 0,
                                                                        uint64_t extra_size = 0) {
@@ -996,8 +1623,638 @@ static std::span<const std::pair<uint64_t, uint64_t>> ConsumerRangesOf(const Sha
 				ranges.emplace_back(first, buffer_base + window.last - first);
 			}
 		}
+		AppendExtendedStageRanges(context, stage, &bindings, false, ranges);
 	}
 	return ranges;
+}
+
+// DEFER-REPLAY (step 1, CAPTURE-ONLY): retention of skipped producer /
+// dep-blocked consumer dispatches for a future replay step. Nothing here
+// executes, reads the store for replay, or calls NoteProducerReplayed.
+// Gates are exact-"1" env strings, cached like other in-file gates; when
+// off, call sites skip before any copy and behavior is unchanged.
+static bool DeferredReplayEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_DEFERRED_REPLAY");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	return enabled;
+}
+
+static bool DeferredReplayConsumersEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_DEFERRED_REPLAY_CONSUMERS");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	return enabled;
+}
+
+static bool DeferredReplayCaptureEnabledFor(RetainedDispatchKind kind) {
+	if (!DeferredReplayEnabled()) return false;
+	if (kind == RetainedDispatchKind::ConsumerIndirectThreads ||
+	    kind == RetainedDispatchKind::ConsumerIndirect) {
+		return DeferredReplayConsumersEnabled();
+	}
+	return true;
+}
+
+static size_t DeferredReplayMaxRecords() {
+	static const size_t cap = [] {
+		const char* value = std::getenv("KYTY_DEFERRED_REPLAY_MAX_RECORDS");
+		if (value == nullptr || value[0] == '\0') return size_t {1024};
+		char*               end    = nullptr;
+		const auto          parsed = std::strtoull(value, &end, 10);
+		if (end == value || *end != '\0') {
+			LOGF("[kyty-defer-replay] ignoring invalid KYTY_DEFERRED_REPLAY_MAX_RECORDS=%s (expected 16..65536), using 1024\n",
+			     value);
+			return size_t {1024};
+		}
+		return static_cast<size_t>(std::clamp<unsigned long long>(parsed, 16, 65536));
+	}();
+	return cap;
+}
+
+static uint64_t DeferredReplayMaxBytes() {
+	static const uint64_t cap = [] {
+		constexpr uint64_t default_cap = uint64_t {32} << 20u;
+		const char*        value       = std::getenv("KYTY_DEFERRED_REPLAY_MAX_BYTES");
+		if (value == nullptr || value[0] == '\0') return default_cap;
+		char*               end    = nullptr;
+		const auto          parsed = std::strtoull(value, &end, 10);
+		if (end == value || *end != '\0') {
+			LOGF("[kyty-defer-replay] ignoring invalid KYTY_DEFERRED_REPLAY_MAX_BYTES=%s, using %llu\n",
+			     value, static_cast<unsigned long long>(default_cap));
+			return default_cap;
+		}
+		// Floor at the per-record reject (64 KiB) so a tiny env value cannot
+		// silently retain nothing; no upper clamp (records cap still binds).
+		return std::max<uint64_t>(static_cast<uint64_t>(parsed), uint64_t {64} << 10u);
+	}();
+	return cap;
+}
+
+// DEFER-REPLAY2: replay budget per pass (default 8, clamp 0..64; 0 =
+// capture-only, the step-1 validation mode: pass hook inert).
+static size_t DeferredReplayBudget() {
+	static const size_t budget = [] {
+		const char* value = std::getenv("KYTY_DEFERRED_REPLAY_BUDGET");
+		if (value == nullptr || value[0] == '\0') return size_t {8};
+		char*               end    = nullptr;
+		const auto          parsed = std::strtoull(value, &end, 10);
+		if (end == value || *end != '\0') {
+			LOGF("[kyty-defer-replay] ignoring invalid KYTY_DEFERRED_REPLAY_BUDGET=%s (expected 0..64), using 8\n",
+			     value);
+			return size_t {8};
+		}
+		return static_cast<size_t>(std::clamp<unsigned long long>(parsed, 0, 64));
+	}();
+	return budget;
+}
+
+// DEFER-REPLAY2: retained-record TTL in frames (default 64; 0 expires
+// every record older than its capture frame at the next pass).
+static uint64_t DeferredReplayMaxAgeFrames() {
+	static const uint64_t max_age = [] {
+		const char* value = std::getenv("KYTY_DEFERRED_REPLAY_MAX_AGE_FRAMES");
+		if (value == nullptr || value[0] == '\0') return uint64_t {64};
+		char*               end    = nullptr;
+		const auto          parsed = std::strtoull(value, &end, 10);
+		if (end == value || *end != '\0') {
+			LOGF("[kyty-defer-replay] ignoring invalid KYTY_DEFERRED_REPLAY_MAX_AGE_FRAMES=%s, using 64\n",
+			     value);
+			return uint64_t {64};
+		}
+		return static_cast<uint64_t>(std::clamp<unsigned long long>(parsed, 0, 1000000));
+	}();
+	return max_age;
+}
+
+static const char* DeferredReplayKindName(RetainedDispatchKind kind) {
+	switch (kind) {
+		case RetainedDispatchKind::ProducerDirect: return "producer-direct";
+		case RetainedDispatchKind::ProducerIndirectThreads: return "producer-indirect-threads";
+		case RetainedDispatchKind::ProducerIndirect: return "producer-indirect";
+		case RetainedDispatchKind::ConsumerIndirectThreads: return "consumer-indirect-threads";
+		case RetainedDispatchKind::ConsumerIndirect: return "consumer-indirect";
+	}
+	return "unknown";
+}
+
+// DEFER3-FIX (MINOR-1): pair hasher for the confirmed-key set (no
+// std::hash specialization for std::pair in the stdlib headers used here).
+struct DeferredConfirmedKeyHash { // DEFER3-FIX (MINOR-1)
+	[[nodiscard]] size_t operator()(const std::pair<uint64_t, uint64_t>& key) const noexcept {
+		uint64_t combined = key.first * 0x9e3779b97f4a7c15ull;
+		combined ^= key.second + 0x9e3779b97f4a7c15ull + (combined << 6u) + (combined >> 2u);
+		return static_cast<size_t>(combined);
+	}
+};
+
+// DEFER-REPLAY counters + flood-brake state (function-local statics;
+// execute-thread only, like the store itself). bytes_live is maintained
+// incrementally (add on push, subtract the stored est_bytes on per-key FIFO
+// eviction) and cross-checks against the deque contents.
+struct DeferredReplayCounters {
+	std::atomic<uint64_t> captured {0};
+	std::atomic<uint64_t> deduped {0};
+	std::atomic<uint64_t> capped {0};
+	std::atomic<uint64_t> sampled_off {0};
+	std::atomic<uint64_t> evicted {0};
+	std::atomic<uint64_t> bytes_live {0};
+	std::atomic<uint64_t> seq {0};
+	std::atomic<uint64_t> logged {0};
+	uint64_t              flood_frame = UINT64_MAX;
+	uint64_t              flood_count = 0;
+	// DEFER-REPLAY2 outcome counters (producer execution only).
+	std::atomic<uint64_t> replayed {0};
+	std::atomic<uint64_t> dropped_validation {0};
+	std::atomic<uint64_t> requeued {0};
+	std::atomic<uint64_t> expired {0};
+	std::atomic<uint64_t> orphaned {0};
+	std::atomic<uint64_t> live_match_dropped {0};
+	// DEFER-REPLAY3 outcome counters (consumer execution).
+	std::atomic<uint64_t> consumer_replayed {0};
+	std::atomic<uint64_t> consumer_deps_satisfied {0};
+	std::atomic<uint64_t> consumer_dep_expired {0};
+	// DEFER-REPLAY3 latch progress: (hash,module) keys whose group was
+	// replayed-confirmed via NoteProducerReplayed success (erased>0) in
+	// this process. Execute-thread only, like the store. A consumer's
+	// deps_satisfied latch is set when ALL its blocked_by keys appear
+	// here AND no producer records for those keys remain in the store;
+	// the store check guards against a stale entry from an earlier
+	// skip/replay cycle of the same key.
+	// DEFER3-FIX (B1/MINOR-1) + DEFER3-FIX2 (MAJOR-1/2): entries are no
+	// longer never-removed. A (producer or consumer) (re)capture attempt
+	// for a key erases it (MaybeRetainDispatch top, before flood/cap
+	// refusals), as do the unconditional !compiled/taint registrations
+	// (DEFER3-FIX2 MAJOR-2), a latched consumer re-checks
+	// membership at execution time, and the set is hard-capped (flush on
+	// overflow in DeferredKeyConfirm below). The store/seq checks remain
+	// as defense-in-depth (see the pass latch comment).
+	std::unordered_set<std::pair<uint64_t, uint64_t>, DeferredConfirmedKeyHash>
+	    confirmed_producer_keys; // DEFER3-FIX (MINOR-1): was vector (find-guarded pushes)
+};
+
+static DeferredReplayCounters& DeferredReplayStats() {
+	static DeferredReplayCounters counters;
+	return counters;
+}
+
+// DEFER3-FIX (MINOR-1): confirmed-set hard cap. 4096 matches the default
+// of PipelineCache::DeferredProducerCapacity() (KYTY_DEFERRED_PRODUCER_MAX_ENTRIES,
+// default 4096 in pipelineCache.cpp); that accessor is declared in
+// PipelineCache's private section (pipelineCache.h, private from line
+// ~1162) with no RenderExecutor friend, so it is not callable from this TU
+// and cannot be used without editing pipelineCache.h (outside this
+// workstream's ownership) -- hence the matching in-file constant.
+static constexpr size_t DeferredConfirmedKeysCap = 4096; // DEFER3-FIX (MINOR-1)
+
+// DEFER3-FIX (MINOR-1): membership test (set contains; the pass-local
+// key_confirmed lambda forwards here).
+[[nodiscard]] static bool DeferredKeyConfirmed(const DeferredReplayCounters& counters, uint64_t hash,
+                                               uint64_t module_id) {
+	return counters.confirmed_producer_keys.contains(std::pair {hash, module_id});
+}
+
+// DEFER3-FIX (MINOR-1): find-guarded insert semantics preserved (existing
+// key = no-op). Overflow flushes the whole set before inserting the new
+// key: safe direction (latched/unlatched consumers dep-expire or block at
+// the B1(b) re-check until the key re-confirms), and the size stays
+// <= DeferredConfirmedKeysCap after every insert.
+static void DeferredKeyConfirm(DeferredReplayCounters& counters, uint64_t hash, uint64_t module_id) {
+	auto& keys = counters.confirmed_producer_keys;
+	const std::pair key {hash, module_id};
+	if (keys.contains(key)) return;
+	if (keys.size() >= DeferredConfirmedKeysCap) keys.clear(); // DEFER3-FIX (MINOR-1): cap flush
+	keys.insert(key);
+}
+
+// DEFER3-FIX (B1a) + DEFER3-FIX2 (MAJOR-1/2): erase a key's confirmation
+// (any-kind (re)capture, or an unconditional !compiled/taint registration).
+static void DeferredKeyInvalidate(DeferredReplayCounters& counters, uint64_t hash, uint64_t module_id) {
+	counters.confirmed_producer_keys.erase(std::pair {hash, module_id});
+}
+
+// DEFER1-FIX (M1): ONE shared signature function for capture
+// (MaybeRetainDispatch dedup) and live-match (DeferredReplayLiveMatchDrop);
+// the formerly duplicated step-1 inline FNV block is deleted. In-memory
+// only (never persisted), so extending the mix invalidates nothing on
+// disk. cs_regs may be nullptr (mixes a 0 present-flag); capture passes
+// the real register snapshot. Mix order is internal to this function only.
+static uint64_t DeferredReplayComputeSig(RetainedDispatchKind                              kind,
+                                         uint64_t                                          shader_hash,
+                                         uint64_t                                          module_id,
+                                         const ShaderRecompiler::IR::ResourceSnapshot&       snapshot,
+                                         const ShaderComputeInputInfo&                       input_info,
+                                         const HW::ComputeShaderInfo*                        cs_regs,
+                                         const std::array<uint32_t, 3>&                    groups,
+                                         uint32_t                                          mode,
+                                         uint64_t                                          args_addr,
+                                         const vk::DispatchIndirectCommand&                cpu_args_words,
+                                         std::span<const std::pair<uint64_t, uint64_t>>      dep_ranges,
+                                         std::span<const std::pair<uint64_t, uint64_t>>      blocked_by) {
+	uint64_t sig = 14695981039346656037ull;
+	const auto mix64 = [&sig](uint64_t value) {
+		for (uint32_t byte = 0; byte < 8u; ++byte) {
+			sig ^= (value >> (byte * 8u)) & 0xffu;
+			sig *= 1099511628211ull;
+		}
+	};
+	const auto mix32 = [&mix64](uint32_t value) { mix64(static_cast<uint64_t>(value)); };
+	const auto mix_words = [&mix32](const std::vector<uint32_t>& words) {
+		mix32(static_cast<uint32_t>(words.size()));
+		for (const uint32_t word: words) mix32(word);
+	};
+	const auto mix_descriptors = [&mix32](const std::vector<ShaderRecompiler::IR::DescriptorValue>& values) {
+		mix32(static_cast<uint32_t>(values.size()));
+		for (const auto& value: values) {
+			mix32(value.dword_count);
+			// DEFER1-FIX (M1): ALL 8 dwords, not just dword_count of them.
+			for (uint32_t index = 0; index < 8u; ++index) mix32(value.dwords[index]);
+		}
+	};
+	const auto mix_ranges = [&mix64](std::span<const std::pair<uint64_t, uint64_t>> ranges) {
+		mix64(static_cast<uint64_t>(ranges.size()));
+		for (const auto& [first, last]: ranges) {
+			mix64(first);
+			mix64(last);
+		}
+	};
+	mix64(shader_hash);
+	mix64(module_id);
+	mix64(static_cast<uint64_t>(kind));
+	mix32(mode);
+	mix64(args_addr);
+	mix32(cpu_args_words.x);
+	mix32(cpu_args_words.y);
+	mix32(cpu_args_words.z);
+	for (const uint32_t group: groups) mix32(group);
+	mix_descriptors(snapshot.buffers);
+	mix_descriptors(snapshot.images);
+	mix_descriptors(snapshot.samplers);
+	mix_words(snapshot.graphics_image_banks);
+	mix_words(snapshot.flattened_srt);
+	mix_words(snapshot.user_data);
+	mix64(static_cast<uint64_t>(snapshot.specialization_reads.size()));
+	for (const auto& [read_addr, read_size]: snapshot.specialization_reads) {
+		mix64(read_addr);
+		mix64(read_size);
+	}
+	mix64(static_cast<uint64_t>(snapshot.image_tables.size()));
+	for (const auto& table: snapshot.image_tables) { // DEFER1-FIX2 (MINOR-3)
+		mix32(table != nullptr ? 1u : 0u); // DEFER1-FIX2 (MINOR-3): present flag (null vs all-zero pointee)
+		mix64(table != nullptr ? table->slots_id : 0);
+		mix64(table != nullptr ? table->base : 0);
+		mix64(table != nullptr ? table->size : 0);
+		mix32(table != nullptr ? table->offset : 0); // DEFER1-FIX2 (MINOR-3)
+		mix32(table != nullptr ? table->entry_mask : 0); // DEFER1-FIX2 (MINOR-3)
+		mix32(table != nullptr && table->r128 ? 1u : 0u); // DEFER1-FIX2 (MINOR-3)
+		// DEFER1-FIX2 (MINOR-3): bounded raw-content hash -- the full raw
+		// vector is mixed only up to its size word plus the first 64 words
+		// (raw can be large; slots_id/size still distinguish beyond the cap).
+		mix64(table != nullptr ? static_cast<uint64_t>(table->raw.size()) : 0);
+		if (table != nullptr) {
+			const size_t raw_words = std::min<size_t>(table->raw.size(), 64);
+			for (size_t index = 0; index < raw_words; ++index) mix32(table->raw[index]);
+		}
+	}
+	// DEFER1-FIX (M1): extended uniform_fill coverage.
+	mix32(static_cast<uint32_t>(snapshot.uniform_fill.kind));
+	mix32(snapshot.uniform_fill.resource);
+	for (const uint32_t stride: snapshot.uniform_fill.group_stride) mix32(stride);
+	mix32(snapshot.uniform_fill.words);
+	mix32(snapshot.uniform_fill.value);
+	mix32(snapshot.uniform_fill.bounded_elements);
+	mix32(snapshot.uniform_fill.pattern_elements);
+	mix32(snapshot.uniform_fill.source);
+	// DEFER1-FIX (M1): gpu_flat_loads coverage.
+	mix64(static_cast<uint64_t>(snapshot.gpu_flat_loads.size()));
+	for (const auto& load: snapshot.gpu_flat_loads) {
+		mix64(load.address);
+		mix32(load.slot);
+		mix32(load.count);
+	}
+	// DEFER1-FIX (M1): input_info coverage. threads_num/tg_size_en/
+	// workgroup_register mirror cs_regs num_thread/tg_size_en/user_sgpr
+	// (ShaderGetStaticInputInfoCS) and are available at BOTH capture and
+	// live-match, so they are the genuine live-match component.
+	for (const uint32_t value: input_info.dispatch_threads_num) mix32(value);
+	for (const uint32_t value: input_info.threads_num) mix32(value);
+	mix32(input_info.workgroup_register);
+	mix32(input_info.async_compute ? 1u : 0u);
+	mix32(input_info.tg_size_en ? 1u : 0u);
+	for (const bool flag: input_info.group_id) mix32(flag ? 1u : 0u);
+	mix32(input_info.dispatch_thread_dimensions ? 1u : 0u);
+	mix32(input_info.dispatch_indirect_threads ? 1u : 0u);
+	// DEFER1-FIX (M1): cs_regs coverage (data_addr, user sgpr, num_thread,
+	// tg_size_en, sgpr words). DEFER-REPLAY3: at live-match the caller now
+	// passes the LIVE dispatch's cs_regs (widened declaration), so these
+	// components are genuine live-vs-captured there too; (kind, hash,
+	// module) equality is still required before comparison.
+	// DEFER1-FIX2 (MINOR-2): remaining scalar CsStageRegisters fields are
+	// now mixed too, so cs_regs coverage is full for every scalar field of
+	// HW::CsStageRegisters (hardwareContext.h, read-only): data_addr,
+	// num_thread_x/y/z, vgprs, priority, float_mode, dx10_clamp,
+	// debug_mode, ieee_mode, require_forward_progress, fp16_overflow,
+	// threadgroup_configuration, wave_size, scratch_en, user_sgpr,
+	// tgid_x/y/z_en, tg_size_en, tidig_comp_cnt, lds_size, shared_vgprs.
+	// Narrower-than-u32 fields widen to u32 (bools as 1/0); nothing omitted.
+	mix32(cs_regs != nullptr ? 1u : 0u);
+	if (cs_regs != nullptr) {
+		const auto& regs = cs_regs->cs_regs; // DEFER1-FIX2 (MINOR-2)
+		mix64(regs.data_addr);
+		mix32(regs.num_thread_x);
+		mix32(regs.num_thread_y);
+		mix32(regs.num_thread_z);
+		mix32(regs.vgprs); // DEFER1-FIX2 (MINOR-2)
+		mix32(regs.priority); // DEFER1-FIX2 (MINOR-2)
+		mix32(regs.float_mode); // DEFER1-FIX2 (MINOR-2)
+		mix32(regs.dx10_clamp ? 1u : 0u); // DEFER1-FIX2 (MINOR-2)
+		mix32(regs.debug_mode ? 1u : 0u); // DEFER1-FIX2 (MINOR-2)
+		mix32(regs.ieee_mode ? 1u : 0u); // DEFER1-FIX2 (MINOR-2)
+		mix32(regs.require_forward_progress ? 1u : 0u); // DEFER1-FIX2 (MINOR-2)
+		mix32(regs.fp16_overflow ? 1u : 0u); // DEFER1-FIX2 (MINOR-2)
+		mix32(regs.threadgroup_configuration ? 1u : 0u); // DEFER1-FIX2 (MINOR-2)
+		mix32(regs.wave_size); // DEFER1-FIX2 (MINOR-2)
+		mix32(regs.scratch_en ? 1u : 0u); // DEFER1-FIX2 (MINOR-2)
+		mix32(regs.user_sgpr);
+		mix32(regs.tgid_x_en ? 1u : 0u); // DEFER1-FIX2 (MINOR-2)
+		mix32(regs.tgid_y_en ? 1u : 0u); // DEFER1-FIX2 (MINOR-2)
+		mix32(regs.tgid_z_en ? 1u : 0u); // DEFER1-FIX2 (MINOR-2)
+		mix32(regs.tg_size_en ? 1u : 0u);
+		mix32(regs.tidig_comp_cnt); // DEFER1-FIX2 (MINOR-2)
+		mix32(regs.lds_size); // DEFER1-FIX2 (MINOR-2)
+		mix32(regs.shared_vgprs); // DEFER1-FIX2 (MINOR-2)
+		for (const uint32_t word: cs_regs->cs_user_sgpr.value) mix32(word);
+	}
+	// DEFER1-FIX (M1): consumer dependency coverage (hash pairs).
+	mix_ranges(dep_ranges);
+	mix_ranges(blocked_by);
+	return sig;
+}
+
+// DEFER-REPLAY capture helper. Key = (kind, shader_hash, module_id).
+// Order: gate -> flood brake -> per-record size reject -> sig/dedup ->
+// global caps -> deep copy (build in a local) -> per-key FIFO (cap 4)
+// eviction -> emplace. (DEFER1-FIX: global caps moved BEFORE the FIFO so
+// a refusal never has evicted. DEFER1-FIX3: the FIFO now runs only after
+// the build succeeds, immediately before emplace, so a build throw
+// evicts nothing; see the build comment below.) The global-cap rule is
+// refusal-only in v1 (documented deviation from spec section 1 evict-oldest-
+// non-ready): PipelineCache has no side-effect-free ReadyToReplay accessor
+// (HasDeferredProducer is the tick-advancing WantDeferredCompute and does
+// not expose state; TakeReadyDeferredProducers has grant side effects), so
+// no non-ready victim can be identified cheaply. Refusals are counted.
+static void MaybeRetainDispatch(std::deque<RetainedDispatch>&              store,
+                                RetainedDispatchKind                      kind,
+                                const ShaderComputeInputInfo&             input_info,
+                                const HW::ComputeShaderInfo&              cs_regs,
+                                const std::array<uint32_t, 3>&            groups,
+                                uint32_t                                  mode,
+                                uint64_t                                  args_addr,
+                                bool                                      cpu_args,
+                                const vk::DispatchIndirectCommand&        cpu_args_words,
+                                bool                                      fell_back,
+                                std::span<const std::pair<uint64_t, uint64_t>> dep_ranges,
+                                std::span<const std::pair<uint64_t, uint64_t>> blocked_by,
+                                uint64_t                                  capture_tick,
+                                uint64_t                                  capture_frame) {
+	// DEFER-REPLAY: gate first -- when off, zero copies, zero behavior change.
+	if (!DeferredReplayCaptureEnabledFor(kind)) return;
+	if (input_info.stage.module == nullptr || input_info.stage.resources == nullptr) return;
+	auto& counters = DeferredReplayStats();
+
+	// DEFER3-FIX (B1a) + DEFER3-FIX2 (MAJOR-1): invalidate this record's
+	// OWN key on ANY capture attempt (producer AND consumer kinds),
+	// before the flood brake / per-record reject / dedup / global-cap
+	// refusals below can return. Correct even when retention is then
+	// refused: every producer capture call site (DispatchDirect /
+	// DispatchIndirectThreads / DispatchIndirect, the !compiled
+	// branches) calls NoteProducerSkipped for this key unconditionally
+	// after MaybeRetainDispatch returns, so the key really was
+	// re-skipped and a gen-1 confirmation is stale for gen-2 data.
+	// Consumer-kind capture invalidates its OWN key (downstream latch
+	// freshness: a key confirmed by an earlier producer/consumer-group
+	// confirmation must not latch consumers blocked by a newly captured
+	// consumer record of that same key), NOT its blocked_by producer
+	// keys -- those are invalidated only by their own producer recapture
+	// (here, producer kinds) or the MAJOR-2 registration/taint sites.
+	// (The capture-enabled gate above is the same predicate every call
+	// site checks before calling, so a gated-off attempt never reaches
+	// here -- and with the global replay gate off no confirmation can be
+	// consumed either.) The key is read from the module here because
+	// shader_hash/module_id locals are only computed after the flood
+	// brake below; consumer capture sites pass the same
+	// input_info.stage.module source as producer sites (verified).
+	DeferredKeyInvalidate(counters, input_info.stage.module->info.shader_hash,
+	                      input_info.stage.module->id); // DEFER3-FIX2 (MAJOR-1)
+
+	// DEFER-REPLAY flood brake (spec section 5): sampled_off past
+	// records_cap/4 capture attempts in one frame, before any deep copy.
+	if (capture_frame != counters.flood_frame) {
+		counters.flood_frame = capture_frame;
+		counters.flood_count = 0;
+	}
+	if (counters.flood_count++ >= static_cast<uint64_t>(DeferredReplayMaxRecords()) / 4u) {
+		counters.sampled_off.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+
+	const auto&  snapshot     = *input_info.stage.resources;
+	const uint64_t shader_hash = input_info.stage.module->info.shader_hash;
+	const uint64_t module_id   = input_info.stage.module->id;
+
+	// DEFER-REPLAY estimated retained bytes, from the SOURCE snapshot (no
+	// copy yet): struct/input/cs_regs overhead plus every owned vector.
+	// image_tables elements are shared_ptr<const> pointees: counted below
+	// per record even though the pointee is shared with the source snapshot
+	// (DEFER1-FIX M2), which only overcounts -- the safe direction.
+	// Saturating adds keep a hostile vector size in the capped bucket
+	// instead of wrapping.
+	uint64_t est_bytes = sizeof(RetainedDispatch) + sizeof(ShaderComputeInputInfo) +
+	                     sizeof(HW::ComputeShaderInfo) + 256;
+	const auto add_bytes = [&est_bytes](uint64_t add) {
+		est_bytes = add > UINT64_MAX - est_bytes ? UINT64_MAX : est_bytes + add;
+	};
+	const auto add_vector = [&add_bytes](size_t count, size_t elem_size) {
+		add_bytes(static_cast<uint64_t>(count) * static_cast<uint64_t>(elem_size));
+	};
+	// DEFER1-FIX2 (MINOR-4): capacity() (not size()) for every snapshot
+	// vector read here, so spare allocation in the source is not
+	// undercounted; saturating adds unchanged. dep_ranges/blocked_by are
+	// spans (no capacity_) -- size() stays for those two.
+	add_vector(snapshot.buffers.capacity(), sizeof(ShaderRecompiler::IR::DescriptorValue)); // DEFER1-FIX2 (MINOR-4)
+	add_vector(snapshot.images.capacity(), sizeof(ShaderRecompiler::IR::DescriptorValue)); // DEFER1-FIX2 (MINOR-4)
+	add_vector(snapshot.samplers.capacity(), sizeof(ShaderRecompiler::IR::DescriptorValue)); // DEFER1-FIX2 (MINOR-4)
+	add_vector(snapshot.graphics_image_banks.capacity(), sizeof(uint32_t)); // DEFER1-FIX2 (MINOR-4)
+	add_vector(snapshot.flattened_srt.capacity(), sizeof(uint32_t)); // DEFER1-FIX2 (MINOR-4)
+	add_vector(snapshot.image_tables.capacity(), sizeof(ShaderRecompiler::IR::ImageTableSnapshotPtr)); // DEFER1-FIX2 (MINOR-4)
+	// DEFER1-FIX (M2): image_tables pointee bytes (raw + slots + mapping)
+	// per non-null table. Pointees are shared with the source snapshot and
+	// with other records captured from it; per-record counting overcounts
+	// shared pointees -- acceptable/safe (caps refuse earlier).
+	// DEFER1-FIX2 (MINOR-4): plus sizeof(ImageTableSnapshot) per non-null
+	// table and capacity() for raw/slots/mapping.
+	for (const auto& table: snapshot.image_tables) {
+		if (table == nullptr) continue;
+		add_bytes(sizeof(ShaderRecompiler::IR::ImageTableSnapshot)); // DEFER1-FIX2 (MINOR-4)
+		add_bytes(static_cast<uint64_t>(table->raw.capacity()) * sizeof(uint32_t)); // DEFER1-FIX2 (MINOR-4)
+		add_vector(table->slots.capacity(), sizeof(ShaderRecompiler::IR::DescriptorValue)); // DEFER1-FIX2 (MINOR-4)
+		add_bytes(static_cast<uint64_t>(table->mapping.capacity()) * sizeof(uint32_t)); // DEFER1-FIX2 (MINOR-4)
+	}
+	add_vector(snapshot.user_data.capacity(), sizeof(uint32_t)); // DEFER1-FIX2 (MINOR-4)
+	add_vector(snapshot.specialization_reads.capacity(), sizeof(std::pair<uint64_t, uint64_t>)); // DEFER1-FIX2 (MINOR-4)
+	add_vector(snapshot.gpu_flat_loads.capacity(), sizeof(ShaderRecompiler::IR::GpuFlatLoad)); // DEFER1-FIX2 (MINOR-4)
+	add_vector(dep_ranges.size(), sizeof(std::pair<uint64_t, uint64_t>));
+	add_vector(blocked_by.size(), sizeof(std::pair<uint64_t, uint64_t>));
+	constexpr uint64_t per_record_reject = uint64_t {64} << 10u;
+	if (est_bytes > per_record_reject) {
+		counters.capped.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+
+	// DEFER1-FIX (M1): shared signature (see DeferredReplayComputeSig);
+	// reads the SOURCE snapshot/input_info/cs_regs before any copy.
+	const uint64_t sig = DeferredReplayComputeSig(kind, shader_hash, module_id, snapshot, input_info,
+	                                              &cs_regs, groups, mode, args_addr, cpu_args_words,
+	                                              dep_ranges, blocked_by);
+
+	const auto same_key = [kind, shader_hash, module_id](const RetainedDispatch& entry) {
+		return entry.kind == kind && entry.shader_hash == shader_hash && entry.module_id == module_id;
+	};
+	for (const auto& entry: store) {
+		if (same_key(entry) && entry.sig_hash == sig) {
+			counters.deduped.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+	}
+
+	// DEFER1-FIX (evict-then-refuse): global caps BEFORE per-key FIFO
+	// eviction, so a refusal never has evicted (previously the FIFO ran
+	// first and a capped capture still destroyed this key's oldest
+	// record). Accepted consequence: at the global cap a capture that
+	// same-key eviction would have made room for now refuses instead.
+	// DEFER-REPLAY global caps (refusal-only v1, see header comment above).
+	const uint64_t live_bytes  = counters.bytes_live.load(std::memory_order_relaxed);
+	const uint64_t max_bytes   = DeferredReplayMaxBytes();
+	if (store.size() >= DeferredReplayMaxRecords() || live_bytes >= max_bytes ||
+	    est_bytes > max_bytes - live_bytes) {
+		counters.capped.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+
+	// DEFER1-FIX3: per-key FIFO eviction moved to immediately before
+	// store.emplace_back below (after the local record is fully built),
+	// so a build-phase throw leaves `store` untouched. See the build
+	// comment below for the residual emplace-throw note.
+
+	// DEFER1-FIX (B1): snapshot lives in a heap pointee, NOT in the deque
+	// element (deque erase/move relocates elements; &record.snapshot
+	// would dangle). stage.resources -> record.snapshot.get() is the
+	// invariant and stays valid across later push_back/erase. dep/blocked
+	// spans are copied here, before callers recompute any thread_local
+	// range vectors. DEFER1-FIX (M3): thread_groups sentinel -- for the
+	// indirect kinds {0,0,0} means "grid in the guest args buffer at
+	// args_addr" (see capture sites); replay must re-read that buffer,
+	// never dispatch on captured zeros. ProducerDirect carries the real
+	// grid here.
+	// DEFER1-FIX2 (MINOR-1) + DEFER1-FIX3: build-then-emplace, with the
+	// per-key FIFO eviction now immediately before the emplace (below).
+	// The record is fully built in a local first (make_shared snapshot,
+	// input_info copy + repoint, sig, dep/blocked assigns); a throw
+	// anywhere in the build therefore leaves `store`, bytes_live,
+	// captured and evicted untouched -- no same-key record is evicted
+	// yet (previously, pre-DEFER1-FIX3, the FIFO ran before the build,
+	// so a build throw permanently lost the evicted oldest record; and
+	// pre-DEFER1-FIX2 a throw after store.emplace_back() left a phantom
+	// default record in the deque with no bytes credited). seq choice
+	// unchanged (DEFER1-FIX2): fetch_add is taken at the emplace moment,
+	// into the local, immediately before the eviction+emplace below -- a
+	// throw during the build consumes no seq, and inserted seqs stay
+	// strictly increasing in insertion order (a throw from emplace_back
+	// itself may waste one seq value, leaving a gap, never a duplicate
+	// or a decrease).
+	// Residual (DEFER1-FIX3): eviction and emplace are adjacent -- if
+	// emplace_back throws AFTER eviction, the eviction is already
+	// applied and is not rolled back, even though emplace itself is
+	// strong-guarantee for deque push_back-like ops (the element is
+	// constructed in a freshly allocated node before that node is
+	// linked into the map, linking is pointer-only, so a throwing
+	// allocation/construction discards the node and leaves the deque
+	// itself unchanged). Accounting stays consistent in that case:
+	// evicted bytes are debited from bytes_live and nothing is credited
+	// (bytes_live/captured for the new record are credited only after
+	// emplace succeeds), so bytes_live still equals the sum of live
+	// records' est_bytes. Build-throw: store untouched. Emplace-throw:
+	// eviction may have been applied, but accounting is never corrupted.
+	RetainedDispatch record {}; // DEFER1-FIX2 (MINOR-1)
+	record.kind                = kind;
+	record.shader_hash         = shader_hash;
+	record.module_id           = module_id;
+	record.capture_tick        = capture_tick;
+	record.capture_frame       = capture_frame;
+	record.sig_hash            = sig;
+	record.module              = input_info.stage.module;
+	record.snapshot            = std::make_shared<const ShaderRecompiler::IR::ResourceSnapshot>(snapshot); // DEFER1-FIX (B1)
+	record.input_info          = input_info;
+	record.input_info.stage.resources = record.snapshot.get(); // DEFER1-FIX (B1)
+	record.cs_regs             = cs_regs;
+	record.thread_groups       = groups;
+	record.mode                = mode;
+	record.args_addr           = args_addr;
+	record.cpu_args            = cpu_args;
+	record.cpu_args_words      = cpu_args_words;
+	record.fell_back           = fell_back;
+	record.dep_ranges.assign(dep_ranges.begin(), dep_ranges.end());
+	record.blocked_by.assign(blocked_by.begin(), blocked_by.end());
+	record.attempts            = 0;
+	record.est_bytes           = est_bytes;
+	record.seq                 = counters.seq.fetch_add(1, std::memory_order_relaxed) + 1; // DEFER1-FIX2 (MINOR-1)
+	const uint64_t inserted_seq = record.seq; // DEFER1-FIX2 (MINOR-1): stable log source after the move
+	// DEFER1-FIX3: per-key FIFO eviction (cap 4), moved here from before
+	// the build. Dedup and global-cap checks above are read-only and
+	// already ran before the build, and every call site holds
+	// m_context.GetMutex() (store single-threaded), so evicting only
+	// now -- immediately before the imminent emplace makes room for it
+	// -- preserves semantics while ensuring a build-phase throw above
+	// left `store` untouched. bytes_live debit here pairs with the
+	// credit after a successful emplace; see the residual emplace-throw
+	// note in the build comment above.
+	size_t key_count = 0; // DEFER1-FIX3
+	for (const auto& entry: store) { // DEFER1-FIX3
+		if (same_key(entry)) key_count++; // DEFER1-FIX3
+	} // DEFER1-FIX3
+	while (key_count >= 4) { // DEFER1-FIX3
+		const auto oldest = std::find_if(store.begin(), store.end(), same_key); // DEFER1-FIX3
+		if (oldest == store.end()) break; // DEFER1-FIX3
+		counters.bytes_live.fetch_sub(oldest->est_bytes, std::memory_order_relaxed); // DEFER1-FIX3
+		store.erase(oldest); // DEFER1-FIX3
+		counters.evicted.fetch_add(1, std::memory_order_relaxed); // DEFER1-FIX3
+		key_count--; // DEFER1-FIX3
+	} // DEFER1-FIX3
+	store.emplace_back(std::move(record)); // DEFER1-FIX2 (MINOR-1) + DEFER1-FIX3: last step, immediately after eviction; see notes above
+	counters.captured.fetch_add(1, std::memory_order_relaxed); // DEFER1-FIX2 (MINOR-1): credited only after emplace
+	counters.bytes_live.fetch_add(est_bytes, std::memory_order_relaxed); // DEFER1-FIX2 (MINOR-1)
+	if (counters.logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+		LOGF("[kyty-defer-replay] captured kind=%s shader=0x%016llx module=0x%016llx seq=%llu "
+		     "sig=0x%016llx tick=%llu frame=%llu groups=%ux%ux%u mode=0x%08x args_addr=0x%016llx "
+		     "cpu_args=%d fell_back=%d dep_ranges=%zu blocked_by=%zu est_bytes=%llu live_records=%zu "
+		     "live_bytes=%llu captured=%llu deduped=%llu capped=%llu sampled_off=%llu evicted=%llu\n",
+		     DeferredReplayKindName(kind), static_cast<unsigned long long>(shader_hash),
+		     static_cast<unsigned long long>(module_id),
+		     static_cast<unsigned long long>(inserted_seq), static_cast<unsigned long long>(sig), // DEFER1-FIX2 (MINOR-1)
+		     static_cast<unsigned long long>(capture_tick),
+		     static_cast<unsigned long long>(capture_frame), groups[0], groups[1], groups[2], mode,
+		     static_cast<unsigned long long>(args_addr), cpu_args ? 1 : 0, fell_back ? 1 : 0,
+		     dep_ranges.size(), blocked_by.size(), static_cast<unsigned long long>(est_bytes),
+		     store.size(),
+		     static_cast<unsigned long long>(counters.bytes_live.load(std::memory_order_relaxed)),
+		     static_cast<unsigned long long>(counters.captured.load(std::memory_order_relaxed)),
+		     static_cast<unsigned long long>(counters.deduped.load(std::memory_order_relaxed)),
+		     static_cast<unsigned long long>(counters.capped.load(std::memory_order_relaxed)),
+		     static_cast<unsigned long long>(counters.sampled_off.load(std::memory_order_relaxed)),
+		     static_cast<unsigned long long>(counters.evicted.load(std::memory_order_relaxed)));
+	}
 }
 
 static std::array<uint32_t, 3> SafeWorkGroupArray(const GraphicContext& graphics) {
@@ -1100,6 +2357,13 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 	const uint32_t subgroup_size = input.subgroup_size;
 	const uint32_t (&groups)[3]  = input.groups;
 	static std::atomic<uint64_t> scan_seen {0};
+	// GATE-FIX B2/M2: shadow evidence counters hoisted from the deferred
+	// compare lambda to site-function statics so the replace gate can
+	// read them. Incremented ONLY on ok compares (successful
+	// download+compare); mismatched is incremented BEFORE compared.
+	static std::atomic<uint64_t> scan_shadow_compared {0};
+	static std::atomic<uint64_t> scan_shadow_mismatched {0};
+	static std::atomic<uint64_t> scan_evidence_gate_logged {0};
 	const uint64_t dispatch_index    = scan_seen.fetch_add(1, std::memory_order_relaxed);
 	const bool     sampled_shadow    = PrefixScanShadowEnabled() && (dispatch_index % 64 == 0);
 	const bool     replace_candidate = PrefixScanReplaceEnabled() && !sampled_shadow;
@@ -1114,6 +2378,10 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 	static std::atomic<uint64_t> branch_init {0};
 	static std::atomic<uint64_t> branch_merge {0};
 	static std::atomic<uint64_t> replaced_ops {0};
+	// PREFIX-WIRE: per-PrefixScanExecutionBranch attempted/replaced
+	// accounting (index = enum value Unknown..MergePlusScan); log-only.
+	static std::atomic<uint64_t> branch_attempted[5] {};
+	static std::atomic<uint64_t> branch_replaced[5] {};
 	static std::atomic<uint64_t> replace_fallback[32] {};
 	static std::atomic<uint64_t> last_a_b {UINT64_MAX};
 	static NativeBackend::PrefixScanPipeline scan_pipeline {};
@@ -1127,9 +2395,14 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 	static bool common_tried             = false;
 	const auto note_op = [&] {
 		if (scan_ops.fetch_add(1, std::memory_order_relaxed) % 1000 == 999) {
+			// PREFIX-WIRE: br_att_*/br_rep_* appended (existing fields unchanged).
 			LOGF("[prefixscan] hist ops=%llu b0=%llu b1_8=%llu b9_64=%llu "
 			     "b65_1024=%llu bgt1024=%llu unproven=%llu branch_init=%llu "
-			     "branch_merge=%llu replaced=%llu ra_match=%llu ra_miss=%llu ra_unknown=%llu\n",
+			     "branch_merge=%llu replaced=%llu ra_match=%llu ra_miss=%llu ra_unknown=%llu "
+			     "br_att_unknown=%llu br_att_init_only=%llu br_att_merge_only=%llu "
+			     "br_att_init_scan=%llu br_att_merge_scan=%llu "
+			     "br_rep_unknown=%llu br_rep_init_only=%llu br_rep_merge_only=%llu "
+			     "br_rep_init_scan=%llu br_rep_merge_scan=%llu\n",
 			     static_cast<unsigned long long>(scan_ops.load()),
 			     static_cast<unsigned long long>(hist[0].load()),
 			     static_cast<unsigned long long>(hist[1].load()),
@@ -1142,7 +2415,18 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			     static_cast<unsigned long long>(replaced_ops.load()),
 			     static_cast<unsigned long long>(ra_match.load()),
 			     static_cast<unsigned long long>(ra_mismatch.load()),
-			     static_cast<unsigned long long>(ra_unknown.load()));
+			     static_cast<unsigned long long>(ra_unknown.load()),
+			     // PREFIX-WIRE: enum order Unknown,InitOnly,MergeOnly,InitPlusScan,MergePlusScan.
+			     static_cast<unsigned long long>(branch_attempted[0].load()),
+			     static_cast<unsigned long long>(branch_attempted[1].load()),
+			     static_cast<unsigned long long>(branch_attempted[2].load()),
+			     static_cast<unsigned long long>(branch_attempted[3].load()),
+			     static_cast<unsigned long long>(branch_attempted[4].load()),
+			     static_cast<unsigned long long>(branch_replaced[0].load()),
+			     static_cast<unsigned long long>(branch_replaced[1].load()),
+			     static_cast<unsigned long long>(branch_replaced[2].load()),
+			     static_cast<unsigned long long>(branch_replaced[3].load()),
+			     static_cast<unsigned long long>(branch_replaced[4].load()));
 		}
 	};
 	const auto note_fallback = [&](NativeBackend::PrefixScanReject reason, const char* what) {
@@ -1366,6 +2650,35 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 				return NativeBackend::PrefixScanSiteOutcome::Guest;
 			}
 		}
+		// PREFIX-WIRE: branch-aware evidence, built after B_scan
+		// segment/caps resolve. Log-only: no gate below reads it, and
+		// on classification failure execution proceeds exactly as
+		// before (evidence stays Unknown; shadow/replace logging
+		// degrades to the unknown branch/source labels). a_words is
+		// the already-downloaded 256B snapshot (readback failure
+		// returned Guest above), so Classify... is the live path;
+		// MakePrefixScanBranchEvidenceFromPlan is not used here
+		// because this GPU-preamble path computes no host plan (and
+		// computing one for merge would need a new B_pre download).
+		// Caps are the locally resolved B_scan caps (0 when no scan
+		// segment was resolved); proofs.scan_capacity_sufficient
+		// stays vacuous on no-scan branches, so count_proven() must
+		// not be repurposed as a gate for InitOnly/MergeOnly.
+		NativeBackend::PrefixScanBranchEvidence evidence {};
+		const bool evidence_ok = NativeBackend::ClassifyPrefixScanBranchEvidence(
+		    a_words.data(), static_cast<uint32_t>(a_words.size()),
+		    NativeBackend::PrefixScanCountSource::BufferWord108HostVerified,
+		    bscan_cap_elems, bscan_cap_elems, &evidence);
+		if (evidence_ok) {
+			NativeBackend::SetPrefixScanEvidenceSpans(
+			    &evidence, bpre_seg.remaining,
+			    run_scan ? uint64_t {count} * 4 : uint64_t {0});
+		}
+		// PREFIX-WIRE: per-execution-branch attempted accounting.
+		const uint32_t ev_branch_idx = std::min<uint32_t>(
+		    static_cast<uint32_t>(evidence.execution_branch),
+		    static_cast<uint32_t>(NativeBackend::PrefixScanExecutionBranch::MergePlusScan));
+		branch_attempted[ev_branch_idx].fetch_add(1, std::memory_order_relaxed);
 		if (!ensure_preamble_pipeline()) {
 			note_fallback(NativeBackend::PrefixScanReject::InvalidArgument, "preamble-pipeline");
 			return NativeBackend::PrefixScanSiteOutcome::Guest;
@@ -1478,10 +2791,24 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 				combined.preamble = pre_desc_copy;
 				combined.scan     = scan_desc_copy;
 				combined.run_scan = run_scan_copy;
-				(void)NativeBackend::RecordPrefixScanGpuCombined(
+				// GATE-FIX B3: replay-failure visibility only (throttled
+				// counter + log); control flow unchanged (guest already
+				// suppressed on the replace arm when this executes).
+				NativeBackend::PrefixScanReject reject = NativeBackend::PrefixScanReject::None;
+				const bool recorded = NativeBackend::RecordPrefixScanGpuCombined(
 				    static_cast<VkCommandBuffer>(cmd), dispatch_copy, preamble_copy,
 				    static_cast<VkDescriptorSet>(pre_set), pipeline_copy,
-				    static_cast<VkDescriptorSet>(set), combined, nullptr);
+				    static_cast<VkDescriptorSet>(set), combined, &reject);
+				if (!recorded) { // GATE-FIX B3
+					static std::atomic<uint64_t> record_failed {0};
+					const uint64_t n_failed =
+					    record_failed.fetch_add(1, std::memory_order_relaxed) + 1;
+					if (n_failed <= 64 || n_failed % 64 == 0) {
+						LOGF("[prefixscan] record-failed reason=%s run_scan=%d n=%llu\n",
+						     NativeBackend::PrefixScanRejectName(reject), run_scan_copy ? 1 : 0,
+						     static_cast<unsigned long long>(n_failed));
+					}
+				}
 			});
 		};
 		if (sampled_shadow) {
@@ -1556,6 +2883,15 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			                                   scan_arena->Handle(), bpre_rel, span - bpre_rel,
 			                                   scan_desc.input_capacity_elems),
 			                set, scan_desc);
+			// PREFIX-WIRE: shadow evidence spans describe the arena
+			// geometry (128B B_pre copy), not the real segment remaining.
+			// Compare regions/bucketing below are unchanged (A-region
+			// compare-time overwrite remains documented behavior).
+			if (evidence_ok) {
+				NativeBackend::SetPrefixScanEvidenceSpans(
+				    &evidence, NativeBackend::kPrefixScanPreambleInitBytes,
+				    run_scan ? uint64_t {count} * 4 : uint64_t {0});
+			}
 			// Deferred FULL-span compare (branch logged per compare).
 			auto* const cache_ptr = &cache;
 			Buffer* const arena_ptr = scan_arena;
@@ -1565,10 +2901,12 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			const bool merge    = merge_branch;
 			Buffer* const status_ptr = scan_status;
 			scheduler.DeferHostOperation(
+			    // PREFIX-WIRE: evidence captured by value (host snapshot
+			    // classification only; prestatus stays the live status word).
 			    [cache_ptr, arena_ptr, status_ptr, arena_base, span, a_rel, bpre_rel, bscan_rel, count, tick,
-			     device, pool, pre_set, set, merge]() mutable {
-				    static std::atomic<uint64_t> compared {0};
-				    static std::atomic<uint64_t> mismatched {0};
+			     device, pool, pre_set, set, merge, evidence]() mutable {
+				    // GATE-FIX B2/M2: compared/mismatched are the hoisted
+				    // site statics (scan_shadow_* next to scan_seen).
 				    std::vector<uint32_t> guest(span / 4), native(span / 4);
 				    bool ok = cache_ptr->DownloadMemorySync(arena_base, span);
 				    ok = LibKernel::Memory::TryReadBacking(arena_base, guest.data(), span) && ok;
@@ -1593,16 +2931,58 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 				    std::memcpy(&pre_status, status_ptr->Mapped().data(),
 				                NativeBackend::kPrefixScanPreambleStatusBytes);
 				    const char* branch = merge ? "merge" : "init";
-				    const uint64_t n_compared = compared.fetch_add(1, std::memory_order_relaxed) + 1;
-				    if (first == span / 4) {
+				    // PREFIX-WIRE: host-snapshot evidence names/count/source
+				    // for this compare; not conflated with prestatus below.
+				    const char* ev_branch   = NativeBackend::PrefixScanExecutionBranchName(evidence.execution_branch);
+				    const char* ev_preamble = NativeBackend::PrefixScanPreambleBranchName(evidence.preamble_branch);
+				    const char* ev_source   = NativeBackend::PrefixScanCountSourceName(evidence.count_source);
+				    // GATE-FIX B2/M2: count ONLY ok compares; mismatched
+				    // increments BEFORE compared (acq_rel). GATE-FIX2
+				    // MAJOR-1: the gate re-loads mismatched after
+				    // compared; this ordering plus the re-load narrows
+				    // (does not eliminate -- see gate comment) the
+				    // race window for a concurrent mismatch.
+				    uint64_t n_compared = scan_shadow_compared.load(std::memory_order_acquire);
+				    uint64_t n_mismatch = scan_shadow_mismatched.load(std::memory_order_acquire);
+				    if (ok) {
+					    if (first != static_cast<uint32_t>(span / 4)) {
+						    n_mismatch =
+						        scan_shadow_mismatched.fetch_add(1, std::memory_order_acq_rel) + 1;
+					    }
+					    n_compared =
+					        scan_shadow_compared.fetch_add(1, std::memory_order_acq_rel) + 1;
+				    } else {
+					    static std::atomic<uint64_t> compare_failed {0}; // GATE-FIX B2
+					    const uint64_t n_failed =
+					        compare_failed.fetch_add(1, std::memory_order_relaxed) + 1;
+					    if (n_failed <= 8 || n_failed % 64 == 0) {
+						    LOGF("[prefixscan-shadow] compare-failed tick=%llu "
+						         "compared=%llu mismatched=%llu ok=0 n_failed=%llu\n",
+						         static_cast<unsigned long long>(tick),
+						         static_cast<unsigned long long>(n_compared),
+						         static_cast<unsigned long long>(n_mismatch),
+						         static_cast<unsigned long long>(n_failed));
+					    }
+				    }
+				    if (ok && first == span / 4) {
 					    if (n_compared <= 8) {
 						    LOGF("[prefixscan-shadow] match branch=%s count=%u span=%llu "
-							         "tick=%llu compared=%llu mismatched=%llu prestatus=%s(0x%x)\n",
+							         "tick=%llu compared=%llu mismatched=%llu prestatus=%s(0x%x) "
+							         "ev_branch=%s ev_preamble=%s ev_count=%u ev_count_src=%s "
+							         "ev_count_proven=%d ev_magic=%d ev_scan_cap_ok=%d "
+							         "ev_bpre_span=%llu ev_bscan_span=%llu\n",
 							     branch, count, static_cast<unsigned long long>(span),
 							     static_cast<unsigned long long>(tick),
 							     static_cast<unsigned long long>(n_compared),
-							     static_cast<unsigned long long>(mismatched.load()),
-							     NativeBackend::PrefixScanPreambleStatusName(pre_status), pre_status);
+							     static_cast<unsigned long long>(n_mismatch),
+							     NativeBackend::PrefixScanPreambleStatusName(pre_status), pre_status,
+							     // PREFIX-WIRE: appended evidence fields (prestatus unchanged above).
+							     ev_branch, ev_preamble, evidence.count, ev_source,
+							     evidence.count_proven() ? 1 : 0,
+							     evidence.proofs.magic_pair_equal ? 1 : 0,
+							     evidence.proofs.scan_capacity_sufficient ? 1 : 0,
+							     static_cast<unsigned long long>(evidence.b_pre_span_bytes),
+							     static_cast<unsigned long long>(evidence.b_scan_span_bytes));
 					    }
 				    } else {
 					    const uint64_t byte_off = uint64_t {first} * 4;
@@ -1613,20 +2993,31 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 					        byte_off >= a_rel && byte_off < a_rel + 256 ? byte_off - a_rel :
 					        byte_off >= bpre_rel && byte_off < bpre_rel + 128 ? byte_off - bpre_rel :
 					        byte_off - bscan_rel;
-					    const uint64_t n_mismatch =
-					        mismatched.fetch_add(1, std::memory_order_relaxed) + 1;
-					    if (n_mismatch <= 64 || n_mismatch % 64 == 0) {
+					    // GATE-FIX B2: n_mismatch was already incremented
+					    // (pre-compared) above iff ok; !ok compares count
+					    // nothing and log only via compare-failed above.
+					    if (ok && (n_mismatch <= 64 || n_mismatch % 64 == 0)) {
 						    LOGF("[prefixscan-shadow] MISMATCH branch=%s region=%s off=%llu "
 							         "count=%u span=%llu first_dword=%u guest=0x%08x native=0x%08x "
 							         "tick=%llu compared=%llu mismatched=%llu ok=%d "
-							         "dwordsA=%u dwordsBpre=%u dwordsBscan=%u prestatus=%s(0x%x)\n",
+							         "dwordsA=%u dwordsBpre=%u dwordsBscan=%u prestatus=%s(0x%x) "
+							         "ev_branch=%s ev_preamble=%s ev_count=%u ev_count_src=%s "
+							         "ev_count_proven=%d ev_magic=%d ev_scan_cap_ok=%d "
+							         "ev_bpre_span=%llu ev_bscan_span=%llu\n",
 							     branch, region, static_cast<unsigned long long>(region_off), count,
 							     static_cast<unsigned long long>(span), first, guest[first],
 							     native[first], static_cast<unsigned long long>(tick),
 							     static_cast<unsigned long long>(n_compared),
 							     static_cast<unsigned long long>(n_mismatch), ok ? 1 : 0, region_a,
 							     region_bpre, region_bscan,
-							     NativeBackend::PrefixScanPreambleStatusName(pre_status), pre_status);
+							     NativeBackend::PrefixScanPreambleStatusName(pre_status), pre_status,
+							     // PREFIX-WIRE: appended evidence fields (prestatus unchanged above).
+							     ev_branch, ev_preamble, evidence.count, ev_source,
+							     evidence.count_proven() ? 1 : 0,
+							     evidence.proofs.magic_pair_equal ? 1 : 0,
+							     evidence.proofs.scan_capacity_sufficient ? 1 : 0,
+							     static_cast<unsigned long long>(evidence.b_pre_span_bytes),
+							     static_cast<unsigned long long>(evidence.b_scan_span_bytes));
 					    }
 				    }
 				    if (set != nullptr) {
@@ -1641,6 +3032,67 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			return NativeBackend::PrefixScanSiteOutcome::ShadowRecorded;
 		}
 		// Replacement: native combined into the REAL buffers.
+		// GATE-FIX B2: evidence threshold BEFORE recording (sampled
+		// dispatches above stay shadow+guest and are the only source
+		// of compares, by construction). Loads are acquire-order,
+		// mismatched first (M2): require >=64 ok compares, 0 mismatches.
+		// GATE-FIX2 MAJOR-1: double-check -- mismatched is re-loaded
+		// after compared and must still be 0. Residual race (honest):
+		// a deferred compare whose mismatched increment lands AFTER
+		// the final re-load is not seen by this decision; the window
+		// is narrowed to that post-final-load interval, not eliminated.
+		{
+			const uint64_t evidence_mismatched_first = // GATE-FIX2 MAJOR-1
+			    scan_shadow_mismatched.load(std::memory_order_acquire); // GATE-FIX B2/M2
+			const uint64_t evidence_compared =
+			    scan_shadow_compared.load(std::memory_order_acquire); // GATE-FIX B2/M2
+			const uint64_t evidence_mismatched = // GATE-FIX2 MAJOR-1: re-load
+			    scan_shadow_mismatched.load(std::memory_order_acquire);
+			if (evidence_compared < 64 || evidence_mismatched_first != 0 || // GATE-FIX2
+			    evidence_mismatched != 0) {                                  // GATE-FIX2
+				note_fallback(NativeBackend::PrefixScanReject::InvalidArgument,
+				              "shadow-evidence-gate"); // GATE-FIX B2
+				const uint64_t n_logged =
+				    scan_evidence_gate_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+				if (n_logged <= 8 || n_logged % 64 == 0) {
+					LOGF("[prefixscan-replace] evidence-gate compared=%llu mismatched=%llu "
+					     "tick=%llu n=%llu\n",
+					     static_cast<unsigned long long>(evidence_compared),
+					     static_cast<unsigned long long>(evidence_mismatched),
+					     static_cast<unsigned long long>(scheduler.CurrentTick()),
+					     static_cast<unsigned long long>(n_logged));
+				}
+				return NativeBackend::PrefixScanSiteOutcome::Guest;
+			}
+		}
+		NativeBackend::PrefixScanDesc scan_desc {};
+		// Binding-relative offsets: the set binds the B_scan
+		// segment at its host offset, push offsets are 0.
+		scan_desc.input_buffer          = static_cast<VkBuffer>(bscan_seg.buffer);
+		scan_desc.output_buffer         = static_cast<VkBuffer>(bscan_seg.buffer);
+		scan_desc.count                 = count;
+		scan_desc.count_source          = NativeBackend::PrefixScanCountSource::BufferWord108HostVerified;
+		scan_desc.subgroup_size         = subgroup_size;
+		scan_desc.input_capacity_elems  = bscan_cap_elems;
+		scan_desc.output_capacity_elems = bscan_cap_elems;
+		scan_desc.barrier_before        = false;
+		const auto pre_desc = make_preamble_desc(a_seg.buffer, a_seg.host_offset, a_seg.remaining,
+		                                         bpre_seg.buffer, bpre_seg.host_offset, bpre_seg.remaining,
+		                                         bscan_cap_elems);
+		// GATE-FIX B3: pure host-side validation before recording;
+		// reject -> note_fallback -> Guest (in-record checks remain).
+		{
+			NativeBackend::PrefixScanGpuCombinedDesc combined {};
+			combined.preamble = pre_desc;
+			combined.scan     = scan_desc;
+			combined.run_scan = run_scan;
+			NativeBackend::PrefixScanReject reject = NativeBackend::PrefixScanReject::None;
+			if (!NativeBackend::ValidatePrefixScanGpuCombinedDesc(combined, preamble_pipeline,
+			                                                      scan_pipeline, &reject)) {
+				note_fallback(reject, "gpu-combined-desc-validate"); // GATE-FIX B3
+				return NativeBackend::PrefixScanSiteOutcome::Guest;
+			}
+		}
 		vk::DescriptorSet pre_set = alloc_preamble_set(a_seg.buffer, a_seg.host_offset, 256,
 		                                               bpre_seg.buffer, bpre_seg.host_offset, 128);
 		if (pre_set == nullptr) {
@@ -1656,22 +3108,7 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 				return NativeBackend::PrefixScanSiteOutcome::Guest;
 			}
 		}
-		NativeBackend::PrefixScanDesc scan_desc {};
-		// Binding-relative offsets: the set binds the B_scan
-		// segment at its host offset, push offsets are 0.
-		scan_desc.input_buffer          = static_cast<VkBuffer>(bscan_seg.buffer);
-		scan_desc.output_buffer         = static_cast<VkBuffer>(bscan_seg.buffer);
-		scan_desc.count                 = count;
-		scan_desc.count_source          = NativeBackend::PrefixScanCountSource::BufferWord108HostVerified;
-		scan_desc.subgroup_size         = subgroup_size;
-		scan_desc.input_capacity_elems  = bscan_cap_elems;
-		scan_desc.output_capacity_elems = bscan_cap_elems;
-		scan_desc.barrier_before        = false;
-		record_combined(pre_set,
-		                make_preamble_desc(a_seg.buffer, a_seg.host_offset, a_seg.remaining,
-		                                   bpre_seg.buffer, bpre_seg.host_offset, bpre_seg.remaining,
-		                                   bscan_cap_elems),
-		                set, scan_desc);
+		record_combined(pre_set, pre_desc, set, scan_desc);
 		{
 			const vk::Device device = graphics.device;
 			const vk::DescriptorPool pool = scan_pool;
@@ -1686,12 +3123,29 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			    });
 		}
 		const uint64_t n_replaced = replaced_ops.fetch_add(1, std::memory_order_relaxed) + 1;
+		// PREFIX-WIRE: per-execution-branch replaced accounting (log-only).
+		const uint64_t n_replaced_branch =
+		    branch_replaced[ev_branch_idx].fetch_add(1, std::memory_order_relaxed) + 1;
 		if (n_replaced <= 8 || n_replaced % 1000 == 0) {
-			LOGF("[prefixscan-replace] replaced branch=%s scan=%d count=%u tick=%llu total=%llu\n",
+			LOGF("[prefixscan-replace] replaced branch=%s scan=%d count=%u tick=%llu total=%llu "
+			     "ev_branch=%s ev_preamble=%s ev_count=%u ev_count_src=%s "
+			     "ev_count_proven=%d ev_magic=%d ev_scan_cap_ok=%d "
+			     "ev_bpre_span=%llu ev_bscan_span=%llu br_replaced=%llu\n",
 			     merge_branch ? "merge" : "init", s2 ? 1 : 0, count,
 			     static_cast<unsigned long long>(
 			         scheduler.CurrentTick()),
-			     static_cast<unsigned long long>(n_replaced));
+			     static_cast<unsigned long long>(n_replaced),
+			     // PREFIX-WIRE: appended evidence fields (existing fields unchanged above).
+			     NativeBackend::PrefixScanExecutionBranchName(evidence.execution_branch),
+			     NativeBackend::PrefixScanPreambleBranchName(evidence.preamble_branch),
+			     evidence.count,
+			     NativeBackend::PrefixScanCountSourceName(evidence.count_source),
+			     evidence.count_proven() ? 1 : 0,
+			     evidence.proofs.magic_pair_equal ? 1 : 0,
+			     evidence.proofs.scan_capacity_sufficient ? 1 : 0,
+			     static_cast<unsigned long long>(evidence.b_pre_span_bytes),
+			     static_cast<unsigned long long>(evidence.b_scan_span_bytes),
+			     static_cast<unsigned long long>(n_replaced_branch));
 		}
 		return NativeBackend::PrefixScanSiteOutcome::Replaced;
 	};
@@ -1718,6 +3172,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 
 	Common::LockGuard lock(m_context.GetMutex());
+	// DEFER-REPLAY2: producer replay pass (after PopPendingOperations +
+	// mutex held, before TryThinDispatch/live resolve; cheap env+empty
+	// gate here, full guards inside the pass).
+	if (DeferredReplayEnabled() && !m_retained_dispatches.empty()) {
+		DeferredReplayProducerPass(buffer);
+	}
 	if (sh_ctx.GetCs().cs_regs.data_addr == 0) {
 		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::MissingComputeProgram, 0);
 		LOGF("GraphicsRenderDispatchDirect: temporary: ignoring dispatch with null CS shader, "
@@ -1755,6 +3215,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	const ThinOperation thin_operation(*this, Thin::OperationKind::Direct);
 	const uint32_t      thin_groups[] {thread_group_x, thread_group_y, thread_group_z};
+	// DEFER2-FIX (M3 residual): this early thin success bypasses resolve
+	// entirely, so no input_info/snapshot exists yet and the shared sig
+	// is NOT computable here -- DeferredReplayLiveMatchDrop cannot run
+	// on this path (cs_regs alone lacks the snapshot/input components).
+	// The retained record is left for a later resolved/live match or
+	// TTL expiry; the resolved-thin site below does drop (sig computable).
 	if (TryThinDispatch(buffer, cs_regs, thin_groups, mode, async_compute)) {
 		return;
 	}
@@ -1803,6 +3269,16 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	};
 	thread_dimensions(input_info);
 
+	// DEFER-REPLAY2: live supersedes an identical retained producer
+	// record (same kind/hash/module/sig; groups = the capture-time
+	// workgroup_counts after thread-dimension conversion above).
+	if (DeferredReplayEnabled() && DeferredReplayBudget() > 0 && !m_retained_dispatches.empty()) {
+		DeferredReplayLiveMatchDrop(RetainedDispatchKind::ProducerDirect, input_info, cs_regs, mode, 0, false, // DEFER-REPLAY3
+		                            vk::DispatchIndirectCommand {},
+		                            {input_info.workgroup_counts[0], input_info.workgroup_counts[1],
+		                             input_info.workgroup_counts[2]});
+	}
+
 	const auto& resources = *input_info.stage.resources;
 	m_replicated[2] = 0;
 	m_refused_fill  = {};
@@ -1845,13 +3321,35 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		Common::SkipLog::Request(0);
 		auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
 		if (!compiled) {
+			// DEFER-REPLAY: capture-only retention (rt_pass 0 = the real
+			// guest dispatch; check passes 1-6 never retain duplicates).
+			if (rt_pass == 0 &&
+			    DeferredReplayCaptureEnabledFor(RetainedDispatchKind::ProducerDirect)) {
+				MaybeRetainDispatch(m_retained_dispatches, RetainedDispatchKind::ProducerDirect, input_info,
+				                    cs_regs,
+				                    {input_info.workgroup_counts[0], input_info.workgroup_counts[1],
+				                     input_info.workgroup_counts[2]},
+				                    mode, 0, false, vk::DispatchIndirectCommand {}, fell_back,
+				                    ProducerRangesOfStage(m_context, input_info.stage),
+				                    std::span<const std::pair<uint64_t, uint64_t>> {},
+				                    m_context.GetCommandScheduler().CurrentTick(),
+				                    static_cast<uint64_t>(m_context.GetGpu().GetFrameNum()));
+			}
 			// Workstream B v2: record this dispatch's bound ranges as skipped-
 			// producer outputs (keyed by shader hash + module id, retained
 			// cross-frame while the pipeline stays missing) so consumers do
 			// not execute against stale data (Class R). Conservative: all
 			// bound buffers.
+			// DEFER3-FIX2 (MAJOR-2a): unconditional invalidation (outside the
+			// rt_pass==0 / capture-enabled guards above, mirroring the
+			// unconditional NoteProducerSkipped below): check passes
+			// (rt_pass>0) register a skip without attempting capture, so
+			// the MaybeRetainDispatch B1a invalidation never ran there; at
+			// rt_pass==0 this double-invalidates (idempotent set erase).
+			DeferredKeyInvalidate(DeferredReplayStats(), input_info.stage.module->info.shader_hash,
+			                      input_info.stage.module->id); // DEFER3-FIX2 (MAJOR-2a)
 			m_context.GetPipelineCache().NoteProducerSkipped(
-			    ProducerRangesOfStage(input_info.stage),
+			    ProducerRangesOfStage(m_context, input_info.stage),
 			    input_info.stage.module->info.shader_hash, input_info.stage.module->id);
 			Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, input_info.stage.module->info.shader_hash);
 			return;
@@ -1873,9 +3371,18 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		FindBuffers(std::span {&descriptor_stage, 1u});
 		// Workstream B taint propagation: execution on skipped-producer
 		// inputs taints this dispatch's outputs for dependent consumers.
-		if (m_context.GetPipelineCache().SkippedProducerIntersects(ConsumerRangesOf(input_info.stage, *descriptor_stage))) {
+		// BDA-S4-FIX (M3): compute once; span stays valid (thread_local
+		// inside ConsumerRangesOf, no intervening Consumer/ProducerRangesOfStage
+		// call, NoteProducerSkipped copies synchronously).
+		const auto consumer_ranges = ConsumerRangesOf(m_context, input_info.stage, *descriptor_stage);
+		if (m_context.GetPipelineCache().SkippedProducerIntersects(consumer_ranges)) {
+			// DEFER3-FIX2 (MAJOR-2b): own-key invalidation immediately before
+			// the taint registration (this dispatch's outputs are now
+			// skipped/tainted, so any prior confirmation of its key is stale).
+			DeferredKeyInvalidate(DeferredReplayStats(), program.shader_hash,
+			                      input_info.stage.module->id); // DEFER3-FIX2 (MAJOR-2b)
 			m_context.GetPipelineCache().NoteProducerSkipped(
-			    ConsumerRangesOf(input_info.stage, *descriptor_stage), program.shader_hash, input_info.stage.module->id);
+			    consumer_ranges, program.shader_hash, input_info.stage.module->id);
 		}
 		NoteWatchWriterCandidate(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash, m_context.GetCommandScheduler().CurrentTick());
 		MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash,
@@ -2157,87 +3664,324 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		// dispatch consumed before this record lambda (thin/meta paths in
 		// DispatchDirect) or lost to the pipeline-missing early return above
 		// never reaches here and shows up as empty-queue/mismatch counts.
+		// ENC-M1: peek-then-decide replaces the bare FIFO pop above. The head
+		// token is peeked (no pop), classified against this live dispatch,
+		// and popped via consume-if-seq ONLY on a full match. A mismatching
+		// head is left queued and counted as stale-head (see below), so a
+		// bypassed dispatch now surfaces as observable stale-head drift on
+		// the next reaching dispatch instead of a silent false match. The
+		// consume site stays here (rt_pass==0 record lambda) this round:
+		// thin/meta/pipeline-missing/RuntimeTablesFit/check-pass bypasses
+		// still skip it entirely (sequencing is main's decision).
+		// KIND2-WIRE: matched-token locals threaded (record-lambda scope)
+		// from the ENC-M1 consume below to the kind=2 ack after
+		// TryPrefixScanAtDispatchSite returns Replaced -- the ENC block
+		// runs BEFORE that call, so the replace decision is unknown at
+		// consume time and no ack may fire there. Set only on a
+		// ConsumeIfSeq match, from the peeked token's own stamped values.
+		std::uint64_t l3_kind2_seq = 0;
+		std::uint64_t l3_kind2_serial = 0;
+		std::uint64_t l3_kind2_data = 0;
+		std::uint64_t l3_kind2_cp_data = 0;
+		std::uint64_t l3_kind2_token_ra = 0;
+		std::uint64_t l3_kind2_cp_ra = 0;
+		std::uint32_t l3_kind2_ordinal = 0;
+		std::uint32_t l3_kind2_groups[3] = {0, 0, 0};
+		std::uint64_t l3_kind2_matched_n = 0;
+		std::uint64_t l3_kind2_mismatched_at_match = 0;
+		std::uint64_t l3_kind2_stale_at_match = 0;
+		bool l3_kind2_matched = false;
+		bool l3_kind2_log_match = false;
+		bool l3_kind2_ack_written = false;
+		static std::atomic<uint64_t> token_ack_no_symbol {0}; // KIND2-WIRE: DLL-mode null ack symbol
+		// KIND2-WIRE: mirrors EntryGpu L3SuppressRequested (exact "1",
+		// cached once) so ack_written below only claims a registry
+		// insert EntryGpu would actually perform (it no-ops otherwise;
+		// shadow is already proven by the ENC block gate).
+		static const bool l3_suppress_requested = [] {
+			const char* setting = std::getenv("KYTY_L3_BUILDER_SUPPRESS");
+			return setting != nullptr && std::string_view(setting) == "1";
+		}();
 		{
 			static const bool l3_shadow_enabled = [] {
 				const char* setting = std::getenv("KYTY_L3_BUILDER_SHADOW");
 				return setting != nullptr && std::string_view(setting) == "1";
 			}();
+			// ENC-M1: counters hoisted so the no-symbol (DLL mode) path below
+			// can count without entering the peek block. token_mismatched is
+			// retained (summary/log field compatibility) but no longer
+			// incremented: classification failures are stale-head now.
+			static std::atomic<uint64_t> token_matched {0};
+			static std::atomic<uint64_t> token_mismatched {0};
+			static std::atomic<uint64_t> token_empty {0};
+			static std::atomic<uint64_t> token_stale_head {0};     // ENC-M1
+			static std::atomic<uint64_t> token_no_symbol {0};      // ENC-M1
+			static std::atomic<uint64_t> token_consume_raced {0};  // ENC-M1
+			static std::atomic<uint64_t> token_stale_dropped {0};  // TOKEN-FIX-6792
+			static std::atomic<uint64_t> token_drop_no_symbol {0}; // TOKEN-FIX2 MAJOR-2: K-threshold drop with null DropHeadIfSeq symbol (mirrors token_ack_no_symbol)
+			// TOKEN-FIX-6792: consecutive-stale tracker for the current head
+			// seq (0 = none; mint seqs start at 1). Reset on seq change, on a
+			// successful pop, and consec reset after any drop attempt; seq cleared only on pop/successful drop (see stale branch).
+			// TOKEN-FIX2 MAJOR-1(2): a reason=="dims" stale neither increments
+			// nor resets/adopts into this tracker (see stale branch below).
+			static std::atomic<uint64_t> token_stale_head_seq {0};
+			static std::atomic<uint64_t> token_stale_head_consec {0};
 			if (l3_shadow_enabled &&
-			    (&AgcDriverL3BuilderShadowConsumeNext_nid_no_patch != nullptr) &&
 			    program.shader_hash == NativeBackend::kPrefixScanGuestShaderHash && rt_pass == 0) {
-				static std::atomic<uint64_t> token_matched {0};
-				static std::atomic<uint64_t> token_mismatched {0};
-				static std::atomic<uint64_t> token_empty {0};
-				uint64_t token_seq = 0, token_serial = 0, token_data = 0, token_ra = 0;
-				uint32_t token_ordinal = 0, token_stamped = 0;
 				const uint64_t cp_ra = ComputeDispatchTrace::current.caller_return;
 				const uint64_t cp_data = cs_regs.cs_regs.data_addr;
-				if (AgcDriverL3BuilderShadowConsumeNext_nid_no_patch(&token_seq, &token_serial, &token_ordinal,
-				                                                     &token_data, &token_ra, &token_stamped)) {
-					const bool        data_match = token_stamped != 0 && token_data == cp_data;
-					const bool        ra_match   = token_stamped != 0 && token_ra != 0 && token_ra == cp_ra;
-					const bool        dims_match = thread_group_x == 1u && thread_group_y == 1u && thread_group_z == 1u;
-					const char*       reason     = token_stamped == 0   ? "unstamped"
-					                                 : !data_match         ? "data_addr"
-					                                 : !ra_match           ? "builder_ra"
-					                                 : !dims_match         ? "dims"
-					                                                     : "";
-					if (reason[0] == '\0') {
-						const uint64_t n = token_matched.fetch_add(1, std::memory_order_relaxed) + 1;
-						if (n <= 16 || n % 64 == 0) {
-							LOGF("[l3-shadow-token] match seq=%llu serial=%llu ordinal=%u token_data=0x%016" PRIx64
-							     " cp_data=0x%016" PRIx64 " token_ra=0x%" PRIx64 " cp_ra=0x%" PRIx64
-							     " hash=0x%016" PRIx64 " groups=%ux%ux%u tick=%llu matched=%llu mismatched=%llu\n",
-							     static_cast<unsigned long long>(token_seq),
-							     static_cast<unsigned long long>(token_serial), token_ordinal, token_data, cp_data,
-							     token_ra, cp_ra, program.shader_hash, thread_group_x, thread_group_y, thread_group_z,
-							     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()),
-							     static_cast<unsigned long long>(n),
-							     static_cast<unsigned long long>(token_mismatched.load(std::memory_order_relaxed)));
-						}
-					} else {
-						const uint64_t n = token_mismatched.fetch_add(1, std::memory_order_relaxed) + 1;
-						if (n <= 64 || n % 64 == 0) {
-							LOGF("[l3-shadow-token] MISMATCH reason=%s seq=%llu serial=%llu ordinal=%u stamped=%u "
-							     "token_data=0x%016" PRIx64 " cp_data=0x%016" PRIx64 " token_ra=0x%" PRIx64
-							     " cp_ra=0x%" PRIx64 " hash=0x%016" PRIx64 " groups=%ux%ux%u tick=%llu matched=%llu mismatched=%llu\n",
-							     reason, static_cast<unsigned long long>(token_seq),
-							     static_cast<unsigned long long>(token_serial), token_ordinal, token_stamped, token_data,
-							     cp_data, token_ra, cp_ra, program.shader_hash, thread_group_x, thread_group_y,
-							     thread_group_z,
-							     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()),
-							     static_cast<unsigned long long>(token_matched.load(std::memory_order_relaxed)),
-							     static_cast<unsigned long long>(n));
-						}
-					}
-					const uint64_t total = token_matched.load(std::memory_order_relaxed) +
-					                       token_mismatched.load(std::memory_order_relaxed);
-					if (total != 0 && total % 256 == 0) {
-						uint64_t minted = 0, dropped = 0, rejected_addr = 0, unresolved = 0, stamped_total = 0;
-						if (&AgcDriverL3BuilderShadowCounters_nid_no_patch != nullptr) {
-							AgcDriverL3BuilderShadowCounters_nid_no_patch(&minted, &dropped, &rejected_addr,
-							                                              &unresolved, &stamped_total);
-						}
-						LOGF("[l3-shadow-token] summary matched=%llu mismatched=%llu empty=%llu minted=%llu "
-						     "dropped=%llu rejected_addr=%llu unresolved=%llu stamped=%llu\n",
-						     static_cast<unsigned long long>(token_matched.load(std::memory_order_relaxed)),
-						     static_cast<unsigned long long>(token_mismatched.load(std::memory_order_relaxed)),
-						     static_cast<unsigned long long>(token_empty.load(std::memory_order_relaxed)),
-						     static_cast<unsigned long long>(minted), static_cast<unsigned long long>(dropped),
-						     static_cast<unsigned long long>(rejected_addr),
-						     static_cast<unsigned long long>(unresolved),
-						     static_cast<unsigned long long>(stamped_total));
-					}
-				} else {
-					const uint64_t n = token_empty.fetch_add(1, std::memory_order_relaxed) + 1;
+				// ENC-M1: weak-symbol guard (DLL mode: shim TU replaced, peek /
+				// consume-if-seq are null -> consume disabled, counted, never
+				// falls back to the legacy bare pop).
+				if (&AgcDriverL3BuilderShadowPeekNext_nid_no_patch == nullptr ||
+				    &AgcDriverL3BuilderShadowConsumeIfSeq_nid_no_patch == nullptr) {
+					const uint64_t n = token_no_symbol.fetch_add(1, std::memory_order_relaxed) + 1;
 					if (n <= 16 || n % 64 == 0) {
-						LOGF("[l3-shadow-token] empty-queue cp_data=0x%016" PRIx64 " cp_ra=0x%" PRIx64
-						     " hash=0x%016" PRIx64 " groups=%ux%ux%u tick=%llu empty=%llu matched=%llu mismatched=%llu\n",
-						     cp_data, cp_ra, program.shader_hash, thread_group_x, thread_group_y, thread_group_z,
+						LOGF("[l3-shadow-token] no-symbol peek=%u consume_if_seq=%u hash=0x%016" PRIx64
+						     " groups=%ux%ux%u tick=%llu disabled=%llu matched=%llu stale_head=%llu\n",
+						     &AgcDriverL3BuilderShadowPeekNext_nid_no_patch != nullptr ? 1u : 0u,
+						     &AgcDriverL3BuilderShadowConsumeIfSeq_nid_no_patch != nullptr ? 1u : 0u,
+						     program.shader_hash, thread_group_x, thread_group_y, thread_group_z,
 						     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()),
 						     static_cast<unsigned long long>(n),
 						     static_cast<unsigned long long>(token_matched.load(std::memory_order_relaxed)),
-						     static_cast<unsigned long long>(token_mismatched.load(std::memory_order_relaxed)));
+						     static_cast<unsigned long long>(token_stale_head.load(std::memory_order_relaxed)));
+					}
+				} else {
+					uint64_t token_packet = 0, token_seq = 0, token_serial = 0, token_data = 0, token_ra = 0;
+					uint32_t token_ordinal = 0, token_stamped = 0;
+					uint32_t token_groups[3] = {0, 0, 0};  // ENC-M1: peeked token dims
+					// ENC-M1: peek only (no pop, kind=1 ack not yet written).
+					if (AgcDriverL3BuilderShadowPeekNext_nid_no_patch(&token_packet, &token_ra, &token_data,
+					                                                  &token_seq, &token_serial, &token_ordinal,
+					                                                  &token_stamped, token_groups)) {
+						const bool data_match =
+						    token_stamped != 0 && token_data == cp_data;
+						const bool ra_match =
+						    token_stamped != 0 && token_ra != 0 && token_ra == cp_ra;
+						// ENC-M1: token groups vs live dims (no hardcoded 1x1x1).
+						const bool dims_match = token_groups[0] == thread_group_x &&
+						                        token_groups[1] == thread_group_y &&
+						                        token_groups[2] == thread_group_z;
+						const char* reason = token_stamped == 0   ? "unstamped"
+						                   : !data_match         ? "data_addr"
+						                   : !ra_match           ? "builder_ra"
+						                   : !dims_match         ? "dims"
+						                                       : "";
+						if (reason[0] == '\0') {
+							// ENC-M1: full match -> pop only if head is still the
+							// peeked seq (kind=1 ack written by EntryGpu on pop).
+							if (AgcDriverL3BuilderShadowConsumeIfSeq_nid_no_patch(token_seq)) {
+								const uint64_t n =
+								    token_matched.fetch_add(1, std::memory_order_relaxed) + 1;
+								// TOKEN-FIX-6792: successful pop resets the stale tracker.
+								token_stale_head_seq.store(0, std::memory_order_relaxed);
+								token_stale_head_consec.store(0, std::memory_order_relaxed);
+								// KIND2-WIRE: capture the peeked token's own
+								// stamped identity for the kind=2 ack below.
+								// The match LOGF is deferred until after
+								// TryPrefixScanAtDispatchSite (same record
+								// invocation, no early return between) so
+								// its appended ack_written field is truthful;
+								// throttle (n<=16 || n%64==0) and the
+								// mismatched/stale snapshot are taken here.
+								l3_kind2_matched = true;
+								l3_kind2_seq = token_seq;
+								l3_kind2_serial = token_serial;
+								l3_kind2_data = token_data;
+								l3_kind2_cp_data = cp_data;
+								l3_kind2_token_ra = token_ra;
+								l3_kind2_cp_ra = cp_ra;
+								l3_kind2_ordinal = token_ordinal;
+								l3_kind2_groups[0] = token_groups[0];
+								l3_kind2_groups[1] = token_groups[1];
+								l3_kind2_groups[2] = token_groups[2];
+								l3_kind2_matched_n = n;
+								l3_kind2_mismatched_at_match =
+								    token_mismatched.load(std::memory_order_relaxed);
+								l3_kind2_stale_at_match =
+								    token_stale_head.load(std::memory_order_relaxed);
+								l3_kind2_log_match = (n <= 16 || n % 64 == 0);
+								const uint64_t total = token_matched.load(std::memory_order_relaxed) +
+								                       token_stale_head.load(std::memory_order_relaxed);
+								if (total != 0 && total % 256 == 0) {
+									uint64_t minted = 0, dropped = 0, addr_vs_expected_mismatch = 0, unresolved = 0,
+									         stamped_total = 0;
+									if (&AgcDriverL3BuilderShadowCounters_nid_no_patch != nullptr) {
+										AgcDriverL3BuilderShadowCounters_nid_no_patch(
+										    &minted, &dropped, &addr_vs_expected_mismatch, &unresolved, &stamped_total);
+									}
+									LOGF("[l3-shadow-token] summary matched=%llu mismatched=%llu stale_head=%llu empty=%llu disabled=%llu minted=%llu "
+									     "dropped=%llu addr_vs_expected_mismatch=%llu unresolved=%llu stamped=%llu ack_no_symbol=%llu stale_dropped=%llu drop_no_symbol=%llu\n",  // TOKEN-FIX-6792 / TOKEN-FIX2 MAJOR-2 (append-only)
+									     static_cast<unsigned long long>(
+									         token_matched.load(std::memory_order_relaxed)),
+									     static_cast<unsigned long long>(
+									         token_mismatched.load(std::memory_order_relaxed)),
+									     static_cast<unsigned long long>(
+									         token_stale_head.load(std::memory_order_relaxed)),
+									     static_cast<unsigned long long>(
+									         token_empty.load(std::memory_order_relaxed)),
+									     static_cast<unsigned long long>(
+									         token_no_symbol.load(std::memory_order_relaxed)),
+									     static_cast<unsigned long long>(minted),
+									     static_cast<unsigned long long>(dropped),
+									     static_cast<unsigned long long>(addr_vs_expected_mismatch),
+									     static_cast<unsigned long long>(unresolved),
+									     static_cast<unsigned long long>(stamped_total),
+									     static_cast<unsigned long long>(
+									         token_ack_no_symbol.load(std::memory_order_relaxed)),
+									     static_cast<unsigned long long>(
+									         token_stale_dropped.load(std::memory_order_relaxed)),
+									     static_cast<unsigned long long>(
+									         token_drop_no_symbol.load(std::memory_order_relaxed)));  // TOKEN-FIX2 MAJOR-2
+								}
+							} else {
+								// ENC-M1: head changed between peek and consume (lost
+								// the race); nothing was popped by us, not a match.
+								const uint64_t n =
+								    token_consume_raced.fetch_add(1, std::memory_order_relaxed) + 1;
+								if (n <= 16 || n % 64 == 0) {
+									LOGF("[l3-shadow-token] consume-raced seq=%llu serial=%llu ordinal=%u "
+									     "hash=0x%016" PRIx64 " groups=%ux%ux%u tick=%llu raced=%llu matched=%llu "
+									     "stale_head=%llu\n",
+									     static_cast<unsigned long long>(token_seq),
+									     static_cast<unsigned long long>(token_serial), token_ordinal,
+									     program.shader_hash, thread_group_x, thread_group_y, thread_group_z,
+									     static_cast<unsigned long long>(
+									         m_context.GetCommandScheduler().CurrentTick()),
+									     static_cast<unsigned long long>(n),
+									     static_cast<unsigned long long>(
+									         token_matched.load(std::memory_order_relaxed)),
+									     static_cast<unsigned long long>(
+									         token_stale_head.load(std::memory_order_relaxed)));
+								}
+							}
+						} else {
+							// ENC-M1: stale head -- DO NOT pop on this mismatch.
+							// TOKEN-FIX-6792: the token stays queued and is
+							// re-evaluated by the next reaching dispatch. If
+							// truly orphaned it blocks the head: mint drops at
+							// capacity (ring_head - ring_tail >= RingSlots,
+							// counted as dropped at mint) and the head advances
+							// only via a successful pop (ConsumeIfSeq match) or
+							// the TOKEN-FIX stale-head drop after 16 consecutive
+							// stale classifications of the same seq (below). The
+							// bounded ring does not wrap past a queued head.
+							const uint64_t n =
+							    token_stale_head.fetch_add(1, std::memory_order_relaxed) + 1;
+							if (n <= 64 || n % 64 == 0) {
+								LOGF("[l3-shadow-token] stale-head reason=%s seq=%llu serial=%llu ordinal=%u stamped=%u "
+								     "token_data=0x%016" PRIx64 " cp_data=0x%016" PRIx64 " token_ra=0x%" PRIx64
+								     " cp_ra=0x%" PRIx64 " token_packet=0x%016" PRIx64 " hash=0x%016" PRIx64
+								     " groups=%ux%ux%u token_groups=%ux%ux%u tick=%llu stale_head=%llu matched=%llu "
+								     "mismatched=%llu empty=%llu\n",
+								     reason, static_cast<unsigned long long>(token_seq),
+								     static_cast<unsigned long long>(token_serial), token_ordinal, token_stamped,
+								     token_data, cp_data, token_ra, cp_ra, token_packet, program.shader_hash,
+								     thread_group_x, thread_group_y, thread_group_z, token_groups[0],
+								     token_groups[1], token_groups[2],
+								     static_cast<unsigned long long>(
+								         m_context.GetCommandScheduler().CurrentTick()),
+								     static_cast<unsigned long long>(n),
+								     static_cast<unsigned long long>(
+								         token_matched.load(std::memory_order_relaxed)),
+								     static_cast<unsigned long long>(
+								         token_mismatched.load(std::memory_order_relaxed)),
+								     static_cast<unsigned long long>(
+								         token_empty.load(std::memory_order_relaxed)));
+							}
+							// TOKEN-FIX-6792: K=16 consecutive stale classifications
+							// of the SAME head seq -> drop that head (seq-guarded
+							// in EntryGpu; no ack written, not consumed-as-matched).
+							// Never drop on the first mismatch: the stale-head log
+							// path above runs first on every stale classification,
+							// and only the 16th consecutive stale peek of this seq
+							// reaches the drop. Tracker resets on seq change (here),
+							// on a successful pop (match branch above), and after
+							// any drop attempt.
+							// TOKEN-FIX2 MAJOR-1(2): reason=="dims" stales are excluded from
+							// the tracker entirely -- no increment, no reset, no seq adoption,
+							// and no drop check (the stale_head count/log above still run on
+							// every stale). The classify above yields "dims" only when
+							// data/ra matched but live groups != token groups; queued tokens
+							// are minted only for 1x1x1 dispatches, so such a live dispatch
+							// could never have minted the queued head, and counting it toward
+							// K could drop a head on dims-only evidence. Decision: PRESERVE
+							// the count across dims interruptions (not reset) -- dims
+							// dispatches interleaved among mintable-shape stales of the same
+							// seq neither advance nor restart the count, so a later non-dims
+							// stale of a different seq still resets via the seq-change arm.
+							const bool dims_stale = std::strcmp(reason, "dims") == 0; // TOKEN-FIX2 (reason string plumbed from classify above; no new classify logic)
+							if (!dims_stale) { // TOKEN-FIX2
+								uint64_t stale_consec = 0;
+								if (token_stale_head_seq.load(std::memory_order_relaxed) != token_seq) {
+									token_stale_head_seq.store(token_seq, std::memory_order_relaxed);
+									token_stale_head_consec.store(1, std::memory_order_relaxed);
+									stale_consec = 1;
+								} else {
+									stale_consec = token_stale_head_consec.fetch_add(1, std::memory_order_relaxed) + 1;
+								}
+								if (stale_consec >= 16) {
+									if (&AgcDriverL3BuilderShadowDropHeadIfSeq_nid_no_patch != nullptr) { // TOKEN-FIX2 MAJOR-2: split null-symbol from raced-false below
+										if (AgcDriverL3BuilderShadowDropHeadIfSeq_nid_no_patch(token_seq)) {
+											const uint64_t dropped_n =
+											    token_stale_dropped.fetch_add(1, std::memory_order_relaxed) + 1;
+											token_stale_head_seq.store(0, std::memory_order_relaxed);
+											token_stale_head_consec.store(0, std::memory_order_relaxed);
+											if (dropped_n <= 16 || dropped_n % 64 == 0) {
+												LOGF("[l3-shadow-token] stale-head-dropped seq=%llu reason=%s after=16 stale_dropped=%llu stale_head=%llu matched=%llu\n",
+												     static_cast<unsigned long long>(token_seq), reason,
+												     static_cast<unsigned long long>(dropped_n),
+												     static_cast<unsigned long long>(n),
+												     static_cast<unsigned long long>(
+												         token_matched.load(std::memory_order_relaxed)));
+											}
+										} else {
+											// TOKEN-FIX2 MINOR-1: raced drop failure (symbol present, head
+											// changed between peek and drop) -- keep silent (rare; the
+											// count reset below is its only trace), reset count only; the
+											// next stale classification of this seq restarts at 1.
+											token_stale_head_consec.store(0, std::memory_order_relaxed);
+										}
+									} else {
+										// TOKEN-FIX2 MAJOR-2: K-threshold drop attempt with a null
+										// DropHeadIfSeq symbol (weak guard fails) -- count it, mirror
+										// token_ack_no_symbol. In pure DLL mode peek is also null, so
+										// this ENC block is never entered and this stays 0 there; a
+										// nonzero value distinguishes mixed-shim skew (peek/consume
+										// present, drop symbol absent). Reset count only (as raced).
+										const uint64_t drop_no_symbol_n =
+										    token_drop_no_symbol.fetch_add(1, std::memory_order_relaxed) + 1;
+										if (drop_no_symbol_n <= 16 || drop_no_symbol_n % 64 == 0) { // TOKEN-FIX2 MINOR-1: throttled log (first-16/every-64, in-file pattern) for null-symbol failures
+											LOGF("[l3-shadow-token] stale-head-drop-no-symbol seq=%llu reason=%s after=16 drop_no_symbol=%llu stale_head=%llu matched=%llu\n",
+											     static_cast<unsigned long long>(token_seq), reason,
+											     static_cast<unsigned long long>(drop_no_symbol_n),
+											     static_cast<unsigned long long>(n),
+											     static_cast<unsigned long long>(
+											         token_matched.load(std::memory_order_relaxed)));
+										}
+										token_stale_head_consec.store(0, std::memory_order_relaxed);
+									}
+								}
+							} // TOKEN-FIX2
+						}
+					} else {
+						const uint64_t n = token_empty.fetch_add(1, std::memory_order_relaxed) + 1;
+						if (n <= 16 || n % 64 == 0) {
+							LOGF("[l3-shadow-token] empty-queue cp_data=0x%016" PRIx64 " cp_ra=0x%" PRIx64
+							     " hash=0x%016" PRIx64 " groups=%ux%ux%u tick=%llu empty=%llu matched=%llu mismatched=%llu stale_head=%llu\n",
+							     cp_data, cp_ra, program.shader_hash, thread_group_x, thread_group_y,
+							     thread_group_z,
+							     static_cast<unsigned long long>(
+							         m_context.GetCommandScheduler().CurrentTick()),
+							     static_cast<unsigned long long>(n),
+							     static_cast<unsigned long long>(
+							         token_matched.load(std::memory_order_relaxed)),
+							     static_cast<unsigned long long>(
+							         token_mismatched.load(std::memory_order_relaxed)),
+							     static_cast<unsigned long long>(
+							         token_stale_head.load(std::memory_order_relaxed)));
+						}
 					}
 				}
 			}
@@ -2277,6 +4021,48 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			prefixscan_replaced = NativeBackend::TryPrefixScanAtDispatchSite(scan_input) ==
 			                        NativeBackend::PrefixScanSiteOutcome::Replaced;
 		}
+		// KIND2-WIRE: kind=2 ack. TOKEN-FIX-6792 relabel: semantics are
+		// "RecordRaw issued (native op enqueued); deferred replay execution
+		// may still fail (B3 record-failed) — ack does not prove
+		// recorded-success; contains no retraction path". Replaced is
+		// returned only after the replace arm validated the combined desc
+		// AND issued record_combined (RecordRaw into this buffer) for THIS
+		// dispatch -- mere token match above does not ack. Every other
+		// outcome (Guest fallbacks, ShadowRecorded sampled shadow,
+		// op-ts suspect, integration off) leaves prefixscan_replaced
+		// false and never acks. Args use the token's peeked stamped
+		// identity (not cs_regs-derived) in EntryGpu signature order
+		// (serial, ordinal, builderSeq, dataAddr). Ack never suppresses
+		// anything (drain stays log-only, suppressed=0).
+		if (l3_kind2_matched && prefixscan_replaced && l3_suppress_requested &&
+		    l3_kind2_serial != 0) {
+			if (&AgcDriverL3BuilderShadowAck_nid_no_patch != nullptr) {
+				AgcDriverL3BuilderShadowAck_nid_no_patch(l3_kind2_serial, l3_kind2_ordinal, l3_kind2_seq,
+				                                       l3_kind2_data);
+				l3_kind2_ack_written = true;
+			} else {
+				token_ack_no_symbol.fetch_add(1, std::memory_order_relaxed); // DLL mode: skip silently
+			}
+		}
+		// KIND2-WIRE: deferred ENC-M1 match log (moved from the consume
+		// point above solely so ack_written is known); same first-N
+		// throttle captured there, no new log line otherwise.
+		if (l3_kind2_matched && l3_kind2_log_match) {
+			LOGF("[l3-shadow-token] match seq=%llu serial=%llu ordinal=%u token_data=0x%016" PRIx64
+			     " cp_data=0x%016" PRIx64 " token_ra=0x%" PRIx64 " cp_ra=0x%" PRIx64
+			     " hash=0x%016" PRIx64 " groups=%ux%ux%u token_groups=%ux%ux%u tick=%llu matched=%llu mismatched=%llu stale_head=%llu ack_written=%u\n",
+			     static_cast<unsigned long long>(l3_kind2_seq),
+			     static_cast<unsigned long long>(l3_kind2_serial), l3_kind2_ordinal,
+			     l3_kind2_data, l3_kind2_cp_data, l3_kind2_token_ra, l3_kind2_cp_ra,
+			     program.shader_hash, thread_group_x, thread_group_y, thread_group_z,
+			     l3_kind2_groups[0], l3_kind2_groups[1], l3_kind2_groups[2],
+			     static_cast<unsigned long long>(
+			         m_context.GetCommandScheduler().CurrentTick()),
+			     static_cast<unsigned long long>(l3_kind2_matched_n),
+			     static_cast<unsigned long long>(l3_kind2_mismatched_at_match),
+			     static_cast<unsigned long long>(l3_kind2_stale_at_match),
+			     l3_kind2_ack_written ? 1u : 0u);
+		}
 		// L3-ARGSGEN integration: native replacement for guest shader
 		// d812658a (indirect-args finalizer: OUT_lo = halve(C[4]) gated by
 		// flag word *(SRT_s2+4744)+136, OUT_hi = C[5] iff s6 != 0).
@@ -2310,6 +4096,13 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			}();
 			if (shadow_enabled || replace_enabled) {
 				static std::atomic<uint64_t> argsgen_seen {0};
+				// GATE-FIX B2/M2: shadow evidence counters hoisted from
+				// the deferred compare lambda to site-function statics
+				// so the replace gate can read them. Incremented ONLY
+				// on ok compares; mismatched BEFORE compared.
+				static std::atomic<uint64_t> argsgen_shadow_compared {0};
+				static std::atomic<uint64_t> argsgen_shadow_mismatched {0};
+				static std::atomic<uint64_t> argsgen_evidence_gate_logged {0};
 				const uint64_t dispatch_index    = argsgen_seen.fetch_add(1, std::memory_order_relaxed);
 				const bool     sampled_shadow    = shadow_enabled && (dispatch_index % 64 == 0);
 				const bool     replace_candidate = replace_enabled && !sampled_shadow;
@@ -2335,6 +4128,30 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 							     static_cast<unsigned long long>(n));
 						}
 					};
+					// ARGSGEN-WIRE: evidence-carrying variant of note_fallback
+					// for ValidateArgsGenDescEx failures. Same counter/throttle
+					// as note_fallback; `reject` is the shared-core value, so
+					// the gate decision is identical (caller checks !ok()).
+					const auto note_fallback_evidence =
+					    [&](const NativeBackend::ArgsGenValidationEvidence& evidence, const char* what) {
+						    const NativeBackend::ArgsGenReject reason = evidence.reject;
+						    const uint32_t index = static_cast<uint32_t>(reason) < 16
+						                               ? static_cast<uint32_t>(reason)
+						                               : 15u;
+						    const uint64_t n =
+						        replace_fallback[index].fetch_add(1, std::memory_order_relaxed) + 1;
+						    if (replace_candidate && n <= 8) {
+							    LOGF("[argsgen-replace] fallback reason=%s stage=%s role=%s (%s) "
+							         "counter_cap=%u counter_req=%u tick=%llu n=%llu\n",
+							         NativeBackend::ArgsGenRejectName(reason),
+							         NativeBackend::ArgsGenValidationStageName(evidence.stage),
+							         NativeBackend::ArgsGenRoleName(evidence.failing_role), what,
+							         evidence.counter_capacity_words, evidence.counter_required_words,
+							         static_cast<unsigned long long>(
+							             m_context.GetCommandScheduler().CurrentTick()),
+							         static_cast<unsigned long long>(n));
+						    }
+					    };
 					auto& graphics = m_context.GetGraphics();
 					const auto ensure_pipeline = [&]() -> bool {
 						if (!argsgen_tried) {
@@ -2580,10 +4397,39 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 						                               vk::DescriptorSet set) {
 							const auto dispatch_copy  = argsgen_dispatch;
 							const auto pipeline_copy  = argsgen_pipeline;
-							vk_buffer.RecordRaw([dispatch_copy, pipeline_copy, set, desc](vk::CommandBuffer cmd) {
-								(void)NativeBackend::RecordArgsGen(static_cast<VkCommandBuffer>(cmd), dispatch_copy,
-								                                     pipeline_copy, static_cast<VkDescriptorSet>(set),
-								                                     desc, nullptr);
+							// ARGSGEN-WIRE/BUILD-FIX-3: evidence is a lambda-local
+							// below, NOT a mutable capture: CommandStream::Record
+							// (commandRecorder.h) invokes the stored callable as
+							// const, so a mutable lambda is not viable; and a
+							// std::shared_ptr<Evidence> capture would fail Record's
+							// trivially-copyable/destructible static_asserts (and
+							// leak: stream-stored callables are never destructed).
+							// RecordArgsGenEx writes *evidence_out synchronously
+							// during the call and retains nothing, and the failure
+							// log reads it immediately after, inside this lambda,
+							// so a local suffices and preserves the log exactly.
+							vk_buffer.RecordRaw([dispatch_copy, pipeline_copy, set, desc](
+							                        vk::CommandBuffer cmd) { // BUILD-FIX-3: const-callable
+								NativeBackend::ArgsGenValidationEvidence evidence {}; // BUILD-FIX-3: lambda-local, filled via &evidence
+								NativeBackend::ArgsGenReject reject = NativeBackend::ArgsGenReject::None;
+								const bool recorded = NativeBackend::RecordArgsGenEx(
+								    static_cast<VkCommandBuffer>(cmd), dispatch_copy, pipeline_copy,
+								    static_cast<VkDescriptorSet>(set), desc, &reject, &evidence);
+								if (!recorded) { // ARGSGEN-WIRE: was silently discarded
+									static std::atomic<uint64_t> record_failed {0};
+									const uint64_t n_failed =
+									    record_failed.fetch_add(1, std::memory_order_relaxed) + 1;
+									if (n_failed <= 64 || n_failed % 64 == 0) {
+										LOGF("[argsgen] record-failed reason=%s stage=%s role=%s "
+										     "counter_cap=%u counter_req=%u n=%llu\n",
+										     NativeBackend::ArgsGenRejectName(evidence.reject),
+										     NativeBackend::ArgsGenValidationStageName(evidence.stage),
+										     NativeBackend::ArgsGenRoleName(evidence.failing_role),
+										     evidence.counter_capacity_words,
+										     evidence.counter_required_words,
+										     static_cast<unsigned long long>(n_failed));
+									}
+								}
 							});
 						};
 						const auto free_set_deferred = [&](vk::DescriptorSet set) {
@@ -2638,9 +4484,11 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 							} else {
 								infos[3] = infos[4];
 							}
-							const auto validation = NativeBackend::ValidateArgsGenDesc(desc);
-							if (validation != NativeBackend::ArgsGenReject::None) {
-								note_fallback(validation, "shadow-desc");
+							// ARGSGEN-WIRE: Ex shares the ValidateArgsGenDesc core,
+							// so `validation.reject` gates exactly as before.
+							const auto validation = NativeBackend::ValidateArgsGenDescEx(desc); // ARGSGEN-WIRE
+							if (!validation.ok()) {
+								note_fallback_evidence(validation, "shadow-desc"); // ARGSGEN-WIRE
 								return;
 							}
 							vk::DescriptorSet set = alloc_argsgen_set(infos);
@@ -2656,10 +4504,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 							const vk::Device device     = graphics.device;
 							const vk::DescriptorPool pool = argsgen_pool;
 							m_context.GetCommandScheduler().DeferHostOperation(
-							    [cache_ptr, arena_ptr, lo_base, hi_base, write_hi, tick, device, pool,
-							     set]() mutable {
-								    static std::atomic<uint64_t> compared {0};
-								    static std::atomic<uint64_t> mismatched {0};
+							    // ARGSGEN-WIRE: counters_base/flag_guest added for the
+							    // mismatch-only stage test below (diagnostic only).
+							    [cache_ptr, arena_ptr, lo_base, hi_base, counters_base, flag_guest,
+							     write_hi, tick, device, pool, set]() mutable {
+								    // GATE-FIX B2/M2: counters are the hoisted
+								    // site statics (argsgen_shadow_*).
 								    uint32_t guest_lo = 0, guest_hi = 0;
 								    bool ok = cache_ptr->DownloadMemorySync(lo_base, 4);
 								    ok = LibKernel::Memory::TryReadBacking(lo_base, &guest_lo, 4) && ok;
@@ -2670,21 +4520,44 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 								    arena_ptr->Invalidate(0, 32);
 								    std::array<uint32_t, 8> native {};
 								    std::memcpy(native.data(), arena_ptr->Mapped().data(), 32);
-								    const uint64_t n_compared = compared.fetch_add(1, std::memory_order_relaxed) + 1;
 								    const bool lo_match = native[0] == guest_lo;
 								    const bool hi_match = !write_hi || native[4] == guest_hi;
-								    if (lo_match && hi_match) {
+								    // GATE-FIX B2/M2: count ONLY ok compares;
+								    // mismatched increments BEFORE compared.
+								    uint64_t n_compared =
+								        argsgen_shadow_compared.load(std::memory_order_acquire);
+								    uint64_t n_mismatch =
+								        argsgen_shadow_mismatched.load(std::memory_order_acquire);
+								    if (ok) {
+									    if (!lo_match || !hi_match) {
+										    n_mismatch = argsgen_shadow_mismatched.fetch_add(
+										        1, std::memory_order_acq_rel) + 1;
+									    }
+									    n_compared = argsgen_shadow_compared.fetch_add(
+									        1, std::memory_order_acq_rel) + 1;
+								    } else {
+									    static std::atomic<uint64_t> compare_failed {0}; // GATE-FIX B2
+									    const uint64_t n_failed =
+									        compare_failed.fetch_add(1, std::memory_order_relaxed) + 1;
+									    if (n_failed <= 8 || n_failed % 64 == 0) {
+										    LOGF("[argsgen-shadow] compare-failed tick=%llu "
+										         "compared=%llu mismatched=%llu ok=0 n_failed=%llu\n",
+										         static_cast<unsigned long long>(tick),
+										         static_cast<unsigned long long>(n_compared),
+										         static_cast<unsigned long long>(n_mismatch),
+										         static_cast<unsigned long long>(n_failed));
+									    }
+								    }
+								    if (ok && lo_match && hi_match) {
 									    if (n_compared <= 8) {
 										    LOGF("[argsgen-shadow] match lo=0x%08x hi=0x%08x write_hi=%d "
 										         "tick=%llu compared=%llu mismatched=%llu ok=%d\n",
 										         guest_lo, guest_hi, write_hi ? 1 : 0,
 										         static_cast<unsigned long long>(tick),
 										         static_cast<unsigned long long>(n_compared),
-										         static_cast<unsigned long long>(mismatched.load()), ok ? 1 : 0);
+										         static_cast<unsigned long long>(n_mismatch), ok ? 1 : 0);
 									    }
-								    } else {
-									    const uint64_t n_mismatch =
-									        mismatched.fetch_add(1, std::memory_order_relaxed) + 1;
+								    } else if (ok) { // GATE-FIX2 MINOR-5: !ok counted nothing above but DID log compare-failed (not silent); this branch is ok-only mismatch
 									    if (n_mismatch <= 64 || n_mismatch % 64 == 0) {
 										    LOGF("[argsgen-shadow] MISMATCH lo guest=0x%08x native=0x%08x "
 										         "hi guest=0x%08x native=0x%08x write_hi=%d tick=%llu "
@@ -2693,6 +4566,53 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 										         static_cast<unsigned long long>(tick),
 										         static_cast<unsigned long long>(n_compared),
 										         static_cast<unsigned long long>(n_mismatch), ok ? 1 : 0);
+										    // ARGSGEN-WIRE: mismatch-only host stage-test
+										    // (inside the existing first-N throttle;
+										    // diagnostic only, never gates). Snapshot
+										    // counter words 0..4 (+5 when write_hi,
+										    // 24B) and the flag word now; counters may
+										    // have moved since dispatch, so attribution
+										    // is approximate: expected==native!=guest
+										    // points guest-side, expected==guest!=native
+										    // points native-side, neither means the
+										    // staged snapshot explains neither.
+										    std::array<uint32_t, 6> staged_counters {};
+										    uint32_t staged_flag = 0;
+										    const uint64_t staged_bytes = write_hi ? 24u : 20u;
+										    bool staged_ok =
+										        cache_ptr->DownloadMemorySync(counters_base, staged_bytes);
+										    staged_ok = LibKernel::Memory::TryReadBacking(
+										                    counters_base, staged_counters.data(),
+										                    staged_bytes) &&
+										                staged_ok;
+										    staged_ok = cache_ptr->DownloadMemorySync(flag_guest, 4) && staged_ok;
+										    staged_ok = LibKernel::Memory::TryReadBacking(flag_guest, &staged_flag,
+										                                                  4) &&
+										                staged_ok;
+										    NativeBackend::ArgsGenHostInputs host_in {};
+										    host_in.counters       = staged_counters.data();
+										    host_in.counter_words  = write_hi ? 6u : 5u;
+										    host_in.flags          = staged_flag;
+										    host_in.write_lo       = true;
+										    host_in.write_hi       = write_hi;
+										    host_in.write_draw     = false;
+										    const auto expected  = NativeBackend::ArgsGenGuestReferenceEx(
+										        host_in); // ARGSGEN-WIRE
+										    const auto diff = NativeBackend::CheckArgsGenHostDifferential(
+										        host_in); // ARGSGEN-WIRE
+										    LOGF("[argsgen-shadow] stage-test staged_ok=%d "
+										         "expected_lo=0x%08x expected_hi=0x%08x "
+										         "native_lo=0x%08x native_hi=0x%08x "
+										         "guest_lo=0x%08x guest_hi=0x%08x "
+										         "c4=0x%08x c5=0x%08x flag=0x%08x halve=%u "
+										         "ref_ok=%d ref_reject=%s diff_ok=%d diff_mask=0x%x\n",
+										         staged_ok ? 1 : 0, expected.outputs.lo,
+										         expected.outputs.hi, native[0], native[4], guest_lo,
+										         guest_hi, staged_counters[4], staged_counters[5],
+										         staged_flag, expected.halve_condition,
+										         expected.ok() ? 1 : 0,
+										         NativeBackend::ArgsGenRejectName(expected.reject),
+										         diff.ok() ? 1 : 0, diff.mismatch_mask);
 									    }
 								    }
 								    if (set != nullptr) {
@@ -2703,6 +4623,42 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 							return;
 						}
 						// Replacement: native op into the REAL buffers.
+						// GATE-FIX B2: evidence threshold BEFORE recording
+						// (sampled dispatches above stay shadow+guest).
+						// Acquire loads, mismatched first (M2); require
+						// >=64 ok compares, 0 mismatches.
+						// GATE-FIX2 MAJOR-1: double-check -- mismatched is
+						// re-loaded after compared and must still be 0.
+						// Residual race (honest): a deferred compare whose
+						// mismatched increment lands AFTER the final
+						// re-load is not seen by this decision; the window
+						// is narrowed to that post-final-load interval,
+						// not eliminated.
+						{
+							const uint64_t evidence_mismatched_first = // GATE-FIX2 MAJOR-1
+							    argsgen_shadow_mismatched.load(std::memory_order_acquire); // GATE-FIX B2/M2
+							const uint64_t evidence_compared =
+							    argsgen_shadow_compared.load(std::memory_order_acquire); // GATE-FIX B2/M2
+							const uint64_t evidence_mismatched = // GATE-FIX2 MAJOR-1: re-load
+							    argsgen_shadow_mismatched.load(std::memory_order_acquire);
+							if (evidence_compared < 64 || evidence_mismatched_first != 0 || // GATE-FIX2
+							    evidence_mismatched != 0) {                                  // GATE-FIX2
+								note_fallback(NativeBackend::ArgsGenReject::InvalidArgument,
+								              "shadow-evidence-gate"); // GATE-FIX B2
+								const uint64_t n_logged = argsgen_evidence_gate_logged.fetch_add(
+								    1, std::memory_order_relaxed) + 1;
+								if (n_logged <= 8 || n_logged % 64 == 0) {
+									LOGF("[argsgen-replace] evidence-gate compared=%llu mismatched=%llu "
+									     "tick=%llu n=%llu\n",
+									     static_cast<unsigned long long>(evidence_compared),
+									     static_cast<unsigned long long>(evidence_mismatched),
+									     static_cast<unsigned long long>(
+									         m_context.GetCommandScheduler().CurrentTick()),
+									     static_cast<unsigned long long>(n_logged));
+								}
+								return;
+							}
+						}
 						desc.dispatch_lo_buffer         = static_cast<VkBuffer>(lo_seg.buffer);
 						desc.dispatch_lo_offset_bytes   = 0;
 						desc.dispatch_lo_capacity_words = 1;
@@ -2715,9 +4671,11 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 						} else {
 							infos[3] = infos[4];
 						}
-						const auto validation = NativeBackend::ValidateArgsGenDesc(desc);
-						if (validation != NativeBackend::ArgsGenReject::None) {
-							note_fallback(validation, "replace-desc");
+						// ARGSGEN-WIRE: Ex shares the ValidateArgsGenDesc core,
+						// so `validation.reject` gates exactly as before.
+						const auto validation = NativeBackend::ValidateArgsGenDescEx(desc); // ARGSGEN-WIRE
+						if (!validation.ok()) {
+							note_fallback_evidence(validation, "replace-desc"); // ARGSGEN-WIRE
 							return;
 						}
 						vk::DescriptorSet set = alloc_argsgen_set(infos);
@@ -2730,11 +4688,17 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 						argsgen_replaced = true;
 						const uint64_t n_replaced = replaced_ops.fetch_add(1, std::memory_order_relaxed) + 1;
 						if (n_replaced <= 8 || n_replaced % 1000 == 0) {
-							LOGF("[argsgen-replace] replaced write_hi=%d tick=%llu total=%llu\n",
+							// ARGSGEN-WIRE: append validation evidence summary
+							// (stage will be "none" on this success path).
+							LOGF("[argsgen-replace] replaced write_hi=%d tick=%llu total=%llu "
+							     "stage=%s counter_cap=%u counter_req=%u flag_cap=%u flag_req=%u\n",
 							     write_hi ? 1 : 0,
 							     static_cast<unsigned long long>(
 							         m_context.GetCommandScheduler().CurrentTick()),
-							     static_cast<unsigned long long>(n_replaced));
+							     static_cast<unsigned long long>(n_replaced),
+							     NativeBackend::ArgsGenValidationStageName(validation.stage),
+							     validation.counter_capacity_words, validation.counter_required_words,
+							     validation.flag_capacity_words, validation.flag_required_words);
 						}
 					};
 					argsgen_once();
@@ -2751,9 +4715,13 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			}
 			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
 			                      program.shader_hash);
-		} else if (prefixscan_replaced || argsgen_replaced) {
+		} else if ((prefixscan_replaced || argsgen_replaced) && rt_pass == 0) { // PM4-D2B
 			// L3-SCAN3/L3-ARGSGEN: guest suppressed; op-ts/breadcrumb/linked/counter
 			// bookkeeping below still runs, via the native counter.
+			// PM4-D2B: `rt_pass == 0` is belt-and-suspenders -- both replaced
+			// flags are already rt0-gated today (see their set sites), so this
+			// is behavior-identical now; it stops a future replace arm from
+			// reintroducing counting on sampled/check dispatches.
 			m_context.GetCommandScheduler().NoteNativeDispatch();
 		} else if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
 		    group_threads <= input_info.wave_size && !input_info.lds_storage) {
@@ -2771,7 +4739,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 		}
 		OpTimestamps::Stamp(vk_buffer, op_ts_pair, true);
-		if (!op_ts_suspect && !prefixscan_replaced && !argsgen_replaced) {
+		if (!op_ts_suspect && !prefixscan_replaced && !argsgen_replaced && rt_pass == 0) { // PM4-D2B (PM4-D2): check passes never count; sampled dispatches count 0 (PM4_COUNTERS §7.5 D2)
 			m_context.GetCommandScheduler().NotePm4Dispatch();
 		}
 		if (GpuBreadcrumbs::Enabled()) {
@@ -2862,6 +4830,17 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	const uint32_t dispatch_groups[] {thread_group_x, thread_group_y, thread_group_z};
 	if (!Config::GraphicsDebugDumpEnabled() &&
 	    TryThinResolvedDispatch(buffer, cs_regs, input_info, dispatch_groups, mode, async_compute)) {
+		// DEFER2-FIX (M3): thin-resolved success executes the guest dispatch
+		// via thin, so it supersedes an identical retained record exactly
+		// like the full-path live-match drop above (idempotent there; this
+		// call guarantees the drop on the thin-success path itself, with
+		// live cs_regs -- REPLAY-3 widened signature).
+		if (DeferredReplayEnabled() && DeferredReplayBudget() > 0 && !m_retained_dispatches.empty()) {
+			DeferredReplayLiveMatchDrop(RetainedDispatchKind::ProducerDirect, input_info, cs_regs, mode, 0, false,
+			                            vk::DispatchIndirectCommand {},
+			                            {input_info.workgroup_counts[0], input_info.workgroup_counts[1],
+			                             input_info.workgroup_counts[2]});
+		}
 		return;
 	}
 	record(input_info, 0);
@@ -3041,6 +5020,11 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	        (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) == 0);
 	m_context.GetCommandScheduler().PopPendingOperations();
 	Common::LockGuard lock(m_context.GetMutex());
+	// DEFER-REPLAY2: producer replay pass (after PopPendingOperations +
+	// mutex held, before live resolve; cheap env+empty gate here).
+	if (DeferredReplayEnabled() && !m_retained_dispatches.empty()) {
+		DeferredReplayProducerPass(buffer);
+	}
 	const auto& cs_regs = buffer.GetShaders().GetCs();
 	if (cs_regs.cs_regs.data_addr == 0) {
 		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::MissingComputeProgram, 0);
@@ -3060,6 +5044,18 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch);
 		return;
 	}
+	// DEFER-REPLAY2: live supersedes an identical retained producer
+	// record (same kind/hash/module/sig; capture groups mirrored).
+	// DEFER3-FIX (M1(iii)): groups is the capture literal
+	// std::array<uint32_t,3>{} (the {0,0,0} grid-in-guest-args sentinel),
+	// not a workgroup_counts expression -- closes the DEFER1-FIX2-REVIEW
+	// MINOR-5 residual at this live site (values happened to both be
+	// {0,0,0} today, but the form must mirror capture exactly).
+	if (DeferredReplayEnabled() && DeferredReplayBudget() > 0 && !m_retained_dispatches.empty()) {
+		DeferredReplayLiveMatchDrop(RetainedDispatchKind::ProducerIndirectThreads, input_info, cs_regs, mode, args_addr, // DEFER-REPLAY3
+		                            false, vk::DispatchIndirectCommand {},
+		                            std::array<uint32_t, 3> {}); // DEFER3-FIX (M1(iii))
+	}
 	const auto& program = input_info.stage.module->info;
 	if (input_info.stage.resources->specialization_reads.empty()) {
 		(void)TryConsumeComputeMetaClear(input_info, buffer);
@@ -3068,9 +5064,36 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	Common::SkipLog::Request(0);
 	auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	if (!compiled) {
+		// DEFER-REPLAY: capture-only retention before the unchanged
+		// producer registration below.
+		// DEFER1-FIX (M3): thread_groups sentinel -- IndirectThreads grid
+		// lives in the guest args buffer at args_addr.
+		// DEFER1-FIX2 (MINOR-5): {0,0,0} sentinel: grid in guest args
+		// buffer -- passed as a literal, not workgroup_counts (which the
+		// indirect path leaves at its {0,0,0} default). Re-read at replay
+		// (DeferredReplayRecordIndirectThreads ObtainRange + clamp pass),
+		// never a real 0-group grid.
+		if (DeferredReplayCaptureEnabledFor(RetainedDispatchKind::ProducerIndirectThreads)) {
+			MaybeRetainDispatch(m_retained_dispatches, RetainedDispatchKind::ProducerIndirectThreads, input_info,
+			                    cs_regs,
+			                    std::array<uint32_t, 3> {}, // DEFER1-FIX2 (MINOR-5)
+			                    mode, args_addr, false, vk::DispatchIndirectCommand {}, false,
+			                    ProducerRangesOfStage(m_context, input_info.stage),
+			                    std::span<const std::pair<uint64_t, uint64_t>> {},
+			                    m_context.GetCommandScheduler().CurrentTick(),
+			                    static_cast<uint64_t>(m_context.GetGpu().GetFrameNum()));
+		}
 		// Workstream B v2: see DispatchDirect site (producer registration).
+		// DEFER3-FIX2 (MAJOR-2a): unconditional invalidation outside the
+		// capture-enabled guard above (mirroring the unconditional
+		// NoteProducerSkipped below, which registers even when capture is
+		// off and the MaybeRetainDispatch attempt never ran; the erase is
+		// a harmless no-op on an empty confirmed set when replay is off,
+		// and idempotent with the capture invalidation when it is on).
+		DeferredKeyInvalidate(DeferredReplayStats(), program.shader_hash,
+		                      input_info.stage.module->id); // DEFER3-FIX2 (MAJOR-2a)
 		m_context.GetPipelineCache().NoteProducerSkipped(
-		    ProducerRangesOfStage(input_info.stage), program.shader_hash,
+		    ProducerRangesOfStage(m_context, input_info.stage), program.shader_hash,
 		    input_info.stage.module->id);
 		Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, input_info.stage.module->info.shader_hash);
 		return;
@@ -3086,9 +5109,18 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	// Workstream B taint propagation: execution on skipped-producer
 	// inputs taints this dispatch's outputs for dependent consumers.
-	if (m_context.GetPipelineCache().SkippedProducerIntersects(ConsumerRangesOf(input_info.stage, *descriptor_stage))) {
+	// BDA-S4-FIX (M3): compute once; span stays valid (thread_local inside
+	// ConsumerRangesOf, no intervening Consumer/ProducerRangesOfStage
+	// call, NoteProducerSkipped copies synchronously).
+	const auto consumer_ranges = ConsumerRangesOf(m_context, input_info.stage, *descriptor_stage);
+	if (m_context.GetPipelineCache().SkippedProducerIntersects(consumer_ranges)) {
+		// DEFER3-FIX2 (MAJOR-2b): own-key invalidation immediately before
+		// the taint registration (this dispatch's outputs are now
+		// skipped/tainted, so any prior confirmation of its key is stale).
+		DeferredKeyInvalidate(DeferredReplayStats(), program.shader_hash,
+		                      input_info.stage.module->id); // DEFER3-FIX2 (MAJOR-2b)
 		m_context.GetPipelineCache().NoteProducerSkipped(
-		    ConsumerRangesOf(input_info.stage, *descriptor_stage), program.shader_hash, input_info.stage.module->id);
+		    consumer_ranges, program.shader_hash, input_info.stage.module->id);
 	}
 	NoteWatchWriterCandidate(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash, m_context.GetCommandScheduler().CurrentTick());
 		MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash,
@@ -3188,14 +5220,46 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		// BDA ranges included via ConsumerRangesOf. Residual gap: producers
 		// skipped outside the three compute registration sites.
 		const bool dep_blocked_threads = m_context.GetPipelineCache().SkippedProducerIntersects(
-		    ConsumerRangesOf(input_info.stage, *descriptor_stage));
+		    ConsumerRangesOf(m_context, input_info.stage, *descriptor_stage));
 		if (dep_blocked_threads) {
+			// DEFER-REPLAY: consumer capture at the dep-block drop site
+			// (snapshot/input_info identical to producer captures; dep
+			// ranges recomputed here, blocked_by from the new key query).
+			// DEFER1-FIX (M3): same {0,0,0} thread_groups sentinel as the
+			// ProducerIndirectThreads site -- grid in guest args at args_addr.
+			// DEFER1-FIX2 (MINOR-5): {0,0,0} sentinel: grid in guest args
+			// buffer (literal, not workgroup_counts).
+			if (DeferredReplayCaptureEnabledFor(RetainedDispatchKind::ConsumerIndirectThreads)) {
+				const auto dep_ranges = ConsumerRangesOf(m_context, input_info.stage, *descriptor_stage);
+				const auto blocked_by =
+				    m_context.GetPipelineCache().SkippedProducerKeysIntersecting(dep_ranges);
+				MaybeRetainDispatch(m_retained_dispatches, RetainedDispatchKind::ConsumerIndirectThreads,
+				                    input_info, cs_regs,
+				                    std::array<uint32_t, 3> {}, // DEFER1-FIX2 (MINOR-5)
+				                    mode, args_addr, false, vk::DispatchIndirectCommand {}, false, dep_ranges,
+				                    blocked_by, m_context.GetCommandScheduler().CurrentTick(),
+				                    static_cast<uint64_t>(m_context.GetGpu().GetFrameNum()));
+			}
 			LOGF("GPU: skipped indirect-threads dispatch shader 0x%016llx (dependency-blocked: "
 			     "producer skipped, stale/unwritten producer data?)\n",
 			     static_cast<unsigned long long>(program.shader_hash));
 			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
 			                      program.shader_hash);
 		} else {
+			// DEFER3-FIX (M1): guest-execute else-branch (this function is
+			// single-body, no rt_pass): a live execution of this consumer
+			// supersedes an identical retained ConsumerIndirectThreads
+			// record, mirroring the producer live-match placement after
+			// resolve and before/at the live dispatch (top of the
+			// guest-execute branch; the vis-replaced sub-path below also
+			// executes the equivalent dispatch natively, so the whole
+			// else-branch is covered). Groups mirror the capture literal
+			// std::array<uint32_t,3>{}; cpu words are {} as at capture.
+			if (DeferredReplayEnabled() && DeferredReplayBudget() > 0 && !m_retained_dispatches.empty()) {
+				DeferredReplayLiveMatchDrop(RetainedDispatchKind::ConsumerIndirectThreads, input_info, cs_regs,
+				                            mode, args_addr, false, vk::DispatchIndirectCommand {},
+				                            std::array<uint32_t, 3> {}); // DEFER3-FIX (M1)
+			}
 			// L3-C2 VIS-HOOK: native visibility compaction (visibility.{h,cpp})
 			// for guest fb3ca6c727da6121, integrated in DispatchIndirectThreads
 			// behind envs (both default OFF, shadow never suppresses guest):
@@ -3211,28 +5275,37 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 			//     merged at A+152) and suppress the guest dispatch
 			//     (NoteNativeDispatch, no NotePm4Dispatch; op-ts/breadcrumb
 			//     bookkeeping below still runs) ONLY when all module proof
-			//     gates pass (host-downloaded slot scan: count terminator,
-			//     sentinel live mask, live-NaN screen, capacities/alignment/
+			//     gates pass (host-downloaded SRT slot scan: VIS-REWORK
+			//     best-scored layout candidate_count, sentinel live mask,
+			//     live-NaN screen, capacities/alignment/
 			//     disjointness via ValidateVisibilityDesc, subgroup 64), the
 			//     ENC2 builder RA matches (kVisBuilderRa below, via
 			//     ComputeDispatchTrace when KYTY_COMPUTE_DISPATCH_ORIGINS=1;
 			//     RA 0/unknown falls back), AND shadow evidence has
 			//     accumulated >=64 deferred compares with zero mismatches.
-			// Ordering (load-bearing): the host snapshot (SRT + S downloads)
+			// Ordering (load-bearing): the host snapshot (SRT record words; q72 ident diag)
 			// must precede the guest dispatchIndirect record, because
 			// DownloadMemorySync appends its copy at the current record point
 			// and waits the tick -- a post-guest download would read the
 			// post-compaction S, not the staged candidates (same pattern as
 			// the prefix-scan probe). The shadow native record itself is
 			// still recorded after the guest dispatch in stream order.
-			// Offset hypothesis (VISIBILITY.md, to verify from ident logs):
-			// SRT+56=C ticket, +72=S staging, +88=D, +96=E (later SRT dumps
-			// showed +88=0/+96=float on one variant -- D/E are logged as
-			// actuals only, unused here); S slots are 48B with the sentinel
-			// word at +0 (live iff word0 != 30 && != -1), the 24B record at
-			// +16, and an empty (sentinel + +/-inf identity) terminator slot
-			// proving the candidate count. Any failed proof buckets below
-			// and falls back to the guest dispatch unchanged.
+			// Offset hypothesis (VISIBILITY.md §7 VIS-LAYOUT-RE):
+			// SRT+56=C ticket, +72=index-source buffer (per-lane v13 =
+			// word index thread>>2 loaded from it @0x50; ident diagnostics
+			// only, VIS-REWORK), +88=D, +96=E (logged as actuals only).
+			// ALL Loop B/C record traffic uses descriptor s48 = the SRT
+			// buffer itself (S_MOV s48,s4 @0x60), indexed by v13: slot layout
+			// sentinel word @+0w, record @+4..9w (bytes +16/+32).
+			// Guest termination is ticket-driven (@0x500), NOT sentinel/inf:
+			// the probe terminator heuristic has no guest counterpart, so
+			// candidate layouts on the SRT words are scored log-only
+			// (sentinel {30,-1} concentration + float plausibility) and the
+			// TOP-scored layout feeds the shadow desc; sentinel_popcount==0
+			// for every candidate falls back to the unproven-count bucket,
+			// except a terminated-at-slot-0 probe (VIS-FIX2 MAJOR-3).
+			// Any failed proof buckets below and falls back to the guest
+			// dispatch unchanged. No gate is loosened by this rework.
 			bool vis_replaced = false;
 			struct VisShadowPlan {
 				bool                        active = false;
@@ -3242,6 +5315,15 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 				uint64_t                    srt_guest = 0;
 				uint64_t                    arena_span = 0;
 				uint64_t                    header_off = 0;
+				// GATE-FIX B1: pre-guest snapshots + diversity inputs
+				// for the deferred compare (ticket word at C =
+				// *(q56&mask48), guest A+148 word, terminator slot).
+				int64_t                     terminator_slot = -1;
+				uint64_t                    c_guest         = 0;
+				uint32_t                    pre_ticket      = 0;
+				bool                        pre_ticket_ok   = false;
+				uint32_t                    pre_a148        = 0;
+				bool                        pre_a148_ok     = false;
 				NativeBackend::VisibilityDesc desc {};
 				vk::DescriptorSet           set = nullptr;
 			};
@@ -3273,8 +5355,35 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 			static std::atomic<uint64_t>        vis_seen {0};
 			static std::atomic<uint64_t>        vis_shadow_compared {0};
 			static std::atomic<uint64_t>        vis_shadow_mismatched {0};
+			// GATE-FIX B1/M2: countword evidence (guest A+148 vs native
+			// header count), ticket-delta observations, and the
+			// diversity seen-mask (bit0 live==0, bit1 live==count,
+			// bit2 count>64, bit3 terminator==0). Mismatched-before-
+			// compared increments, ok compares only, acquire gate loads.
+			static std::atomic<uint64_t>        vis_countword_compared {0};
+			static std::atomic<uint64_t>        vis_countword_mismatched {0};
+			static std::atomic<uint64_t>        vis_ticket_delta_seen {0};
+			// GATE-FIX2 MAJOR-2: ticket compares actually performed (ok
+			// compare with BOTH pre_ticket_ok && post_ticket_ok);
+			// ticket_delta_seen increments BEFORE this counter. The
+			// >=64 gate term on it forces systematic snapshot success
+			// instead of vacuous "no delta seen". q56 plausibility is
+			// deliberately NOT screened at SRT identification:
+			// vis_plausible_ptr (48B mapped, address window) is
+			// stricter than the snapshot check (masked-48 q56, 4B,
+			// GuestRange+IsFullyMapped; raw q56 may carry flags
+			// outside mask48), so screening at ident could reject
+			// valid SRTs -- see deferred compare / gate below.
+			static std::atomic<uint64_t>        vis_ticket_compared {0}; // GATE-FIX2 MAJOR-2
+			static std::atomic<uint64_t>        vis_ticket_pre_failed {0}; // VIS-REWORK (GATE-FIX2-REVIEW MINOR-1): pre-guest ticket snapshot failures
+			static std::atomic<uint64_t>        vis_ticket_post_failed {0}; // VIS-REWORK: post-guest ticket snapshot attempt failures (pre-failed attempts not double-counted)
+			static std::atomic<uint64_t>        vis_diversity_seen_mask {0};
+			static std::atomic<uint64_t>        vis_ticket_delta_logged {0};
+			static std::atomic<uint64_t>        vis_evidence_gate_logged {0};
+			static std::atomic<uint64_t>        vis_compare_failed_logged {0};
 			static std::atomic<uint64_t>        vis_replaced_ops {0};
 			static std::atomic<uint64_t>        vis_ident_logged {0};
+			static std::atomic<uint64_t>        vis_srt_candidates_logged {0}; // VIS-REWORK (H2): throttled total srt-candidate log lines
 			static NativeBackend::VisibilityPipeline vis_pipeline {};
 			static NativeBackend::VulkanDispatch     vis_dispatch {};
 			static vk::DescriptorPool                vis_pool = nullptr;
@@ -3284,6 +5393,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 			// ENC2 fb3c builder RA (private; shadow does not require it).
 			constexpr uint64_t                                  kVisBuilderRa = 0x9357eb9ull;
 			constexpr uint64_t                                  kVisEvidenceMin = 64;
+			constexpr uint64_t                                  kVisDiversityAll = 0xfull; // GATE-FIX B1
 			auto&                                               vis_cache       = m_context.GetBufferCache();
 			auto&                                               vis_graphics    = m_context.GetGraphics();
 			auto&                                               vis_scheduler   = m_context.GetCommandScheduler();
@@ -3333,13 +5443,31 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 						fallback_total += vis_buckets[b].load(std::memory_order_relaxed);
 					}
 					LOGF("[visibility] summary seen=%llu shadow_compared=%llu shadow_mismatched=%llu "
-					     "replaced=%llu fallbacks=%llu tick=%llu\n",
+					     "replaced=%llu fallbacks=%llu tick=%llu "
+					     "cw_compared=%llu cw_mismatched=%llu ticket_delta_seen=%llu diversity_mask=0x%llx "
+					     "ticket_compared=%llu ticket_pre_failed=%llu ticket_post_failed=%llu\n", // VIS-REWORK: appended-only fields
 					     static_cast<unsigned long long>(vis_index + 1),
 					     static_cast<unsigned long long>(vis_shadow_compared.load(std::memory_order_relaxed)),
 					     static_cast<unsigned long long>(vis_shadow_mismatched.load(std::memory_order_relaxed)),
 					     static_cast<unsigned long long>(vis_replaced_ops.load(std::memory_order_relaxed)),
 					     static_cast<unsigned long long>(fallback_total),
-					     static_cast<unsigned long long>(vis_scheduler.CurrentTick()));
+					     static_cast<unsigned long long>(vis_scheduler.CurrentTick()),
+					     // GATE-FIX B1: appended fields only (above unchanged).
+					     static_cast<unsigned long long>(
+					         vis_countword_compared.load(std::memory_order_relaxed)),
+					     static_cast<unsigned long long>(
+					         vis_countword_mismatched.load(std::memory_order_relaxed)),
+					     static_cast<unsigned long long>(
+					         vis_ticket_delta_seen.load(std::memory_order_relaxed)),
+					     static_cast<unsigned long long>(
+					         vis_diversity_seen_mask.load(std::memory_order_relaxed)),
+					     // VIS-REWORK: appended args for the appended fields above.
+					     static_cast<unsigned long long>(
+					         vis_ticket_compared.load(std::memory_order_relaxed)),
+					     static_cast<unsigned long long>(
+					         vis_ticket_pre_failed.load(std::memory_order_relaxed)),
+					     static_cast<unsigned long long>(
+					         vis_ticket_post_failed.load(std::memory_order_relaxed)));
 				}
 				// Sampled dispatches stay shadow+guest even in replace mode
 				// (live oracle + evidence accumulation); when only replace
@@ -3469,9 +5597,74 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 								}
 								return;
 							}
-							if (vis_shadow_compared.load(std::memory_order_relaxed) < kVisEvidenceMin ||
-							    vis_shadow_mismatched.load(std::memory_order_relaxed) != 0) {
+							// GATE-FIX B1/M2: extended evidence gate.
+							// Acquire loads, mismatched first per pair.
+							// Requires shadow + countword evidence >=64
+							// with zero mismatches, zero observed ticket
+							// deltas, and all diversity buckets seen.
+							// This gate precedes (and therefore guards)
+							// the count_offset_bytes=148 assignment in
+							// the replacement arm below.
+							// GATE-FIX2 MAJOR-1: double-check per pair --
+							// mismatched re-loaded after compared and must
+							// still be 0 (ticket pair: ticket_delta_seen
+							// re-checked after vis_ticket_compared load).
+							// GATE-FIX2 MAJOR-2: ticket pair also requires
+							// vis_ticket_compared >= 64 (both-ok ticket
+							// compares actually performed), so "no delta"
+							// cannot pass vacuously on failed snapshots.
+							// Residual race (honest): a deferred compare
+							// whose mismatched/delta increment lands AFTER
+							// its pair's final re-load (for shadow/cw, also
+							// during the later pairs' loads) is not seen by
+							// this decision; the window is narrowed to
+							// that post-final-load interval, not eliminated.
+							const uint64_t ev_mismatched_first = // GATE-FIX2 MAJOR-1
+							    vis_shadow_mismatched.load(std::memory_order_acquire);
+							const uint64_t ev_compared =
+							    vis_shadow_compared.load(std::memory_order_acquire);
+							const uint64_t ev_mismatched = // GATE-FIX2 MAJOR-1: re-load
+							    vis_shadow_mismatched.load(std::memory_order_acquire);
+							const uint64_t ev_cw_mismatched_first = // GATE-FIX2 MAJOR-1
+							    vis_countword_mismatched.load(std::memory_order_acquire);
+							const uint64_t ev_cw_compared =
+							    vis_countword_compared.load(std::memory_order_acquire);
+							const uint64_t ev_cw_mismatched = // GATE-FIX2 MAJOR-1: re-load
+							    vis_countword_mismatched.load(std::memory_order_acquire);
+							const uint64_t ev_ticket_seen_first = // GATE-FIX2 MAJOR-1
+							    vis_ticket_delta_seen.load(std::memory_order_acquire);
+							const uint64_t ev_ticket_compared = // GATE-FIX2 MAJOR-2
+							    vis_ticket_compared.load(std::memory_order_acquire);
+							const uint64_t ev_ticket_seen = // GATE-FIX2 MAJOR-1: re-check
+							    vis_ticket_delta_seen.load(std::memory_order_acquire);
+							const uint64_t ev_diversity =
+							    vis_diversity_seen_mask.load(std::memory_order_acquire);
+							if (ev_compared < kVisEvidenceMin || ev_mismatched_first != 0 || // GATE-FIX2
+							    ev_mismatched != 0 ||                                          // GATE-FIX2
+							    ev_cw_compared < kVisEvidenceMin || ev_cw_mismatched_first != 0 || // GATE-FIX2
+							    ev_cw_mismatched != 0 ||                                       // GATE-FIX2
+							    ev_ticket_compared < kVisEvidenceMin || // GATE-FIX2 MAJOR-2
+							    ev_ticket_seen_first != 0 || ev_ticket_seen != 0 || // GATE-FIX2
+							    ev_diversity != kVisDiversityAll) {
 								vis_note_fallback(VisShadowEvidence, "shadow-evidence-gate");
+								const uint64_t n_logged = vis_evidence_gate_logged.fetch_add(
+								    1, std::memory_order_relaxed) + 1;
+								if (n_logged <= 8 || n_logged % 64 == 0) {
+									LOGF("[visibility-replace] evidence-gate compared=%llu mismatched=%llu "
+									     "cw_compared=%llu cw_mismatched=%llu ticket_delta_seen=%llu "
+									     "diversity_mask=0x%llx tick=%llu n=%llu "
+									     "ticket_compared=%llu\n", // GATE-FIX2 MAJOR-2: appended field
+									     static_cast<unsigned long long>(ev_compared),
+									     static_cast<unsigned long long>(ev_mismatched),
+									     static_cast<unsigned long long>(ev_cw_compared),
+									     static_cast<unsigned long long>(ev_cw_mismatched),
+									     static_cast<unsigned long long>(ev_ticket_seen),
+									     static_cast<unsigned long long>(ev_diversity),
+									     static_cast<unsigned long long>(
+									         vis_scheduler.CurrentTick()),
+									     static_cast<unsigned long long>(n_logged),
+									     static_cast<unsigned long long>(ev_ticket_compared)); // GATE-FIX2
+								}
 								return;
 							}
 						}
@@ -3525,9 +5718,34 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 							              (uint64_t {cs_regs.cs_user_sgpr.value[5] & 0xffffu} << 32u));
 							add_candidate(uint64_t {cs_regs.cs_user_sgpr.value[4]} |
 							              (uint64_t {cs_regs.cs_user_sgpr.value[5]} << 32u));
-							for (uint32_t i = 0; i < candidate_count && srt_guest == 0; ++i) {
+							for (uint32_t i = 0; i < candidate_count; ++i) { // VIS-REWORK (H2): all distinct candidates examined for logging; first plausible still wins below
+								bool duplicate = false; // VIS-REWORK: masked/raw candidate forms often coincide
+								for (uint32_t j = 0; j < i; ++j) {
+									if (candidates[j] == candidates[i]) duplicate = true;
+								}
+								if (duplicate) continue;
 								const VisSeg seg = vis_find_segment(candidates[i], 136);
 								if (!seg.ok) continue;
+								// VIS-FIX2 MINOR-2 (download throttle): distinguish the two
+								// read purposes in this loop. (a) Acceptance-required read:
+								// while srt_guest == 0 (no candidate accepted yet this
+								// dispatch) the 136B download below is needed to test +72
+								// plausibility, so it runs unconditionally -- even when the
+								// 16-line srt-candidate log budget is long exhausted -- and
+								// the first plausible candidate still wins. (b) Logging-only
+								// read: once srt_guest != 0, acceptance is locked (first-wins),
+								// so further candidate downloads serve only the H2
+								// srt-candidate log lines; those run only while the shared
+								// 16-line budget remains and are skipped entirely (loop
+								// breaks; remaining candidates cannot change acceptance)
+								// once it is exhausted. The budget counter itself is still
+								// consumed only by the existing fetch_add at the log site;
+								// this load is an advisory peek. Scored-scan downloads below
+								// are selection-required and unchanged.
+								if (srt_guest != 0 &&
+								    vis_srt_candidates_logged.load(std::memory_order_relaxed) >= 16) {
+									break; // VIS-FIX2 MINOR-2: logging-only downloads over budget
+								}
 								// Accept only if +72 (masked-48) is a plausible
 								// pointer: s4/s5 pairs can also name non-visibility
 								// structs (PSR_BVLH header buffer seen in 6774).
@@ -3537,12 +5755,36 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 								    !vis_plausible_ptr(q72v & kMask48)) {
 									continue;
 								}
-								srt_guest = candidates[i];
-								srt_seg   = seg;
+								const bool accepted_here = (srt_guest == 0); // VIS-REWORK: first-wins acceptance preserved
+								if (accepted_here) {
+									srt_guest = candidates[i];
+									srt_seg   = seg;
+								}
+								if (vis_srt_candidates_logged.fetch_add(1, std::memory_order_relaxed) < 16) { // VIS-REWORK (H2)
+									uint64_t cq56 = 0, cq88 = 0, cq96 = 0; // VIS-REWORK
+									uint32_t cw128 = 0;                   // VIS-REWORK
+									(void)LibKernel::Memory::TryReadBacking(candidates[i] + 56, &cq56, sizeof(cq56));
+									(void)LibKernel::Memory::TryReadBacking(candidates[i] + 88, &cq88, sizeof(cq88));
+									(void)LibKernel::Memory::TryReadBacking(candidates[i] + 96, &cq96, sizeof(cq96));
+									(void)LibKernel::Memory::TryReadBacking(candidates[i] + 128, &cw128, sizeof(cw128));
+									LOGF("[visibility] srt-candidate src=s4s5 idx=%u addr=0x%016" PRIx64
+									     " accepted=%d q56=0x%016" PRIx64 "/0x%016" PRIx64 " q72=0x%016" PRIx64
+									     "/0x%016" PRIx64 " q88=0x%016" PRIx64 "/0x%016" PRIx64
+									     " q96=0x%016" PRIx64 "/0x%016" PRIx64 " w128=0x%08" PRIx32 " tick=%llu\n",
+									     i, candidates[i], accepted_here ? 1 : 0, cq56, cq56 & kMask48, q72v,
+									     q72v & kMask48, cq88, cq88 & kMask48, cq96, cq96 & kMask48, cw128,
+									     static_cast<unsigned long long>(vis_scheduler.CurrentTick()));
+								}
 							}
 							if (srt_guest == 0) {
 								int32_t best_index = -1;
 								int     best_score = 0;
+								struct VisScoredPlausible { // VIS-REWORK (H2 scored-scan logging)
+									uint32_t index = 0;
+									uint64_t address = 0, q56 = 0, q72 = 0, q88 = 0, q96 = 0;
+									uint32_t w128 = 0;
+								};
+								std::vector<VisScoredPlausible> scored_plausible; // VIS-REWORK
 								for (uint32_t i = 0; i < descriptor_stage->buffer_sources.size(); ++i) {
 									const auto& src = descriptor_stage->buffer_sources[i];
 									if (src.size < 136 || src.address == 0) continue;
@@ -3553,7 +5795,20 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 										continue;
 									}
 									int score = 0;
-									if (vis_plausible_ptr(vis_get_qword(head, 72) & kMask48)) score += 2;
+									const uint64_t scored_q72              = vis_get_qword(head, 72); // VIS-REWORK
+									const bool     scored_q72_plausible    = vis_plausible_ptr(scored_q72 & kMask48); // VIS-REWORK
+									if (scored_q72_plausible) score += 2; // VIS-REWORK (score values unchanged)
+									if (scored_q72_plausible) { // VIS-REWORK: collect for srt-candidate logging below
+										VisScoredPlausible entry {};
+										entry.index   = i;
+										entry.address = src.address;
+										entry.q56     = vis_get_qword(head, 56);
+										entry.q72     = scored_q72;
+										entry.q88     = vis_get_qword(head, 88);
+										entry.q96     = vis_get_qword(head, 96);
+										if (head.size() >= 132) std::memcpy(&entry.w128, head.data() + 128, sizeof(entry.w128));
+										scored_plausible.push_back(entry);
+									}
 									if (vis_plausible_ptr(vis_get_qword(head, 56) & kMask48)) score += 1;
 									if (score > best_score) {
 										best_score = score;
@@ -3564,6 +5819,18 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 									srt_guest = descriptor_stage->buffer_sources[static_cast<size_t>(best_index)]
 									                .address;
 									srt_seg = vis_find_segment(srt_guest, 136);
+									for (const auto& entry : scored_plausible) { // VIS-REWORK (H2): log-only; selection above unchanged
+										if (vis_srt_candidates_logged.fetch_add(1, std::memory_order_relaxed) >= 16) continue;
+										LOGF("[visibility] srt-candidate src=scored idx=%u addr=0x%016" PRIx64
+										     " accepted=%d q56=0x%016" PRIx64 "/0x%016" PRIx64 " q72=0x%016" PRIx64
+										     "/0x%016" PRIx64 " q88=0x%016" PRIx64 "/0x%016" PRIx64
+										     " q96=0x%016" PRIx64 "/0x%016" PRIx64 " w128=0x%08" PRIx32 " tick=%llu\n",
+										     entry.index, entry.address,
+										     static_cast<int32_t>(entry.index) == best_index ? 1 : 0, entry.q56,
+										     entry.q56 & kMask48, entry.q72, entry.q72 & kMask48, entry.q88,
+										     entry.q88 & kMask48, entry.q96, entry.q96 & kMask48, entry.w128,
+										     static_cast<unsigned long long>(vis_scheduler.CurrentTick()));
+									}
 								}
 							}
 						}
@@ -3601,108 +5868,289 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 								     static_cast<unsigned long long>(vis_scheduler.CurrentTick()));
 							}
 						}
-						// S via SRT+72 (masked-48 preferred, raw second; both
-						// fallbacks segment-checked). q88/q96 logged only.
-						uint64_t s_guest = 0;
-						VisSeg   s_seg {};
-						for (const uint64_t candidate : {q72_masked, q72_raw}) {
-							if (candidate == 0 || (candidate & 3u) != 0) continue;
-							const VisSeg seg = vis_find_segment(candidate, 48);
-							if (seg.ok || vis_plausible_ptr(candidate)) {
-								s_guest = candidate;
-								s_seg   = seg;
-								break;
-							}
-						}
-						if (s_guest == 0) {
-							vis_note_fallback(VisSrtQ72, "srt-q72-implausible-or-unmapped");
-							return;
-						}
-						if (!s_seg.ok) {
-							const auto [s_buffer, s_offset] = vis_cache.ObtainRange(s_guest, 48, false);
-							if (s_buffer != nullptr && s_buffer->Handle() != nullptr &&
-							    s_buffer->Capacity(s_offset) >= 48) {
-								s_seg.ok          = true;
-								s_seg.buffer      = s_buffer->Handle();
-								s_seg.host_offset = s_offset;
-								s_seg.remaining   = s_buffer->Capacity(s_offset);
-							}
-						}
-						if (!s_seg.ok) {
-							vis_note_fallback(VisSSegment, "s-segment");
-							return;
-						}
-						// Staged-candidate snapshot (download-first, pre-guest
-						// in stream order) + 48B slot scan derivation.
-						const uint64_t probe_bytes = std::min<uint64_t>(s_seg.remaining, uint64_t {64} << 10u);
-						if (probe_bytes < 48 || !GuestRange {s_guest, probe_bytes}.Valid() ||
-						    !LibKernel::Memory::IsFullyMapped(s_guest, probe_bytes)) {
-							vis_note_fallback(VisSReadback, "s-range");
-							return;
-						}
-						(void)vis_cache.DownloadMemorySync(s_guest, probe_bytes);
-						std::vector<uint32_t> s_words(static_cast<size_t>(probe_bytes / sizeof(uint32_t)));
-						if (!LibKernel::Memory::TryReadBacking(s_guest, s_words.data(),
-						                                       s_words.size() * sizeof(uint32_t))) {
-							vis_note_fallback(VisSReadback, "s-readback");
-							return;
-						}
+						// VIS-REWORK: q72 buffer is the v13 index source ONLY (guest @0x50);
+						// it is no longer the record source and no longer gates anything below.
+						// Best-effort ident diagnostic only: <=64B / first 16 words, throttled,
+						// exact-count string construction; failure here never falls back.
 						{
-							static std::atomic<uint32_t> s_dump_logged {0};
-							if (s_dump_logged.fetch_add(1, std::memory_order_relaxed) < 4 && s_words.size() >= 48) {
-								LOGF("[visibility] s-dump s=0x%016" PRIx64 " words=%08x %08x %08x %08x %08x %08x "
-								     "%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x "
-								     "%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x "
-								     "%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
-								     s_guest, s_words[0], s_words[1], s_words[2], s_words[3], s_words[4], s_words[5],
-								     s_words[6], s_words[7], s_words[8], s_words[9], s_words[10], s_words[11],
-								     s_words[12], s_words[13], s_words[14], s_words[15], s_words[16], s_words[17],
-								     s_words[18], s_words[19], s_words[20], s_words[21], s_words[22], s_words[23],
-								     s_words[24], s_words[25], s_words[26], s_words[27], s_words[28], s_words[29],
-								     s_words[30], s_words[31], s_words[32], s_words[33], s_words[34], s_words[35],
-								     s_words[36], s_words[37], s_words[38], s_words[39], s_words[40], s_words[41],
-								     s_words[42], s_words[43], s_words[44], s_words[45], s_words[46], s_words[47]);
+							static std::atomic<uint32_t> q72_dump_logged {0};
+							if (q72_dump_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+								const uint64_t q72_diag_guest = q72_masked;
+								uint64_t q72_seg_remain = 0;
+								uint64_t q72_diag_bytes = 0;
+								uint64_t q72_downloaded_bytes = 0; // VIS-FIX2 MINOR-3: actual bytes downloaded on the no-segment fallback path
+								bool     q72_seg_found = false;    // VIS-FIX2 MINOR-3
+								std::array<uint32_t, 16> q72_diag_words {};
+								uint32_t q72_diag_words_n = 0;
+								if (q72_diag_guest != 0 && (q72_diag_guest & 3u) == 0) {
+									const VisSeg q72_seg = vis_find_segment(q72_diag_guest, 4);
+									if (q72_seg.ok) {
+										q72_seg_found = true; // VIS-FIX2 MINOR-3
+										q72_seg_remain = q72_seg.remaining;
+										q72_diag_bytes = std::min<uint64_t>(q72_seg.remaining, 64);
+									} else if (vis_plausible_ptr(q72_diag_guest)) {
+										q72_diag_bytes = 48; // diagnostic only (no segment resolution, no gating)
+									}
+									if (q72_diag_bytes >= 4 && GuestRange {q72_diag_guest, q72_diag_bytes}.Valid() &&
+										LibKernel::Memory::IsFullyMapped(q72_diag_guest, q72_diag_bytes)) {
+										if (vis_cache.DownloadMemorySync(q72_diag_guest, q72_diag_bytes)) {
+											q72_downloaded_bytes = q72_diag_bytes; // VIS-FIX2 MINOR-3
+										}
+										q72_diag_words_n = static_cast<uint32_t>(std::min<uint64_t>(q72_diag_bytes / sizeof(uint32_t), 16));
+										if (!LibKernel::Memory::TryReadBacking(q72_diag_guest, q72_diag_words.data(),
+											q72_diag_words_n * sizeof(uint32_t))) {
+											q72_diag_words_n = 0;
+										}
+									}
+								}
+								// VIS-FIX2 MINOR-3: with no resolved segment there is no segment
+								// remaining to report; on that fallback path seg_remain instead
+								// carries the actual downloaded byte count (48 when the
+								// plausible-ptr download succeeded, else 0) rather than a
+								// misleading unconditional 0. Segment-resolved path unchanged.
+								if (!q72_seg_found) q72_seg_remain = q72_downloaded_bytes; // VIS-FIX2 MINOR-3
+								std::string q72_words_str; // VIS-REWORK: exact-count construction (s-dump placeholder-bug class fix)
+								for (uint32_t i = 0; i < q72_diag_words_n; ++i) {
+									if (i != 0) q72_words_str += ' ';
+									q72_words_str += fmt::format("{:08x}", q72_diag_words[i]);
+								}
+								LOGF("[visibility] q72-ident q72=0x%016" PRIx64 " seg_remain=%llu words_dumped=%u words=%s tick=%llu\n",
+									q72_diag_guest, static_cast<unsigned long long>(q72_seg_remain), q72_diag_words_n,
+									q72_words_str.c_str(), static_cast<unsigned long long>(vis_scheduler.CurrentTick()));
 							}
 						}
-						constexpr uint32_t kSlotWords  = 12; // 48B staging slot
-						constexpr uint32_t kRecordWord = 4;  // record at slot+16
-						std::vector<uint32_t> cand_words;
-						std::vector<uint32_t> mask_words;
-						uint32_t              count = 0;
-						uint32_t              live  = 0;
-						bool                  terminated = false;
-						bool                  live_nan   = false;
-						for (uint32_t slot = 0;; ++slot) {
-							const size_t base = static_cast<size_t>(slot) * kSlotWords;
-							if (base + kSlotWords > s_words.size()) break;
-							const uint32_t  word0    = s_words[base];
-							const uint32_t* rec      = &s_words[base + kRecordWord];
-							const bool      sentinel = word0 == 30u || word0 == 0xffffffffu;
-							const bool      inf_identity =
-							    rec[0] == NativeBackend::kVisibilityPosInfBits &&
-							    rec[1] == NativeBackend::kVisibilityPosInfBits &&
-							    rec[2] == NativeBackend::kVisibilityPosInfBits &&
-							    rec[3] == NativeBackend::kVisibilityNegInfBits &&
-							    rec[4] == NativeBackend::kVisibilityNegInfBits &&
-							    rec[5] == NativeBackend::kVisibilityNegInfBits;
-							if (sentinel && inf_identity) {
-								terminated = true;
-								break;
+						// VIS-REWORK: record source switch -- staged candidates are scanned in
+						// the SRT buffer (descriptor s48 = s4 struct itself @0x60), NOT the q72
+						// buffer. Scan bounds come from the SRT segment remaining (360B in the
+						// 6791 ident), capped at 64KiB as before.
+						const uint64_t probe_bytes = std::min<uint64_t>(srt_seg.remaining, uint64_t {64} << 10u); // VIS-REWORK
+						if (probe_bytes < 48 || !GuestRange {srt_guest, probe_bytes}.Valid() ||
+							!LibKernel::Memory::IsFullyMapped(srt_guest, probe_bytes)) {
+							vis_note_fallback(VisSReadback, "srt-range"); // VIS-REWORK
+							return;
+						}
+						(void)vis_cache.DownloadMemorySync(srt_guest, probe_bytes);
+						std::vector<uint32_t> srt_words(static_cast<size_t>(probe_bytes / sizeof(uint32_t))); // VIS-REWORK
+						if (!LibKernel::Memory::TryReadBacking(srt_guest, srt_words.data(),
+							srt_words.size() * sizeof(uint32_t))) {
+							vis_note_fallback(VisSReadback, "srt-readback"); // VIS-REWORK
+							return;
+						}
+						const uint64_t s_guest = srt_guest; // VIS-REWORK: name retained for plan/compare/replace uses below; guest record outputs are SRT+16, merged SRT+152
+						const VisSeg   s_seg   = srt_seg;   // VIS-REWORK: same buffer (replace desc output range vs header range disjointness is checked by ValidateVisibilityDesc)
+						{ // VIS-REWORK: s-dump now dumps the SRT record-source head words.
+							// Exact-count construction: words are joined into one string arg, so
+							// placeholder count can never diverge from dumped word count (the old
+							// 46-placeholders/48-args bug silently dropped words 46-47).
+							static std::atomic<uint32_t> s_dump_logged {0};
+							if (s_dump_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+								const uint32_t dump_words = std::min<uint32_t>(48, static_cast<uint32_t>(srt_words.size()));
+								std::string    words_str;
+								for (uint32_t i = 0; i < dump_words; ++i) {
+									if (i != 0) words_str += ' ';
+									words_str += fmt::format("{:08x}", srt_words[i]);
+								}
+								LOGF("[visibility] s-dump srt=0x%016" PRIx64 " probe_bytes=%llu seg_remain=%llu words_dumped=%u words=%s\n",
+									srt_guest, static_cast<unsigned long long>(probe_bytes),
+									static_cast<unsigned long long>(srt_seg.remaining), dump_words, words_str.c_str());
 							}
-							const bool is_live = !sentinel;
-							cand_words.insert(cand_words.end(), rec, rec + NativeBackend::kVisibilityRecordWords);
-							mask_words.push_back(is_live ? 1u : 0u);
-							if (is_live) {
-								++live;
-								for (uint32_t c = 0; c < NativeBackend::kVisibilityRecordWords; ++c) {
-									if (NativeBackend::VisibilityIsNaNBits(rec[c])) live_nan = true;
+						}
+						{ // VIS-REWORK: C ticket words snapshot (first 8 qwords at C base = SRT+56
+							// masked-48), throttled; stride discriminator evidence (ticket values
+							// encode the slot step, VISIBILITY.md §7.3). Diagnostic only, never gates.
+							static std::atomic<uint32_t> c_ticket_logged {0};
+							if (c_ticket_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+								const uint64_t               c_guest_diag = q56_raw & kMask48;
+								std::array<uint64_t, 8>      c_qwords {};
+								bool                         c_ok = false;
+								if (c_guest_diag != 0 && (c_guest_diag & 3u) == 0 && GuestRange {c_guest_diag, 64}.Valid() &&
+									LibKernel::Memory::IsFullyMapped(c_guest_diag, 64)) {
+									(void)vis_cache.DownloadMemorySync(c_guest_diag, 64);
+									c_ok = LibKernel::Memory::TryReadBacking(c_guest_diag, c_qwords.data(), sizeof(c_qwords));
+								}
+								if (c_ok) {
+									LOGF("[visibility] c-ticket c=0x%016" PRIx64 " qwords=0x%016" PRIx64 " 0x%016" PRIx64
+										" 0x%016" PRIx64 " 0x%016" PRIx64 " 0x%016" PRIx64 " 0x%016" PRIx64
+										" 0x%016" PRIx64 " 0x%016" PRIx64 " tick=%llu\n",
+										c_guest_diag, c_qwords[0], c_qwords[1], c_qwords[2], c_qwords[3], c_qwords[4],
+										c_qwords[5], c_qwords[6], c_qwords[7],
+										static_cast<unsigned long long>(vis_scheduler.CurrentTick()));
 								}
 							}
-							++count;
 						}
-						if (!terminated) {
-							vis_note_fallback(VisCount, "no-terminator-in-probe");
+						// VIS-REWORK: layout probing over the SRT words (log-only scoring).
+						// Candidates in spec order (VISIBILITY.md §7.5): {12,0,4}@SRT+0w,
+						// {10,0,4}@SRT+0w, {12,0,4}@SRT+4w, {16,0,4}@SRT+0w. The probe API has
+						// no base-offset parameter, so the +4w variant slices words.data()+4.
+						// Guest termination is ticket-driven, so terminated is NOT required:
+						// scoring is sentinel {30,-1} concentration first. Ranking (documented
+						// heuristic choice; only feeds the shadow desc, replace still needs
+						// every pre-existing evidence gate): lexicographic (sentinel_popcount
+						// desc, sentinel_permille desc, ordered_slots desc, earlier spec order
+						// wins ties) // VIS-FIX2 MINOR-1: sentinel_popcount is now PRIMARY;
+						// the previous permille-primary order let a 1-slot layout with a
+						// single sentinel (permille 1000) outrank layouts with many more
+						// sentinel hits. sentinel_permille =
+						// 1000*sentinel_popcount/max(1,slots_scanned) and ordered_slots counts
+						// candidate slots whose 6 record words are all finite with
+						// min_i<=max_i componentwise (float compare). Score inputs unchanged.
+						constexpr std::array<uint32_t, 4> layout_strides {12, 10, 12, 16}; // VIS-REWORK spec order
+						constexpr std::array<uint32_t, 4> layout_bases {0, 0, 4, 0};       // VIS-REWORK word base offsets
+						struct VisLayoutResult {                                            // VIS-REWORK
+							NativeBackend::VisibilitySlotProbe probe;
+							uint32_t                           sentinel_permille = 0;
+							uint32_t                           finite_slots      = 0;
+							uint32_t                           ordered_slots     = 0;
+						};
+						std::array<VisLayoutResult, 4> layout_results {};
+						const auto vis_bits_to_float = [](uint32_t bits) { // VIS-REWORK
+							float value = 0.0f;
+							std::memcpy(&value, &bits, sizeof(value));
+							return value;
+						};
+						for (uint32_t idx = 0; idx < 4; ++idx) {
+							const uint32_t  base_words  = layout_bases[idx];
+							const uint32_t* slice       = nullptr;
+							uint32_t        slice_words = 0;
+							if (base_words < srt_words.size()) {
+								slice       = srt_words.data() + base_words;
+								slice_words = static_cast<uint32_t>(srt_words.size() - base_words);
+							}
+							NativeBackend::VisibilitySlotLayout layout {};
+							layout.stride_words         = layout_strides[idx];
+							layout.sentinel_word_offset = 0;
+							layout.record_word_offset   = 4;
+							VisLayoutResult& result     = layout_results[idx];
+							result.probe                = NativeBackend::ProbeVisibilitySlotLayout(slice, slice_words, layout);
+							result.sentinel_permille    = result.probe.slots_scanned != 0
+								? uint32_t {1000} * result.probe.sentinel_popcount / result.probe.slots_scanned
+								: 0;
+							if (slice != nullptr) {
+								for (uint32_t slot = 0; slot < result.probe.candidate_count; ++slot) {
+									const uint32_t* rec       = slice + static_cast<size_t>(slot) * layout_strides[idx] + 4;
+									bool            finite_all = true;
+									for (uint32_t c = 0; c < NativeBackend::kVisibilityRecordWords; ++c) {
+										if ((rec[c] & 0x7f800000u) == 0x7f800000u) finite_all = false;
+									}
+									if (!finite_all) continue;
+									++result.finite_slots;
+									if (vis_bits_to_float(rec[0]) <= vis_bits_to_float(rec[3]) &&
+										vis_bits_to_float(rec[1]) <= vis_bits_to_float(rec[4]) &&
+										vis_bits_to_float(rec[2]) <= vis_bits_to_float(rec[5])) {
+										++result.ordered_slots;
+									}
+								}
+							}
+						}
+						{ // VIS-REWORK: per-candidate layout-probe lines (throttled first-4 dispatches).
+							static std::atomic<uint32_t> vis_layout_probe_logged {0};
+							if (vis_layout_probe_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+								for (uint32_t idx = 0; idx < 4; ++idx) {
+									const VisLayoutResult& result = layout_results[idx];
+									const auto&            lp     = result.probe;
+									LOGF("[visibility] layout-probe idx=%u base_words=%u stride=%u sentinel_off=0 record_off=4 "
+										"class=%s terminated=%d terminator_slot=%lld count=%u live=%u sentinel_pop=%u "
+										"sentinel_permille=%u scanned=%u probe_bytes=%llu first_sentinel=0x%08x "
+										"any_live_nan=%d finite_slots=%u ordered_slots=%u tick=%llu\n",
+										idx, layout_bases[idx], layout_strides[idx],
+										NativeBackend::VisibilitySlotLayoutClassName(lp.classification), lp.terminated ? 1 : 0,
+										static_cast<long long>(lp.terminator_slot), lp.candidate_count, lp.live_popcount,
+										lp.sentinel_popcount, result.sentinel_permille, lp.slots_scanned,
+										static_cast<unsigned long long>(probe_bytes), lp.first_slot_sentinel_word,
+										lp.any_live_nan ? 1 : 0, result.finite_slots, result.ordered_slots,
+										static_cast<unsigned long long>(vis_scheduler.CurrentTick()));
+								}
+							}
+						}
+						uint32_t best_idx = 0; // VIS-REWORK: top-scored layout (spec-order tie-break via strict >)
+						for (uint32_t idx = 1; idx < 4; ++idx) { // VIS-FIX2 MINOR-1: popcount PRIMARY, permille second, ordered_slots third, spec order last (strict > keeps earlier idx on full tie)
+							const VisLayoutResult& cand = layout_results[idx];
+							const VisLayoutResult& best = layout_results[best_idx];
+							if (cand.probe.sentinel_popcount > best.probe.sentinel_popcount ||
+								(cand.probe.sentinel_popcount == best.probe.sentinel_popcount &&
+								cand.sentinel_permille > best.sentinel_permille) ||
+								(cand.probe.sentinel_popcount == best.probe.sentinel_popcount &&
+								cand.sentinel_permille == best.sentinel_permille &&
+								cand.ordered_slots > best.ordered_slots)) {
+								best_idx = idx;
+							}
+						}
+						const uint32_t best_stride = layout_strides[best_idx]; // VIS-REWORK
+						const uint32_t best_base   = layout_bases[best_idx];   // VIS-REWORK
+						const NativeBackend::VisibilitySlotProbe probe = layout_results[best_idx].probe; // VIS-REWORK: best layout feeds shadow desc below
+						const uint32_t* const best_slice = srt_words.data() + best_base; // VIS-REWORK (probe_bytes>=48 above => size>=12 > base<=4; candidate_count==0 makes it unused-safe)
+						{ // VIS-REWORK/VIS-WIRE: winning-layout probe line (probe_bytes + slots_scanned included).
+							static std::atomic<uint32_t> vis_probe_logged {0};
+							if (vis_probe_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+								LOGF("[visibility] probe layout_idx=%u stride=%u base_words=%u probe_bytes=%llu class=%s "
+									"terminated=%d terminator_slot=%lld count=%u live=%u sentinel_pop=%u scanned=%u "
+									"trailing=%u first_present=%d first_sentinel=0x%08x first_is_sentinel=%d "
+									"first_is_live=%d any_live_nan=%d first_nan_slot=%lld first_nan_comp=%u tick=%llu\n",
+									best_idx, best_stride, best_base, static_cast<unsigned long long>(probe_bytes),
+									NativeBackend::VisibilitySlotLayoutClassName(probe.classification), probe.terminated ? 1 : 0,
+									static_cast<long long>(probe.terminator_slot), probe.candidate_count, probe.live_popcount,
+									probe.sentinel_popcount, probe.slots_scanned, probe.trailing_words,
+									probe.first_slot_present ? 1 : 0, probe.first_slot_sentinel_word,
+									probe.first_slot_is_sentinel ? 1 : 0, probe.first_slot_is_live ? 1 : 0,
+									probe.any_live_nan ? 1 : 0, static_cast<long long>(probe.first_live_nan_slot),
+									probe.first_live_nan_component,
+									static_cast<unsigned long long>(vis_scheduler.CurrentTick()));
+							}
+						}
+						// VIS-FIX2 MAJOR-3: terminated-at-slot-0 is a plausible layout even
+						// though it has no sentinel candidates: slot 0 is itself the
+						// terminator (sentinel + inf-identity record), so candidate_count
+						// == 0 and sentinel_popcount == 0 by construction. Exempting only
+						// this exact shape keeps the no-plausible-layout fallback for every
+						// other zero-sentinel probe, and lets diversity bit3
+						// (terminator_slot==0) become reachable. Count-0 then flows through
+						// the existing handling below: empty cand/mask vectors, the
+						// max(...,4) StreamUpload floor, ExplainVisibilityDesc nullptr
+						// guards for count==0 (shadow + replace desc sites), and the
+						// deferred compare's live==0 skips (merged-only compare).
+						const bool terminated_at_zero = probe.terminated && probe.terminator_slot == 0 &&
+						                                probe.candidate_count == 0; // VIS-FIX2 MAJOR-3
+						if (probe.sentinel_popcount == 0 && !terminated_at_zero) { // VIS-REWORK: no plausible layout (sentinel concentration == 0 for all candidates); VIS-FIX2 MAJOR-3: except terminated-at-zero
+							const uint64_t n = vis_note_fallback(VisCount, "no-plausible-layout"); // VIS-REWORK: existing unproven-count bucket, no shadow record
+							if (n <= 8) {
+								LOGF("[visibility] layout-probe-no-plausible best_idx=%u best_stride=%u best_base=%u "
+									"best_class=%s best_sentinel_pop=%u best_scanned=%u probe_bytes=%llu tick=%llu n=%llu\n",
+									best_idx, best_stride, best_base,
+									NativeBackend::VisibilitySlotLayoutClassName(probe.classification), probe.sentinel_popcount,
+									probe.slots_scanned, static_cast<unsigned long long>(probe_bytes),
+									static_cast<unsigned long long>(vis_scheduler.CurrentTick()),
+									static_cast<unsigned long long>(n));
+							}
 							return;
+						}
+						// VIS-REWORK: host count derivation = best-scored layout candidate_count
+						// (terminator index when terminated, else all complete slots). Replace
+						// still requires every pre-existing gate incl. shadow evidence >=64.
+						// VIS-FIX2 MAJOR-2 (count semantics honesty): when !probe.terminated,
+						// candidate_count -- and therefore count/live below -- is merely the
+						// number of complete slots in the downloaded slice under the winning
+						// layout; it is NOT proven equal to the guest candidate count for this
+						// dispatch. Guest termination is ticket-driven (VISIBILITY.md
+						// section 2.4 / section 7.1) and the probe terminator is a hook
+						// heuristic with no proven guest counterpart, so absence of a
+						// terminator proves nothing about the guest count either way. The
+						// terminated flag is already logged on the winning-layout probe line
+						// above (terminated=%d), so no log change is needed here.
+						const uint32_t count    = probe.candidate_count; // VIS-REWORK
+						const uint32_t live     = probe.live_popcount;   // VIS-REWORK
+						const bool     live_nan = probe.any_live_nan;    // VIS-REWORK
+						std::vector<uint32_t> cand_words;
+						std::vector<uint32_t> mask_words;
+						cand_words.reserve(static_cast<size_t>(count) * NativeBackend::kVisibilityRecordWords);
+						mask_words.reserve(count);
+						for (uint32_t slot = 0; slot < probe.candidate_count; ++slot) { // VIS-REWORK: bounded by best probe over its slice
+							const size_t    base     = static_cast<size_t>(slot) * best_stride;
+							const uint32_t  word0    = best_slice[base];
+							const uint32_t* rec      = &best_slice[base + 4];
+							const bool      sentinel = word0 == NativeBackend::kVisibilitySlotSentinel30 ||
+								word0 == NativeBackend::kVisibilitySlotSentinelMinusOne;
+							cand_words.insert(cand_words.end(), rec, rec + NativeBackend::kVisibilityRecordWords);
+							mask_words.push_back(sentinel ? 0u : 1u);
 						}
 						if (live_nan) {
 							vis_note_fallback(VisLiveNaN, "live-record-nan");
@@ -3710,7 +6158,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 						}
 						// Host inputs for the native op: repacked contiguous
 						// candidates + mask in a StreamUpload allocation
-						// (S slots are 48B-strided; the module reads 24B).
+						// (SRT slots are best_stride-strided; the module reads 24B). // VIS-REWORK
 						const uint64_t cand_bytes    = uint64_t {cand_words.size()} * sizeof(uint32_t);
 						const uint64_t mask_off      = (cand_bytes + 255u) & ~uint64_t {255};
 						const uint64_t stream_total =
@@ -3737,7 +6185,22 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 						vis_desc.live_mask_offset_bytes     = mask_off;
 						vis_desc.live_mask_capacity_words   = count;
 						vis_desc.count                      = count;
+						// VIS-FIX2 MAJOR-2: BufferWordHostVerified here claims only that the
+						// count was derived from host-downloaded (pre-guest) SRT words for
+						// this dispatch. When !probe.terminated, equality of that derived
+						// count with the guest candidate count is UNPROVEN (see the
+						// derivation comment above); the claim must not be read as a
+						// count-equality proof. Enum value and gates unchanged this round.
 						vis_desc.count_source = NativeBackend::VisibilityCountSource::BufferWordHostVerified;
+						// GATE-FIX M4: claim downgraded in intent to
+						// DerivedUnproven-with-evidence-gate. The enum
+						// value stays GuestLivePredicateProvenEqual
+						// because DerivedUnproven would fail
+						// ValidateVisibilityDesc (UnprovenLiveSource)
+						// and change behavior; the substance is the
+						// sentinel predicate + NaN screen above and
+						// the B1 shadow-evidence gate (countword /
+						// ticket-delta / diversity) before replacement.
 						vis_desc.live_source =
 						    NativeBackend::VisibilityLiveSource::GuestLivePredicateProvenEqual;
 						vis_desc.live_nan_screened_proven = true;
@@ -3746,6 +6209,42 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 						std::array<vk::DescriptorBufferInfo, 4> infos {};
 						infos[0] = {stream_buffer->Handle(), stream_off, stream_total};
 						infos[1] = {stream_buffer->Handle(), stream_off, stream_total};
+						// VIS-WIRE: ExplainVisibilityDesc evidence (log-only; reject is
+						// the same gate ValidateVisibilityDesc returned, and the
+						// supplementary popcount/NaN screens never change it).
+						static std::atomic<uint64_t> vis_desc_evidence_logged {0};
+						static std::atomic<uint64_t> vis_probe_xcheck_logged {0};
+						const auto vis_log_desc_evidence =
+						    [&](const char* tag, const NativeBackend::VisibilityDescEvidence& evidence) {
+							    if (vis_desc_evidence_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+								    LOGF("[visibility] desc-evidence tag=%s proven=%d reject=%s count=%u "
+								         "count_src=%s live_src=%s cand_cap=%u mask_cap=%u out_cap=%u hdr_cap=%u "
+								         "subgroup_used=%u subgroup_req=%u chunk_count=%u popcount=%u "
+								         "popcount_valid=%d any_live_nan=%d first_nan_cand=%lld first_nan_comp=%u "
+								         "probe_live=%u tick=%llu\n",
+								         tag, evidence.proven ? 1 : 0,
+								         NativeBackend::VisibilityRejectName(evidence.reject), evidence.count,
+								         NativeBackend::VisibilityCountSourceName(evidence.count_source),
+								         NativeBackend::VisibilityLiveSourceName(evidence.live_source),
+								         evidence.candidate_capacity_records, evidence.live_mask_capacity_words,
+								         evidence.output_capacity_records, evidence.header_capacity_words,
+								         evidence.subgroup_size_used, evidence.subgroup_size_required,
+								         evidence.chunk_count, evidence.live_mask_popcount,
+								         evidence.live_mask_popcount_valid ? 1 : 0, evidence.any_live_nan ? 1 : 0,
+								         static_cast<long long>(evidence.first_live_nan_candidate),
+								         evidence.first_live_nan_component, probe.live_popcount,
+								         static_cast<unsigned long long>(vis_scheduler.CurrentTick()));
+							    }
+							    // VIS-WIRE: log-only cross-check; mismatch never gates.
+							    if (evidence.live_mask_popcount_valid &&
+							        evidence.live_mask_popcount != probe.live_popcount &&
+							        vis_probe_xcheck_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+								    LOGF("[visibility] probe-xcheck mismatch tag=%s evidence_popcount=%u "
+								         "probe_live=%u count=%u tick=%llu\n",
+								         tag, evidence.live_mask_popcount, probe.live_popcount, evidence.count,
+								         static_cast<unsigned long long>(vis_scheduler.CurrentTick()));
+							    }
+						    };
 						if (sampled_shadow) {
 							if (vis_arena == nullptr) {
 								vis_arena = new Buffer(vis_graphics, vis_scheduler, MemoryUsage::Download, 0,
@@ -3773,10 +6272,14 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 							vis_desc.merged_offset_bytes        = header_off + 4;
 							vis_desc.header_capacity_words      = static_cast<uint32_t>(std::min<uint64_t>(
 							    arena_words, UINT32_MAX));
-							const NativeBackend::VisibilityReject validation =
-							    NativeBackend::ValidateVisibilityDesc(vis_desc);
-							if (validation != NativeBackend::VisibilityReject::None) {
-								vis_note_fallback(VisDescReject, "shadow-desc", validation);
+							// VIS-WIRE: ExplainVisibilityDesc; evidence.reject feeds the same bucket.
+							const NativeBackend::VisibilityDescEvidence evidence =
+							    NativeBackend::ExplainVisibilityDesc(
+							        vis_desc, count != 0 ? mask_words.data() : nullptr,
+							        count != 0 ? cand_words.data() : nullptr);
+							vis_log_desc_evidence("shadow-desc", evidence);
+							if (evidence.reject != NativeBackend::VisibilityReject::None) {
+								vis_note_fallback(VisDescReject, "shadow-desc", evidence.reject);
 								return;
 							}
 							infos[2] = {vis_arena->Handle(), 0, VK_WHOLE_SIZE};
@@ -3786,27 +6289,71 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 								vis_note_fallback(VisPipeline, "descriptor-set");
 								return;
 							}
+							// GATE-FIX B1: pre-guest snapshots (download-
+							// before-guest, same pattern as the S snapshot
+							// above; vis_once runs before the guest
+							// dispatchIndirect record). Ticket word =
+							// *(q56&mask48); guest A+148 word at SRT+148.
+							uint32_t snap_ticket     = 0;
+							bool     snap_ticket_ok  = false;
+							const uint64_t snap_c    = q56_raw & kMask48;
+							if (snap_c != 0 && (snap_c & 3u) == 0 && GuestRange {snap_c, 4}.Valid() &&
+							    LibKernel::Memory::IsFullyMapped(snap_c, 4)) {
+								(void)vis_cache.DownloadMemorySync(snap_c, 4);
+								snap_ticket_ok =
+								    LibKernel::Memory::TryReadBacking(snap_c, &snap_ticket, 4);
+							}
+							if (!snap_ticket_ok) (void)vis_ticket_pre_failed.fetch_add(1, std::memory_order_relaxed); // VIS-REWORK MINOR-1: pre snapshot failure site
+							uint32_t snap_a148    = 0;
+							bool     snap_a148_ok = false;
+							if (srt_bytes >= 152) {
+								(void)vis_cache.DownloadMemorySync(srt_guest + 148, 4);
+								snap_a148_ok =
+								    LibKernel::Memory::TryReadBacking(srt_guest + 148, &snap_a148, 4);
+							}
 							vis_plan.active     = true;
 							vis_plan.count      = count;
 							vis_plan.live       = live;
-							vis_plan.s_guest    = s_guest;
+							vis_plan.s_guest    = s_guest; // VIS-REWORK: == srt_guest (record source); deferred compare reads guest outputs at s_guest+16 = SRT+16
 							vis_plan.srt_guest  = srt_guest;
 							vis_plan.arena_span = arena_span;
 							vis_plan.header_off = header_off;
+							vis_plan.terminator_slot = probe.terminator_slot; // GATE-FIX B1
+							vis_plan.c_guest         = snap_c;                // GATE-FIX B1
+							vis_plan.pre_ticket      = snap_ticket;           // GATE-FIX B1
+							vis_plan.pre_ticket_ok   = snap_ticket_ok;        // GATE-FIX B1
+							vis_plan.pre_a148        = snap_a148;             // GATE-FIX B1
+							vis_plan.pre_a148_ok     = snap_a148_ok;          // GATE-FIX B1
 							vis_plan.desc       = vis_desc;
 							vis_plan.set        = set;
 							return;
 						}
-						// Replacement: native output records at S+16 (guest
+						// Replacement: native output records at SRT+16 (guest // VIS-REWORK: S is now the SRT buffer
 						// output location), merged at A+152; count word at
 						// A+148 (adjacent word -- unproven guest mapping,
 						// flagged risk; see workstream report).
+						// GATE-FIX B1: ordering verified -- this arm is
+						// reached only after the extended evidence gate
+						// (VisShadowEvidence: countword/ticket/diversity)
+						// at the top of vis_once passed, so the A+148
+						// assignment below cannot be reached without it.
 						if (s_seg.remaining < 16 + uint64_t {count} * NativeBackend::kVisibilityRecordBytes ||
 						    srt_seg.remaining < 176) {
 							vis_note_fallback(VisDescReject, "replace-capacity",
 							                  NativeBackend::VisibilityReject::CountExceedsOutputCapacity);
 							return;
 						}
+						// VIS-FIX2 MAJOR-3 (alignment, pre-existing, NOT changed this round):
+						// guest output records live at SRT+16, and 16 % 24 != 0, so
+						// ValidateVisibilityDesc/ExplainVisibilityDesc reject this desc with
+						// RecordMisalignedOffset (module requires record-aligned output and
+						// candidate bases). In visibility.cpp that record-alignment gate
+						// precedes the PartialOverlap ranges-disjoint gate, so the
+						// alignment rejection -- not overlap -- is what the replace desc
+						// hits first. Whether the module contract should permit the proven
+						// guest +16 output base, or the hook must stage output elsewhere,
+						// is a known module-contract question for main; no contract change
+						// here, and replace stays fail-closed behind the earlier gates.
 						vis_desc.output_buffer           = static_cast<VkBuffer>(s_seg.buffer);
 						vis_desc.output_offset_bytes     = 16;
 						vis_desc.output_capacity_records = static_cast<uint32_t>(std::min<uint64_t>(
@@ -3816,10 +6363,14 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 						vis_desc.merged_offset_bytes   = 152;
 						vis_desc.header_capacity_words = static_cast<uint32_t>(
 						    std::min<uint64_t>(srt_seg.remaining / sizeof(uint32_t), UINT32_MAX));
-						const NativeBackend::VisibilityReject validation =
-						    NativeBackend::ValidateVisibilityDesc(vis_desc);
-						if (validation != NativeBackend::VisibilityReject::None) {
-							vis_note_fallback(VisDescReject, "replace-desc", validation);
+						// VIS-WIRE: ExplainVisibilityDesc; evidence.reject feeds the same bucket.
+						const NativeBackend::VisibilityDescEvidence evidence =
+						    NativeBackend::ExplainVisibilityDesc(
+						        vis_desc, count != 0 ? mask_words.data() : nullptr,
+						        count != 0 ? cand_words.data() : nullptr);
+						vis_log_desc_evidence("replace-desc", evidence);
+						if (evidence.reject != NativeBackend::VisibilityReject::None) {
+							vis_note_fallback(VisDescReject, "replace-desc", evidence.reject);
 							return;
 						}
 						infos[2] = {s_seg.buffer, s_seg.host_offset, s_seg.remaining};
@@ -3872,12 +6423,20 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 					const uint32_t    count       = vis_plan.count;
 					const uint64_t    header_off  = vis_plan.header_off;
 					const uint64_t    arena_span  = vis_plan.arena_span;
+					// GATE-FIX B1: snapshot/diversity inputs by value.
+					const int64_t     terminator_slot = vis_plan.terminator_slot;
+					const uint64_t    c_guest         = vis_plan.c_guest;
+					const uint32_t    pre_ticket      = vis_plan.pre_ticket;
+					const bool        pre_ticket_ok   = vis_plan.pre_ticket_ok;
+					const uint32_t    pre_a148        = vis_plan.pre_a148;
+					const bool        pre_a148_ok     = vis_plan.pre_a148_ok;
 					const uint64_t    tick        = vis_scheduler.CurrentTick();
 					const vk::Device  device      = vis_graphics.device;
 					const vk::DescriptorPool pool = vis_pool;
 					vk::DescriptorSet set         = vis_plan.set;
 					vis_scheduler.DeferHostOperation(
 					    [cache_ptr, arena_ptr, s_guest, srt_guest, live, count, header_off, arena_span, tick,
+					     terminator_slot, c_guest, pre_ticket, pre_ticket_ok, pre_a148, pre_a148_ok,
 					     device, pool, set]() mutable {
 						    std::vector<uint32_t> guest_combined;
 						    std::vector<uint32_t> native_combined;
@@ -3925,35 +6484,220 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 								    ++merged_diff;
 							    }
 						    }
-						    const uint64_t n_compared =
-						        vis_shadow_compared.fetch_add(1, std::memory_order_relaxed) + 1;
-						    if (first == UINT32_MAX) {
+						    // VIS-FIX2 MAJOR-1: permutation diagnostic (diagnostic-only;
+						    // pass/fail semantics unchanged -- a records mismatch still
+						    // counts mismatched below whether or not this fires).
+						    // Byte-order equality above is an empirical claim, not a proven
+						    // contract: the native module emits records in candidate order,
+						    // while the guest emits them in ticket-allocation order
+						    // (VISIBILITY.md section 2.4 / section 7.1), and no closed form
+						    // pinning ticket order to strict candidate order is proven for
+						    // all ticket values. A records mismatch whose two record
+						    // multisets are equal therefore indicates ordering, not wrong
+						    // records. Design: fast path is the byte compare above (equal
+						    // records never reach here with rec_diff != 0); on a records
+						    // mismatch only, FNV-1a (byte-wise over each record's 6 dwords in
+						    // little-endian word order) per record, sort copies of the
+						    // uint64 hashes, compare -- deterministic, O(live log live), and
+						    // hash-multiset equality is diagnostic evidence (a hash
+						    // collision could in principle mask a true permutation
+						    // difference; it never affects counting). permute_equal:
+						    // 1 = hash multisets equal, 0 = not equal, -1 = not evaluated
+						    // (records byte-equal / merged-only mismatch / !ok / live > 4096
+						    // work cap, where the diagnostic is skipped and flagged -1).
+						    int permute_equal = -1; // VIS-FIX2 MAJOR-1
+						    if (ok && rec_diff != 0 && live <= 4096) { // VIS-FIX2 MAJOR-1: capped work
+							    const auto vis_record_hash = [](const uint32_t* rec) { // VIS-FIX2 MAJOR-1
+								    uint64_t hash = UINT64_C(14695981039346656037);   // FNV-1a offset basis
+								    for (uint32_t w = 0; w < NativeBackend::kVisibilityRecordWords; ++w) {
+									    for (uint32_t b = 0; b < sizeof(uint32_t); ++b) {
+										    hash ^= static_cast<uint64_t>((rec[w] >> (b * 8u)) & 0xffu);
+										    hash *= UINT64_C(1099511628211); // FNV prime
+									    }
+								    }
+								    return hash;
+							    };
+							    std::vector<uint64_t> guest_hashes;
+							    std::vector<uint64_t> native_hashes;
+							    guest_hashes.reserve(live);
+							    native_hashes.reserve(live);
+							    for (uint32_t r = 0; r < live; ++r) {
+								    guest_hashes.push_back(
+								        vis_record_hash(guest_combined.data() + static_cast<size_t>(r) * 6));
+								    native_hashes.push_back(
+								        vis_record_hash(native_combined.data() + static_cast<size_t>(r) * 6));
+							    }
+							    std::sort(guest_hashes.begin(), guest_hashes.end());
+							    std::sort(native_hashes.begin(), native_hashes.end());
+							    permute_equal = guest_hashes == native_hashes ? 1 : 0; // VIS-FIX2 MAJOR-1
+						    }
+						    // GATE-FIX B1: post-guest ticket + A+148 words
+						    // and the native header count word.
+						    uint32_t post_ticket    = 0;
+						    bool     post_ticket_ok = false;
+						    if (pre_ticket_ok && c_guest != 0) {
+							    bool tok = cache_ptr->DownloadMemorySync(c_guest, 4);
+							    tok    = LibKernel::Memory::TryReadBacking(c_guest, &post_ticket, 4) && tok;
+							    post_ticket_ok = tok;
+							    if (!post_ticket_ok) (void)vis_ticket_post_failed.fetch_add(1, std::memory_order_relaxed); // VIS-REWORK MINOR-1: post attempt failed (only counted when pre-ok attempt ran)
+						    }
+						    uint32_t post_a148    = 0;
+						    bool     post_a148_ok = false;
+						    {
+							    bool aok = cache_ptr->DownloadMemorySync(srt_guest + 148, 4);
+							    aok      = LibKernel::Memory::TryReadBacking(srt_guest + 148, &post_a148, 4) && aok;
+							    post_a148_ok = aok;
+						    }
+						    uint32_t native_count = 0;
+						    std::memcpy(&native_count, mapped + header_off, sizeof(native_count));
+						    const bool cw_ok = // GATE-FIX2 MAJOR-2(c): BOTH a148 snapshots required
+						        ok && pre_a148_ok && post_a148_ok; // GATE-FIX B1: ok compares only
+						    // GATE-FIX2 MAJOR-2(c): a post-only a148 failure
+						    // (pre missing, post != native) is NOT counted
+						    // in cw counters; it stays diagnostic-only via
+						    // the a148_guest/a148_native values printed by
+						    // the match/MISMATCH shadow logs below.
+						    const bool cw_mismatch = cw_ok && post_a148 != native_count;
+						    const bool ticket_ok = // GATE-FIX2 MAJOR-2(a)
+						        ok && pre_ticket_ok && post_ticket_ok;
+						    const bool ticket_delta_nonzero =
+						        ticket_ok && post_ticket != pre_ticket;
+						    // GATE-FIX B1/M2: mismatched-before-compared
+						    // increments, ok compares only (acq_rel).
+						    uint64_t n_compared =
+						        vis_shadow_compared.load(std::memory_order_acquire);
+						    uint64_t n_mismatch =
+						        vis_shadow_mismatched.load(std::memory_order_acquire);
+						    uint64_t n_cw_compared =
+						        vis_countword_compared.load(std::memory_order_acquire);
+						    uint64_t n_cw_mismatched =
+						        vis_countword_mismatched.load(std::memory_order_acquire);
+						    uint64_t n_ticket_seen =
+						        vis_ticket_delta_seen.load(std::memory_order_acquire);
+						    uint64_t n_ticket_compared = // GATE-FIX2 MAJOR-2
+						        vis_ticket_compared.load(std::memory_order_acquire);
+						    uint64_t diversity_mask =
+						        vis_diversity_seen_mask.load(std::memory_order_acquire);
+						    if (ok) {
+							    if (first != UINT32_MAX) {
+								    n_mismatch =
+								        vis_shadow_mismatched.fetch_add(1, std::memory_order_acq_rel) + 1;
+							    }
+							    if (cw_mismatch) {
+								    n_cw_mismatched = vis_countword_mismatched.fetch_add(
+								        1, std::memory_order_acq_rel) + 1;
+							    }
+							    if (ticket_delta_nonzero) {
+								    n_ticket_seen = vis_ticket_delta_seen.fetch_add(
+								        1, std::memory_order_acq_rel) + 1;
+								    // GATE-FIX B1: first-N ticket deltas
+								    // correlated with (count,live).
+								    if (vis_ticket_delta_logged.fetch_add(
+								            1, std::memory_order_relaxed) < 16) {
+									    LOGF("[visibility-shadow] ticket-delta count=%u live=%u "
+									         "pre=0x%08x post=0x%08x delta=0x%08x a148_pre=0x%08x "
+									         "a148_guest=0x%08x a148_native=%u tick=%llu "
+									         "ticket_delta_seen=%llu\n",
+									         count, live, pre_ticket, post_ticket,
+									         static_cast<uint32_t>(post_ticket - pre_ticket), pre_a148,
+									         post_a148, native_count,
+									         static_cast<unsigned long long>(tick),
+									         static_cast<unsigned long long>(n_ticket_seen));
+								    }
+							    }
+							    n_compared =
+							        vis_shadow_compared.fetch_add(1, std::memory_order_acq_rel) + 1;
+							    if (cw_ok) {
+								    n_cw_compared = vis_countword_compared.fetch_add(
+								        1, std::memory_order_acq_rel) + 1;
+								    uint64_t bits = 0; // GATE-FIX B1 diversity buckets
+								    if (live == 0) bits |= 1ull;
+								    if (live == count) bits |= 2ull;
+								    // VIS-FIX2 MAJOR-3: bit2 (count>64) stays as-is
+								    // (fail-closed: the evidence gate keeps requiring it).
+								    // It is unreachable at the current 360B SRT remain --
+								    // the downloaded slice bounds complete slots well below
+								    // 65 -- but that is SRT-remain dependence, not a fixed
+								    // property: a larger remain (up to the 64KiB probe cap)
+								    // could make count>64 reachable. Left unchanged.
+								    if (count > 64) bits |= 4ull;
+								    if (terminator_slot == 0) bits |= 8ull; // VIS-FIX2 MAJOR-3: now reachable via terminated_at_zero count-0 plans
+								    if (bits != 0) {
+									    diversity_mask =
+									        vis_diversity_seen_mask.fetch_or(bits, std::memory_order_acq_rel) |
+									        bits;
+								    }
+							    }
+							    // GATE-FIX2 MAJOR-2(a): AFTER the
+							    // ticket_delta_seen increment above
+							    // (mismatched-before-compared); ok
+							    // compares with both ticket snapshots.
+							    if (ticket_ok) {
+								    n_ticket_compared = vis_ticket_compared.fetch_add(
+								        1, std::memory_order_acq_rel) + 1;
+							    }
+							    (void)n_ticket_compared; // GATE-FIX2: gate reads the atomic directly
+						    } else {
+							    const uint64_t n_failed = vis_compare_failed_logged.fetch_add(
+							        1, std::memory_order_relaxed) + 1;
+							    if (n_failed <= 8 || n_failed % 64 == 0) {
+								    LOGF("[visibility-shadow] compare-failed tick=%llu compared=%llu "
+								         "mismatched=%llu cw_compared=%llu cw_mismatched=%llu ok=0 "
+								         "n_failed=%llu\n",
+								         static_cast<unsigned long long>(tick),
+								         static_cast<unsigned long long>(n_compared),
+								         static_cast<unsigned long long>(n_mismatch),
+								         static_cast<unsigned long long>(n_cw_compared),
+								         static_cast<unsigned long long>(n_cw_mismatched),
+								         static_cast<unsigned long long>(n_failed));
+							    }
+						    }
+						    if (ok && first == UINT32_MAX) {
 							    if (n_compared <= 8) {
 								    LOGF("[visibility-shadow] match count=%u live=%u tick=%llu compared=%llu "
-								         "mismatched=%llu ok=%d\n",
+								         "mismatched=%llu ok=%d "
+								         "cw_compared=%llu cw_mismatched=%llu ticket_delta_seen=%llu "
+								         "ticket_pre=0x%08x ticket_post=0x%08x ticket_pre_ok=%d "
+								         "ticket_post_ok=%d a148_guest=0x%08x a148_native=%u "
+								         "diversity_mask=0x%llx\n",
 								         count, live, static_cast<unsigned long long>(tick),
 								         static_cast<unsigned long long>(n_compared),
-								         static_cast<unsigned long long>(
-								             vis_shadow_mismatched.load(std::memory_order_relaxed)),
-								         ok ? 1 : 0);
+								         static_cast<unsigned long long>(n_mismatch),
+								         ok ? 1 : 0,
+								         // GATE-FIX B1: appended fields only.
+								         static_cast<unsigned long long>(n_cw_compared),
+								         static_cast<unsigned long long>(n_cw_mismatched),
+								         static_cast<unsigned long long>(n_ticket_seen), pre_ticket,
+								         post_ticket, pre_ticket_ok ? 1 : 0, post_ticket_ok ? 1 : 0,
+								         post_a148, native_count,
+								         static_cast<unsigned long long>(diversity_mask));
 							    }
-						    } else {
-							    const uint64_t n_mismatch =
-							        vis_shadow_mismatched.fetch_add(1, std::memory_order_relaxed) + 1;
-							    const bool   in_records = first < rec_words;
+						    } else if (ok) { // GATE-FIX B1/M2: counted above; !ok logs compare-failed only
+							    const bool in_records = first < rec_words;
 							    const uint32_t region_off = in_records ? first : first - rec_words;
 							    if (n_mismatch <= 64 || n_mismatch % 64 == 0) {
 								    LOGF("[visibility-shadow] MISMATCH region=%s off=%u rec=%u comp=%u "
 								         "count=%u live=%u guest=0x%08x native=0x%08x tick=%llu "
 								         "compared=%llu mismatched=%llu ok=%d dwords_records=%u "
-								         "dwords_merged=%u\n",
+								         "dwords_merged=%u "
+								         "cw_compared=%llu cw_mismatched=%llu ticket_delta_seen=%llu "
+								         "ticket_pre=0x%08x ticket_post=0x%08x ticket_pre_ok=%d "
+								         "ticket_post_ok=%d a148_guest=0x%08x a148_native=%u "
+								         "diversity_mask=0x%llx permute_equal=%d\n", // VIS-FIX2 MAJOR-1: appended-only field
 								         in_records ? "records" : "merged", region_off,
 								         in_records ? first / 6 : 0, in_records ? first % 6 : region_off, count,
 								         live, guest_combined[first], native_combined[first],
 								         static_cast<unsigned long long>(tick),
 								         static_cast<unsigned long long>(n_compared),
 								         static_cast<unsigned long long>(n_mismatch), ok ? 1 : 0, rec_diff,
-								         merged_diff);
+								         // GATE-FIX B1: appended fields only.
+								         merged_diff, static_cast<unsigned long long>(n_cw_compared),
+								         static_cast<unsigned long long>(n_cw_mismatched),
+								         static_cast<unsigned long long>(n_ticket_seen), pre_ticket,
+								         post_ticket, pre_ticket_ok ? 1 : 0, post_ticket_ok ? 1 : 0,
+								         post_a148, native_count,
+								         static_cast<unsigned long long>(diversity_mask),
+								         permute_equal); // VIS-FIX2 MAJOR-1: appended arg for appended field
 							    }
 						    }
 						    if (set != nullptr) {
@@ -4049,6 +6793,12 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	        (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0);
 	m_context.GetCommandScheduler().PopPendingOperations();
 	Common::LockGuard lock(m_context.GetMutex());
+	// DEFER-REPLAY2: producer replay pass (after PopPendingOperations +
+	// mutex held, before TryThinDispatch/live resolve; cheap env+empty
+	// gate here, full guards inside the pass).
+	if (DeferredReplayEnabled() && !m_retained_dispatches.empty()) {
+		DeferredReplayProducerPass(buffer);
+	}
 	vk::DispatchIndirectCommand args {};
 	const bool cpu_args = !m_context.GetCommandScheduler().HasPendingGuestOperations(args_addr, sizeof(args)) &&
 	                      !m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
@@ -4064,6 +6814,11 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	}
 	const ThinOperation thin_operation(*this, Thin::OperationKind::Indirect);
 	const uint32_t      thin_groups[3] {};
+	// DEFER2-FIX (M3 residual): as at the DispatchDirect early-thin site,
+	// this success bypasses resolve -- no input_info/snapshot exists, so
+	// the shared sig is not computable and live-match drop cannot run
+	// here. The resolved-thin site below does drop (sig computable);
+	// otherwise the retained record awaits a later match or TTL expiry.
 	if (TryThinDispatch(buffer, cs_regs, thin_groups, mode, async_compute, args_addr, cpu_args, args)) {
 		return;
 	}
@@ -4089,18 +6844,60 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch);
 		return;
 	}
+	// DEFER-REPLAY2: live supersedes an identical retained producer
+	// record (same kind/hash/module/sig; capture groups mirrored).
+	// DEFER3-FIX (M1(iii)): groups mirrors the capture arms exactly --
+	// cpu_args keeps args.xyz, GPU-args is the literal
+	// std::array<uint32_t,3>{} sentinel (not workgroup_counts; closes the
+	// DEFER1-FIX2-REVIEW MINOR-5 residual at this live site).
+	if (DeferredReplayEnabled() && DeferredReplayBudget() > 0 && !m_retained_dispatches.empty()) {
+		DeferredReplayLiveMatchDrop(
+		    RetainedDispatchKind::ProducerIndirect, input_info, cs_regs, mode, args_addr, cpu_args, args, // DEFER-REPLAY3
+		    cpu_args ? std::array<uint32_t, 3> {args.x, args.y, args.z}
+		             : std::array<uint32_t, 3> {}); // DEFER3-FIX (M1(iii))
+	}
 	const auto record = [&](ShaderComputeInputInfo& input_info, uint32_t rt_pass) {
 		buffer.EndRendering();
 		Common::SkipLog::Request(0);
 		auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
 		if (!compiled) {
+			// DEFER-REPLAY: capture-only retention (rt_pass 0 only).
+			// DEFER1-FIX (M3): thread_groups sentinel -- cpu_args branch
+			// carries the real grid (args.xyz, also in cpu_args_words);
+			// GPU-args branch passes the {0,0,0} sentinel = "grid in
+			// the guest args buffer at args_addr", re-read live at replay
+			// (DeferredReplayRecordIndirect -> RecordIndirectDispatchArgs
+			// ObtainRange), never dispatched on the captured zeros.
+			// DEFER1-FIX2 (MINOR-5): GPU-args arm is the literal
+			// std::array<uint32_t,3>{} ({0,0,0} sentinel: grid in guest
+			// args buffer), not workgroup_counts; cpu_args keeps args.xyz.
+			if (rt_pass == 0 &&
+			    DeferredReplayCaptureEnabledFor(RetainedDispatchKind::ProducerIndirect)) {
+				MaybeRetainDispatch(
+				    m_retained_dispatches, RetainedDispatchKind::ProducerIndirect, input_info, cs_regs,
+				    cpu_args ? std::array<uint32_t, 3> {args.x, args.y, args.z}
+				             : std::array<uint32_t, 3> {}, // DEFER1-FIX2 (MINOR-5)
+				    mode, args_addr, cpu_args, args, fell_back,
+				    ProducerRangesOfStage(m_context, input_info.stage),
+				    std::span<const std::pair<uint64_t, uint64_t>> {},
+				    m_context.GetCommandScheduler().CurrentTick(),
+				    static_cast<uint64_t>(m_context.GetGpu().GetFrameNum()));
+			}
 			// Workstream B v2: record this dispatch's bound ranges as skipped-
 			// producer outputs (keyed by shader hash + module id, retained
 			// cross-frame while the pipeline stays missing) so consumers do
 			// not execute against stale data (Class R). Conservative: all
 			// bound buffers.
+			// DEFER3-FIX2 (MAJOR-2a): unconditional invalidation (outside the
+			// rt_pass==0 / capture-enabled guards above, mirroring the
+			// unconditional NoteProducerSkipped below): check passes
+			// (rt_pass>0) register a skip without attempting capture, so
+			// the MaybeRetainDispatch B1a invalidation never ran there; at
+			// rt_pass==0 this double-invalidates (idempotent set erase).
+			DeferredKeyInvalidate(DeferredReplayStats(), input_info.stage.module->info.shader_hash,
+			                      input_info.stage.module->id); // DEFER3-FIX2 (MAJOR-2a)
 			m_context.GetPipelineCache().NoteProducerSkipped(
-			    ProducerRangesOfStage(input_info.stage),
+			    ProducerRangesOfStage(m_context, input_info.stage),
 			    input_info.stage.module->info.shader_hash, input_info.stage.module->id);
 			Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, input_info.stage.module->info.shader_hash);
 			return;
@@ -4123,9 +6920,18 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		FindBuffers(std::span {&descriptor_stage, 1u});
 		// Workstream B taint propagation: execution on skipped-producer
 		// inputs taints this dispatch's outputs for dependent consumers.
-		if (m_context.GetPipelineCache().SkippedProducerIntersects(ConsumerRangesOf(input_info.stage, *descriptor_stage))) {
+		// BDA-S4-FIX (M3): compute once; span stays valid (thread_local
+		// inside ConsumerRangesOf, no intervening Consumer/ProducerRangesOfStage
+		// call, NoteProducerSkipped copies synchronously).
+		const auto consumer_ranges = ConsumerRangesOf(m_context, input_info.stage, *descriptor_stage);
+		if (m_context.GetPipelineCache().SkippedProducerIntersects(consumer_ranges)) {
+			// DEFER3-FIX2 (MAJOR-2b): own-key invalidation immediately before
+			// the taint registration (this dispatch's outputs are now
+			// skipped/tainted, so any prior confirmation of its key is stale).
+			DeferredKeyInvalidate(DeferredReplayStats(), program.shader_hash,
+			                      input_info.stage.module->id); // DEFER3-FIX2 (MAJOR-2b)
 			m_context.GetPipelineCache().NoteProducerSkipped(
-			    ConsumerRangesOf(input_info.stage, *descriptor_stage), program.shader_hash, input_info.stage.module->id);
+			    consumer_ranges, program.shader_hash, input_info.stage.module->id);
 		}
 		NoteWatchWriterCandidate(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash, m_context.GetCommandScheduler().CurrentTick());
 		MaybeRegisterBufferWatch(m_context.GetBufferCache(), *descriptor_stage, program.shader_hash,
@@ -4220,15 +7026,52 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		// args written by producers outside the three registration sites
 		// (e.g. BDA-only writes not among the producer's bound buffers).
 		const bool dep_blocked_indirect = m_context.GetPipelineCache().SkippedProducerIntersects(
-		    ConsumerRangesOf(input_info.stage, *descriptor_stage, args_addr,
+		    ConsumerRangesOf(m_context, input_info.stage, *descriptor_stage, args_addr,
 		                     sizeof(vk::DispatchIndirectCommand)));
 		if (dep_blocked_indirect) {
+			// DEFER-REPLAY: consumer capture at the dep-block drop site
+			// (rt_pass 0 only; snapshot/input_info as producer captures).
+			// DEFER1-FIX (M3): same thread_groups sentinel as the
+			// ProducerIndirect site -- GPU-args {0,0,0} = grid in guest
+			// args buffer at args_addr, re-read at replay, never trusted.
+			// DEFER1-FIX2 (MINOR-5): GPU-args arm is the literal
+			// std::array<uint32_t,3>{} ({0,0,0} sentinel: grid in guest
+			// args buffer); cpu_args arm keeps the real args.xyz.
+			if (rt_pass == 0 &&
+			    DeferredReplayCaptureEnabledFor(RetainedDispatchKind::ConsumerIndirect)) {
+				const auto dep_ranges = ConsumerRangesOf(m_context, input_info.stage, *descriptor_stage, args_addr,
+				                                         sizeof(vk::DispatchIndirectCommand));
+				const auto blocked_by =
+				    m_context.GetPipelineCache().SkippedProducerKeysIntersecting(dep_ranges);
+				MaybeRetainDispatch(
+				    m_retained_dispatches, RetainedDispatchKind::ConsumerIndirect, input_info, cs_regs,
+				    cpu_args ? std::array<uint32_t, 3> {args.x, args.y, args.z}
+				             : std::array<uint32_t, 3> {}, // DEFER1-FIX2 (MINOR-5)
+				    mode, args_addr, cpu_args, args, fell_back, dep_ranges, blocked_by,
+				    m_context.GetCommandScheduler().CurrentTick(),
+				    static_cast<uint64_t>(m_context.GetGpu().GetFrameNum()));
+			}
 			LOGF("GPU: skipped indirect dispatch shader 0x%016llx (dependency-blocked: producer "
 			     "skipped, stale/unwritten args?)\n",
 			     static_cast<unsigned long long>(program.shader_hash));
 			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
 			                      program.shader_hash);
 		} else {
+			// DEFER3-FIX (M1): guest-execute else-branch, rt_pass 0 only
+			// (check passes 1-6 never drop; their captures are likewise
+			// gated rt_pass==0 above). A live execution of this consumer
+			// supersedes an identical retained ConsumerIndirect record,
+			// mirroring the producer placement after resolve and
+			// before/at the live dispatchIndirect below. Groups mirror
+			// the capture arms: cpu_args keeps args.xyz, GPU-args is the
+			// literal std::array<uint32_t,3>{} sentinel.
+			if (rt_pass == 0 && DeferredReplayEnabled() && DeferredReplayBudget() > 0 &&
+			    !m_retained_dispatches.empty()) { // DEFER3-FIX (M1)
+				DeferredReplayLiveMatchDrop(
+				    RetainedDispatchKind::ConsumerIndirect, input_info, cs_regs, mode, args_addr, cpu_args, args,
+				    cpu_args ? std::array<uint32_t, 3> {args.x, args.y, args.z}
+				             : std::array<uint32_t, 3> {}); // DEFER3-FIX (M1)
+			}
 			const auto op_ts_pair = OpTimestamps::Alloc(m_context.GetGraphics(), "dispatch-indirect",
 		                                              program.shader_hash,
 		                                              m_context.GetCommandScheduler().CurrentTick(),
@@ -4236,7 +7079,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		                                              cpu_args ? args.z : 0u);
 			OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, false);
 			vk_buffer.dispatchIndirect(dispatch_buffer, dispatch_offset);
-			m_context.GetCommandScheduler().NotePm4Dispatch();
+			if (rt_pass == 0) m_context.GetCommandScheduler().NotePm4Dispatch(); // PM4-D2B (PM4-D2): check passes never count; sampled dispatches count 0 (PM4_COUNTERS §7.5 D2)
 			OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, true);
 		}
 		if (GpuBreadcrumbs::Enabled()) {
@@ -4300,9 +7143,1451 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	if (!Config::GraphicsDebugDumpEnabled() &&
 	    TryThinResolvedDispatch(buffer, cs_regs, input_info, thin_groups, mode, async_compute, args_addr, cpu_args,
 	                            args)) {
+		// DEFER2-FIX (M3): thin-resolved indirect success supersedes an
+		// identical retained record (idempotent vs the earlier live-match
+		// drop; call arguments mirror it exactly, incl. live cs_regs).
+		// DEFER3-FIX (M1(iii)): GPU-args arm is the capture literal
+		// std::array<uint32_t,3>{}, mirroring the main live site above.
+		if (DeferredReplayEnabled() && DeferredReplayBudget() > 0 && !m_retained_dispatches.empty()) {
+			DeferredReplayLiveMatchDrop(
+			    RetainedDispatchKind::ProducerIndirect, input_info, cs_regs, mode, args_addr, cpu_args, args,
+			    cpu_args ? std::array<uint32_t, 3> {args.x, args.y, args.z}
+			             : std::array<uint32_t, 3> {}); // DEFER3-FIX (M1(iii))
+			// DEFER3-FIX2 (MINOR-4): thin-resolved success likewise
+			// supersedes an identical retained ConsumerIndirect record;
+			// groups mirror the ConsumerIndirect capture arms exactly
+			// (cpu_args keeps args.xyz, GPU-args is the literal
+			// std::array<uint32_t,3>{} sentinel), mirroring the producer
+			// call at this site / the consumer guest-execute drop above.
+			DeferredReplayLiveMatchDrop(
+			    RetainedDispatchKind::ConsumerIndirect, input_info, cs_regs, mode, args_addr, cpu_args, args,
+			    cpu_args ? std::array<uint32_t, 3> {args.x, args.y, args.z}
+			             : std::array<uint32_t, 3> {}); // DEFER3-FIX2 (MINOR-4)
+		}
 		return;
 	}
 	record(input_info, 0);
+}
+
+// DEFER-REPLAY2 (step 2, PRODUCER-ONLY EXECUTION): replay validation.
+// Any failure here is a validation-type failure (caller DROPs the
+// record, counted); pipeline absence is probed by the caller before
+// this runs (requeue path). RuntimeTablesFit is intentionally NOT
+// pre-checked here -- it is the tail's own gate (see tails).
+// DEFER2-FIX (B1/B2/M6/M7): extended below -- cpu_args live freshness +
+// word equality + DispatchGuard fit, EVERY stored dep_range plus written
+// storage images and image_table slots, positional CoversMeta matching
+// with a buffer-count equality gate, and LDS/shared-size pre-checks
+// mirroring the Bind*SharedMemory EXIT_IF conditions the tails would
+// otherwise hit. Residual (documented, not pre-checkable here): other
+// tail helpers (FindBuffers/Rebind*/Prepare*) can still EXIT_IF on a
+// malformed retained snapshot; RecordIndirectDispatchArgs' GPU-branch
+// scratch StreamUpload EXIT_IF likewise has no dry probe. The cpu_args
+// refused-upload branch is unreachable after the Fits pre-check (M8).
+static bool DeferredReplayValidateRecord(RenderContext& context, const RetainedDispatch& record) {
+	if (record.module == nullptr || record.input_info.stage.module == nullptr ||
+	    record.input_info.stage.resources == nullptr || record.snapshot == nullptr) { // DEFER1-FIX (B1)
+		return false;
+	}
+	// DEFER-REPLAY3: consumer indirect kinds share the producer checks
+	// (same tails read args_addr live / captured cpu words).
+	const bool indirect = record.kind == RetainedDispatchKind::ProducerIndirectThreads ||
+	                      record.kind == RetainedDispatchKind::ProducerIndirect ||
+	                      record.kind == RetainedDispatchKind::ConsumerIndirectThreads ||
+	                      record.kind == RetainedDispatchKind::ConsumerIndirect; // DEFER-REPLAY3
+	if (indirect && (record.args_addr == 0 || (record.args_addr & 3u) != 0 ||
+	                 !GuestRange {record.args_addr, 12}.Valid())) {
+		return false;
+	}
+	const auto& snapshot    = *record.snapshot; // DEFER1-FIX (B1)
+	const auto& module_info = record.module->info.info;
+	// DEFER2-FIX (M6/M7): positional buffer matching (below and in the
+	// tails, snapshot.buffers[i] pairs with module_info.buffers[i]) is
+	// only sound when the counts agree; a mismatch means the retained
+	// snapshot does not describe this module -- drop.
+	if (module_info.buffers.size() != snapshot.buffers.size()) return false;
+	const bool indirect_words = record.kind == RetainedDispatchKind::ProducerIndirect ||
+	                            record.kind == RetainedDispatchKind::ConsumerIndirect; // DEFER2-FIX (B1)
+	// DEFER2-FIX (B1/M8): cpu_args replay must never dispatchIndirect
+	// from the live guest range unchecked (that is what
+	// RecordIndirectDispatchArgs does live after its freshness checks:
+	// ObtainRange(args_addr) becomes the dispatch buffer). Mirror the
+	// EXACT live predicate from DispatchIndirect (all four conjuncts,
+	// including the TextureCache GPU-modified check), then require the
+	// live words to equal the captured words and to pass the same
+	// DispatchGuard bound the live record path substitutes zero for
+	// (Fits failure there would silently dispatch nothing and count as
+	// success here -- M8). A zero axis mirrors live's early return (no
+	// dispatch, so no such record can have been captured). No upload
+	// plumbing is invented: live itself dispatches from the guest range
+	// once these checks pass, and validation runs immediately before
+	// the tail on this thread, so equality holds at dispatch time.
+	// Any failure is a validation drop, never a requeue.
+	if (indirect_words && record.cpu_args) {
+		vk::DispatchIndirectCommand live_args {};
+		const bool                  fresh =
+		    !context.GetCommandScheduler().HasPendingGuestOperations(record.args_addr, sizeof(live_args)) &&
+		    !context.GetBufferCache().HasGpuDirtyBytes(record.args_addr, sizeof(live_args)) &&
+		    !context.GetTextureCache().IsRegionGpuModified(record.args_addr, sizeof(live_args)) &&
+		    LibKernel::Memory::TryReadBacking(record.args_addr, &live_args, sizeof(live_args));
+		if (!fresh) return false;
+		if (live_args.x != record.cpu_args_words.x || live_args.y != record.cpu_args_words.y ||
+		    live_args.z != record.cpu_args_words.z) {
+			return false;
+		}
+		if (record.cpu_args_words.x == 0 || record.cpu_args_words.y == 0 || record.cpu_args_words.z == 0) {
+			return false;
+		}
+		if (!DispatchGuard::Fits(record.cpu_args_words.x, record.cpu_args_words.y, record.cpu_args_words.z,
+		                         SafeWorkGroups(context.GetGraphics()))) {
+			return false;
+		}
+	}
+	// DEFER2-FIX (M7): LDS/shared-size pre-checks with the tails' exact
+	// EXIT_IF limits. Direct and cpu_args Indirect tails call
+	// BindSharedMemory (counts clamped to DeviceWorkGroups there; for
+	// cpu_args Indirect the counts are the captured words, set by the
+	// tail before the call); IndirectThreads and GPU-args Indirect
+	// tails call BindIndirectSharedMemory (per-thread LDS only).
+	if (record.input_info.stage.module->info.bindings.descriptor_counts[
+	        static_cast<size_t>(ShaderRecompiler::IR::DescriptorBindingKind::SharedMemory)] != 0) {
+		auto&      storage = context.GetBufferCache().GetUtilityBuffer(MemoryUsage::DeviceLocal);
+		const auto limit   = std::min<uint64_t>(
+            storage.Size(), context.GetGraphics().GetPhysicalDeviceProperties().limits.maxStorageBufferRange);
+		const bool indirect_threads = record.kind == RetainedDispatchKind::ProducerIndirectThreads ||
+		                              record.kind == RetainedDispatchKind::ConsumerIndirectThreads; // DEFER2-FIX (M7)
+		const bool indirect_gpu     = indirect_words && !record.cpu_args; // DEFER2-FIX (M7)
+		if (indirect_threads || indirect_gpu) {
+			const uint64_t bytes = uint64_t {record.input_info.lds_size_dwords} * sizeof(uint32_t);
+			if (bytes == 0 || bytes > limit) return false; // BindIndirectSharedMemory EXIT_IF
+		} else {
+			std::array<uint32_t, 3> counts {record.input_info.workgroup_counts[0],
+			                                record.input_info.workgroup_counts[1],
+			                                record.input_info.workgroup_counts[2]}; // BUILD-FIX-3: C array uint32_t[3] has no conversion to std::array
+			if (indirect_words) { // cpu_args: tail overwrites counts with captured words
+				counts = {record.cpu_args_words.x, record.cpu_args_words.y, record.cpu_args_words.z};
+			}
+			const auto groups = DeviceWorkGroups(context.GetGraphics());
+			for (uint32_t axis = 0; axis < 3u; ++axis) counts[axis] = std::min(counts[axis], groups[axis]);
+			if (std::ranges::find(counts, 0u) == std::end(counts)) {
+				uint64_t size = uint64_t {record.input_info.lds_size_dwords} * sizeof(uint32_t);
+				if (size == 0 || size > limit) return false; // BindSharedMemory EXIT_IF
+				for (const auto count: counts) {
+					if (size > limit / count) return false; // BindSharedMemory EXIT_IF
+					size *= count;
+				}
+			}
+			// Any zero count: BindSharedMemory binds the 4-byte fallback and
+			// cannot EXIT -- mirrored by not failing here.
+		}
+	}
+	// DEFER2-FIX (B2): EVERY stored dep_range (buffers + DMA windows +
+	// extended ranges as captured) must be a valid guest range, and
+	// every distinct base must be readable for min(size,12) bytes.
+	{
+		std::vector<std::pair<uint64_t, uint64_t>> probed; // (base, probe length)
+		for (const auto& [first, last]: record.dep_ranges) {
+			if (last == 0) continue;
+			if (!GuestRange {first, last}.Valid()) return false;
+			const auto probe_len = std::min<uint64_t>(last, 12);
+			auto       found     = std::ranges::find_if(probed, [first](const auto& entry) {
+                return entry.first == first;
+            });
+			if (found != probed.end()) {
+				found->second = std::max(found->second, probe_len);
+			} else {
+				probed.emplace_back(first, probe_len);
+			}
+		}
+		for (const auto& [base, probe_len]: probed) {
+			std::array<uint8_t, 12> probe {};
+			if (!LibKernel::Memory::TryReadBacking(base, probe.data(), probe_len)) return false;
+		}
+	}
+	auto&       texture_cache  = context.GetTextureCache();
+	bool        probed_primary = false;
+	for (size_t index = 0; index < snapshot.buffers.size(); ++index) {
+		const auto& value = snapshot.buffers[index];
+		// Mirror ProducerRangesOfStage: short descriptors carry no range.
+		if (value.dword_count < 4u) continue;
+		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(value);
+		const auto base       = descriptor.Base48();
+		const auto size       = descriptor.GetSize();
+		if (base == 0 || size == 0) continue;
+		if (!GuestRange {base, size}.Valid()) return false;
+		// TextureCache::CoversMeta decline check (renderThin pattern:
+		// written buffers only; reachable via m_context.GetTextureCache()).
+		// DEFER2-FIX (M6): positional match module_info.buffers[index]
+		// (count equality gated above), NOT descriptor_index -- the
+		// descriptor_index of a later resource must not mark this slot.
+		const bool written = module_info.buffers[index].written; // DEFER2-FIX (M6)
+		if (written && texture_cache.CoversMeta(base, size)) return false;
+		// Primary-descriptor probe: first decoded nonzero buffer base.
+		if (!probed_primary) {
+			probed_primary = true;
+			std::array<uint8_t, 12> probe {};
+			const auto              probe_bytes = std::min<uint64_t>(size, 12);
+			if (!LibKernel::Memory::TryReadBacking(base, probe.data(), probe_bytes)) return false;
+		}
+	}
+	// DEFER2-FIX (B2): decoded written storage images (positional
+	// pairing as elsewhere, e.g. DispatchDirect's texture log). Heap /
+	// table images have no direct snapshot image to decode -- their
+	// storage comes through image_tables slots, validated below. Skip
+	// rules mirror the buffer loop: short descriptors (<8 dwords for a
+	// texture) carry no decodable range; a null base carries none.
+	{
+		const auto image_count = std::min(module_info.images.size(), snapshot.images.size());
+		for (size_t index = 0; index < image_count; ++index) {
+			const auto& image = module_info.images[index];
+			if (!image.written || image.resource_class != ShaderRecompiler::IR::ImageResourceClass::Storage) {
+				continue;
+			}
+			if (image.heap || image.table != ShaderRecompiler::IR::ImageResource::NoImageTable) continue;
+			const auto& value = snapshot.images[index];
+			if (value.dword_count < 8u) continue;
+			const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
+			const auto base       = descriptor.Base40();
+			if (base == 0) continue;
+			if (!GuestRange {base, 12}.Valid()) return false;
+			std::array<uint8_t, 12> probe {};
+			if (!LibKernel::Memory::TryReadBacking(base, probe.data(), probe.size())) return false;
+		}
+	}
+	// DEFER2-FIX (B2): image_tables -- the table range itself plus every
+	// decodable slot base (same short/null skip rules as above).
+	for (const auto& table: snapshot.image_tables) {
+		if (table == nullptr) continue;
+		if (table->size != 0) {
+			if (!GuestRange {table->base, table->size}.Valid()) return false;
+			std::array<uint8_t, 12> probe {};
+			const auto              probe_len = std::min<uint64_t>(table->size, 12);
+			if (!LibKernel::Memory::TryReadBacking(table->base, probe.data(), probe_len)) return false;
+		}
+		for (const auto& slot: table->slots) {
+			if (slot.dword_count < 8u) continue;
+			const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(slot);
+			const auto base       = descriptor.Base40();
+			if (base == 0) continue;
+			if (!GuestRange {base, 12}.Valid()) return false;
+			std::array<uint8_t, 12> probe {};
+			if (!LibKernel::Memory::TryReadBacking(base, probe.data(), probe.size())) return false;
+		}
+	}
+	// GPU-args indirect producers read args live from the guest buffer
+	// (never captured cpu words); the 12B backing probe is required
+	// before replay. CPU-args records are freshness- and equality-
+	// checked above (DEFER2-FIX (B1)) instead of probed here.
+	if (record.kind == RetainedDispatchKind::ProducerIndirectThreads ||
+	    record.kind == RetainedDispatchKind::ConsumerIndirectThreads || // DEFER-REPLAY3
+	    ((record.kind == RetainedDispatchKind::ProducerIndirect ||
+	      record.kind == RetainedDispatchKind::ConsumerIndirect) &&     // DEFER-REPLAY3
+	     !record.cpu_args)) {
+		std::array<uint8_t, 12> probe {};
+		if (!LibKernel::Memory::TryReadBacking(record.args_addr, probe.data(), probe.size())) return false;
+	}
+	return true;
+}
+
+// DEFER-REPLAY2: ProducerDirect replay tail. Mirrors the essential
+// DispatchDirect record-lambda (rt_pass==0) sequence with captured
+// cs_regs/thread_groups/input_info. Skipped vs live (guest shader must
+// run): TryThin*/LearnThinDispatch, prefix-scan/argsgen/ENC-token
+// native replacement, check passes (rt/split/generic), frame-capture
+// emission, taint + buffer-watch notes, meta/fill consumption.
+bool RenderExecutor::DeferredReplayRecordDirect(CommandBuffer& buffer, RetainedDispatch& record,
+                                                  PipelineCache::Pipeline& pipeline) {
+	if (record.input_info.stage.module == nullptr || record.input_info.stage.resources == nullptr ||
+	    record.snapshot == nullptr) return false; // DEFER1-FIX (B1)
+	ShaderComputeInputInfo input_info = record.input_info;
+	input_info.stage.resources        = record.snapshot.get(); // DEFER1-FIX (B1)
+	const auto& program               = input_info.stage.module->info;
+	const auto& cs_regs               = record.cs_regs;
+	const uint32_t          thread_group_x = record.thread_groups[0];
+	const uint32_t          thread_group_y = record.thread_groups[1];
+	const uint32_t          thread_group_z = record.thread_groups[2];
+	const bool              use_thread_dimensions = input_info.dispatch_thread_dimensions;
+	buffer.EndRendering();
+	Common::SkipLog::Request(0);
+	if (!RuntimeTablesFit(input_info.stage)) return false;
+	auto& bindings = ComputeBindings(input_info.stage);
+	PrepareBindings(input_info.stage, bindings);
+	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
+		ShaderRecompiler::IR::WriteDispatchExtent(&bindings.shader_data[program.bindings.dispatch_thread_dword],
+		                                          input_info.dispatch_threads_num,
+		                                          m_context.GetBufferCache().GetNullBuffer().BufferDeviceAddress());
+	}
+	PreparedBindings* descriptor_stage = &bindings;
+	CacheComputeDmaBases(input_info.stage);
+	FindBuffers(std::span {&descriptor_stage, 1u});
+	const bool indirect_writes = PrepareIndirectWriteTargets(m_context, bindings) |
+	                             PrepareSelfSizedBuffers(m_context, input_info.stage);
+	if (!program.info.uses_dma &&
+	    program.bindings.descriptor_counts[static_cast<size_t>(ShaderRecompiler::IR::DescriptorBindingKind::FaultBuffer)] != 0) {
+		m_context.PrepareHackMarks();
+	}
+	if (program.info.uses_dma) {
+		m_context.CacheDmaBases(input_info.stage);
+		const ShaderStageRuntime* const dma_stage = &input_info.stage;
+		m_context.PrepareShaderBda(std::span {&dma_stage, 1}, MayWriteThroughDeviceAddresses(program));
+	}
+	PrepareRayQuery(m_context, input_info.stage, bindings);
+	if (program.info.uses_image_heap) {
+		m_context.GetImageHeap().Rebind(*this);
+	}
+	RebindImages(bindings);
+	BindSharedMemory(m_context, input_info, bindings);
+	const uint64_t invocations_x = use_thread_dimensions ? 0u
+	    : uint64_t {input_info.threads_num[0]} * thread_group_x;
+	const ShaderRecompiler::IR::BufferReachDispatch reach_dispatch {
+	    .groups  = {thread_group_x, thread_group_y, thread_group_z},
+	    .threads = {input_info.threads_num[0], input_info.threads_num[1], input_info.threads_num[2]}};
+	RebindBuffers(bindings, invocations_x, &reach_dispatch);
+	m_context.GetOcclusionQueries().WriteForReaders();
+	const auto vk_buffer = buffer.Handle();
+	(void)PrepareNativeRayTracing(m_context, vk_buffer, cs_regs, bindings, false, !record.fell_back);
+	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline, std::span {&descriptor_stage, 1u});
+#if defined(ANYPS5_KYTY)
+	m_context.GetCommandScheduler().GetMasterSemaphore().NoteWork(m_context.GetCommandScheduler().CurrentTick(),
+	                                                              program.shader_hash);
+#endif
+	const bool has_storage_writes = HasStorageWrites(input_info, bindings, indirect_writes);
+	m_dispatch_chained            = false; // DEFER-REPLAY2: reset before each record
+	const bool chained            = std::exchange(m_dispatch_chained, false) && m_deferred_barrier;
+	if (has_storage_writes && !chained) {
+		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	}
+	if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::NoteProgram(*input_info.stage.module);
+	pipeline.last_use = PipelineCache::UseClock();
+	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	m_context.NoteFirstGuestCommand(true);
+	constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
+	const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
+	                                   std::max(input_info.threads_num[1], 1u) *
+	                                   std::max(input_info.threads_num[2], 1u);
+	const auto op_ts_pair = OpTimestamps::Alloc(m_context.GetGraphics(), "dispatch", program.shader_hash,
+	                                          m_context.GetCommandScheduler().CurrentTick(), thread_group_x,
+	                                          thread_group_y, thread_group_z);
+	OpTimestamps::Stamp(vk_buffer, op_ts_pair, false);
+	if ((record.mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
+	    group_threads <= input_info.wave_size && !input_info.lds_storage) {
+		for (uint32_t z = 0; z < thread_group_z; ++z) {
+			for (uint32_t y = 0; y < thread_group_y; ++y) {
+				for (uint32_t x = 0; x < thread_group_x; ++x) {
+					if ((x | y | z) != 0u) {
+						ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+					}
+					vk_buffer.dispatchBase(x, y, z, 1, 1, 1);
+				}
+			}
+		}
+	} else {
+		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
+	}
+	OpTimestamps::Stamp(vk_buffer, op_ts_pair, true);
+	m_context.GetCommandScheduler().NotePm4Dispatch();
+	if (GpuBreadcrumbs::Enabled()) {
+		GpuBreadcrumbs::Entry entry {};
+		entry.kind       = GpuBreadcrumbs::Kind::Dispatch;
+		entry.tag        = "Compute";
+		entry.tick       = m_context.GetCommandScheduler().CurrentTick();
+		entry.submission = GpuBreadcrumbs::LastSubmissionId();
+		entry.flags      = GpuBreadcrumbs::Flag::ComputePipeline;
+		entry.flags |= input_info.dispatch_indirect_threads ? GpuBreadcrumbs::Flag::Indirect : 0u;
+		entry.flags |= input_info.async_compute ? GpuBreadcrumbs::Flag::AsyncCompute : 0u;
+		entry.flags |= use_thread_dimensions ? GpuBreadcrumbs::Flag::ThreadDimensions : 0u;
+		entry.flags |= pipeline.uses_push_descriptors ? GpuBreadcrumbs::Flag::PushDescriptors : 0u;
+		entry.flags |= program.info.uses_image_heap ? GpuBreadcrumbs::Flag::ImageHeap : 0u;
+		entry.shader[0] = program.shader_hash;
+		entry.dim[0]    = input_info.workgroup_counts[0];
+		entry.dim[1]    = input_info.workgroup_counts[1];
+		entry.dim[2]    = input_info.workgroup_counts[2];
+		entry.instances = 1u;
+		GpuBreadcrumbs::Record(entry);
+	}
+	NoteLinkedDispatch(*input_info.stage.module, pipeline);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+	m_deferred_barrier       = true;
+	m_deferred_barrier_queue = m_guest_queue;
+	ResetBindings();
+	return true;
+}
+
+// DEFER-REPLAY2: ProducerIndirectThreads replay tail. Mirrors the
+// DispatchIndirectThreads essential sequence (clamp pass recorded
+// before CommitBindings, dispatchIndirect on the scratch buffer).
+// Skipped vs live: dependency-block gate, visibility native-replace
+// (guest must run), taint + buffer-watch notes.
+bool RenderExecutor::DeferredReplayRecordIndirectThreads(CommandBuffer& buffer, RetainedDispatch& record,
+                                                           PipelineCache::Pipeline& pipeline) {
+	if (record.input_info.stage.module == nullptr || record.input_info.stage.resources == nullptr ||
+	    record.snapshot == nullptr) return false; // DEFER1-FIX (B1)
+	ShaderComputeInputInfo input_info = record.input_info;
+	input_info.stage.resources        = record.snapshot.get(); // DEFER1-FIX (B1)
+	const auto& program               = input_info.stage.module->info;
+	const auto& cs_regs               = record.cs_regs;
+	buffer.EndRendering();
+	Common::SkipLog::Request(0);
+	if (!RuntimeTablesFit(input_info.stage)) return false;
+	auto& bindings = ComputeBindings(input_info.stage);
+	PrepareBindings(input_info.stage, bindings);
+	PreparedBindings* descriptor_stage = &bindings;
+	FindBuffers(std::span {&descriptor_stage, 1u});
+	const bool self_sized_writes = PrepareSelfSizedBuffers(m_context, input_info.stage);
+	if (!program.info.uses_dma &&
+	    program.bindings.descriptor_counts[static_cast<size_t>(ShaderRecompiler::IR::DescriptorBindingKind::FaultBuffer)] != 0) {
+		m_context.PrepareHackMarks();
+	}
+	if (program.info.uses_dma) {
+		m_context.CacheDmaBases(input_info.stage);
+		const ShaderStageRuntime* const dma_stage = &input_info.stage;
+		m_context.PrepareShaderBda(std::span {&dma_stage, 1}, MayWriteThroughDeviceAddresses(program));
+	}
+	PrepareRayQuery(m_context, input_info.stage, bindings);
+	if (program.info.uses_image_heap) {
+		m_context.GetImageHeap().Rebind(*this);
+	}
+	RebindImages(bindings);
+	(void)PrepareIndirectWriteTargets(m_context, bindings);
+	constexpr uint64_t ArgsSize = 3 * sizeof(uint32_t);
+	const auto shared_groups = BindIndirectSharedMemory(m_context, input_info, bindings);
+	const auto [args_buffer, args_offset] =
+	    m_context.GetBufferCache().ObtainRange(record.args_addr, ArgsSize, false);
+	if (args_buffer == nullptr || (args_offset & 3u) != 0) { // live EXIT_IF; replay drops instead
+		ResetBindings();
+		return false;
+	}
+	const std::array<uint32_t, 8> scratch_init {};
+	constexpr uint32_t            LimitIndex = 4;
+	const auto [scratch_buffer, scratch_offset] =
+	    m_context.GetBufferCache().StreamUpload(scratch_init.data(), sizeof(scratch_init), 256);
+	if (scratch_buffer == nullptr) { // live EXIT_IF; replay drops instead
+		ResetBindings();
+		return false;
+	}
+	if (const auto dword = program.bindings.dispatch_thread_dword; dword != ShaderRecompiler::IR::PushData::NoStart) {
+		ShaderRecompiler::IR::WriteDispatchExtentAddress(
+		    &bindings.shader_data[dword],
+		    scratch_buffer->BufferDeviceAddress() + scratch_offset + LimitIndex * sizeof(uint32_t));
+	}
+	RebindBuffers(bindings);
+	m_context.GetOcclusionQueries().WriteForReaders();
+	PrepareNativeRayTracing(m_context, buffer.Handle(), cs_regs, bindings);
+	auto&      pass      = ThreadPass(m_indirect_thread_pass, m_context);
+	const auto vk_buffer = buffer.Handle();
+	const auto alignment = m_context.GetGraphics().StorageMinAlignment();
+	const auto args_base = Common::AlignDown(args_offset, alignment);
+	const vk::DescriptorBufferInfo infos[] {
+	    {args_buffer->Handle(), args_base, args_offset - args_base + ArgsSize},
+	    {scratch_buffer->Handle(), scratch_offset, sizeof(scratch_init)},
+	    {scratch_buffer->Handle(), scratch_offset, sizeof(scratch_init)},
+	};
+	IndirectThreadPass::Push push {};
+	push.local_size[0]  = std::max(cs_regs.cs_regs.num_thread_x, 1u);
+	push.local_size[1]  = std::max(cs_regs.cs_regs.num_thread_y, 1u);
+	push.local_size[2]  = std::max(cs_regs.cs_regs.num_thread_z, 1u);
+	push.args_index       = static_cast<uint32_t>((args_offset - args_base) / sizeof(uint32_t));
+	push.groups_index     = 0;
+	push.limit_index      = LimitIndex;
+	push.shared_groups    = shared_groups;
+	push.max_total_groups = static_cast<uint32_t>(
+	    std::min<uint64_t>(SafeWorkGroups(m_context.GetGraphics()).total, UINT32_MAX));
+	pass.Record(vk_buffer, infos, push, program.shader_hash);
+	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline, std::span {&descriptor_stage, 1u});
+#if defined(ANYPS5_KYTY)
+	m_context.GetCommandScheduler().GetMasterSemaphore().NoteWork(m_context.GetCommandScheduler().CurrentTick(),
+	                                                              program.shader_hash);
+#endif
+	const bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
+	    HasShaderBufferWrites(input_info.stage) || self_sized_writes ||
+	    std::any_of(program.info.images.begin(), program.info.images.end(), [](const auto& image) {
+		    return image.written && image.resource_class ==
+		                                ShaderRecompiler::IR::ImageResourceClass::Storage;
+	    });
+	if (has_storage_writes) {
+		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	}
+	if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::NoteProgram(*input_info.stage.module);
+	pipeline.last_use = PipelineCache::UseClock();
+	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	m_context.NoteFirstGuestCommand(true);
+	{
+		const auto op_ts_pair = OpTimestamps::Alloc(m_context.GetGraphics(), "dispatch-indirect-threads",
+		                                          program.shader_hash,
+		                                          m_context.GetCommandScheduler().CurrentTick(),
+		                                          input_info.workgroup_counts[0], input_info.workgroup_counts[1],
+		                                          input_info.workgroup_counts[2]);
+		OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, false);
+		// DEFER-REPLAY2: dep-block gate + visibility native-replace
+		// skipped (producer replay is the work the consumer waits on);
+		// clamp pass above already recorded into scratch.
+		vk_buffer.dispatchIndirect(scratch_buffer->Handle(), scratch_offset);
+		m_context.GetCommandScheduler().NotePm4Dispatch();
+		OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, true);
+	}
+	if (GpuBreadcrumbs::Enabled()) {
+		GpuBreadcrumbs::Entry entry {};
+		entry.kind       = GpuBreadcrumbs::Kind::Dispatch;
+		entry.tag        = "ComputeIndirect";
+		entry.tick       = m_context.GetCommandScheduler().CurrentTick();
+		entry.submission = GpuBreadcrumbs::LastSubmissionId();
+		entry.flags      = GpuBreadcrumbs::Flag::ComputePipeline | GpuBreadcrumbs::Flag::Indirect |
+		                   GpuBreadcrumbs::Flag::ThreadDimensions;
+		entry.flags |= pipeline.uses_push_descriptors ? GpuBreadcrumbs::Flag::PushDescriptors : 0u;
+		entry.flags |= program.info.uses_image_heap ? GpuBreadcrumbs::Flag::ImageHeap : 0u;
+		entry.shader[0] = program.shader_hash;
+		entry.dim[0]    = input_info.workgroup_counts[0];
+		entry.dim[1]    = input_info.workgroup_counts[1];
+		entry.dim[2]    = input_info.workgroup_counts[2];
+		entry.instances = 1u;
+		GpuBreadcrumbs::Record(entry);
+	}
+	NoteLinkedDispatch(*input_info.stage.module, pipeline);
+	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	ResetBindings();
+	return true;
+}
+
+// DEFER-REPLAY2: ProducerIndirect replay tail. Mirrors the essential
+// DispatchIndirect record-lambda (rt_pass==0) sequence with captured
+// cpu_args_words (never re-read guest args for cpu_args records; GPU
+// args are read live in-buffer by RecordIndirectDispatchArgs, as live).
+// Skipped vs live: TryThin*/LearnThinDispatch, check passes,
+// dep-block gate, taint + buffer-watch notes.
+bool RenderExecutor::DeferredReplayRecordIndirect(CommandBuffer& buffer, RetainedDispatch& record,
+                                                    PipelineCache::Pipeline& pipeline) {
+	if (record.input_info.stage.module == nullptr || record.input_info.stage.resources == nullptr ||
+	    record.snapshot == nullptr) return false; // DEFER1-FIX (B1)
+	ShaderComputeInputInfo input_info = record.input_info;
+	input_info.stage.resources        = record.snapshot.get(); // DEFER1-FIX (B1)
+	const auto& program               = input_info.stage.module->info;
+	const auto& cs_regs               = record.cs_regs;
+	const uint64_t               args_addr = record.args_addr;
+	const bool                 cpu_args  = record.cpu_args;
+	const vk::DispatchIndirectCommand args = record.cpu_args_words;
+	// DEFER2-FIX (M8): a DispatchGuard refusal in RecordIndirectDispatchArgs
+	// substitutes a zero dispatch, which must never count as a successful
+	// replay. Validation (B1) already Fits-checks captured cpu words; this
+	// tail-local assert-equivalent makes refusal impossible even if the
+	// tail is reached without validation, by dropping before any recording.
+	if (cpu_args && !DispatchGuard::Fits(args.x, args.y, args.z, SafeWorkGroups(m_context.GetGraphics()))) {
+		return false;
+	}
+	buffer.EndRendering();
+	Common::SkipLog::Request(0);
+	if (!RuntimeTablesFit(input_info.stage)) return false;
+	auto& bindings = ComputeBindings(input_info.stage);
+	PrepareBindings(input_info.stage, bindings);
+	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
+		ShaderRecompiler::IR::WriteDispatchExtent(&bindings.shader_data[program.bindings.dispatch_thread_dword],
+		                                          input_info.dispatch_threads_num,
+		                                          m_context.GetBufferCache().GetNullBuffer().BufferDeviceAddress());
+	}
+	PreparedBindings* descriptor_stage = &bindings;
+	CacheComputeDmaBases(input_info.stage);
+	FindBuffers(std::span {&descriptor_stage, 1u});
+	const bool indirect_writes = PrepareIndirectWriteTargets(m_context, bindings) |
+	                             PrepareSelfSizedBuffers(m_context, input_info.stage);
+	if (!program.info.uses_dma &&
+	    program.bindings.descriptor_counts[static_cast<size_t>(ShaderRecompiler::IR::DescriptorBindingKind::FaultBuffer)] != 0) {
+		m_context.PrepareHackMarks();
+	}
+	if (program.info.uses_dma) {
+		m_context.CacheDmaBases(input_info.stage);
+		const ShaderStageRuntime* const dma_stage = &input_info.stage;
+		m_context.PrepareShaderBda(std::span {&dma_stage, 1}, MayWriteThroughDeviceAddresses(program));
+	}
+	PrepareRayQuery(m_context, input_info.stage, bindings);
+	uint32_t shared_groups = 0;
+	if (cpu_args) {
+		input_info.workgroup_counts[0] = args.x;
+		input_info.workgroup_counts[1] = args.y;
+		input_info.workgroup_counts[2] = args.z;
+		BindSharedMemory(m_context, input_info, bindings);
+	} else {
+		shared_groups = BindIndirectSharedMemory(m_context, input_info, bindings);
+	}
+	if (program.info.uses_image_heap) {
+		m_context.GetImageHeap().Rebind(*this);
+	}
+	RebindImages(bindings);
+	RebindBuffers(bindings);
+	m_context.GetOcclusionQueries().WriteForReaders();
+	(void)PrepareNativeRayTracing(m_context, buffer.Handle(), cs_regs, bindings, false, !record.fell_back);
+	// DEFER2-FIX (M7): mirror the IndirectThreads tail's ObtainRange guard
+	// (live EXIT_IFs become replay drops). RecordIndirectDispatchArgs
+	// re-obtains the same range internally; with this probe green its
+	// offset EXIT_IF cannot fire on this thread. Residual: its GPU-branch
+	// scratch StreamUpload EXIT_IF has no dry probe (see validation
+	// comment); the cpu_args refused-upload branch is unreachable (M8).
+	{
+		const auto [args_buffer, args_offset] = m_context.GetBufferCache().ObtainRange(
+		    args_addr, sizeof(vk::DispatchIndirectCommand), false);
+		if (args_buffer == nullptr || (args_offset & 3u) != 0) {
+			ResetBindings();
+			return false;
+		}
+	}
+	vk::Buffer dispatch_buffer = nullptr;
+	uint64_t   dispatch_offset = 0;
+	RecordIndirectDispatchArgs(buffer, args_addr, cpu_args, args, shared_groups, program.shader_hash,
+	                           dispatch_buffer, dispatch_offset);
+	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline, std::span {&descriptor_stage, 1u});
+#if defined(ANYPS5_KYTY)
+	m_context.GetCommandScheduler().GetMasterSemaphore().NoteWork(m_context.GetCommandScheduler().CurrentTick(),
+	                                                              program.shader_hash);
+#endif
+	const auto vk_buffer        = buffer.Handle();
+	const bool has_storage_writes = HasStorageWrites(input_info, bindings, indirect_writes);
+	m_dispatch_chained            = false; // DEFER-REPLAY2: reset before each record
+	const bool chained            = std::exchange(m_dispatch_chained, false) && m_deferred_barrier;
+	if (!chained) {
+		if (has_storage_writes) {
+			ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+		}
+		vk::MemoryBarrier barrier {};
+		barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
+		barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
+		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics |
+		                              vk::PipelineStageFlagBits::eComputeShader |
+		                              vk::PipelineStageFlagBits::eTransfer,
+		                          vk::PipelineStageFlagBits::eDrawIndirect, {},
+		                          1, &barrier, 0, nullptr, 0, nullptr);
+	}
+	if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::NoteProgram(*input_info.stage.module);
+	pipeline.last_use = PipelineCache::UseClock();
+	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	m_context.NoteFirstGuestCommand(true);
+	// DEFER-REPLAY2: dep-block gate skipped (producer replay).
+	const auto op_ts_pair = OpTimestamps::Alloc(m_context.GetGraphics(), "dispatch-indirect",
+	                                          program.shader_hash,
+	                                          m_context.GetCommandScheduler().CurrentTick(),
+	                                          cpu_args ? args.x : 0u, cpu_args ? args.y : 0u,
+	                                          cpu_args ? args.z : 0u);
+	OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, false);
+	vk_buffer.dispatchIndirect(dispatch_buffer, dispatch_offset);
+	m_context.GetCommandScheduler().NotePm4Dispatch();
+	OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, true);
+	if (GpuBreadcrumbs::Enabled()) {
+		GpuBreadcrumbs::Entry entry {};
+		entry.kind       = GpuBreadcrumbs::Kind::Dispatch;
+		entry.tag        = "ComputeIndirect";
+		entry.tick       = m_context.GetCommandScheduler().CurrentTick();
+		entry.submission = GpuBreadcrumbs::LastSubmissionId();
+		entry.flags      = GpuBreadcrumbs::Flag::ComputePipeline | GpuBreadcrumbs::Flag::Indirect;
+		entry.flags |= input_info.async_compute ? GpuBreadcrumbs::Flag::AsyncCompute : 0u;
+		entry.flags |= pipeline.uses_push_descriptors ? GpuBreadcrumbs::Flag::PushDescriptors : 0u;
+		entry.flags |= program.info.uses_image_heap ? GpuBreadcrumbs::Flag::ImageHeap : 0u;
+		entry.shader[0] = program.shader_hash;
+		if (cpu_args) {
+			const auto limits = SafeWorkGroupArray(m_context.GetGraphics());
+			entry.dim[0] = std::min(args.x, limits[0]);
+			entry.dim[1] = std::min(args.y, limits[1]);
+			entry.dim[2] = std::min(args.z, limits[2]);
+		}
+		entry.instances = 1u;
+		GpuBreadcrumbs::Record(entry);
+	}
+	NoteLinkedDispatch(*input_info.stage.module, pipeline);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+	m_deferred_barrier       = true;
+	m_deferred_barrier_queue = m_guest_queue;
+	ResetBindings();
+	return true;
+}
+
+// DEFER-REPLAY2: live-match drop (see header decl). Erases retained
+// producer records with the same (kind, hash, module, sig) as the
+// triggering live dispatch; counted + throttled-logged.
+// DEFER-REPLAY3: cs_regs is the live dispatch's register snapshot
+// (DispatchDirect: cs_regs at the live-match site; DispatchIndirect-
+// Threads/Indirect likewise, verified in scope at all three sites).
+// DEFER3-FIX (M1): consumer kinds are now dropped here too (call sites in
+// the DispatchIndirectThreads / DispatchIndirect guest-execute else
+// branches). Span selection is per candidate (see below); (kind, hash,
+// module) equality is still required before any sig is computed.
+void RenderExecutor::DeferredReplayLiveMatchDrop(RetainedDispatchKind kind,
+                                                 const ShaderComputeInputInfo& input_info,
+                                                 const HW::ComputeShaderInfo& cs_regs, uint32_t mode, // DEFER-REPLAY3
+                                                 uint64_t args_addr, bool cpu_args,
+                                                 const vk::DispatchIndirectCommand& cpu_words,
+                                                 const std::array<uint32_t, 3>& groups) {
+	// DEFER-REPLAY2: cpu_args is part of the captured record but not of
+	// sig (capture mixes cpu words directly); kept for call symmetry.
+	(void)cpu_args;
+	if (!DeferredReplayEnabled() || DeferredReplayBudget() == 0 || m_retained_dispatches.empty()) return;
+	if (input_info.stage.module == nullptr || input_info.stage.resources == nullptr) return;
+	const uint64_t shader_hash = input_info.stage.module->info.shader_hash;
+	const uint64_t module_id   = input_info.stage.module->id;
+	// DEFER1-FIX (M1): shared sig, recomputed per key-matching candidate.
+	// DEFER-REPLAY3: cs_regs components (data_addr, user_sgpr, num_thread,
+	// tg_size_en, sgpr words) are now passed genuinely live (the widened
+	// parameter), as are the input_info-mirrored components
+	// (threads_num/tg_size_en/workgroup_register); (kind, hash, module)
+	// equality is still required before the sig is even computed.
+	// DEFER3-FIX (M1): per-candidate span selection. Producer candidates:
+	// dep_ranges recomputed live (genuine, as before) and blocked_by empty
+	// (always empty at producer capture). Consumer candidates: the
+	// CANDIDATE's own stored dep_ranges/blocked_by -- those are exactly
+	// the spans mixed into its capture sig, and recomputing them live
+	// would be wrong (blocked_by is a snapshot of the skipped-key
+	// registry at capture and may since have shrunk; a live recompute
+	// could never reproduce the capture sig). The live producer span is
+	// computed only for producer calls, so a consumer call neither pays
+	// it nor clobbers the thread_local ranges buffer. Span validity: no
+	// Producer/ConsumerRangesOfStage call intervenes inside the loop;
+	// consumer spans point into the candidate record and are consumed
+	// synchronously by the sig mix before any erase in this iteration
+	// (the record reference is reacquired every iteration).
+	const bool call_is_consumer = kind == RetainedDispatchKind::ConsumerIndirectThreads ||
+	                              kind == RetainedDispatchKind::ConsumerIndirect; // DEFER3-FIX (M1)
+	const std::span<const std::pair<uint64_t, uint64_t>> producer_dep_ranges =
+	    call_is_consumer ? std::span<const std::pair<uint64_t, uint64_t>> {}
+	                     : ProducerRangesOfStage(m_context, input_info.stage); // DEFER3-FIX (M1)
+	auto& counters = DeferredReplayStats();
+	for (size_t index = 0; index < m_retained_dispatches.size();) {
+		const RetainedDispatch& record = m_retained_dispatches[index];
+		const bool              candidate_is_consumer =
+		    record.kind == RetainedDispatchKind::ConsumerIndirectThreads ||
+		    record.kind == RetainedDispatchKind::ConsumerIndirect; // DEFER3-FIX (M1)
+		const uint64_t sig = (record.kind == kind && record.shader_hash == shader_hash &&
+		                      record.module_id == module_id)
+		                         ? DeferredReplayComputeSig(
+		                               kind, shader_hash, module_id, *input_info.stage.resources, input_info,
+		                               &cs_regs, groups, mode, args_addr, // DEFER-REPLAY3: live cs_regs
+		                               cpu_words,
+		                               candidate_is_consumer
+		                                   ? std::span<const std::pair<uint64_t, uint64_t>> {record.dep_ranges.data(),
+		                                                                                    record.dep_ranges.size()}
+		                                   : producer_dep_ranges, // DEFER3-FIX (M1)
+		                               candidate_is_consumer
+		                                   ? std::span<const std::pair<uint64_t, uint64_t>> {record.blocked_by.data(),
+		                                                                                    record.blocked_by.size()}
+		                                   : std::span<const std::pair<uint64_t, uint64_t>> {}) // DEFER3-FIX (M1)
+		                         : 0;
+		if (record.kind == kind && record.shader_hash == shader_hash && record.module_id == module_id &&
+		    record.sig_hash == sig) {
+			const uint64_t seq       = record.seq;
+			const uint64_t est_bytes = record.est_bytes;
+			m_retained_dispatches.erase(m_retained_dispatches.begin() + static_cast<std::ptrdiff_t>(index));
+			counters.bytes_live.fetch_sub(est_bytes, std::memory_order_relaxed);
+			const uint64_t n = counters.live_match_dropped.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (n <= 16 || n % 64 == 0) {
+				LOGF("[kyty-defer-replay] live-match-drop kind=%s shader=0x%016llx module=0x%016llx seq=%llu "
+				     "sig=0x%016llx dropped=%llu live_records=%zu\n",
+				     DeferredReplayKindName(kind), static_cast<unsigned long long>(shader_hash),
+				     static_cast<unsigned long long>(module_id), static_cast<unsigned long long>(seq),
+				     static_cast<unsigned long long>(sig), static_cast<unsigned long long>(n),
+				     m_retained_dispatches.size());
+			}
+			continue;
+		}
+		++index;
+	}
+}
+
+// DEFER-REPLAY2: producer replay pass (step 2). Runs at most once per
+// Dispatch* entry call (hooks above); the in-pass flag also blocks any
+// recursive trigger from replay recording.
+// DEFER-REPLAY3: consumers execute in this same pass, interleaved with
+// producers in global seq order, iff KYTY_DEFERRED_REPLAY_CONSUMERS=1
+// and the record's deps_satisfied latch is set (all blocked_by producer
+// keys replayed-confirmed). When the consumers env is off this pass is
+// exactly step 2: consumers are TTL-swept only, never latched,
+// dep-expire-swept, or executed. Name retained (header scope).
+void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
+	if (!DeferredReplayEnabled() || m_deferred_replay_in_pass || m_retained_dispatches.empty()) return;
+	if (CommandScheduler::InDeferredOperation()) return;
+	const size_t budget = DeferredReplayBudget();
+	if (budget == 0) return; // capture-only (step-1 validation mode)
+	m_deferred_replay_in_pass = true;
+	struct PassGuard { // DEFER-REPLAY2
+		bool& flag;
+		~PassGuard() { flag = false; }
+	} guard {m_deferred_replay_in_pass};
+	auto& counters = DeferredReplayStats();
+	const auto is_producer = [](RetainedDispatchKind kind) {
+		return kind == RetainedDispatchKind::ProducerDirect ||
+		       kind == RetainedDispatchKind::ProducerIndirectThreads ||
+		       kind == RetainedDispatchKind::ProducerIndirect;
+	};
+	// DEFER-REPLAY3: consumer execution gate (same env as capture).
+	const bool consumers_enabled = DeferredReplayConsumersEnabled(); // DEFER-REPLAY3
+	// DEFER2-FIX (M1): keys with any drop/expiry THIS pass. Confirmation
+	// (NoteProducerReplayed) for such a key is skipped even when the
+	// success+drop mix leaves no records for the key (the group check
+	// alone missed exactly that hole). Pass-local; requeues never mark.
+	std::vector<std::pair<uint64_t, uint64_t>> dropped_or_expired_keys; // DEFER2-FIX (M1)
+	const auto mark_dropped_or_expired = [&](uint64_t hash, uint64_t module_id) {
+		const std::pair key {hash, module_id};
+		if (std::ranges::find(dropped_or_expired_keys, key) == dropped_or_expired_keys.end()) {
+			dropped_or_expired_keys.push_back(key);
+		}
+	};
+	const auto key_dropped_or_expired = [&](uint64_t hash, uint64_t module_id) {
+		const std::pair key {hash, module_id};
+		return std::ranges::find(dropped_or_expired_keys, key) != dropped_or_expired_keys.end();
+	};
+	// DEFER2-FIX (M5): re-locate a record by its capture seq (store size
+	// as the not-found sentinel; recomputed per call).
+	const auto find_by_seq = [&](uint64_t wanted) {
+		for (size_t at = 0; at < m_retained_dispatches.size(); ++at) {
+			if (m_retained_dispatches[at].seq == wanted) return at;
+		}
+		return m_retained_dispatches.size();
+	};
+	// TTL sweep at pass start: ALL records (producer + consumer), frames.
+	{
+		const uint64_t cur_frame = static_cast<uint64_t>(m_context.GetGpu().GetFrameNum());
+		const uint64_t max_age   = DeferredReplayMaxAgeFrames();
+		for (auto it = m_retained_dispatches.begin(); it != m_retained_dispatches.end();) {
+			if (cur_frame > it->capture_frame + max_age) {
+				const uint64_t seq           = it->seq;
+				const uint64_t hash          = it->shader_hash;
+				const uint64_t module_id     = it->module_id;
+				const auto     kind          = it->kind;
+				const uint64_t est_bytes     = it->est_bytes;
+				const uint64_t capture_frame = it->capture_frame;
+				it = m_retained_dispatches.erase(it);
+				counters.bytes_live.fetch_sub(est_bytes, std::memory_order_relaxed);
+				mark_dropped_or_expired(hash, module_id); // DEFER2-FIX (M1)
+				const uint64_t n = counters.expired.fetch_add(1, std::memory_order_relaxed) + 1;
+				if (n <= 16 || n % 64 == 0) {
+					LOGF("[kyty-defer-replay] replay-expired kind=%s shader=0x%016llx module=0x%016llx seq=%llu "
+					     "capture_frame=%llu cur_frame=%llu max_age=%llu expired=%llu live_records=%zu\n",
+					     DeferredReplayKindName(kind), static_cast<unsigned long long>(hash),
+					     static_cast<unsigned long long>(module_id), static_cast<unsigned long long>(seq),
+					     static_cast<unsigned long long>(capture_frame),
+					     static_cast<unsigned long long>(cur_frame),
+					     static_cast<unsigned long long>(max_age), static_cast<unsigned long long>(n),
+					     m_retained_dispatches.size());
+				}
+				continue;
+			}
+			++it;
+		}
+	}
+	if (m_retained_dispatches.empty()) return;
+	// Grants: exactly one TakeReadyDeferredProducers call per pass.
+	const auto grants = m_context.GetPipelineCache().TakeReadyDeferredProducers(budget);
+	// DEFER3-FIX (MINOR-2): grant_matches / grant_matches_key below are
+	// intentionally hand-rolled rather than PipelineCache::
+	// DeferredProducerMatches -- that helper is declared in PipelineCache's
+	// private section (pipelineCache.h: private from line ~1162, decl at
+	// ~1237) and PipelineCache declares no RenderExecutor friend, so it is
+	// not callable from this TU; making it public would require editing
+	// pipelineCache.h, outside this workstream's ownership. The divergence
+	// is nil-by-construction and documented here precisely: this predicate
+	// is exactly DeferredProducerMatches(entry=<record/key>, query=<grant>)
+	// -- a zero grant axis wildcards only that axis, and a both-zero grant
+	// matches nothing. (Argument order matters: with entry=<grant> the
+	// shared helper would NOT be equivalent, because stored zero axes are
+	// then treated as concrete ids that a non-zero query rejects.)
+	const auto grant_matches = [](const PipelineCache::DeferredProducer& grant, const RetainedDispatch& record) { // DEFER3-FIX (MINOR-2): see above
+		if (grant.shader_hash == 0 && grant.module_id == 0) return false;
+		if (grant.shader_hash != 0 && grant.shader_hash != record.shader_hash) return false;
+		if (grant.module_id != 0 && grant.module_id != record.module_id) return false;
+		return true;
+	};
+	bool any_ready = false;
+	for (const auto& grant: grants) {
+		if (grant.state == PipelineCache::DeferredProducerState::ReadyToReplay) any_ready = true;
+	}
+	// DEFER-REPLAY3 helpers (pass-local lambdas; store/min counters are the
+	// only state). Latch rule (DEFER3-FIX B1b/M2): deps_satisfied is set
+	// iff blocked_by is non-empty, every blocked key other than the
+	// entry's own key is CURRENTLY in confirmed_producer_keys
+	// (NoteProducerReplayed success earlier this pass or previously,
+	// minus B1a producer-recapture invalidations and MINOR-1 cap
+	// flushes -- membership is a current condition, not a historical
+	// one; DEFER3-FIX3: the own key is exempt from this confirmed test,
+	// see the self-exclusion note below), NO producer-kind record for
+	// any blocked key remains in the store, and NO retained record of
+	// ANY kind other than
+	// self with seq < this entry's seq exists for any blocked key
+	// (earlier_record_for_key_exists below). The unconditional earlier
+	// "never garbage" claim is withdrawn: a same-key producer re-skipped
+	// after an earlier confirmation blocks latching/execution until that
+	// new group also confirms, which orders retained records correctly,
+	// but see the M3 residual below for live (non-retained) producers.
+	// The seq guard subsumes the role-blind bypass: an intermediate
+	// consumer-kind record for a blocked key (seq earlier than the
+	// downstream consumer) blocks the downstream consumer until the
+	// intermediate drains in this pass's seq-ordered scan -- the old
+	// producer-only store check missed consumer-kind records entirely.
+	// Self-exclusion (DEFER3-FIX3): the strict seq < excludes self from
+	// the earlier-record guard, and latch_eval / the exec re-check skip
+	// ONLY the key_confirmed test for the entry's own key (B1a capture
+	// invalidation erases own-key confirmation, and the only possible
+	// confirmer may be consumer-kind, so requiring it would be circular:
+	// confirm needs consumer execution, execution needs latch). The own
+	// key is still subject to producer_record_exists (satisfied when no
+	// producer record for it remains) and to earlier_record_for_key_exists
+	// (an earlier OTHER record for the own key still blocks).
+	// M3 residual (known, not fixed here): ordering is over RETAINED
+	// records only. A guest-later producer for a blocked key that
+	// executes LIVE before this pass (pipeline present, no retained
+	// record, no MaybeRetainDispatch call and hence no B1a invalidation)
+	// cannot be ordered against by either guard; a consumer latched on
+	// an earlier generation's confirmation may then execute after newer
+	// live data with no retained-record ordering proof. Ordering against
+	// live executions would need a live-execution invalidation hook at
+	// the dispatch sites (out of scope for this fix).
+	// Confirmations are evaluated incrementally in the loop below
+	// (step-2 end-of-loop timing would miss same-pass consumers).
+	const auto is_consumer = [](RetainedDispatchKind kind) { // DEFER-REPLAY3
+		return kind == RetainedDispatchKind::ConsumerIndirectThreads ||
+		       kind == RetainedDispatchKind::ConsumerIndirect;
+	};
+	const auto key_confirmed = [&counters](uint64_t hash, uint64_t module_id) { // DEFER3-FIX (MINOR-1): set lookup
+		return DeferredKeyConfirmed(counters, hash, module_id);
+	};
+	const auto producer_record_exists = [&](uint64_t hash, uint64_t module_id) {
+		for (const auto& entry: m_retained_dispatches) {
+			if (is_producer(entry.kind) && entry.shader_hash == hash &&
+			    entry.module_id == module_id) {
+				return true;
+			}
+		}
+		return false;
+	};
+	// DEFER3-FIX (M2): seq-scoped any-kind guard. True iff any retained
+	// record != self (seqs are unique per capture; strict < excludes the
+	// entry itself, whose seq == before_seq) with seq < before_seq exists
+	// for (hash,module). Kind-blind by design: producer AND consumer
+	// records block. Used only in latch_eval + the consumer execution
+	// re-check; dep-expiry, group confirmation and the DEFER2-FIX B3
+	// producer-readiness check keep their existing producer-only helpers.
+	const auto earlier_record_for_key_exists = [&](uint64_t hash, uint64_t module_id, uint64_t before_seq) {
+		for (const auto& entry: m_retained_dispatches) {
+			if (entry.seq < before_seq && entry.shader_hash == hash && entry.module_id == module_id) {
+				return true;
+			}
+		}
+		return false;
+	};
+	const auto consumer_record_exists = [&](uint64_t hash, uint64_t module_id) { // DEFER-REPLAY3
+		for (const auto& entry: m_retained_dispatches) {
+			if (is_consumer(entry.kind) && entry.shader_hash == hash &&
+			    entry.module_id == module_id) {
+				return true;
+			}
+		}
+		return false;
+	};
+	const auto latch_eval = [&](const RetainedDispatch& entry) {
+		if (entry.deps_satisfied || entry.blocked_by.empty()) return false;
+		for (const auto& [b_hash, b_module]: entry.blocked_by) {
+			// DEFER3-FIX3: skip ONLY the confirmed test for the entry's own
+			// key (entry.shader_hash/entry.module_id); producer-record and
+			// earlier-record checks below still apply to the own key.
+			if (!(b_hash == entry.shader_hash && b_module == entry.module_id) &&
+			    !key_confirmed(b_hash, b_module)) return false; // DEFER3-FIX (B1b)
+			if (producer_record_exists(b_hash, b_module)) return false;
+			if (earlier_record_for_key_exists(b_hash, b_module, entry.seq)) return false; // DEFER3-FIX (M2)
+		}
+		return true;
+	};
+	const auto try_latch_consumers = [&]() {
+		for (auto& entry: m_retained_dispatches) {
+			if (!is_consumer(entry.kind) || !latch_eval(entry)) continue;
+			const auto     kind      = entry.kind;
+			const uint64_t hash      = entry.shader_hash;
+			const uint64_t module_id = entry.module_id;
+			const uint64_t seq       = entry.seq;
+			const size_t   blocked_n = entry.blocked_by.size();
+			entry.deps_satisfied     = true;
+			const uint64_t n =
+			    counters.consumer_deps_satisfied.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (n <= 16 || n % 64 == 0) {
+				LOGF("[kyty-defer-replay] consumer-deps-satisfied kind=%s shader=0x%016llx module=0x%016llx "
+				     "seq=%llu blocked_by=%zu satisfied=%llu live_records=%zu\n",
+				     DeferredReplayKindName(kind), static_cast<unsigned long long>(hash),
+				     static_cast<unsigned long long>(module_id), static_cast<unsigned long long>(seq),
+				     blocked_n, static_cast<unsigned long long>(n), m_retained_dispatches.size());
+			}
+		}
+	};
+	const auto grant_matches_key = [](const PipelineCache::DeferredProducer& grant, uint64_t hash,
+	                                  uint64_t module_id) { // DEFER-REPLAY3; DEFER3-FIX (MINOR-2): same equivalence/divergence as grant_matches above (entry=<hash,module_id>, query=<grant>)
+		if (grant.shader_hash == 0 && grant.module_id == 0) return false;
+		if (grant.shader_hash != 0 && grant.shader_hash != hash) return false;
+		if (grant.module_id != 0 && grant.module_id != module_id) return false;
+		return true;
+	};
+	if (consumers_enabled) { // DEFER-REPLAY3
+		// Latch consumers confirmed in earlier passes / captured after
+		// their producers confirmed (blocked_by still stamped live).
+		try_latch_consumers();
+		// Dep-expiry sweep (spec section 4 default): drop a non-latched
+		// consumer when any blocked_by key is absent from ALL of:
+		// confirmed set, producer records in store, this pass's grants
+		// (any state, PendingCompile or ReadyToReplay), and the live
+		// skipped-range keys intersecting dep_ranges (fallback query,
+		// fetched lazily once per consumer; it resolves the frame key
+		// via BeginSyncFrameWait like the other queries). Confirmed
+		// keys are exempt (partial progress must not look expired).
+		// Residual false-drop: a deferred entry live but beyond this
+		// pass's grant budget AND its skipped ranges pruned reads as
+		// expired -- conservative direction (drop, never replay). A
+		// consumer with empty blocked_by never expires here (TTL only).
+		for (size_t index = 0; index < m_retained_dispatches.size();) {
+			RetainedDispatch& entry = m_retained_dispatches[index];
+			if (!is_consumer(entry.kind) || entry.deps_satisfied) {
+				++index;
+				continue;
+			}
+			bool                                          dep_expired = false;
+			std::pair<uint64_t, uint64_t>                 expired_key {0, 0};
+			std::vector<std::pair<uint64_t, uint64_t>>    live_keys;
+			bool                                          live_fetched = false;
+			for (const auto& [b_hash, b_module]: entry.blocked_by) {
+				if (key_confirmed(b_hash, b_module)) continue;
+				if (producer_record_exists(b_hash, b_module)) continue;
+				bool granted = false;
+				for (const auto& grant: grants) {
+					if (grant_matches_key(grant, b_hash, b_module)) {
+						granted = true;
+						break;
+					}
+				}
+				if (granted) continue;
+				if (!live_fetched) {
+					live_keys     = m_context.GetPipelineCache().SkippedProducerKeysIntersecting(
+					    entry.dep_ranges);
+					live_fetched = true;
+				}
+				const std::pair key {b_hash, b_module};
+				if (std::find(live_keys.begin(), live_keys.end(), key) != live_keys.end()) {
+					continue;
+				}
+				dep_expired = true;
+				expired_key = key;
+				break;
+			}
+			if (!dep_expired) {
+				++index;
+				continue;
+			}
+			const auto     kind      = entry.kind;
+			const uint64_t hash      = entry.shader_hash;
+			const uint64_t module_id = entry.module_id;
+			const uint64_t seq       = entry.seq;
+			const uint64_t est_bytes = entry.est_bytes;
+			m_retained_dispatches.erase(m_retained_dispatches.begin() +
+			                            static_cast<std::ptrdiff_t>(index));
+			counters.bytes_live.fetch_sub(est_bytes, std::memory_order_relaxed);
+			mark_dropped_or_expired(hash, module_id); // DEFER2-FIX (M1)
+			const uint64_t n = counters.consumer_dep_expired.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (n <= 16 || n % 64 == 0) {
+				LOGF("[kyty-defer-replay] consumer-dep-expired kind=%s shader=0x%016llx module=0x%016llx "
+				     "seq=%llu blocked_shader=0x%016llx blocked_module=0x%016llx dep_expired=%llu "
+				     "live_records=%zu\n",
+				     DeferredReplayKindName(kind), static_cast<unsigned long long>(hash),
+				     static_cast<unsigned long long>(module_id), static_cast<unsigned long long>(seq),
+				     static_cast<unsigned long long>(expired_key.first),
+				     static_cast<unsigned long long>(expired_key.second),
+				     static_cast<unsigned long long>(n), m_retained_dispatches.size());
+			}
+		}
+		if (m_retained_dispatches.empty()) return;
+	}
+	bool any_latched_consumer = false; // DEFER-REPLAY3
+	if (consumers_enabled) {
+		for (const auto& entry: m_retained_dispatches) {
+			if (is_consumer(entry.kind) && entry.deps_satisfied) {
+				any_latched_consumer = true;
+				break;
+			}
+		}
+	}
+	if (!any_ready && !any_latched_consumer) return; // DEFER-REPLAY3: latched consumers need no grant
+	// DEFER2-FIX (M2): budget counts EXECUTIONS + validation drops (producer
+	// and consumer validation drops alike); requeues (pipeline-absent,
+	// stale-inputs, consumer tail keeps) are free. DEFER-REPLAY3 counted
+	// successes only -- deviating per review so a pass full of drops cannot
+	// also consume the whole execution budget unbounded.
+	size_t records_done = 0; // DEFER2-FIX (M2): executed-or-dropped this pass
+	// DEFER-REPLAY3: single seq-ordered scan (deque is capture order =
+	// ascending seq): producers and latched consumers interleave by seq,
+	// so a consumer whose producers confirmed earlier in THIS pass is
+	// reached -- latched incrementally below -- later in the same scan
+	// if budget remains, and never before its producers in stream order.
+	for (size_t index = 0; index < m_retained_dispatches.size();) {
+		if (records_done >= budget) break; // DEFER2-FIX (M2): executions+drops cap
+		// DEFER2-FIX (M5): pointer (not reference) so it can be re-located by
+		// seq after TryGetComputePipeline / a tail, below.
+		RetainedDispatch* record = &m_retained_dispatches[index];
+		const bool        consumer = is_consumer(record->kind); // DEFER-REPLAY3
+		if (consumer) {
+			if (!consumers_enabled || !record->deps_satisfied) { // DEFER-REPLAY3
+				++index;
+				continue;
+			}
+			// Execution re-check (defense-in-depth for already-latched
+			// records): a producer for a blocked key captured after
+			// latching (re-skip) blocks this pass (safe direction).
+			// DEFER3-FIX (B1b): every blocked key other than this record's
+			// own key must be CURRENTLY confirmed (a producer recapture
+			// erased it, or a MINOR-1 cap flush cleared it) --
+			// deps_satisfied alone is not sufficient. DEFER3-FIX3: the
+			// own key is exempt from the confirmed test only (mirroring
+			// latch_eval); producer-record and earlier-record checks
+			// below still apply to it.
+			// DEFER3-FIX (M2): an any-kind retained record for a blocked
+			// key with seq < this record's seq also blocks (intermediate
+			// consumer-kind records included; self excluded by strict <).
+			bool blocked_pending = false;
+			for (const auto& [b_hash, b_module]: record->blocked_by) {
+				// DEFER3-FIX3: skip ONLY the confirmed test for this
+				// record's own key (mirroring latch_eval); the
+				// producer-record and earlier-record checks below
+				// still apply to the own key.
+				if (!(b_hash == record->shader_hash && b_module == record->module_id) &&
+				    !key_confirmed(b_hash, b_module)) { // DEFER3-FIX (B1b)
+					blocked_pending = true;
+					break;
+				}
+				if (producer_record_exists(b_hash, b_module)) {
+					blocked_pending = true;
+					break;
+				}
+				if (earlier_record_for_key_exists(b_hash, b_module, record->seq)) { // DEFER3-FIX (M2)
+					blocked_pending = true;
+					break;
+				}
+			}
+			if (blocked_pending) {
+				++index;
+				continue;
+			}
+		} else {
+			bool eligible = false;
+			for (const auto& grant: grants) {
+				if (grant.state == PipelineCache::DeferredProducerState::ReadyToReplay &&
+				    grant_matches(grant, *record)) {
+					eligible = true;
+					break;
+				}
+			}
+			if (!eligible) {
+				++index;
+				continue;
+			}
+		}
+		const auto     kind      = record->kind;
+		const uint64_t hash      = record->shader_hash;
+		const uint64_t module_id = record->module_id;
+		const uint64_t seq       = record->seq;
+		const uint64_t est_bytes = record->est_bytes;
+		const auto erase_at = [&](size_t at) {
+			m_retained_dispatches.erase(m_retained_dispatches.begin() + static_cast<std::ptrdiff_t>(at));
+			counters.bytes_live.fetch_sub(est_bytes, std::memory_order_relaxed);
+		};
+		auto log_outcome = [&](std::atomic<uint64_t>& counter, const char* /*tag*/) {
+			return counter.fetch_add(1, std::memory_order_relaxed) + 1;
+		};
+		if (record->module == nullptr || record->input_info.stage.module == nullptr ||
+		    record->input_info.stage.resources == nullptr) {
+			record->attempts++;
+			// DEFER2-FIX (B1/B2): validation-type failure drops for BOTH
+			// kinds (a null module can never become executable; keeping
+			// it only deferred the inevitable TTL expiry). Consumer
+			// latch/ordering semantics are untouched; consumer TAIL
+			// failures still keep the record (DEFER-REPLAY3, below).
+			erase_at(index);
+			mark_dropped_or_expired(hash, module_id); // DEFER2-FIX (M1)
+			records_done++;                           // DEFER2-FIX (M2)
+			const uint64_t n = log_outcome(counters.dropped_validation, "dropped-validation");
+			if (n <= 16 || n % 64 == 0) {
+				LOGF("[kyty-defer-replay] dropped-validation kind=%s shader=0x%016llx module=0x%016llx seq=%llu "
+				     "reason=null-module dropped=%llu live_records=%zu\n",
+				     DeferredReplayKindName(kind), static_cast<unsigned long long>(hash),
+				     static_cast<unsigned long long>(module_id), static_cast<unsigned long long>(seq),
+				     static_cast<unsigned long long>(n), m_retained_dispatches.size());
+			}
+			continue;
+		}
+		auto* compiled = m_context.GetPipelineCache().TryGetComputePipeline(record->input_info);
+		// DEFER2-FIX (M5): re-locate by captured seq after the pipeline
+		// probe (the probe may have shifted/erased store elements); if
+		// the record is gone, skip it and its erase accounting entirely.
+		{
+			const size_t probed_at = find_by_seq(seq);
+			if (probed_at >= m_retained_dispatches.size()) {
+				index = std::min(index, m_retained_dispatches.size());
+				continue;
+			}
+			index  = probed_at;
+			record = &m_retained_dispatches[index];
+		}
+		if (compiled == nullptr) { // pipeline absent: requeue (keep, attempts++)
+			record->attempts++;
+			const uint64_t n = log_outcome(counters.requeued, "requeue");
+			if (n <= 16 || n % 64 == 0) {
+				LOGF("[kyty-defer-replay] requeue kind=%s shader=0x%016llx module=0x%016llx seq=%llu "
+				     "reason=pipeline-absent attempts=%u requeued=%llu live_records=%zu\n",
+				     DeferredReplayKindName(kind), static_cast<unsigned long long>(hash),
+				     static_cast<unsigned long long>(module_id), static_cast<unsigned long long>(seq),
+				     record->attempts, static_cast<unsigned long long>(n), m_retained_dispatches.size());
+			}
+			++index;
+			continue;
+		}
+		// DEFER2-FIX (B3): producer input-readiness, before the tail.
+		// record.dep_ranges (stored at capture: buffers+DMA+extended) is
+		// the conservative input set. Intersecting OTHER producers'
+		// live skipped ranges must be satisfied -- key confirmed
+		// (this pass or earlier, confirmed_producer_keys) AND no
+		// producer record for the key remains (staleness guard, as in
+		// latch_eval) -- or this record REQUEUES (kept, attempts++,
+		// budget-free). The producer's own key is excluded: its capture
+		// sites registered its own ranges, so self-intersection is
+		// expected, not a stale input. inputs_tainted (any OTHER key
+		// intersected at execution time) drives the post-tail taint
+		// note below, mirroring live taint (which likewise sees other
+		// producers' ranges; the live dispatch is not self-registered).
+		// Consumers keep their REPLAY-3 latch gate unchanged.
+		bool                                     inputs_tainted = false; // DEFER2-FIX (B3)
+		std::vector<std::pair<uint64_t, uint64_t>> output_ranges;      // DEFER2-FIX (B3): taint ranges (record erased later)
+		if (!consumer) {                                               // DEFER2-FIX (B3)
+			const auto intersecting =
+			    m_context.GetPipelineCache().SkippedProducerKeysIntersecting(record->dep_ranges);
+			bool blocked = false;
+			for (const auto& key: intersecting) {
+				if (key.first == hash && key.second == module_id) continue;
+				inputs_tainted = true;
+				const bool satisfied = key_confirmed(key.first, key.second) &&
+				                       !producer_record_exists(key.first, key.second);
+				if (!satisfied) blocked = true;
+			}
+			if (blocked) {
+				record->attempts++;
+				const uint64_t n = log_outcome(counters.requeued, "requeue");
+				if (n <= 16 || n % 64 == 0) {
+					LOGF("[kyty-defer-replay] requeue kind=%s shader=0x%016llx module=0x%016llx seq=%llu "
+					     "reason=stale-inputs attempts=%u requeued=%llu live_records=%zu\n",
+					     DeferredReplayKindName(kind), static_cast<unsigned long long>(hash),
+					     static_cast<unsigned long long>(module_id), static_cast<unsigned long long>(seq),
+					     record->attempts, static_cast<unsigned long long>(n), m_retained_dispatches.size());
+				}
+				++index;
+				continue;
+			}
+			output_ranges = record->dep_ranges;
+		}
+		if (!DeferredReplayValidateRecord(m_context, *record)) {
+			record->attempts++;
+			// DEFER2-FIX (B1/B2): validation failure drops for BOTH kinds
+			// (see the null-module branch). Consumer tail failures still
+			// keep the record (DEFER-REPLAY3, below).
+			erase_at(index);
+			mark_dropped_or_expired(hash, module_id); // DEFER2-FIX (M1)
+			records_done++;                           // DEFER2-FIX (M2)
+			const uint64_t n = log_outcome(counters.dropped_validation, "dropped-validation");
+			if (n <= 16 || n % 64 == 0) {
+				LOGF("[kyty-defer-replay] dropped-validation kind=%s shader=0x%016llx module=0x%016llx seq=%llu "
+				     "reason=validate dropped=%llu live_records=%zu\n",
+				     DeferredReplayKindName(kind), static_cast<unsigned long long>(hash),
+				     static_cast<unsigned long long>(module_id), static_cast<unsigned long long>(seq),
+				     static_cast<unsigned long long>(n), m_retained_dispatches.size());
+			}
+			continue;
+		}
+		bool recorded = false;
+		switch (kind) {
+			case RetainedDispatchKind::ProducerDirect:
+				recorded = DeferredReplayRecordDirect(buffer, *record, *compiled);
+				break;
+			case RetainedDispatchKind::ProducerIndirectThreads:
+				recorded = DeferredReplayRecordIndirectThreads(buffer, *record, *compiled);
+				break;
+			case RetainedDispatchKind::ProducerIndirect:
+				recorded = DeferredReplayRecordIndirect(buffer, *record, *compiled);
+				break;
+			// DEFER-REPLAY3: consumers reuse the SAME dedicated tails
+			// (captured snapshot/input_info/cs_regs; CPU-args words from
+			// the record, GPU-args read live in-buffer after the
+			// producer replay earlier in this stream -- the Indirect
+			// tail's m_dispatch_chained=false reset + indirect-arg
+			// barrier and the IndirectThreads clamp pass's leading
+			// barrier order the live read after producer writes).
+			case RetainedDispatchKind::ConsumerIndirectThreads: // DEFER-REPLAY3
+				recorded = DeferredReplayRecordIndirectThreads(buffer, *record, *compiled);
+				break;
+			case RetainedDispatchKind::ConsumerIndirect: // DEFER-REPLAY3
+				recorded = DeferredReplayRecordIndirect(buffer, *record, *compiled);
+				break;
+			default:
+				break;
+		}
+		// DEFER2-FIX (M5): re-locate by seq after the tail; never deref the
+		// pre-tail pointer again. If the record is gone, skip its erase
+		// accounting (whoever removed it already did the bytes accounting).
+		const size_t tail_at           = find_by_seq(seq);
+		const bool   found_after_tail  = tail_at < m_retained_dispatches.size();
+		if (!recorded) {
+			if (!found_after_tail) {
+				index = std::min(index, m_retained_dispatches.size());
+				continue;
+			}
+			m_retained_dispatches[tail_at].attempts++;
+			if (consumer) { // DEFER-REPLAY3: consumer tail failure keeps record (TTL bounds)
+				index = tail_at + 1;
+				continue;
+			}
+			erase_at(tail_at);
+			mark_dropped_or_expired(hash, module_id); // DEFER2-FIX (M1)
+			records_done++;                           // DEFER2-FIX (M2)
+			const uint64_t n = log_outcome(counters.dropped_validation, "dropped-validation");
+			if (n <= 16 || n % 64 == 0) {
+				LOGF("[kyty-defer-replay] dropped-validation kind=%s shader=0x%016llx module=0x%016llx seq=%llu "
+				     "reason=tail dropped=%llu live_records=%zu\n",
+				     DeferredReplayKindName(kind), static_cast<unsigned long long>(hash),
+				     static_cast<unsigned long long>(module_id), static_cast<unsigned long long>(seq),
+				     static_cast<unsigned long long>(n), m_retained_dispatches.size());
+			}
+			index = tail_at; // next record shifted into this slot
+			continue;
+		}
+		// DEFER2-FIX (B3): taint outputs after a successful producer tail
+		// when its inputs intersected other producers' skipped ranges at
+		// execution time (inputs_tainted, computed pre-tail above) --
+		// exactly as live taint notes the executing dispatch's ranges
+		// under its own key. Outputs are the stored ProducerRangesOfStage
+		// ranges live producer-skip registration uses (record.dep_ranges
+		// copy). Consumers are not tainted here (REPLAY-3 semantics kept).
+		if (!consumer && inputs_tainted) { // DEFER2-FIX (B3)
+			// DEFER3-FIX2 (MAJOR-2b): own-key invalidation immediately before
+			// the taint registration (this record's outputs are now
+			// skipped/tainted, so any prior confirmation of its key is stale).
+			// `counters` is the pass-local DeferredReplayStats() reference.
+			DeferredKeyInvalidate(counters, hash, module_id); // DEFER3-FIX2 (MAJOR-2b)
+			m_context.GetPipelineCache().NoteProducerSkipped(output_ranges, hash, module_id);
+		}
+		if (found_after_tail) {
+			erase_at(tail_at);
+			index = tail_at; // next record shifted into this slot
+		} else {
+			index = std::min(index, m_retained_dispatches.size());
+		}
+		records_done++; // DEFER2-FIX (M2): executed-or-dropped budget
+		if (consumer) { // DEFER-REPLAY3: consumer success + group confirmation
+			const uint64_t n = counters.consumer_replayed.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (n <= 16 || n % 64 == 0) {
+				LOGF("[kyty-defer-replay] consumer-replayed kind=%s shader=0x%016llx module=0x%016llx seq=%llu "
+				     "consumer_replayed=%llu deps_satisfied=%llu dep_expired=%llu live_records=%zu\n",
+				     DeferredReplayKindName(kind), static_cast<unsigned long long>(hash),
+				     static_cast<unsigned long long>(module_id), static_cast<unsigned long long>(seq),
+				     static_cast<unsigned long long>(n),
+				     static_cast<unsigned long long>(
+				         counters.consumer_deps_satisfied.load(std::memory_order_relaxed)),
+				     static_cast<unsigned long long>(
+				         counters.consumer_dep_expired.load(std::memory_order_relaxed)),
+				     m_retained_dispatches.size());
+			}
+			// Group confirmation: only when ALL consumer records for this
+			// (hash,module) are gone (partial groups defer). Exact-key
+			// NoteProducerReplayed releases the taint-created deferred
+			// entry + skipped ranges for the consumer's own key; success
+			// also feeds the latch set (downstream consumers blocked by
+			// this key observe it exactly like a producer key).
+			// DEFER2-FIX (M1): a key with any drop/expiry this pass never
+			// confirms, even when this success emptied the group.
+			if (!consumer_record_exists(hash, module_id) && !key_dropped_or_expired(hash, module_id)) {
+				const uint32_t erased =
+				    m_context.GetPipelineCache().NoteProducerReplayed(hash, module_id);
+				if (erased == 0) {
+					const uint64_t on =
+					    counters.orphaned.fetch_add(1, std::memory_order_relaxed) + 1;
+					if (on <= 16 || on % 64 == 0) {
+						LOGF("[kyty-defer-replay] consumer-orphaned kind=%s shader=0x%016llx module=0x%016llx "
+						     "seq=%llu reason=no-deferred-entry orphaned=%llu live_records=%zu\n",
+						     DeferredReplayKindName(kind), static_cast<unsigned long long>(hash),
+						     static_cast<unsigned long long>(module_id),
+						     static_cast<unsigned long long>(seq),
+						     static_cast<unsigned long long>(on), m_retained_dispatches.size());
+					}
+				} else {
+					DeferredKeyConfirm(counters, hash, module_id); // DEFER3-FIX (MINOR-1)
+					try_latch_consumers();
+					if (n <= 16 || n % 64 == 0) {
+						LOGF("[kyty-defer-replay] consumer-confirmed kind=%s shader=0x%016llx module=0x%016llx "
+						     "seq=%llu erased=%u consumer_replayed=%llu live_records=%zu\n",
+						     DeferredReplayKindName(kind), static_cast<unsigned long long>(hash),
+						     static_cast<unsigned long long>(module_id),
+						     static_cast<unsigned long long>(seq), erased,
+						     static_cast<unsigned long long>(n), m_retained_dispatches.size());
+					}
+				}
+			}
+			continue; // DEFER-REPLAY3: next record shifted into this slot
+		}
+		{
+			const uint64_t n = log_outcome(counters.replayed, "replayed");
+			if (n <= 16 || n % 64 == 0) {
+				LOGF("[kyty-defer-replay] replayed kind=%s shader=0x%016llx module=0x%016llx seq=%llu "
+				     "replayed=%llu dropped_validation=%llu requeued=%llu expired=%llu orphaned=%llu "
+				     "live_match=%llu live_records=%zu\n",
+				     DeferredReplayKindName(kind), static_cast<unsigned long long>(hash),
+				     static_cast<unsigned long long>(module_id), static_cast<unsigned long long>(seq),
+				     static_cast<unsigned long long>(n),
+				     static_cast<unsigned long long>(
+				         counters.dropped_validation.load(std::memory_order_relaxed)),
+				     static_cast<unsigned long long>(counters.requeued.load(std::memory_order_relaxed)),
+				     static_cast<unsigned long long>(counters.expired.load(std::memory_order_relaxed)),
+				     static_cast<unsigned long long>(counters.orphaned.load(std::memory_order_relaxed)),
+				     static_cast<unsigned long long>(
+				         counters.live_match_dropped.load(std::memory_order_relaxed)),
+				     m_retained_dispatches.size());
+			}
+		}
+		// DEFER-REPLAY3: incremental producer confirmation. Step-2
+		// condition preserved exactly (confirm only when ALL producer
+		// records for the key are gone; partial groups defer; confirmed
+		// records stay erased; zero erased == orphan counted), but
+		// evaluated at the moment the group's last record is erased
+		// instead of end-of-loop, so consumers later in seq order latch
+		// and replay in this same pass. Success (erased>0) additionally
+		// feeds the consumer latch set (consumers_enabled only; when
+		// off, no latch state is touched -- step-2 behavior).
+		// DEFER2-FIX (M1): any drop/expiry for this key this pass blocks
+		// confirmation (success+drop mix leaving zero records included).
+		// DEFER3-FIX2 (MAJOR-2c): a tainted producer execution (DEFER2-FIX
+		// B3 inputs_tainted, set pre-tail and consumed by the taint
+		// registration above) also suppresses confirmation: do NOT call
+		// NoteProducerReplayed (it would erase the just-registered taint
+		// entry/ranges) and do NOT push the key to the confirmed set
+		// (downstream consumers simply never latch on it; dep-expire/TTL
+		// path). The record itself is already erased above (execution
+		// happened). No dedicated throttled counter exists for this
+		// suppression at this site, so comment-only (no new log line).
+		if (!producer_record_exists(hash, module_id) && !key_dropped_or_expired(hash, module_id) &&
+		    !inputs_tainted) { // DEFER3-FIX2 (MAJOR-2c)
+			const uint32_t erased =
+			    m_context.GetPipelineCache().NoteProducerReplayed(hash, module_id);
+			if (erased == 0) {
+				const uint64_t n = counters.orphaned.fetch_add(1, std::memory_order_relaxed) + 1;
+				if (n <= 16 || n % 64 == 0) {
+					LOGF("[kyty-defer-replay] orphaned shader=0x%016llx module=0x%016llx reason=no-deferred-entry "
+					     "orphaned=%llu live_records=%zu\n",
+					     static_cast<unsigned long long>(hash), static_cast<unsigned long long>(module_id),
+					     static_cast<unsigned long long>(n), m_retained_dispatches.size());
+				}
+			} else {
+				if (erased <= 16) {
+					LOGF("[kyty-defer-replay] confirmed shader=0x%016llx module=0x%016llx erased=%u live_records=%zu\n",
+					     static_cast<unsigned long long>(hash), static_cast<unsigned long long>(module_id), erased,
+					     m_retained_dispatches.size());
+				}
+				if (consumers_enabled) { // DEFER-REPLAY3
+					DeferredKeyConfirm(counters, hash, module_id); // DEFER3-FIX (MINOR-1)
+					try_latch_consumers();
+				}
+			}
+		}
+		// index stays: next record shifted into this slot
+	}
 }
 
 }

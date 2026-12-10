@@ -56,6 +56,10 @@ private:
 		bool                      dump = false;
 	};
 
+public: // BUILD-FIX-2: WaitCondition/WaitResult/WaitProbe (only) widened from private so the
+	      // anonymous-namespace LABEL-DIAG helpers in graphicsRun.cpp (SlowLabelWaitResult/
+	      // MaybeLogSlowLabelWait{,Done}, non-friends) may name them; all Pm4Execution data
+	      // members and BufferCursor/RegisterRead stay private (private: restored below).
 	struct WaitCondition {
 		uint64_t address;
 		uint64_t reference;
@@ -82,8 +86,29 @@ private:
 		bool counted_shader = false;
 		bool compare_valid = false;
 		std::chrono::steady_clock::time_point host_retry;
+		// [kyty-label-wait] diagnostic state (graphicsRun.cpp): age and last
+		// observed label value of this wait. Read only by the rate-limited
+		// slow-wait log; never consulted by the wait logic itself.
+		std::chrono::steady_clock::time_point slow_wait_started {};
+		std::chrono::steady_clock::time_point slow_wait_last_emit {};
+		uint64_t slow_wait_observed       = 0;
+		bool     slow_wait_observed_valid = false;
+		bool     slow_wait_emitted        = false;
 	};
+private: // BUILD-FIX-2: end of the widened Wait* block; Pm4Execution state stays private.
 	std::shared_ptr<WaitProbe> m_wait_probe;
+	// [kyty-label-wait] MemSemaphore diagnostic state (graphicsRun.cpp):
+	// start/last-emit of this execution's currently-blocked IT_MEM_SEMAPHORE
+	// wait, mirroring WaitProbe's slow_wait_* fields. The wait address is 0
+	// when no wait is in progress. Separate state rather than a WaitProbe:
+	// a pending probe would change ThreadRun's poll_external selection (and
+	// Process's flush branches) for semaphore-blocked submissions. Written
+	// only by CommandProcessor::MemSemaphore on the processing thread; never
+	// consulted by the wait logic itself.
+	uint64_t                                m_mem_semaphore_wait_address = 0;
+	std::chrono::steady_clock::time_point   m_mem_semaphore_wait_started {};
+	std::chrono::steady_clock::time_point   m_mem_semaphore_wait_last_emit {};
+	bool                                    m_mem_semaphore_wait_emitted = false;
 	std::chrono::steady_clock::time_point m_suspend_started {};
 	uint32_t m_current_opcode = 0;
 	bool m_compare_counted = false;
@@ -247,6 +272,14 @@ private:
 	static void ResumePm4(Pm4Execution& execution);
 	void RecordWaitPoint(uint64_t address, uint32_t bytes, uint64_t tick);
 	void SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>& probe);
+#if defined(ANYPS5_KYTY)
+	// [kyty-label-wait] slow-wait logging for MemSemaphore waits (see the
+	// diagnostic state on Pm4Execution above). Logging only: these never
+	// affect suspend/wake decisions.
+	void LogSlowMemSemaphoreWait(uint64_t address, uint32_t queue);
+	void LogMemSemaphoreWaitDone(uint64_t address, uint32_t queue);
+	void ClearMemSemaphoreWait();
+#endif
 	bool WaitForLabelOnCpu(bool write_data = false);
 	bool TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource source, bool repeat_word = false);
 	void ExecuteWriteData(uint32_t* dst, const uint32_t* src, uint32_t dw_num, bool write_one_address);

@@ -5,6 +5,7 @@
 #include "common/emulatorConfig.h"
 #include "common/hackNotice.h"
 #include "common/logging/log.h"
+#include "common/timer.h"
 #include "gpu_tiler_shaders/fault_buffer_process_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
@@ -15,6 +16,7 @@
 #include "graphics/shader/recompiler/ir/passes/LoopGuardMark.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdio>
@@ -249,6 +251,51 @@ bool FaultManager::ProcessHackMarks() {
 
 void FaultManager::ProcessWriteBuffer(PagesHandler&& handler) {
 	Process(m_writes, BufferCache::WRITE_BITMAP_OFFSET, std::move(handler));
+}
+
+bool FaultManager::ProcessWriteBufferBeforeEviction(PagesHandler&& handler) {
+	if (!m_cleared) return true;
+	if (!m_scheduler.Active() || !m_scheduler.Recording() || CommandScheduler::InDeferredOperation()) {
+		return false;
+	}
+	// Flush async write scans queued by earlier GC passes first. Their
+	// dispatches have already extracted (and cleared) their bitmap bits --
+	// fault_buffer_process zeroes each word it reports -- so a fresh sync
+	// dispatch alone would miss those pages until the deferred scans run.
+	// Waiting the newest pending tick also submits it when it is the
+	// current tick (CommandScheduler::Wait discipline, as in Process with
+	// before_eviction=true); PopPendingOperations then runs the freed
+	// deferred scans inline, in tick order.
+	if (std::ranges::any_of(m_writes.ticks, [](uint64_t tick) { return tick != 0; })) {
+		const auto newest = *std::ranges::max_element(m_writes.ticks);
+		m_scheduler.Wait(newest);
+		m_scheduler.PopPendingOperations();
+		if (std::ranges::any_of(m_writes.ticks, [](uint64_t tick) { return tick != 0; }) ||
+		    !m_scheduler.Active() || !m_scheduler.Recording() ||
+		    CommandScheduler::InDeferredOperation()) {
+			return false;
+		}
+	}
+	uint64_t drained = 0;
+	const bool complete = Process(
+	    m_writes, BufferCache::WRITE_BITMAP_OFFSET,
+	    [handler = std::move(handler), &drained](std::span<const uint64_t> pages) mutable {
+		    drained += pages.size();
+		    if (handler) handler(pages);
+	    },
+	    true);
+	if (complete && drained != 0) {
+		static std::atomic<int64_t> last_report {0};
+		const auto now      = static_cast<int64_t>(Common::SteadyNs());
+		const auto previous = last_report.load(std::memory_order_relaxed);
+		if (previous == 0 || now - previous >= 1'000'000'000) {
+			last_report.store(now, std::memory_order_relaxed);
+			LOGF("[kyty-fault] write-bitmap drain-before-eviction registered %" PRIu64
+			     " page(s) synchronously\n",
+			     drained);
+		}
+	}
+	return complete;
 }
 
 bool FaultManager::ProcessUseBuffer(PagesHandler&& handler, bool before_eviction) {

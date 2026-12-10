@@ -2602,6 +2602,7 @@ void BufferCache::TakeOrderedCopies(std::vector<vk::BufferCopy>& copies, uint64_
 void BufferCache::ForgetGuestMemory(uint64_t vaddr, uint64_t size) {
 	ForgetRefaultedBlocks(vaddr, size);
 	m_host_view->Forget(vaddr, size);
+	NotifyBrokerRangeDestroyed(vaddr, size); // BROKER-S2: unmap/re-import forget site
 }
 
 void BufferCache::RequestDeviceRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested) {
@@ -5094,6 +5095,7 @@ bool BufferCache::DropFreedRange(uint64_t vaddr, uint64_t size) {
 	ForgetCommandBuffers(vaddr, size);
 	if (!IsRegionRegistered(vaddr, size)) return false;
 	InvalidateMemory(vaddr, size);
+	NotifyBrokerRangeDestroyed(vaddr, size); // BROKER-S2: FreedByGame destruction site
 	return true;
 }
 
@@ -5520,6 +5522,49 @@ void BufferCache::EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction) 
 	ForgetBlocks(runs, age_eviction);
 }
 
+void BufferCache::NotifyBrokerRangeDestroyed(uint64_t vaddr, uint64_t size) {
+	// BROKER-S2 (BROKER-HARDEN destroy-site wiring). The backing_id is the
+	// opaque token minted by MemoryTrackerBackingStore::RegisterGuestRange
+	// (never the vaddr), resolved here by exact (vaddr, size) match via
+	// BackingIdForRange -- ranges registered with a different size than the
+	// destroyed run/freed range do not resolve and stay registered (their
+	// owners are spec'd to notify with their own exact triples; see the
+	// BROKER-S2 report hooks for renderCompute/swapchain/draw). Sequence
+	// follows BROKER_INTEGRATION.md section D exactly:
+	// InvalidateBackingResource -> UnregisterGuestRange -> prune.
+	//
+	// Prune precondition (resourceBroker.h:79-87: backing_id never reused):
+	// satisfied for this store -- MemoryTrackerBackingStore mints tokens
+	// from a monotonic counter and never reuses them, even after
+	// UnregisterGuestRange (memoryTrackerBacking.cpp:36,47-55), so a pruned
+	// tombstone can never alias a later incarnation (a re-registration of
+	// the same range mints a fresh token regardless).
+	//
+	// Locking: each step takes at most one of {broker mutex_, backing
+	// mutex_} and releases it before the next (BackingIdForRange,
+	// InvalidateBackingResource, UnregisterGuestRange, PruneDetachedOverlay
+	// are sequential, never nested), so no broker->backing lock order is
+	// formed here and neither mutex is held while calling back into
+	// BufferCache. Invalidate itself performs no backing query
+	// (resourceBroker.cpp:123-133). Callers invoke this with no BufferCache
+	// lock held (see the three call sites), so the chain is only
+	// BufferCache-context -> broker/backing leaf mutexes; the reverse
+	// broker -> backing -> dirty/mirror queries (Lookup/Acquire) reach
+	// tracker region locks and lock-free mirror bitmaps, never a
+	// BufferCache lock held across a notify site. No deferral needed.
+	if (size == 0 || m_resources == nullptr) return;
+	auto* stack = m_resources->GetNativeBroker();
+	if (stack == nullptr || !stack->valid()) return; // fallback renderer: no-op
+	auto*     backing = stack->backing_store();
+	auto*     broker  = stack->broker();
+	if (backing == nullptr || broker == nullptr) return;
+	const uint64_t backing_id = backing->BackingIdForRange(vaddr, size);
+	if (backing_id == 0) return; // exact range not registered with the broker
+	(void)broker->InvalidateBackingResource(backing_id);
+	(void)backing->UnregisterGuestRange(backing_id);
+	(void)broker->PruneDetachedOverlay(backing_id);
+}
+
 void BufferCache::ForgetBlocks(const GuestMirror::Runs& runs, bool age_eviction) {
 	if (runs.empty()) return;
 	for (const auto& [begin, end]: runs) {
@@ -5549,10 +5594,47 @@ void BufferCache::ForgetBlocks(const GuestMirror::Runs& runs, bool age_eviction)
 	for (const auto& [begin, end]: runs) {
 		m_gpu_write_epochs.NoteWrite(begin, end - begin);
 	}
+	// BROKER-S2: eviction/give-back completion -- this is the single funnel
+	// for GiveBackBlocks (give-back), age eviction via EvictBlocks, window
+	// reclaim/release and spoiled/starved relief, all of which end here
+	// after their waits/downloads. Runs whose exact (begin, size) was
+	// registered with the broker are invalidated+unregistered+pruned;
+	// all other runs resolve to backing_id 0 and are untouched.
+	for (const auto& [begin, end]: runs) {
+		NotifyBrokerRangeDestroyed(begin, end - begin);
+	}
 }
 
 void BufferCache::ProcessFaultBuffer() {
 	m_fault_manager.ProcessFaultBuffer();
+}
+
+void BufferCache::ProcessWriteBuffer(FaultManager::PagesHandler&& handler) {
+	// BDA-AUDIT: register every write-bitmap page authoritatively here, at
+	// BufferCache level, before the caller's handler narrows pages to its
+	// registered targets. The handler (IndirectWriteTables::NoteWrites)
+	// drops a targeted subrange whose mapping changed since Cover
+	// (!IsMapped) and only notes targeted intersections; a bitmap page by
+	// construction witnessed a real shader BDA store, so the whole 4 KiB
+	// page belongs in m_gpu_modified_ranges/WriteTicks regardless. The
+	// handler's own targeted note/texture invalidation still runs after.
+	m_fault_manager.ProcessWriteBuffer(
+	    [this, handler = std::move(handler)](std::span<const uint64_t> pages) mutable {
+		    if (pages.empty()) return;
+		    for (const auto page: pages) {
+			    NoteGpuWrites(page, CACHING_PAGESIZE, HeapWriteSource::Shader);
+		    }
+		    static std::atomic<int64_t> last_report {0};
+		    const auto                  now      = SteadyNs();
+		    const auto                  previous = last_report.load(std::memory_order_relaxed);
+		    if (previous == 0 || now - previous >= 1'000'000'000) {
+			    last_report.store(now, std::memory_order_relaxed);
+			    ::Log::WriteToConsoleAndLog(fmt::format(
+			        "[kyty-mirror] write-bitmap drain registered {} page(s) ({:.1f} MiB) at BufferCache level\n",
+			        pages.size(), static_cast<double>(pages.size() * CACHING_PAGESIZE) / static_cast<double>(MiB)));
+		    }
+		    if (handler) handler(pages);
+	    });
 }
 
 bool BufferCache::ProcessUseBuffer(bool before_eviction) {

@@ -29,6 +29,13 @@ public:
 	void                  ProcessFaultBuffer();
 	bool                  ProcessHackMarkBuffer() { return ProcessHackMarks(); }
 	void                  ProcessWriteBuffer(PagesHandler&& handler);
+	// S3: synchronous write-bitmap drain for the eviction path, mirroring
+	// ProcessUseBuffer(before_eviction=true): flushes queued async write
+	// scans, then dispatches and scans inline. Returns false when the drain
+	// could not run now (inactive/deferred context, or an async scan is
+	// still pending) or on bitmap-capacity overflow (remainder left queued
+	// for the next drain); true when every extracted page was registered.
+	bool                  ProcessWriteBufferBeforeEviction(PagesHandler&& handler);
 	bool                  ProcessUseBuffer(PagesHandler&& handler, bool before_eviction);
 
 private:

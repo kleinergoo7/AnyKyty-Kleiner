@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "graphics/guest_gpu/hardwareContext.h"  // DEFER-REPLAY: HW::ComputeShaderInfo (already transitive via thinExecute.h)
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/drawTemplates.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -246,6 +247,58 @@ private:
 namespace Pssr {
 struct Request;
 }
+
+// DEFER-REPLAY (capture-only step 1): one retained compute dispatch.
+// Defined here (not in renderCompute.cpp) because the deque member below
+// needs a complete type in every TU that instantiates RenderExecutor's
+// destructor; all field types are already complete via the includes above
+// (ResourceSnapshot/ShaderComputeInputInfo via pipelineCache.h -> shader.h,
+// HW::ComputeShaderInfo via hardwareContext.h), so no new include weight
+// beyond the explicit hardwareContext.h line. NO PreparedBindings retention
+// (pooled/mutated, rejected by spec).
+// DEFER1-FIX (B1): snapshot is a heap pointee (shared_ptr<const>), NOT a
+// deque-member value: std::deque erase/move relocates elements, so a
+// &record.snapshot self-pointer would dangle after any erasure before it.
+// Indirection is the invariant now -- record.input_info.stage.resources
+// points at record.snapshot.get() (the pointee), stable across deque
+// moves/erasures; no TTL/erasure re-pointing pass exists or is needed.
+enum class RetainedDispatchKind : uint8_t {
+	ProducerDirect,
+	ProducerIndirectThreads,
+	ProducerIndirect,
+	ConsumerIndirectThreads,
+	ConsumerIndirect,
+};
+
+struct RetainedDispatch {
+	RetainedDispatchKind                         kind             = RetainedDispatchKind::ProducerDirect;
+	uint64_t                                     shader_hash      = 0;
+	uint64_t                                     module_id        = 0;
+	uint64_t                                     seq              = 0;
+	uint64_t                                     capture_tick     = 0;
+	uint64_t                                     capture_frame    = 0;
+	uint64_t                                     sig_hash         = 0;
+	const ShaderModule*                          module            = nullptr;
+	std::shared_ptr<const ShaderRecompiler::IR::ResourceSnapshot> snapshot; // DEFER1-FIX (B1)
+	ShaderComputeInputInfo                       input_info;
+	HW::ComputeShaderInfo                        cs_regs;
+	std::array<uint32_t, 3>                      thread_groups {};
+	uint32_t                                     mode             = 0;
+	uint64_t                                     args_addr        = 0;
+	bool                                         cpu_args         = false;
+	vk::DispatchIndirectCommand                  cpu_args_words {};
+	bool                                         fell_back        = false;
+	std::vector<std::pair<uint64_t, uint64_t>>   dep_ranges;
+	// (producer_hash, producer_module) pairs blocking a consumer capture.
+	std::vector<std::pair<uint64_t, uint64_t>>   blocked_by;
+	// DEFER-REPLAY3: latch, set only when every blocked_by key has been
+	// replayed-confirmed (NoteProducerReplayed success; see pass). Once
+	// set it is never cleared by this step; eligibility also re-checks
+	// that no producer records for blocked_by remain in the store.
+	bool                                         deps_satisfied = false; // DEFER-REPLAY3
+	uint32_t                                     attempts         = 0;
+	uint64_t                                     est_bytes        = 0;
+};
 
 class RenderExecutor {
 public:
@@ -1109,6 +1162,30 @@ private:
 	void RecordIndirectDispatchArgs(CommandBuffer& buffer, uint64_t args_addr, bool cpu_args,
 	                                const vk::DispatchIndirectCommand& args, uint32_t shared_groups,
 	                                uint64_t shader_hash, vk::Buffer& dispatch_buffer, uint64_t& dispatch_offset);
+	// DEFER-REPLAY2 (producer-only execution, step 2; consumers retained
+	// unexecuted until step 3): pass at Dispatch* entry (at most once per
+	// call, m_context.GetMutex() held, InDeferredOperation excluded) plus
+	// per-kind replay tails. Tails return true iff the guest dispatch was
+	// recorded; false = validation-style failure (caller drops + counts).
+	// Pipeline presence is probed by the caller (TryGetComputePipeline)
+	// before validation/tail, so tails take the resolved Pipeline&.
+	void DeferredReplayProducerPass(CommandBuffer& buffer); // DEFER-REPLAY2
+	bool DeferredReplayRecordDirect(CommandBuffer& buffer, RetainedDispatch& record,
+	                                PipelineCache::Pipeline& pipeline); // DEFER-REPLAY2
+	bool DeferredReplayRecordIndirectThreads(CommandBuffer& buffer, RetainedDispatch& record,
+	                                         PipelineCache::Pipeline& pipeline); // DEFER-REPLAY2
+	bool DeferredReplayRecordIndirect(CommandBuffer& buffer, RetainedDispatch& record,
+	                                  PipelineCache::Pipeline& pipeline); // DEFER-REPLAY2
+	// DEFER-REPLAY2: erase retained producer records identical to the
+	// triggering live dispatch (same kind/hash/module/sig; live supersedes).
+	// DEFER-REPLAY3: cs_regs widened to the live dispatch's registers
+	// (in scope at all three Dispatch* sites) so the shared sig's cs_regs
+	// components are genuine live-vs-captured, not candidate-vacuous.
+	void DeferredReplayLiveMatchDrop(RetainedDispatchKind kind, const ShaderComputeInputInfo& input_info,
+	                                 const HW::ComputeShaderInfo& cs_regs,
+	                                 uint32_t mode, uint64_t args_addr, bool cpu_args,
+	                                 const vk::DispatchIndirectCommand& cpu_words,
+	                                 const std::array<uint32_t, 3>& groups); // DEFER-REPLAY2 + DEFER-REPLAY3
 	[[nodiscard]] bool TryThinDispatch(CommandBuffer& buffer, const HW::ComputeShaderInfo& cs_regs,
 	                                   const uint32_t (&groups)[3], uint32_t mode, bool async_compute,
 	                                   uint64_t args_addr = 0, bool cpu_args = false,
@@ -1267,6 +1344,13 @@ private:
 	std::array<const char*, 4096> m_table_refused_why {};
 	bool                       m_table_try_refused = false;
 	const char*                m_table_try_refused_why = nullptr;
+
+	// DEFER-REPLAY: capture-only retention store (step 1; no reads except
+	// caps/dedup in the capture helper, no execution). std::deque keeps
+	// element references stable across push_back, which the retained
+	// input_info.stage.resources -> &snapshot re-point relies on.
+	std::deque<RetainedDispatch> m_retained_dispatches;
+	bool                         m_deferred_replay_in_pass = false; // DEFER-REPLAY2
 
 	friend class CommandProcessor;
 	friend struct RenderExecutorTestAccess;

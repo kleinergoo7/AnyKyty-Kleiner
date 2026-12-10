@@ -20,26 +20,42 @@ CommandStream::Chunk::~Chunk() {
 }
 
 void CommandStream::NextChunk(size_t bytes) {
-	if (m_current != nullptr && m_output != nullptr) {
-		m_output->Push(std::move(m_chunks.back()));
-		m_chunks.clear();
-	}
-	std::unique_ptr<Chunk> chunk;
-	if (bytes <= ChunkCapacity) {
-		if (m_output != nullptr) {
-			chunk = m_output->TakeRecycled();
-		} else if (!m_free.empty()) {
-			chunk = std::move(m_free.back());
-			m_free.pop_back();
-		}
-	}
-	if (chunk == nullptr) {
-		chunk = std::make_unique<Chunk>(std::max(ChunkCapacity, RoundUp(bytes)));
-	}
-	chunk->used   = 0;
-	chunk->arrays = chunk->capacity;
-	m_current     = chunk.get();
-	m_chunks.push_back(std::move(chunk));
+	// LIFETIME-FIX5 MINOR-4: obtain/reset the new chunk FIRST, while the
+	// previous chunk is still unpublished and m_current still names it --
+	// an allocation throw here leaves m_current/m_chunks coherent (the
+	// caller may retry or keep recording into the previous chunk), where
+	// the old publish-then-allocate order left m_current dangling at the
+	// already-published chunk. Recycled chunks are reset at allocation
+	// exactly as before (used=0, arrays=capacity below), and obtaining
+	// one (TakeRecycled / m_free pop) is unchanged; the only reorder is
+	// that all of it now precedes the publish.
+	std::unique_ptr<Chunk> chunk; // LIFETIME-FIX5 MINOR-4
+	if (bytes <= ChunkCapacity) { // LIFETIME-FIX5 MINOR-4
+		if (m_output != nullptr) { // LIFETIME-FIX5 MINOR-4
+			chunk = m_output->TakeRecycled(); // LIFETIME-FIX5 MINOR-4
+		} else if (!m_free.empty()) { // LIFETIME-FIX5 MINOR-4
+			chunk = std::move(m_free.back()); // LIFETIME-FIX5 MINOR-4
+			m_free.pop_back(); // LIFETIME-FIX5 MINOR-4
+		} // LIFETIME-FIX5 MINOR-4
+	} // LIFETIME-FIX5 MINOR-4
+	if (chunk == nullptr) { // LIFETIME-FIX5 MINOR-4
+		chunk = std::make_unique<Chunk>(std::max(ChunkCapacity, RoundUp(bytes))); // LIFETIME-FIX5 MINOR-4: the throwing step, now before any state is published/mutated
+	} // LIFETIME-FIX5 MINOR-4
+	chunk->used   = 0; // LIFETIME-FIX5 MINOR-4: reset semantics identical to the old allocation point (recycled chunks carry stale used/arrays until here)
+	chunk->arrays = chunk->capacity; // LIFETIME-FIX5 MINOR-4
+	// Publish order on the success path is unchanged relative to the
+	// recording thread: the previous chunk is Push()-published before
+	// recording into the new chunk resumes, and m_current is nulled
+	// immediately after Push so there is no window in which this thread
+	// can write into the published chunk (the new chunk is still only
+	// the local `chunk` at this point, invisible to the consumer).
+	if (m_current != nullptr && m_output != nullptr) { // LIFETIME-FIX5 MINOR-4
+		m_output->Push(std::move(m_chunks.back())); // LIFETIME-FIX5 MINOR-4 // LIFETIME-FIX6: unique_ptr move-construction into the queue slot is noexcept, so Push cannot throw after the slot becomes visible; coherence rests on that guarantee, not on partial-construction recovery
+		m_current = nullptr; // LIFETIME-FIX5 MINOR-4: immediately after Push -- never name a published chunk again
+		m_chunks.clear(); // LIFETIME-FIX5 MINOR-4
+	} // LIFETIME-FIX5 MINOR-4
+	m_chunks.push_back(std::move(chunk)); // LIFETIME-FIX5 MINOR-4: if this throws, the local chunk is freed unowned and m_current is either nullptr (post-publish) or still the intact previous chunk (no-output mode) -- never a dangling/freed chunk
+	m_current = m_chunks.back().get(); // LIFETIME-FIX5 MINOR-4: assigned only after push_back succeeds, so it always names a chunk owned by m_chunks
 }
 
 void CommandStream::Publish() {

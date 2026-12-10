@@ -274,9 +274,7 @@ public:
 	    std::span<const std::pair<uint64_t, uint64_t>> spans);
 	bool               ProcessHackMarks() { return m_fault_manager.ProcessHackMarkBuffer(); }
 	bool               ProcessUseBuffer(bool before_eviction = false);
-	void ProcessWriteBuffer(FaultManager::PagesHandler&& handler) {
-		m_fault_manager.ProcessWriteBuffer(std::move(handler));
-	}
+	void ProcessWriteBuffer(FaultManager::PagesHandler&& handler);
 	void NoteGpuWrites(uint64_t vaddr, uint64_t size, HeapWriteSource writer = HeapWriteSource::Immediate);
 	template <typename Func>
 	void ConsumeCpuWrites(CpuWriteConsumer consumer, uint64_t vaddr, uint64_t size, Func&& func) {
@@ -306,7 +304,30 @@ public:
 	void NoteHeapShaderWrites() {
 		m_heap_tables.ForEach([&](uint64_t begin, uint64_t end) { m_heap_shader_writes.Add(begin, end - begin); });
 	}
-	void NoteHeapShaderWrites(uint64_t vaddr, uint64_t size) { NoteHeapTransfer(vaddr, size, HeapWriteSource::Shader); }
+	// BDA-AUDIT: register an exact shader BDA/DMA-window write range in the
+	// authoritative GPU-modified set, pending write ticks, tracker, epochs and
+	// heap-shader writes (all via NoteGpuWrites, whose NoteWrite re-notes the
+	// heap transfer). Invalid/empty ranges are dropped, never EXITed here.
+	void NoteBdaWriteRange(uint64_t vaddr, uint64_t size) {
+		if (size != 0 && GuestRange {vaddr, size}.Valid()) {
+			NoteGpuWrites(vaddr, size, HeapWriteSource::Shader);
+		}
+	}
+	void NoteHeapShaderWrites(uint64_t vaddr, uint64_t size) {
+		NoteHeapTransfer(vaddr, size, HeapWriteSource::Shader);
+		// BDA-AUDIT: bounded ranged callers are exact shader-write windows
+		// (PrepareShaderBda track_writes, HLE refit/BLAS) whose ranges
+		// previously entered only the heap sets -- with ExplicitRanges
+		// tracking no write-bitmap drain ever registers them, so download-
+		// on-evict/F1 arbitration/give-back all treated the bytes as clean.
+		// Register them authoritatively too. The bound matches the DMA
+		// reach cap (SynchronizeDmaReach MaxBufferBytes, 256 MiB): the
+		// self-sized caller passes a ~4 GiB sentinel span and keeps the
+		// heap-only note (see report hook S2).
+		if (size != 0 && size <= (uint64_t {256} << 20u)) {
+			NoteBdaWriteRange(vaddr, size);
+		}
+	}
 	void BeginHeapDraw() {
 		if (m_heap_shader_writes.Empty()) return;
 		m_heap_shader_writes.ForEach([&](uint64_t begin, uint64_t end) { m_heap_table_writes.Add(begin, end - begin); });
@@ -443,6 +464,21 @@ private:
 	void                   EvictOldBlocks();
 	void                   EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction = false);
 	void                   ForgetBlocks(const GuestMirror::Runs& runs, bool age_eviction = false);
+	// BROKER-S2: destroy-site notification to the RenderContext-owned
+	// production broker stack, resolved lazily through the existing
+	// m_resources wiring point (RenderContext::GetNativeBroker(),
+	// renderContext.h:103) -- no snapshot member is cached, because
+	// RenderContext declares m_native_broker AFTER m_buffer_cache
+	// (renderContext.h:230 vs :233), so the stack is destroyed BEFORE
+	// this BufferCache; a cached raw pointer would dangle in that
+	// window, while the lazy read is only ever reached from live
+	// RenderContext operation (never from ~BufferCache) and is a plain
+	// read of a stack assigned once in the RenderContext ctor.
+	// Notifications therefore stop at broker destruction by
+	// construction: ~BufferCache/ReleaseDeviceMemory never notify.
+	// Null/invalid stack (fallback renderer, non-ANYPS5_KYTY build,
+	// m_resources==nullptr in tests) is a zero-cost no-op.
+	void                   NotifyBrokerRangeDestroyed(uint64_t vaddr, uint64_t size);
 	void                   RelieveGuestMirror();
 	uint64_t               GiveBackColdBlocks(uint64_t bytes, const char* reason);
 	uint64_t               GiveBackBlocks(uint64_t bytes, uint32_t older_than, const char* what, const char* reason);
