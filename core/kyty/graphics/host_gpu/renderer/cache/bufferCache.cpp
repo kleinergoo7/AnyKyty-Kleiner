@@ -2860,17 +2860,26 @@ bool BufferCache::NoImageStartsAt(uint64_t vaddr) const noexcept {
 	return GuestRange {vaddr, 1}.Valid() && !m_texture_cache.MayHoldRegisteredPages(vaddr, 1);
 }
 
-void BufferCache::AddBufferWatch(uint64_t address, uint64_t size, const char* tag) {
-	if (size == 0 || address > UINT64_MAX - size) return;
+bool BufferCache::AddBufferWatch(uint64_t address, uint64_t size, const char* tag) {
+	constexpr size_t kMaxBufferWatches = 64;
+	if (size == 0 || address > UINT64_MAX - size) return false;
 	std::scoped_lock lock(m_watch_mutex);
 	for (const auto& [begin, bytes]: m_watch_ranges) {
-		if (begin == address && bytes == size) return;
+		if (begin == address && bytes == size) return false;
+	}
+	while (m_watch_ranges.size() >= kMaxBufferWatches) {
+		const auto [old_address, old_size] = m_watch_ranges.front();
+		m_watch_ranges.erase(m_watch_ranges.begin());
+		LOGF("[kyty-watch] evict-oldest addr=0x%016" PRIx64 " size=0x%016" PRIx64 " tick=%llu cap=%zu\n",
+		     old_address, old_size,
+		     static_cast<unsigned long long>(m_scheduler.CurrentTick()), kMaxBufferWatches);
 	}
 	m_watch_ranges.emplace_back(address, size);
 	m_has_buffer_watch.store(true, std::memory_order_relaxed);
 	LOGF("[kyty-watch] watching addr=0x%016" PRIx64 " size=0x%016" PRIx64 " tag=%s tick=%llu\n", address,
 	     static_cast<uint64_t>(size), tag,
 	     static_cast<unsigned long long>(m_scheduler.CurrentTick()));
+	return true;
 }
 
 void BufferCache::LogWatchTransition(const char* what, uint64_t address, uint64_t bytes) {

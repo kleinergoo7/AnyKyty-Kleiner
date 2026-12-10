@@ -671,18 +671,92 @@ static void PeekWatchRange(BufferCache& cache, uint64_t address, uint64_t size, 
 	     words[2], words[3], words[4], words[5], words[6], words[7], pre[0], pre[1], pre[2], pre[3]);
 }
 
+// Pointer-target watches (F4): fb3c-class kernels reach their real inputs
+// (ticket C, staging S, nodes D, chain E) through guest pointers stored in
+// the SRT struct buffer, not through the direct SSBO binds, so direct-range
+// watches alone never see a corrupting transition. Scan the head of each
+// bound buffer for aligned guest-heap qwords and watch a 64 KiB window (one
+// mirror block, GuestMirror::MinBlockBits == 16) at each target.
+static void ExtractPointerTargetWatches(BufferCache& cache, const PreparedBindings& bindings, uint64_t tick) {
+	constexpr uint64_t kScanBytes   = 4096;
+	constexpr uint64_t kWindowBytes = uint64_t {1} << 16;
+	constexpr size_t   kMaxTargets  = 8;
+	struct ScannedSource {
+		uint64_t                          address = 0;
+		uint64_t                          bytes   = 0;
+		std::array<uint8_t, kScanBytes>   data {};
+	};
+	std::vector<ScannedSource> scanned;
+	for (const auto& src: bindings.buffer_sources) {
+		if (src.size < sizeof(uint64_t) || src.address == 0) continue;
+		bool duplicate = false;
+		for (const auto& seen: scanned) duplicate = duplicate || seen.address == src.address;
+		if (duplicate) continue;
+		const uint64_t bytes = std::min(src.size, kScanBytes);
+		// Download-first (as PeekWatchRange): device bytes, not stale backing.
+		(void)cache.DownloadMemorySync(src.address, bytes);
+		ScannedSource scan {.address = src.address, .bytes = bytes};
+		if (!LibKernel::Memory::TryReadBacking(src.address, scan.data.data(), bytes)) continue;
+		scanned.push_back(std::move(scan));
+	}
+	if (scanned.empty()) return;
+	struct Target {
+		uint64_t address = 0;
+		uint64_t source  = 0;
+		uint64_t offset  = 0;
+	};
+	std::array<Target, kMaxTargets> targets {};
+	size_t                          target_count = 0;
+	const auto consider = [&](const ScannedSource& scan, uint64_t offset) {
+		if (target_count >= kMaxTargets || offset + sizeof(uint64_t) > scan.bytes) return;
+		uint64_t value = 0;
+		std::memcpy(&value, scan.data.data() + offset, sizeof(value));
+		if (value < UINT64_C(0x100000000) || value >= UINT64_C(0x200000000)) return;
+		for (size_t i = 0; i < target_count; ++i) {
+			if (targets[i].address == value) return;
+		}
+		targets[target_count++] = {.address = value, .source = scan.address, .offset = offset};
+	};
+	// SRT pointer offsets first (VISIBILITY.md §2: +56 C, +72 S, +88 D,
+	// +96 E); a generic aligned-qword scan then fills any remaining slots.
+	constexpr uint64_t kKnownOffsets[] = {56, 72, 88, 96};
+	for (const auto& scan: scanned) {
+		for (const uint64_t offset: kKnownOffsets) consider(scan, offset);
+	}
+	for (const auto& scan: scanned) {
+		for (uint64_t offset = 0; offset + sizeof(uint64_t) <= scan.bytes && target_count < kMaxTargets;
+		     offset += sizeof(uint64_t)) {
+			consider(scan, offset);
+		}
+	}
+	for (size_t i = 0; i < target_count; ++i) {
+		const auto& target = targets[i];
+		if (cache.AddBufferWatch(target.address, kWindowBytes, "watch-ptr-target")) {
+			LOGF("[kyty-watch] ptr-target addr=0x%016" PRIx64 " size=0x%016" PRIx64 " from srt_off=+%llu "
+			     "src=0x%016" PRIx64 " tick=%llu\n",
+			     target.address, kWindowBytes,
+			     static_cast<unsigned long long>(target.offset), target.source,
+			     static_cast<unsigned long long>(tick));
+		}
+	}
+}
+
 static void MaybeRegisterBufferWatch(BufferCache& cache, const PreparedBindings& bindings, uint64_t shader_hash,
                                      uint64_t tick, uint64_t args_addr = 0) {
 	const uint64_t want = BufferWatchShaderHash();
 	if (want == 0 || shader_hash != want) return;
 	static std::atomic_bool registered {false};
-	if (!registered.exchange(true, std::memory_order_relaxed)) {
-		for (const auto& src: bindings.buffer_sources) {
-			cache.AddBufferWatch(src.address, src.size, "watch-shader");
-		}
+	const bool              first_registration = !registered.exchange(true, std::memory_order_relaxed);
+	// Re-added every bind (exact dedupe is a no-op while registered) so a
+	// direct range FIFO-evicted by the ptr-target cap is restored next bind.
+	for (const auto& src: bindings.buffer_sources) {
+		cache.AddBufferWatch(src.address, src.size, "watch-shader");
+	}
+	if (first_registration) {
 		LOGF("[kyty-watch] registered for shader 0x%016" PRIx64 "\n",
 		     static_cast<unsigned long long>(shader_hash));
 	}
+	ExtractPointerTargetWatches(cache, bindings, tick);
 	for (const auto& src: bindings.buffer_sources) {
 		PeekWatchRange(cache, src.address, src.size, tick);
 	}

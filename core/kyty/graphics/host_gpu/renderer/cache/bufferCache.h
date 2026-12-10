@@ -255,7 +255,9 @@ public:
 	void               ProcessFaultBuffer();
 	// Any unexpired refault-ring entries (cheap gate for inline fault drains).
 	[[nodiscard]] bool HasRefaultedBlocks() const;
-	void               AddBufferWatch(uint64_t address, uint64_t size, const char* tag);
+	// Registers a watch range; returns true when newly added (false on exact
+	// dedupe). Total watches are capped (64, FIFO eviction of the oldest).
+	bool               AddBufferWatch(uint64_t address, uint64_t size, const char* tag);
 	[[nodiscard]] bool DownloadMemorySync(uint64_t vaddr, uint64_t size);
 	// F1 arbitration pre-check: does [vaddr,size) intersect the authoritative
 	// GPU-modified set? (Dual-dirty overlap with a pending CPU upload is the
