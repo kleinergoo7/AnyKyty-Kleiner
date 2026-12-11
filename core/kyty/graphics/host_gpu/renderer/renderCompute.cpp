@@ -1681,6 +1681,10 @@ static std::span<const std::pair<uint64_t, uint64_t>> ConsumerRangesOf(RenderCon
 // (LatestProvenGpuWriteTick: bitmap-drain / fence-proven registrations);
 // "committed authoritative" ticks are kept queryable in BufferCache but
 // no longer release this gate -- bind-time noting manufactures them.
+// FB3C-P6: gate arming adds the armed latch (last tick any snapshot sampled
+// a live registry; window = Fb3cFreshnessWindowTicks) and, for fb3c only,
+// tick evidence is args/SRT-specific + GPU-only (uploads feed (d)
+// excluded; see the DispatchIndirectThreads snapshot).
 static bool Fb3cFreshnessReleaseEnabled() { // FB3C-P1
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_FB3C_FRESHNESS_RELEASE"); // FB3C-P1
@@ -5847,17 +5851,142 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	// can overwrite it with a fresh ConsumerRangesOf recompute when
 	// freshness is NOT armed at the gate (legacy-mode exactness; see
 	// the gate). When armed it is never written after this initialization.
-	const bool     fb3c_freshness_armed = Fb3cFreshnessReleaseEnabled(); // FB3C-P2
+	// FB3C-P6 (6807 redesign; snapshot/gate only, VIS hook below untouched):
+	// (1) ARMED LATCH -- a function-static last-live tick, updated whenever
+	// this snapshot samples the registry live on ANY indirect-threads
+	// dispatch. Gate armed := env && (registry_active_now || latch fresh
+	// within the same Fb3cFreshnessWindowTicks window), closing the
+	// snapshot-instant hole (registry empty at sample, live later / pruned
+	// between dispatches) where pre-P6 fell back to unconditional legacy.
+	// (2) ARGS-SPECIFIC EVIDENCE for fb3c (kVisibilityGuestShaderHash):
+	// fb3c_writer_tick is the GPU-ONLY proven tick (include_uploads=false,
+	// feeds (a)/(b)/(c) only; FB3C-P7 separate upload tick domain, see
+	// bufferCache) over ONE range -- the segment remainder
+	// [candidate, src_end) of the first segment-resolvable candidate in
+	// VIS generation order against descriptor_stage buffer_sources
+	// (resolved here WITHOUT downloads: user-data/cs-sgpr decode +
+	// segment containment only, exact-base source preferred over
+	// first-containing). Run 6807 attempt2 (fresh directory VA
+	// 0x10771b9800, no dep overlap) passed pre-P6 on a tick from an
+	// UNRELATED consumer range / CPU-upload template; both now excluded.
+	// FB3C-P7 M2 truth table (fb3c, latch/registry-armed): segment resolves
+	// (>=176B segment, mirrored VIS tail span) -> GPU-only tick over the
+	// segment remainder (ev_src=1), released iff writer_tick fresh; NO
+	// candidate resolves -> ev_src=3 (unresolved-none), writer_tick stays
+	// 0, NO args_addr fallback evidence (an args-range stamp must not
+	// release: the args range is obtain/upload-adjacent, not SRT proof)
+	// -> blocked (producer-unwritten) while armed, exactly as intended.
+	// Disarmed (env0 / latch stale and registry inactive at snapshot) ->
+	// legacy handling at the gate, evidence unused.
+	// Non-fb3c shaders keep the pre-P6 max-over-consumer-ranges tick
+	// (uploads included): their s4:s5 pair is not an SRT and narrowing /
+	// GPU-only there would false-block CPU-produced args/buffers.
+	// Tradeoff: a CPU-only legit producer of the fb3c SRT range
+	// false-blocks while armed; env0 (FB3C_P6 escape) restores legacy.
+	const bool     fb3c_freshness_armed = Fb3cFreshnessReleaseEnabled(); // FB3C-P2: env gate; registry/latch arming below (FB3C-P6)
 	std::vector<std::pair<uint64_t, uint64_t>> fb3c_consumer_ranges_snapshot { // FB3C-P3 (MINOR-1); FB3C-P4 (MINOR-1): non-const, see above
 	    consumer_ranges.begin(), consumer_ranges.end()}; // FB3C-P3 (MINOR-1)
-	uint64_t       fb3c_writer_tick     = 0; // FB3C-P2: max proven tick over consumer_ranges
-	bool           fb3c_registry_active = false; // FB3C-P2
+	uint64_t       fb3c_writer_tick     = 0; // FB3C-P2: max proven tick over consumer_ranges; FB3C-P6: fb3c = GPU-only tick on the evidence range below
+	bool           fb3c_registry_active = false; // FB3C-P2: snapshot-instant sample (FB3C-P6: latch below extends it)
+	bool           fb3c_gate_armed_snapshot = false; // FB3C-P6: env && (registry now || latch fresh); consumed at the gate (P4 predicate)
+	uint64_t       fb3c_last_live_tick_snapshot = 0; // FB3C-P6: latch value at snapshot (logs); 0 = never live
+	uint64_t       fb3c_evidence_addr = 0; // FB3C-P6: fb3c evidence range (logs); 0 for non-fb3c
+	uint64_t       fb3c_evidence_size = 0; // FB3C-P6
+	uint32_t       fb3c_evidence_source = 0; // FB3C-P6: 0 consumer-max (non-fb3c), 1 srt-segment; FB3C-P7: 3 unresolved-none (2 args-fallback REMOVED, M2 fail-closed)
+	static std::atomic<int64_t> fb3c_last_live_tick {-1}; // FB3C-P6: armed latch; -1 = never sampled live (tick 0 stays distinguishable)
 	if (fb3c_freshness_armed) { // FB3C-P2
-		for (const auto& [address, size]: fb3c_consumer_ranges_snapshot) { // FB3C-P2: gate span itself; FB3C-P3 (MINOR-1): over the copy
-			fb3c_writer_tick = std::max(fb3c_writer_tick, // FB3C-P2
-			                            m_context.GetBufferCache().LatestProvenGpuWriteTick(address, size)); // FB3C-P2
-		} // FB3C-P2
 		fb3c_registry_active = m_context.GetPipelineCache().HasLiveSkippedProducers(); // FB3C-P2
+		const auto fb3c_now_snapshot = m_context.GetCommandScheduler().CurrentTick(); // FB3C-P6
+		if (fb3c_registry_active) { // FB3C-P6: latch update on ANY indirect-threads snapshot sampling live
+			fb3c_last_live_tick.store(static_cast<int64_t>(fb3c_now_snapshot), std::memory_order_relaxed); // FB3C-P6
+		} // FB3C-P6
+		const auto fb3c_latch = fb3c_last_live_tick.load(std::memory_order_relaxed); // FB3C-P6
+		fb3c_last_live_tick_snapshot = fb3c_latch < 0 ? 0 : static_cast<uint64_t>(fb3c_latch); // FB3C-P6
+		const bool fb3c_latch_fresh = fb3c_latch >= 0 && fb3c_now_snapshot >= static_cast<uint64_t>(fb3c_latch) && // FB3C-P6
+		                              fb3c_now_snapshot - static_cast<uint64_t>(fb3c_latch) <= Fb3cFreshnessWindowTicks(); // FB3C-P6: same reuse window as tick evidence
+		fb3c_gate_armed_snapshot = fb3c_registry_active || fb3c_latch_fresh; // FB3C-P6
+		if (program.shader_hash == NativeBackend::kVisibilityGuestShaderHash) { // FB3C-P6: fb3c args/SRT-specific evidence
+			bool fb3c_evidence_resolved = false; // FB3C-P6
+			{ // FB3C-P6: s4:s5 candidate decode -- same sources/order as VIS ident (resources masked/raw, then cs sgprs), segment-only
+				std::array<uint64_t, 4> fb3c_candidates {}; // FB3C-P6
+				uint32_t                fb3c_candidate_count = 0; // FB3C-P6
+				const auto              fb3c_add_candidate = [&](uint64_t value) { // FB3C-P6
+					if (value != 0 && (value & 3u) == 0 && fb3c_candidate_count < 4) { // FB3C-P6
+						fb3c_candidates[fb3c_candidate_count++] = value; // FB3C-P6
+					} // FB3C-P6
+				}; // FB3C-P6
+				const auto& fb3c_user_data = input_info.stage.resources->user_data; // FB3C-P6
+				const auto  fb3c_user_word = [&](uint32_t reg, uint32_t& out) -> bool { // FB3C-P6
+					if (reg < program.user_data_base) return false; // FB3C-P6
+					const uint64_t index = uint64_t {reg} - program.user_data_base; // FB3C-P6
+					if (index >= fb3c_user_data.size()) return false; // FB3C-P6
+					out = fb3c_user_data[static_cast<size_t>(index)]; // FB3C-P6
+					return true; // FB3C-P6
+				}; // FB3C-P6
+				uint32_t fb3c_s4_lo = 0, fb3c_s4_hi = 0; // FB3C-P6
+				if (fb3c_user_word(4, fb3c_s4_lo) && fb3c_user_word(5, fb3c_s4_hi)) { // FB3C-P6
+					fb3c_add_candidate(uint64_t {fb3c_s4_lo} | (uint64_t {fb3c_s4_hi & 0xffffu} << 32u)); // FB3C-P6: masked-48 form (VIS)
+					fb3c_add_candidate(uint64_t {fb3c_s4_lo} | (uint64_t {fb3c_s4_hi} << 32u)); // FB3C-P6: raw form (VIS)
+				} // FB3C-P6
+				fb3c_add_candidate(uint64_t {cs_regs.cs_user_sgpr.value[4]} | // FB3C-P6
+				                   (uint64_t {cs_regs.cs_user_sgpr.value[5] & 0xffffu} << 32u)); // FB3C-P6
+				fb3c_add_candidate(uint64_t {cs_regs.cs_user_sgpr.value[4]} | // FB3C-P6
+				                   (uint64_t {cs_regs.cs_user_sgpr.value[5]} << 32u)); // FB3C-P6
+				for (uint32_t ci = 0; ci < fb3c_candidate_count && !fb3c_evidence_resolved; ++ci) { // FB3C-P6: first resolvable candidate wins (VIS order)
+					bool fb3c_duplicate = false; // FB3C-P6
+					for (uint32_t cj = 0; cj < ci; ++cj) { // FB3C-P6
+						if (fb3c_candidates[cj] == fb3c_candidates[ci]) fb3c_duplicate = true; // FB3C-P6
+					} // FB3C-P6
+					if (fb3c_duplicate) continue; // FB3C-P6
+					const uint64_t fb3c_guest = fb3c_candidates[ci]; // FB3C-P6
+					// FB3C-P6: segment resolution mirroring vis_find_segment
+					// (need within source) minus downloads/reads; exact-base
+					// source preferred (twin ambiguity residual: multiple
+					// exact-base sources, first wins, as in VIS). Need =
+					// 176B tail span (VIS minimum). FB3C-P7 M1: no
+					// buffers[si].buffer != nullptr conjunct -- buffer_sources
+					// address/size containment alone decides (a default
+					// {0,0} source naturally fails candidate > size);
+					// exact-base preference + tiers unchanged.
+					for (uint32_t fb3c_pass = 0; fb3c_pass < 2; ++fb3c_pass) { // FB3C-P6: pass 0 = exact-base only, pass 1 = any containing
+						const bool fb3c_exact_only = fb3c_pass == 0; // FB3C-P6
+						for (uint32_t si = 0; si < descriptor_stage->buffer_sources.size(); ++si) { // FB3C-P6
+							// FB3C-P7-REVIEW MINOR-2: no buffers.size() guard -- buffers[] is
+							// resized only in RebindBuffers (after this snapshot), so gating
+							// on it falsely skips all sources on a fresh pooled slot;
+							// containment below decides ({0,0} default fails candidate > size).
+							const auto& fb3c_src = descriptor_stage->buffer_sources[si]; // FB3C-P6
+							if (fb3c_guest < fb3c_src.address) continue; // FB3C-P6
+							const auto fb3c_off = fb3c_guest - fb3c_src.address; // FB3C-P6
+							if (fb3c_off > fb3c_src.size) continue; // FB3C-P6
+							if (fb3c_exact_only && fb3c_off != 0) continue; // FB3C-P6
+							const auto fb3c_remaining = fb3c_src.size - fb3c_off; // FB3C-P6
+							if (fb3c_remaining < 176) continue; // FB3C-P6: VIS tail-span minimum
+							fb3c_evidence_addr = fb3c_guest; // FB3C-P6: segment remainder [candidate, src_end)
+							fb3c_evidence_size = fb3c_remaining; // FB3C-P6
+							fb3c_evidence_source = 1; // FB3C-P6: srt-segment
+							fb3c_evidence_resolved = true; // FB3C-P6
+							break; // FB3C-P6
+						} // FB3C-P6
+						if (fb3c_evidence_resolved) break; // FB3C-P6
+					} // FB3C-P6
+				} // FB3C-P6
+			} // FB3C-P6
+			if (!fb3c_evidence_resolved) { // FB3C-P7 M2: fail-closed unresolved -- NO args_addr fallback evidence (args range stamp must not release)
+				fb3c_evidence_addr = 0; // FB3C-P7 M2: no evidence range
+				fb3c_evidence_size = 0; // FB3C-P7 M2
+				fb3c_evidence_source = 3; // FB3C-P7 M2: unresolved-none (distinct from 0 consumer-max / 1 srt-segment)
+				fb3c_writer_tick = 0; // FB3C-P7 M2: stays 0 -> fb3c_tick_evidence false -> blocked (producer-unwritten) while latch-armed
+			} else { // FB3C-P6: resolved segment evidence only
+				fb3c_writer_tick = m_context.GetBufferCache().LatestProvenGpuWriteTick( // FB3C-P6: GPU-only (excl. upload feed (d); FB3C-P7 separate upload domain)
+				    fb3c_evidence_addr, fb3c_evidence_size, false); // FB3C-P6
+			} // FB3C-P6
+		} else { // FB3C-P6: non-fb3c keeps pre-P6 consumer-max evidence (uploads included, default)
+			for (const auto& [address, size]: fb3c_consumer_ranges_snapshot) { // FB3C-P2: gate span itself; FB3C-P3 (MINOR-1): over the copy
+				fb3c_writer_tick = std::max(fb3c_writer_tick, // FB3C-P2
+				                            m_context.GetBufferCache().LatestProvenGpuWriteTick(address, size)); // FB3C-P2
+			} // FB3C-P2
+		} // FB3C-P6
 	} // FB3C-P2
 	if (m_context.GetPipelineCache().SkippedProducerIntersects(consumer_ranges)) {
 		// DEFER3-FIX2 (MAJOR-2b): own-key invalidation immediately before
@@ -5967,7 +6096,8 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		// skipped outside the three compute registration sites.
 		// FB3C-P4 (MINOR-1): legacy-mode exactness. fb3c_gate_armed is the
 		// same predicate the freshness gate below uses (env-armed AND
-		// registry-active at snapshot). When it is false (env0, or the
+		// registry-active at snapshot; FB3C-P6: OR latch-fresh at snapshot).
+		// When it is false (env0, or the
 		// registry was inactive at snapshot) no freshness release can
 		// fire and tick evidence is unused, so restore HEAD behavior:
 		// recompute consumer ranges HERE at the gate instead of using
@@ -5989,7 +6119,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		// through the gate. When armed the snapshot is kept, so the
 		// dep test + keys stay consistent with the snapshot ranges the
 		// tick evidence was computed over (P3 behavior, unchanged).
-		const bool fb3c_gate_armed = fb3c_freshness_armed && fb3c_registry_active; // FB3C-P4 (MINOR-1)
+		const bool fb3c_gate_armed = fb3c_freshness_armed && fb3c_gate_armed_snapshot; // FB3C-P4 (MINOR-1) predicate; FB3C-P6: snapshot-instant OR armed-latch freshness (see snapshot)
 		if (!fb3c_gate_armed) { // FB3C-P4 (MINOR-1): legacy mode -> gate-time recompute (HEAD)
 			const auto fb3c_recomputed_ranges = ConsumerRangesOf(m_context, input_info.stage, *descriptor_stage); // FB3C-P4 (MINOR-1)
 			fb3c_consumer_ranges_snapshot.assign(fb3c_recomputed_ranges.begin(), // FB3C-P4 (MINOR-1): owned copy out of the thread_local span
@@ -6198,12 +6328,17 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 				static std::atomic<uint64_t> fb3c_blocked_logged {0}; // FB3C-P1
 				const auto                   n = fb3c_blocked_logged.fetch_add(1, std::memory_order_relaxed) + 1; // FB3C-P1
 				if (n <= 16) { // FB3C-P1
-					LOGF("[fb3c-freshness] blocked shader=0x%016llx tick=%llu writer_tick=%llu window=%llu " // FB3C-P1
-					     "reason=producer-unwritten (no execution-proven gpu-write evidence for this allocation)\n", // FB3C-P2
+					LOGF("[fb3c-freshness] blocked shader=0x%016llx tick=%llu writer_tick=%llu window=%llu " // FB3C-P1; FB3C-P6: writer_tick=evidence-range tick
+					     "reason=producer-unwritten (no execution-proven gpu-write evidence for this allocation) " // FB3C-P2
+					     "latch_tick=%llu ev_addr=0x%016llx ev_size=%llu ev_src=%u\n", // FB3C-P6: appended latch/evidence fields; FB3C-P7: ev_src 0 consumer-max / 1 srt-segment / 3 unresolved-none
 					     static_cast<unsigned long long>(program.shader_hash), // FB3C-P1
 					     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()), // FB3C-P1
 					     static_cast<unsigned long long>(fb3c_writer_tick), // FB3C-P1
-					     static_cast<unsigned long long>(Fb3cFreshnessWindowTicks())); // FB3C-P1
+					     static_cast<unsigned long long>(Fb3cFreshnessWindowTicks()), // FB3C-P1
+					     static_cast<unsigned long long>(fb3c_last_live_tick_snapshot), // FB3C-P6
+					     static_cast<unsigned long long>(fb3c_evidence_addr), // FB3C-P6
+					     static_cast<unsigned long long>(fb3c_evidence_size), // FB3C-P6
+					     fb3c_evidence_source); // FB3C-P6
 				} // FB3C-P1
 			} // FB3C-P1
 			LOGF("GPU: skipped indirect-threads dispatch shader 0x%016llx (dependency-blocked: "
@@ -6221,16 +6356,21 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 			// executes the equivalent dispatch natively, so the whole
 			// else-branch is covered). Groups mirror the capture literal
 			// std::array<uint32_t,3>{}; cpu words are {} as at capture.
-			if (fb3c_freshness_armed && fb3c_registry_active && (fb3c_tick_evidence || fb3c_confirmed_evidence)) { // FB3C-P1; FB3C-P2: confirmed=1 distinguishes the dep-blocked confirmed arm
+			if (fb3c_freshness_armed && fb3c_gate_armed && (fb3c_tick_evidence || fb3c_confirmed_evidence)) { // FB3C-P1; FB3C-P2: confirmed=1 distinguishes the dep-blocked confirmed arm; FB3C-P6: latch-armed too
 				static std::atomic<uint64_t> fb3c_released_logged {0}; // FB3C-P1
 				const auto                   n = fb3c_released_logged.fetch_add(1, std::memory_order_relaxed) + 1; // FB3C-P1
 				if (n <= 16) { // FB3C-P1
-					LOGF("[fb3c-freshness] released-evidence shader=0x%016llx tick=%llu writer_tick=%llu " // FB3C-P1
-					     "confirmed=%d (positive proven writer evidence under live skipped-producer registry)\n", // FB3C-P2
+					LOGF("[fb3c-freshness] released-evidence shader=0x%016llx tick=%llu writer_tick=%llu " // FB3C-P1; FB3C-P6: writer_tick=evidence-range tick
+					     "confirmed=%d (positive proven writer evidence under live skipped-producer registry) " // FB3C-P2
+					     "latch_tick=%llu ev_addr=0x%016llx ev_size=%llu ev_src=%u\n", // FB3C-P6: appended latch/evidence fields; FB3C-P7: ev_src 0 consumer-max / 1 srt-segment / 3 unresolved-none
 					     static_cast<unsigned long long>(program.shader_hash), // FB3C-P1
 					     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()), // FB3C-P1
 					     static_cast<unsigned long long>(fb3c_writer_tick), // FB3C-P1
-					     fb3c_confirmed_evidence ? 1 : 0); // FB3C-P1
+					     fb3c_confirmed_evidence ? 1 : 0, // FB3C-P1
+					     static_cast<unsigned long long>(fb3c_last_live_tick_snapshot), // FB3C-P6
+					     static_cast<unsigned long long>(fb3c_evidence_addr), // FB3C-P6
+					     static_cast<unsigned long long>(fb3c_evidence_size), // FB3C-P6
+					     fb3c_evidence_source); // FB3C-P6
 				} // FB3C-P1
 			} // FB3C-P1
 			if (DeferredReplayEnabled() && DeferredReplayBudget() > 0 && !m_retained_dispatches.empty()) {

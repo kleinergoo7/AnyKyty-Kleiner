@@ -276,7 +276,9 @@ public:
 	// [vaddr,size) currently in the authoritative GPU-modified set; 0 when
 	// no such part carries a proven tick. Mirrors the query above but reads
 	// the separate m_proven_write_ticks domain, which is fed ONLY by
-	// execution-proven paths: (a) the ProcessWriteBuffer wrapper's page
+	// GPU execution-proven paths (FB3C-P7: feeds (a)/(b)/(c) below; feed
+	// (d) uploads stamp the SEPARATE m_proven_upload_ticks domain and are
+	// merged by this query below only when include_uploads is true): (a) the ProcessWriteBuffer wrapper's page
 	// registration (write-bitmap drain: a hardware-witnessed shader store),
 	// (b) RegisterProvenGpuWrites (fence-wait completed), and
 	// (c) PROVEN-BY-EXEC NoteProvenWrite (renderCompute.cpp stamps written
@@ -286,7 +288,9 @@ public:
 	// from RecordUpload/RecordUploadBatch/TakeOrderedCopies AFTER the
 	// upload copies are recorded into the stream): CPU-built contents
 	// (e.g. segment templates no GPU dispatch ever writes) get the same
-	// "contents were written before a later consumer reads" evidence.
+	// "contents were written before a later consumer reads" evidence, but
+	// in the FB3C-P7 separate m_proven_upload_ticks domain (never in
+	// m_proven_write_ticks), so a GPU-only query cannot observe them.
 	// It is deliberately
 	// NOT fed by the ObtainRange bind path (ObtainSynchronizedRange marks
 	// ranges written at bind time), PrepareShaderBda/NoteHeapShaderWrites
@@ -316,7 +320,23 @@ public:
 	// bufferCache.cpp for why uploaded ranges are deliberately NOT Added
 	// to m_gpu_modified_ranges and why tracker CPU-dirty cannot serve as
 	// the visibility set).
-	[[nodiscard]] uint64_t LatestProvenGpuWriteTick(uint64_t vaddr, uint64_t size); // FB3C-P2
+	// FB3C-P6 include_uploads=false (GPU-only query); FB3C-P7 domain
+	// separation (supersedes the P6 visibility-set exclusion over a shared
+	// tick domain, which could not separate provenance): GPU ticks live in
+	// m_proven_write_ticks fed by (a)/(b)/(c) only and are read over
+	// m_gpu_modified_ranges; upload ticks live in the separate
+	// m_proven_upload_ticks fed by (d) NoteProvenUploads only and are read
+	// over m_proven_upload_ranges. include_uploads=false returns the GPU
+	// tick alone, so CPU-uploaded contents (e.g. a CPU-built fb3c SRT
+	// directory template uploaded at bind) cannot supply evidence even
+	// when the range is also in m_gpu_modified_ranges (P6 shared-domain
+	// leak); include_uploads=true (default) returns max(gpu, upload),
+	// preserving all pre-P6 callers (incl. the DispatchIndirect FB3C-P5
+	// site and non-fb3c threads consumers). Tradeoff (accepted for the
+	// fb3c SRT evidence range only): a legitimately CPU-only producer of
+	// that range false-blocks while the FB3C-P6 armed latch is live; escape
+	// is KYTY_FB3C_FRESHNESS_RELEASE=0 (legacy).
+	[[nodiscard]] uint64_t LatestProvenGpuWriteTick(uint64_t vaddr, uint64_t size, bool include_uploads = true); // FB3C-P2; FB3C-P6 GPU-only variant; FB3C-P7 split tick domains
 	// F5: drain the fault buffer at most once per scheduler tick.
 	void               DrainFaultsOncePerTick();
 	// F3-extended (P4): drain the fault buffer before a span sync when any
@@ -358,8 +378,9 @@ public:
 	// that were skipped/blocked/clamped-only. Invalid/empty ranges are
 	// dropped silently (never EXIT), matching RegisterProvenGpuWrites.
 	void NoteProvenWrite(uint64_t vaddr, uint64_t size); // PROVEN-BY-EXEC; FB3C-P2 proven-tick feed (c)
-	// PROVEN-BY-EXEC2 upload feed (d): stamp the proven domain AND the
-	// dedicated m_proven_upload_ranges visibility set for host->device
+	// PROVEN-BY-EXEC2 upload feed (d); FB3C-P7: stamp the SEPARATE upload
+	// proven domain (m_proven_upload_ticks, never m_proven_write_ticks) AND
+	// the dedicated m_proven_upload_ranges visibility set for host->device
 	// upload copies (flat mirror dstOffsets, split at mirror segment
 	// boundaries) -- called ONLY after the copies are recorded into the
 	// stream (RecordUpload non-batch branch, RecordUploadBatch flush,
@@ -709,7 +730,8 @@ private:
 	// download-before-upload or eviction. Guarded by
 	// m_readback_state_mutex like m_proven_write_ticks. Entries are not
 	// subtracted on download/evict (proven ticks are never cleared either);
-	// the freshness gate's tick window bounds staleness.
+	// the freshness gate's tick window bounds staleness. FB3C-P7: its tick
+	// domain is the separate m_proven_upload_ticks (paired below).
 	RangeSet                                          m_proven_upload_ranges; // PROVEN-BY-EXEC2
 	std::map<uint64_t, uint64_t> m_wait_labels;
 	struct TraceWriters {
@@ -798,7 +820,15 @@ private:
 	// Guarded by m_readback_state_mutex, exactly like m_write_ticks
 	// (Assign under the lock in the three proven feed paths; Latest under
 	// the lock in the query). Never fed by CommitWriteTicks/NoteGpuWrites.
-	WriteTicks                                        m_proven_write_ticks; // FB3C-P2
+	// FB3C-P7: GPU-only domain (feeds (a) bitmap-drain, (b) fence-proven
+	// RegisterProvenGpuWrites, (c) NoteProvenWrite); uploads never Assign
+	// here.
+	WriteTicks                                        m_proven_write_ticks; // FB3C-P2; FB3C-P7 GPU domain
+	// FB3C-P7: separate upload proven ticks (feed (d) NoteProvenUploads
+	// only), read by LatestProvenGpuWriteTick over m_proven_upload_ranges
+	// iff include_uploads. Same m_readback_state_mutex guarding; a
+	// GPU-only query (include_uploads=false) never reads this member.
+	WriteTicks                                        m_proven_upload_ticks; // FB3C-P7 upload domain
 	std::vector<std::pair<uint64_t, uint64_t>>        m_pending_writes;
 	struct InFlightReadback {
 		uint64_t                    begin    = 0;

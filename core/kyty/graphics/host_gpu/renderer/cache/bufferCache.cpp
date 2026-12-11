@@ -3177,14 +3177,15 @@ uint64_t BufferCache::LatestAuthoritativeGpuWriteTick(uint64_t vaddr, uint64_t s
 // domain (see bufferCache.h for the feed paths and tradeoff). Same lock,
 // same UINT64_MAX-skip (a subrange with gaps in proven coverage counts as
 // no evidence, never poisoned into the max), 0 = no proven evidence.
-uint64_t BufferCache::LatestProvenGpuWriteTick(uint64_t vaddr, uint64_t size) { // FB3C-P2
+uint64_t BufferCache::LatestProvenGpuWriteTick(uint64_t vaddr, uint64_t size, bool include_uploads) { // FB3C-P2; FB3C-P6 include_uploads; FB3C-P7 split tick domains
 	if (size == 0 || !GuestRange {vaddr, size}.Valid()) return 0; // FB3C-P2
 	std::scoped_lock lock(m_readback_state_mutex); // FB3C-P2
-	uint64_t         latest = 0; // FB3C-P2
+	uint64_t         gpu_tick = 0; // FB3C-P7: GPU domain only (feeds (a)/(b)/(c) over m_gpu_modified_ranges)
 	m_gpu_modified_ranges.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t end) { // FB3C-P2
-		const auto tick = m_proven_write_ticks.Latest(begin, end); // FB3C-P2
-		if (tick != UINT64_MAX) latest = std::max(latest, tick); // FB3C-P2
+		const auto tick = m_proven_write_ticks.Latest(begin, end); // FB3C-P2; FB3C-P7 GPU domain
+		if (tick != UINT64_MAX) gpu_tick = std::max(gpu_tick, tick); // FB3C-P2
 	}); // FB3C-P2
+	uint64_t latest = gpu_tick; // FB3C-P7: result = max(gpu, upload iff include_uploads)
 	// PROVEN-BY-EXEC2 visibility decision (feed (d), uploads): the query
 	// ALSO counts proven ticks over m_proven_upload_ranges. Uploaded
 	// ranges are deliberately NOT Added to m_gpu_modified_ranges:
@@ -3207,10 +3208,22 @@ uint64_t BufferCache::LatestProvenGpuWriteTick(uint64_t vaddr, uint64_t size) { 
 	// dedicated set is read ONLY here, so upload evidence has zero
 	// arbitration/eviction side effects; staleness is bounded by the
 	// gate's freshness window exactly like every other proven tick.
-	m_proven_upload_ranges.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t end) { // PROVEN-BY-EXEC2
-		const auto tick = m_proven_write_ticks.Latest(begin, end); // PROVEN-BY-EXEC2
-		if (tick != UINT64_MAX) latest = std::max(latest, tick); // PROVEN-BY-EXEC2
-	}); // PROVEN-BY-EXEC2
+	// FB3C-P7 (supersedes FB3C-P6 visibility-set exclusion over the then
+	// shared tick domain): feed-(d) stamps live in the SEPARATE
+	// m_proven_upload_ticks domain (see NoteProvenUploads), so this loop
+	// reads that domain over m_proven_upload_ranges and the GPU loop above
+	// can never observe an upload tick -- not even on a range that is also
+	// in m_gpu_modified_ranges. include_uploads=false therefore returns
+	// gpu_tick alone (truly provenance-separated); true (default) returns
+	// max(gpu_tick, upload_tick), i.e. pre-P6 semantics for default callers.
+	if (include_uploads) { // FB3C-P6; FB3C-P7 upload domain
+		uint64_t upload_tick = 0; // FB3C-P7: upload domain only (feed (d) over m_proven_upload_ranges)
+		m_proven_upload_ranges.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t end) { // PROVEN-BY-EXEC2
+			const auto tick = m_proven_upload_ticks.Latest(begin, end); // FB3C-P7 upload domain (was m_proven_write_ticks)
+			if (tick != UINT64_MAX) upload_tick = std::max(upload_tick, tick); // FB3C-P7
+		}); // PROVEN-BY-EXEC2
+		latest = std::max(latest, upload_tick); // FB3C-P7: max(gpu, upload)
+	} // FB3C-P6
 	return latest; // FB3C-P2
 }
 
@@ -6288,7 +6301,9 @@ void BufferCache::NoteProvenUploads(std::span<const vk::BufferCopy> copies) { //
 	// in m_proven_upload_ranges (see LatestProvenGpuWriteTick) -- no
 	// authoritative Add, no NoteGpuWrites (an upload note would also
 	// manufacture m_write_ticks/pending evidence for a device copy that
-	// equals backing, the FB3C-P1 bind-manufacture class).
+	// equals backing, the FB3C-P1 bind-manufacture class). FB3C-P7: the
+	// tick Assign below targets the separate m_proven_upload_ticks
+	// domain, never m_proven_write_ticks.
 	if (copies.empty() || m_guest_mirror == nullptr) return; // PROVEN-BY-EXEC2
 	std::lock_guard readback_lock(m_readback_state_mutex);   // PROVEN-BY-EXEC2
 	const auto      tick = m_scheduler.CurrentTick();        // PROVEN-BY-EXEC2
@@ -6299,7 +6314,7 @@ void BufferCache::NoteProvenUploads(std::span<const vk::BufferCopy> copies) { //
 			const auto chunk = m_guest_mirror->ContiguousSize(guest, copy.size - done); // PROVEN-BY-EXEC2
 			if (chunk == 0 || !GuestRange {guest, chunk}.Valid()) break; // PROVEN-BY-EXEC2
 			m_proven_upload_ranges.Add(guest, chunk);        // PROVEN-BY-EXEC2
-			m_proven_write_ticks.Assign(guest, guest + chunk, tick); // PROVEN-BY-EXEC2
+			m_proven_upload_ticks.Assign(guest, guest + chunk, tick); // PROVEN-BY-EXEC2; FB3C-P7 upload domain (never m_proven_write_ticks)
 			done += chunk;                                   // PROVEN-BY-EXEC2
 		}                                                    // PROVEN-BY-EXEC2
 	}                                                        // PROVEN-BY-EXEC2
