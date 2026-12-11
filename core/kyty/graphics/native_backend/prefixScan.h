@@ -902,6 +902,22 @@ inline bool PrefixScanShadowEnabled() {
 	return enabled;
 }
 
+// AM2-SAMPLE: sampled-shadow stride in dispatches. Default 64 (unchanged
+// behavior); a validation run may set 1 to sample every dispatch so the
+// validated evidence bar is reachable within one run. Per-tick recording
+// suppression still bounds recorded shadows to one per scheduler tick.
+inline uint64_t PrefixScanSampleStride() {
+	static const uint64_t stride = [] {
+		const char* setting = std::getenv("KYTY_PREFIXSCAN_SAMPLE_STRIDE");
+		if (setting == nullptr || *setting == '\0') return uint64_t {64};
+		char*             end    = nullptr;
+		const unsigned long long parsed = std::strtoull(setting, &end, 10);
+		if (end == setting || *end != '\0' || parsed == 0) return uint64_t {64};
+		return static_cast<uint64_t>(parsed);
+	}();
+	return stride;
+}
+
 inline bool PrefixScanReplaceEnabled() {
 	static const bool enabled = [] {
 		const char* setting = std::getenv("KYTY_PREFIXSCAN_REPLACE");

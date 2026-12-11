@@ -2685,6 +2685,8 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 	static std::atomic<uint64_t> scan_shadow_compared {0};
 	static std::atomic<uint64_t> scan_shadow_mismatched {0};
 	static std::atomic<uint64_t> scan_shadow_artifact {0}; // PREFIX-ACT: artifact-classified samples (always 0 in strict mode)
+	static std::atomic<uint64_t> scan_validated {0}; // PREFIX-VALIDATE: independent-reference full matches
+	static std::atomic<uint64_t> scan_validated_mismatch {0}; // PREFIX-VALIDATE: independent-reference disagreements (keep the gate closed)
 	static std::atomic<uint64_t> scan_shadow_suppressed_same_tick {0}; // PREFIX-FIX3 MAJOR-1
 	static std::atomic<uint64_t> scan_snapshot_deferred {0};          // PREFIX-FIX3 MAJOR-2
 	static std::atomic<uint64_t> scan_evidence_gate_logged {0};
@@ -2719,9 +2721,10 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 	}();                                                                      // PRESTATUS-GATE
 	// PREFIX-ACT: evidence mode for the REPLACE evidence gate.
 	// Accepted env values (KYTY_PREFIXSCAN_EVIDENCE_MODE, EXACT string
-	// match, no trimming/case folding): the exact value
-	// "artifact-tolerant" enables the tolerant mode; unset or ANY other
-	// value is "strict" (the default). "strict" is the historical
+	// match, no trimming/case folding): the exact values
+	// "artifact-tolerant" and "validated" (PREFIX-VALIDATE) select those
+	// modes; unset or ANY other value -- including the literal "strict"
+	// -- is "strict" (the default). "strict" is the historical
 	// behaviour: >= 64 ok compares and 0 mismatched. // PREFIX-ACT2
 	// "artifact-tolerant" is a DELIBERATE TRUST DECISION, not a proof
 	// (see the compare classification below): a sampled compare whose
@@ -2740,12 +2743,51 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 	// or a mismatch outside A stays a REAL mismatch and keeps the gate
 	// closed. Env-gated and reversible; strict mode is byte-identical to
 	// the pre-PREFIX-ACT behaviour.
+	// PREFIX-VALIDATE: the exact value "validated" enables the
+	// independent-reference mode. It is a DIFFERENT positive signal, not
+	// a relaxation of the ok bar: on Wait-proven compares with staged
+	// inputs, the CPU reference (SimulatePrefixScanPreambleGpu +
+	// PrefixScanHostReference, the differential-tested mirrors of the
+	// shader spec) recomputes the expected A image and B_scan prefix from
+	// the SAME inputs the native op consumed and compares them word-exact
+	// with the native arena output. A full match increments `validated`;
+	// any disagreement increments `validated_mismatch` and keeps the gate
+	// closed. The mode then requires validated >= 8 (and
+	// validated_mismatch == 0) instead of ok >= 64, because agreement of
+	// an independent model with the GPU on REAL captured inputs is
+	// stronger positive evidence than 64 self-consistent samples. The
+	// other necessary conditions -- 0 real shadow mismatches and the
+	// per-shape prestatus gate -- are unchanged. HONEST LIMIT: the CPU
+	// mirror shares the shader SPEC source with the GPU implementation,
+	// so this is model-vs-GPU agreement, not a fully independent oracle;
+	// the capture-replay tool (KYTY_PREFIXSCAN_CAPTURE) remains the fully
+	// independent oracle. Gate truth table:
+	//   strict           : ok >= 64, real mismatched == 0, prestatus K
+	//   artifact-tolerant: ok >= 64 AND artifact >= 64, real mismatched
+	//                      == 0, prestatus K   (unchanged)
+	//   validated        : validated >= 8 AND validated_mismatch == 0,
+	//                      real mismatched == 0 (artifact-classified
+	//                      samples excluded, as in artifact-tolerant),
+	//                      prestatus K   (ok-compare bar waived; the
+	//                      independent reference covers the artifact
+	//                      predicate's honest limit)
+	// Samples are only collected when KYTY_PREFIXSCAN_VALIDATE=1 is also
+	// set (and the sampled shadow compare path is active,
+	// KYTY_PREFIXSCAN_SHADOW=1): with the mode selected but collection
+	// off, validated stays 0 and the gate stays closed (fail-closed, no
+	// dead-gate surprise).
 	static const bool evidence_mode_artifact_tolerant = [] { // PREFIX-ACT
 		const char* setting = std::getenv("KYTY_PREFIXSCAN_EVIDENCE_MODE"); // PREFIX-ACT
 		return setting != nullptr && std::string_view(setting) == "artifact-tolerant"; // PREFIX-ACT
 	}();                                                                                // PREFIX-ACT
+	static const bool evidence_mode_validated = [] { // PREFIX-VALIDATE
+		const char* setting = std::getenv("KYTY_PREFIXSCAN_EVIDENCE_MODE"); // PREFIX-VALIDATE
+		return setting != nullptr && std::string_view(setting) == "validated"; // PREFIX-VALIDATE
+	}(); // PREFIX-VALIDATE
 	static const char* const evidence_mode_name = // PREFIX-ACT
-	    evidence_mode_artifact_tolerant ? "artifact-tolerant" : "strict"; // PREFIX-ACT
+	    evidence_mode_artifact_tolerant ? "artifact-tolerant" // PREFIX-ACT
+	    : evidence_mode_validated      ? "validated"          // PREFIX-VALIDATE
+	                                   : "strict";           // PREFIX-ACT
 	// PRESTATUS-GATE: shape index = branch*40 + ((bscan_tier*4)+bpre_tier)*2+a_tier
 	// with branch in [0,2) (0 = init, 1 = merge), a_tier in [0,2),
 	// bpre_tier in [0,4), bscan_tier in [0,5) (4 = no-scan n/a)
@@ -2760,7 +2802,7 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 	static std::atomic<uint64_t>            prestatus_gate_blocked {0};  // PRESTATUS-GATE
 	static std::atomic<uint64_t>            prestatus_gate_logged {0};   // PRESTATUS-GATE
 	const uint64_t dispatch_index    = scan_seen.fetch_add(1, std::memory_order_relaxed);
-	const bool     sampled_shadow    = PrefixScanShadowEnabled() && (dispatch_index % 64 == 0);
+	const bool     sampled_shadow    = PrefixScanShadowEnabled() && (dispatch_index % NativeBackend::PrefixScanSampleStride() == 0); // AM2-SAMPLE: stride env, default 64
 	const bool     replace_candidate = PrefixScanReplaceEnabled() && !sampled_shadow;
 	if (!sampled_shadow && !replace_candidate) {
 		return PrefixScanSiteOutcome::Guest;
@@ -2800,7 +2842,8 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			     "br_rep_init_scan=%llu br_rep_merge_scan=%llu "
 			     "shadow_supp_same_tick=%llu snapshot_deferred=%llu "
 			     "prestatus_blocked=%llu prestatus_fail=%llu prestatus_ok=%llu "
-			     "artifact=%llu real_mismatch=%llu evidence_mode=%s\n", // PREFIX-FIX3 MAJOR-1/2: appended hist fields // PRESTATUS-GATE: appended prestatus fields // PREFIX-ACT: appended artifact/mode fields
+			     "artifact=%llu real_mismatch=%llu validated=%llu validated_mismatch=%llu "
+			     "evidence_mode=%s\n", // PREFIX-FIX3 MAJOR-1/2: appended hist fields // PRESTATUS-GATE: appended prestatus fields // PREFIX-ACT: appended artifact/mode fields // PREFIX-VALIDATE: appended validated fields
 			     static_cast<unsigned long long>(scan_ops.load()),
 			     static_cast<unsigned long long>(hist[0].load()),
 			     static_cast<unsigned long long>(hist[1].load()),
@@ -2832,6 +2875,8 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			     static_cast<unsigned long long>(prestatus_ok_samples.load()),           // PRESTATUS-GATE
 			     static_cast<unsigned long long>(scan_shadow_artifact.load()),           // PREFIX-ACT
 			     static_cast<unsigned long long>(scan_shadow_mismatched.load()),         // PREFIX-ACT: real mismatches (artifacts excluded in artifact-tolerant mode)
+			     static_cast<unsigned long long>(scan_validated.load()),                 // PREFIX-VALIDATE
+			     static_cast<unsigned long long>(scan_validated_mismatch.load()),        // PREFIX-VALIDATE
 			     evidence_mode_name);                                                    // PREFIX-ACT
 		}
 	};
@@ -3457,26 +3502,37 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			constexpr uint32_t kCaptureMaxScanWords = 8192; // PREFIX-ISO: per-record B_scan cap (32 KiB)
 			constexpr uint32_t kCaptureMaxRecords   = 64;   // PREFIX-ISO: bounded file size
 			constexpr uint64_t kCaptureStageBytes   = 64u << 10u; // PREFIX-ISO: 384B header + max B_scan
+			static const bool validate_enabled = [] { // PREFIX-VALIDATE: in-process reference validation (KYTY_PREFIXSCAN_VALIDATE=1, default off)
+				const char* setting = std::getenv("KYTY_PREFIXSCAN_VALIDATE"); // PREFIX-VALIDATE
+				return setting != nullptr && std::string_view(setting) == "1"; // PREFIX-VALIDATE: exact value
+			}(); // PREFIX-VALIDATE
 			const char* const capture_env = std::getenv("KYTY_PREFIXSCAN_CAPTURE"); // PREFIX-ISO
 			bool capture_enabled = capture_env != nullptr && capture_env[0] != '\0'; // PREFIX-ISO
 			std::string capture_path; // PREFIX-ISO
 			if (capture_enabled) capture_path.assign(capture_env); // PREFIX-ISO
+			// PREFIX-VALIDATE: the stage copies feed BOTH consumers -- capture
+			// (KYTY_PREFIXSCAN_CAPTURE, file) and validation (in-process
+			// reference). They are recorded whenever either is enabled; the
+			// capture record path itself is unchanged.
 			static Buffer* scan_capture_stage = nullptr; // PREFIX-ISO
-			if (capture_enabled) { // PREFIX-ISO
+			bool stage_ok = false; // PREFIX-VALIDATE: stage copies recorded and usable this dispatch
+			if (capture_enabled || validate_enabled) { // PREFIX-VALIDATE: was capture_enabled only
 				if (scan_capture_stage == nullptr || // PREFIX-ISO: same latched-failure guard as scan_arena
 				    static_cast<VkBuffer>(scan_capture_stage->Handle()) == VK_NULL_HANDLE) { // PREFIX-ISO
 					delete scan_capture_stage; // PREFIX-ISO
 					scan_capture_stage = new Buffer(graphics, scheduler, MemoryUsage::Download, 0, // PREFIX-ISO
 					                                AllFlags | vk::BufferUsageFlagBits::eStorageBuffer, // PREFIX-ISO
 					                                kCaptureStageBytes); // PREFIX-ISO
-					if (static_cast<VkBuffer>(scan_capture_stage->Handle()) == VK_NULL_HANDLE) { // PREFIX-ISO
-						delete scan_capture_stage; // PREFIX-ISO
-						scan_capture_stage = nullptr; // PREFIX-ISO
-						capture_enabled = false; // PREFIX-ISO: diagnostic only; never fails the dispatch
-					}
-				}
+				} // PREFIX-VALIDATE
+				stage_ok = scan_capture_stage != nullptr && // PREFIX-VALIDATE
+				           static_cast<VkBuffer>(scan_capture_stage->Handle()) != VK_NULL_HANDLE; // PREFIX-VALIDATE
+				if (!stage_ok) { // PREFIX-VALIDATE: diagnostic only; never fails the dispatch
+					delete scan_capture_stage; // PREFIX-ISO
+					scan_capture_stage = nullptr; // PREFIX-ISO
+					capture_enabled = false; // PREFIX-ISO
+				} // PREFIX-VALIDATE
 			}
-			bool capture_bscan_copied = false; // PREFIX-ISO
+			bool stage_bscan_copied = false; // PREFIX-ISO // PREFIX-VALIDATE: shared by capture and validation
 			// Scratch arena replicating the guest span; the
 			// guest binding buffers are copied in first, then
 			// the native combined op runs on the arena.
@@ -3549,7 +3605,7 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			if (s2 && count != 0) {
 				arena_copy(bscan_seg.buffer, bscan_seg.host_offset, bscan_rel, uint64_t {count} * 4);
 			}
-			if (capture_enabled) { // PREFIX-ISO: mirror the arena pre-copy SOURCES into the capture stage
+			if (stage_ok) { // PREFIX-ISO: mirror the arena pre-copy SOURCES into the stage // PREFIX-VALIDATE: capture and/or validate
 				const vk::Buffer stage = scan_capture_stage->Handle(); // PREFIX-ISO
 				const vk::BufferCopy cap_a {a_seg.host_offset, kCaptureAOffset, 256}; // PREFIX-ISO
 				vk_buffer.copyBuffer(a_seg.buffer, stage, 1, &cap_a); // PREFIX-ISO
@@ -3559,7 +3615,7 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 					const vk::BufferCopy cap_bscan {bscan_seg.host_offset, kCaptureBscanOffset, // PREFIX-ISO
 					                               uint64_t {count} * 4}; // PREFIX-ISO
 					vk_buffer.copyBuffer(bscan_seg.buffer, stage, 1, &cap_bscan); // PREFIX-ISO
-					capture_bscan_copied = true; // PREFIX-ISO
+					stage_bscan_copied = true; // PREFIX-ISO // PREFIX-VALIDATE: shared flag
 				}
 			}
 			// L3-SCAN6 shadow: the GPU preamble+scan run on the
@@ -3740,7 +3796,8 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			    // snapshot-slot word when present, else the live status word). // PRESTATUS-FIX
 			    [cache_ptr, scheduler_ptr, arena_ptr, snapshot_ptr, snapshot_posted, status_ptr, arena_base, a_base, span, a_rel, bpre_rel, bscan_rel, count, tick, bpre_scratch_rel, run_scan, prestatus_shape, status_slot_rel, // COMPARE-FIX2: +scheduler_ptr // PREFIX-FIX2: +snapshot_ptr/snapshot_posted // PREFIX-FIX6: +bpre_scratch_rel/run_scan // PRESTATUS-GATE: +prestatus_shape // PRESTATUS-FIX: +status_slot_rel // PREFIX-TRIAGE: +a_base (live guest A read)
 			     device, pool, pre_set, set, merge, evidence, ident_a_words = a_words, // PREFIX-FIX1: record-time ident snapshot (pre-state oracle for the A-diff discriminator)
-			     capture_enabled, capture_path, capture_stage = scan_capture_stage, capture_bscan_copied, // PREFIX-ISO
+			     capture_enabled, capture_path, capture_stage = scan_capture_stage, // PREFIX-ISO
+			     stage_ok, stage_bscan_copied, // PREFIX-VALIDATE (validate_enabled is a function-local static: no capture)
 			     capture_s2 = s2, capture_q32 = q32, capture_q80 = q80, // PREFIX-ISO
 			     kCaptureAOffset, kCaptureBpreOffset, kCaptureBscanOffset, kCaptureMaxRecords]() mutable { // PREFIX-ISO
 				    // GATE-FIX B2/M2: compared/mismatched are the hoisted
@@ -3862,8 +3919,15 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 				    // helper ClassifyPrefixScanArtifact (prefixScan.h) with unit
 				    // tests. Still gated on a Wait-proven compare (ok), the
 				    // artifact-tolerant mode, and a full A image (a_disc_words).
-				    const bool artifact = ok && evidence_mode_artifact_tolerant && // PREFIX-ACT2
-				        a_disc_words != 0 &&                                         // PREFIX-ACT2
+				    // PREFIX-VALIDATE: artifact classification is also active in
+				    // "validated" mode. The artifact predicate's honest limit (a
+				    // native failed-to-write bug looks like a pre-state) is covered
+				    // there by the independent reference: such a bug makes the
+				    // expected/native word differ -> validated_mismatch, so the
+				    // artifact trust decision no longer has to stand alone.
+				    const bool artifact = ok && (evidence_mode_artifact_tolerant || // PREFIX-ACT2
+				                                 evidence_mode_validated) &&       // PREFIX-VALIDATE
+				        a_disc_words != 0 &&                                    // PREFIX-ACT2
 				        NativeBackend::ClassifyPrefixScanArtifact(                   // PREFIX-ACT2
 				            ident_a_words.data(), guest.data() + a_disc_base,        // PREFIX-ACT2
 				            native.data() + a_disc_base, a_disc_words,               // PREFIX-ACT2
@@ -4110,8 +4174,127 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 						    }
 					    }
 				    }
+				    // PREFIX-VALIDATE: in-process reference validation of the native output.
+				    // Runs only on a Wait-proven compare (ok) whose in-stream stage
+				    // copies exist. The reference consumes exactly the inputs the
+				    // native op consumed: A/B_pre/B_scan staged from the same guest
+				    // bindings (composed in the arena pre-copy order A, B_pre,
+				    // B_scan) and count/s2/q32/q80 from the same downloaded A
+				    // snapshot the preamble push constants used. Expected A image +
+				    // B_scan prefix come from SimulatePrefixScanPreambleGpu (the
+				    // CPU mirror of the preamble shader) and PrefixScanHostReference
+				    // (sequential exclusive scan), then compare word-exact with the
+				    // native arena output. HONEST LIMIT: the CPU mirror shares the
+				    // shader SPEC source with the GPU implementation, so a match is
+				    // model-vs-GPU agreement, not a fully independent oracle; the
+				    // capture-replay tool remains the fully independent oracle.
+				    if (validate_enabled && ok) { // PREFIX-VALIDATE
+					    if (!stage_ok || (run_scan && !stage_bscan_copied)) { // PREFIX-VALIDATE
+						    static std::atomic<uint64_t> validate_skipped {0}; // PREFIX-VALIDATE
+						    const uint64_t n_skip = validate_skipped.fetch_add(1, std::memory_order_relaxed) + 1; // PREFIX-VALIDATE
+						    if (n_skip <= 8 || n_skip % 64 == 0) { // PREFIX-VALIDATE
+							    LOGF("[prefixscan-validate] skip tick=%llu stage_ok=%d bscan_copied=%d run_scan=%d n=%llu\n", // PREFIX-VALIDATE
+							         static_cast<unsigned long long>(tick), stage_ok ? 1 : 0, // PREFIX-VALIDATE
+							         stage_bscan_copied ? 1 : 0, run_scan ? 1 : 0, // PREFIX-VALIDATE
+							         static_cast<unsigned long long>(n_skip)); // PREFIX-VALIDATE
+						    } // PREFIX-VALIDATE
+					    } else { // PREFIX-VALIDATE
+						    const uint32_t scan_cap = run_scan // PREFIX-VALIDATE: same span-derived cap the preamble push used
+						        ? static_cast<uint32_t>(std::min<uint64_t>((span - bscan_rel) / 4, UINT32_MAX)) // PREFIX-VALIDATE
+						        : 0u; // PREFIX-VALIDATE
+						    const uint64_t stage_bytes = std::max<uint64_t>( // PREFIX-VALIDATE
+						        uint64_t {kCaptureBpreOffset} + 128u, // PREFIX-VALIDATE
+						        run_scan ? uint64_t {kCaptureBscanOffset} + uint64_t {count} * 4u : uint64_t {0}); // PREFIX-VALIDATE
+						    capture_stage->Invalidate(0, stage_bytes); // PREFIX-VALIDATE
+						    std::array<uint32_t, 64> stage_a {}; // PREFIX-VALIDATE
+						    std::array<uint32_t, 32> stage_bpre {}; // PREFIX-VALIDATE
+						    std::vector<uint32_t>   stage_bscan(run_scan ? count : 0u); // PREFIX-VALIDATE
+						    std::memcpy(stage_a.data(), capture_stage->Mapped().data() + kCaptureAOffset, sizeof(stage_a)); // PREFIX-VALIDATE
+						    std::memcpy(stage_bpre.data(), capture_stage->Mapped().data() + kCaptureBpreOffset, sizeof(stage_bpre)); // PREFIX-VALIDATE
+						    if (run_scan) { // PREFIX-VALIDATE
+							    std::memcpy(stage_bscan.data(), capture_stage->Mapped().data() + kCaptureBscanOffset, // PREFIX-VALIDATE
+							                size_t {count} * 4u); // PREFIX-VALIDATE
+						    } // PREFIX-VALIDATE
+						    // Arena pre-state, copy order A -> B_pre -> B_scan (a
+						    // later copy wins an overlap), then the preamble.
+						    std::vector<uint32_t> flat(span / 4, 0u); // PREFIX-VALIDATE
+						    std::memcpy(flat.data() + a_rel / 4, stage_a.data(), sizeof(stage_a)); // PREFIX-VALIDATE
+						    std::memcpy(flat.data() + bpre_rel / 4, stage_bpre.data(), sizeof(stage_bpre)); // PREFIX-VALIDATE
+						    if (run_scan) { // PREFIX-VALIDATE
+							    std::memcpy(flat.data() + bscan_rel / 4, stage_bscan.data(), size_t {count} * 4u); // PREFIX-VALIDATE
+						    } // PREFIX-VALIDATE
+						    NativeBackend::PrefixScanPreambleGpuInputs sim_in {}; // PREFIX-VALIDATE
+						    sim_in.host_count             = count; // PREFIX-VALIDATE
+						    sim_in.scan_capacity_elems    = scan_cap; // PREFIX-VALIDATE
+						    sim_in.host_q32               = capture_q32; // PREFIX-VALIDATE
+						    sim_in.host_q80               = capture_q80; // PREFIX-VALIDATE
+						    sim_in.predicted_scan_enabled = capture_s2; // PREFIX-VALIDATE
+						    sim_in.bpre_eff_rel_a_bytes   = static_cast<int64_t>(bpre_rel) - // PREFIX-VALIDATE
+						        static_cast<int64_t>(a_rel); // PREFIX-VALIDATE
+						    const uint32_t sim_status = NativeBackend::SimulatePrefixScanPreambleGpu( // PREFIX-VALIDATE
+						        flat.data(), static_cast<uint64_t>(flat.size()), // PREFIX-VALIDATE
+						        static_cast<uint32_t>(a_rel / 4), sim_in); // PREFIX-VALIDATE
+						    std::vector<uint32_t> expected_bscan(run_scan ? count : 0u); // PREFIX-VALIDATE
+						    if (run_scan) { // PREFIX-VALIDATE
+							    // Scan input = post-preamble B_scan image (the guest scan
+							    // runs after the preamble and may overlap its stores).
+							    NativeBackend::PrefixScanHostReference(flat.data() + bscan_rel / 4, // PREFIX-VALIDATE
+							                                           expected_bscan.data(), count); // PREFIX-VALIDATE
+							    // Scan stores last in guest order: fold them into the A
+							    // image too so an overlapping A region compares scan-final.
+							    std::memcpy(flat.data() + bscan_rel / 4, expected_bscan.data(), size_t {count} * 4u); // PREFIX-VALIDATE
+						    } // PREFIX-VALIDATE
+						    uint32_t    a_diff     = 0; // PREFIX-VALIDATE
+						    uint32_t    bscan_diff = 0; // PREFIX-VALIDATE
+						    std::string diff_dump; // PREFIX-VALIDATE
+						    for (uint32_t w = 0; w < 64; ++w) { // PREFIX-VALIDATE
+							    const uint32_t exp = flat[static_cast<size_t>(a_rel / 4) + w]; // PREFIX-VALIDATE
+							    const uint32_t got = native[static_cast<size_t>(a_rel / 4) + w]; // PREFIX-VALIDATE
+							    if (exp == got) continue; // PREFIX-VALIDATE
+							    ++a_diff; // PREFIX-VALIDATE
+							    if (a_diff <= 8) { // PREFIX-VALIDATE
+								    diff_dump += fmt::format(" A{}:exp={:08x},native={:08x};", w, exp, got); // PREFIX-VALIDATE
+							    } // PREFIX-VALIDATE
+						    } // PREFIX-VALIDATE
+						    for (uint32_t w = 0; run_scan && w < count; ++w) { // PREFIX-VALIDATE
+							    const uint32_t exp = expected_bscan[w]; // PREFIX-VALIDATE
+							    const uint32_t got = native[static_cast<size_t>(bscan_rel / 4) + w]; // PREFIX-VALIDATE
+							    if (exp == got) continue; // PREFIX-VALIDATE
+							    ++bscan_diff; // PREFIX-VALIDATE
+							    if (bscan_diff <= 8) { // PREFIX-VALIDATE
+								    diff_dump += fmt::format(" B{}:exp={:08x},native={:08x};", w, exp, got); // PREFIX-VALIDATE
+							    } // PREFIX-VALIDATE
+						    } // PREFIX-VALIDATE
+						    const bool full_match = sim_status == NativeBackend::kPrefixScanPreambleStatusOk && // PREFIX-VALIDATE
+						                            a_diff == 0 && bscan_diff == 0; // PREFIX-VALIDATE
+						    if (full_match) { // PREFIX-VALIDATE
+							    const uint64_t n_validated = scan_validated.fetch_add(1, std::memory_order_relaxed) + 1; // PREFIX-VALIDATE
+							    if (n_validated <= 8 || n_validated % 64 == 0) { // PREFIX-VALIDATE
+								    LOGF("[prefixscan-validate] VALIDATED branch=%s tick=%llu count=%u scan=%d " // PREFIX-VALIDATE
+								         "merge=%d a_words=64 bscan_words=%u validated=%llu validated_mismatch=%llu n=%llu\n", // PREFIX-VALIDATE
+								         merge ? "merge" : "init", static_cast<unsigned long long>(tick), count, // PREFIX-VALIDATE
+								         run_scan ? 1 : 0, merge ? 1 : 0, run_scan ? count : 0u, // PREFIX-VALIDATE
+								         static_cast<unsigned long long>(n_validated), // PREFIX-VALIDATE
+								         static_cast<unsigned long long>(scan_validated_mismatch.load(std::memory_order_acquire)), // PREFIX-VALIDATE
+								         static_cast<unsigned long long>(n_validated)); // PREFIX-VALIDATE
+							    } // PREFIX-VALIDATE
+						    } else { // PREFIX-VALIDATE
+							    const uint64_t n_mismatch = scan_validated_mismatch.fetch_add(1, std::memory_order_acq_rel) + 1; // PREFIX-VALIDATE
+							    if (n_mismatch <= 8 || n_mismatch % 64 == 0) { // PREFIX-VALIDATE
+								    LOGF("[prefixscan-validate] VERDICT branch=%s tick=%llu count=%u scan=%d merge=%d " // PREFIX-VALIDATE
+								         "status=%s(0x%x) a_diff=%u bscan_diff=%u validated=%llu validated_mismatch=%llu diffs=%s\n", // PREFIX-VALIDATE
+								         merge ? "merge" : "init", static_cast<unsigned long long>(tick), count, // PREFIX-VALIDATE
+								         run_scan ? 1 : 0, merge ? 1 : 0, // PREFIX-VALIDATE
+								         NativeBackend::PrefixScanPreambleStatusName(sim_status), sim_status, // PREFIX-VALIDATE
+								         a_diff, bscan_diff, // PREFIX-VALIDATE
+								         static_cast<unsigned long long>(scan_validated.load(std::memory_order_acquire)), // PREFIX-VALIDATE
+								         static_cast<unsigned long long>(n_mismatch), diff_dump.c_str()); // PREFIX-VALIDATE
+							    } // PREFIX-VALIDATE
+						    } // PREFIX-VALIDATE
+					    } // PREFIX-VALIDATE
+				    } // PREFIX-VALIDATE
 				    if (capture_enabled && ok) { // PREFIX-ISO: append one synchronized record (Wait-proven only)
-					    const uint32_t captured_bscan_words = capture_bscan_copied ? count : 0u; // PREFIX-ISO
+					    const uint32_t captured_bscan_words = stage_bscan_copied ? count : 0u; // PREFIX-ISO // PREFIX-VALIDATE: shared flag
 					    uint64_t stage_bytes = kCaptureBpreOffset + 128; // PREFIX-ISO
 					    if (captured_bscan_words != 0) { // PREFIX-ISO
 						    stage_bytes = std::max<uint64_t>(stage_bytes, // PREFIX-ISO
@@ -4232,21 +4415,39 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			    scan_shadow_compared.load(std::memory_order_acquire); // GATE-FIX B2/M2
 			const uint64_t evidence_artifact = // PREFIX-ACT: monotonic threshold, single load is enough
 			    scan_shadow_artifact.load(std::memory_order_acquire); // PREFIX-ACT
+			const uint64_t evidence_validated = // PREFIX-VALIDATE: monotonic positive evidence
+			    scan_validated.load(std::memory_order_acquire); // PREFIX-VALIDATE
+			const uint64_t evidence_validated_mismatch = // PREFIX-VALIDATE
+			    scan_validated_mismatch.load(std::memory_order_acquire); // PREFIX-VALIDATE
 			const uint64_t evidence_mismatched = // GATE-FIX2 MAJOR-1: re-load
 			    scan_shadow_mismatched.load(std::memory_order_acquire);
 			// PREFIX-ACT2: the positive bar stays the historical >=64 ok
-			// compares in BOTH modes (review MAJOR-1: artifacts are zero
-			// positive evidence -- some "ok" samples may be both-pre-state --
-			// so an artifact classification may only stop poisoning the
-			// mismatch count, never lower the ok bar). artifact-tolerant
+			// compares in BOTH artifact modes (review MAJOR-1: artifacts are
+			// zero positive evidence -- some "ok" samples may be both-pre-
+			// state -- so an artifact classification may only stop poisoning
+			// the mismatch count, never lower the ok bar). artifact-tolerant
 			// additionally requires >=64 ARTIFACT samples AND 0 real
 			// mismatches (double-loaded). strict is unchanged: >=64 ok
 			// compares and 0 mismatches.
+			// PREFIX-VALIDATE: mode "validated" is a DIFFERENT positive
+			// signal -- >=8 word-exact agreements between the independent
+			// CPU reference and the native output on real staged inputs --
+			// and requires validated_mismatch == 0. It waives the ok bar
+			// (documented rationale in the mode comment above) but the
+			// common 0-real-mismatch conjunct and the prestatus gate below
+			// still apply. Truth table:
+			//   strict           : compared >= 64
+			//   artifact-tolerant: compared >= 64 && artifact >= 64
+			//   validated        : validated >= 8 && validated_mismatch == 0
 			static constexpr uint64_t kEvidenceCompares = 64;         // PREFIX-ACT2
 			static constexpr uint64_t kArtifactEvidenceSamples = 64;  // PREFIX-ACT2
+			static constexpr uint64_t kValidatedEvidenceSamples = 8;  // PREFIX-VALIDATE
 			const bool evidence_sufficient = evidence_mode_artifact_tolerant // PREFIX-ACT2
 			    ? (evidence_artifact >= kArtifactEvidenceSamples &&          // PREFIX-ACT2
 			       evidence_compared >= kEvidenceCompares)                   // PREFIX-ACT2
+			    : evidence_mode_validated                                    // PREFIX-VALIDATE
+			    ? (evidence_validated >= kValidatedEvidenceSamples &&        // PREFIX-VALIDATE
+			       evidence_validated_mismatch == 0)                          // PREFIX-VALIDATE
 			    : (evidence_compared >= kEvidenceCompares);                  // PREFIX-ACT2
 			if (!evidence_sufficient || evidence_mismatched_first != 0 || // GATE-FIX2 // PREFIX-ACT
 			    evidence_mismatched != 0) {                               // GATE-FIX2
@@ -4256,10 +4457,12 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 				    scan_evidence_gate_logged.fetch_add(1, std::memory_order_relaxed) + 1;
 				if (n_logged <= 8 || n_logged % 64 == 0) {
 					LOGF("[prefixscan-replace] evidence-gate compared=%llu mismatched=%llu "
-					     "artifact=%llu mode=%s tick=%llu n=%llu\n", // PREFIX-ACT2: dedup -- mismatched IS the real-mismatch total (artifact samples are not counted there)
+					     "artifact=%llu validated=%llu validated_mismatch=%llu mode=%s tick=%llu n=%llu\n", // PREFIX-ACT2: dedup -- mismatched IS the real-mismatch total (artifact samples are not counted there) // PREFIX-VALIDATE: validated fields
 					     static_cast<unsigned long long>(evidence_compared),
 					     static_cast<unsigned long long>(evidence_mismatched),
 					     static_cast<unsigned long long>(evidence_artifact), // PREFIX-ACT
+					     static_cast<unsigned long long>(evidence_validated), // PREFIX-VALIDATE
+					     static_cast<unsigned long long>(evidence_validated_mismatch), // PREFIX-VALIDATE
 					     evidence_mode_name,                                  // PREFIX-ACT
 					     static_cast<unsigned long long>(scheduler.CurrentTick()),
 					     static_cast<unsigned long long>(n_logged));
