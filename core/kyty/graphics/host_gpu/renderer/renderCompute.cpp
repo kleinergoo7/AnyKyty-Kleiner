@@ -3058,23 +3058,56 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 		// no regression without evidence. Candidates are logged on the
 		// sampled arm (throttled) so the next run exposes the actual
 		// twin mapping empirically.
-		int32_t a_sel_index = a_index; // PREFIX-FIX7
+		//
+		// PREFIX-FIX8: select by SLOT-ARRAY EXTENT, not by 256B uniqueness.
+		// Run 6813 evidence: two WRITTEN exact-base candidates alias
+		// a_base -- i=0 size=256 and i=1 size=14976 (= 234 slots x 64B) --
+		// and FIX7 selected the 256B one solely because it was the unique
+		// 256B candidate. The guest shader's record access is stride-64
+		// slot indexing over a V# whose base is A (stride 64<<16), so the
+		// wide twin IS the slot-array binding and a 256B binding is just a
+		// header/sub-view of the same guest VA. The mirror window normally
+		// maps the full allocation, so the guest's tail stores land in the
+		// wide binding. Selection therefore prefers the LARGEST written
+		// exact-base candidate (tie: lowest index).
+		//
+		// RECONCILIATION of count=1 vs 14976: the host count word is A+108
+		// (kPrefixScanCountWordOffsetBytes) = the SCAN LENGTH, while the
+		// descriptor's num_records comes from the V#/A header read by the
+		// shader. They are different fields: count=1 does NOT imply a 64B
+		// slot array -- 14976 = 234*64 is the V# byte extent, independent
+		// of how many elements this dispatch scans. The A-copy below is a
+		// fixed 256B read at the twin's host offset either way. If the
+		// wide twin is ever the stale one the A-diff comparator will show
+		// it again, and every candidate's size is logged. a256 is kept as
+		// a summary field (written256).
+		int32_t     a_sel_index  = a_index; // PREFIX-FIX7
+		uint64_t    a_sel_size   = segments[static_cast<size_t>(a_index)].size; // PREFIX-FIX8
+		const char* a_sel_reason = "legacy-first"; // PREFIX-FIX8
 		{
-			uint32_t candidate_count = 0; // PREFIX-FIX7
-			uint32_t written_count   = 0; // PREFIX-FIX7
-			int32_t  written_index   = -1; // PREFIX-FIX7
+			uint32_t candidate_count     = 0; // PREFIX-FIX7
+			uint32_t written256_count    = 0; // PREFIX-FIX7: a256 summary
+			uint32_t written_exact_count = 0; // PREFIX-FIX8
+			int32_t  best_index          = -1; // PREFIX-FIX8
+			uint64_t best_size           = 0;  // PREFIX-FIX8
 			for (uint32_t i = 0; i < segments.size(); ++i) { // PREFIX-FIX7
 				const auto& src = segments[i];              // PREFIX-FIX7
 				if (!segment_contains(src, a_base, NativeBackend::kPrefixScanAStructBytes)) continue; // PREFIX-FIX7
 				++candidate_count;                        // PREFIX-FIX7
-				if (src.size == 256 && src.written && src.address == a_base) { // PREFIX-FIX7: exact A base only
-					++written_count;                      // PREFIX-FIX7
-					written_index = static_cast<int32_t>(i); // PREFIX-FIX7
-				}                                         // PREFIX-FIX7
+				if (src.written && src.address == a_base) { // PREFIX-FIX8: exact A base, ANY extent
+					++written_exact_count;                 // PREFIX-FIX8
+					if (src.size == 256) ++written256_count; // PREFIX-FIX7: a256 summary
+					if (best_index < 0 || src.size > best_size) { // PREFIX-FIX8: largest; strict > keeps the lowest index on ties
+						best_index = static_cast<int32_t>(i); // PREFIX-FIX8
+						best_size  = src.size;                // PREFIX-FIX8
+					}
+				}
 			}                                             // PREFIX-FIX7
-			if (written_count == 1 && written_index != a_index) { // PREFIX-FIX7
-				a_sel_index = written_index;              // PREFIX-FIX7
-			}                                             // PREFIX-FIX7
+			if (best_index >= 0) { // PREFIX-FIX8
+				a_sel_index  = best_index; // PREFIX-FIX8
+				a_sel_size   = best_size;  // PREFIX-FIX8
+				a_sel_reason = written_exact_count > 1 ? "largest-written-exact" : "only-written-exact"; // PREFIX-FIX8
+			}                                             // PREFIX-FIX8
 			if (sampled_shadow) {                         // PREFIX-FIX7: sampled arm only (already 1/64)
 				static std::atomic<uint64_t> a_candidates_logged {0}; // PREFIX-FIX7
 				const uint64_t n_log = a_candidates_logged.fetch_add(1, std::memory_order_relaxed) + 1; // PREFIX-FIX7
@@ -3082,14 +3115,16 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 					LOGF("[prefixscan] A-candidates PREFIX-FIX7 base=0x%016" PRIx64 " first=%d chosen=%d " // PREFIX-FIX7
 					     "first_off=%llu chosen_off=%llu candidates=%u written256=%u " // PREFIX-FIX7
 					     "ident_magic=%08x/%08x count=%u q32=0x%016" PRIx64 // PREFIX-FIX7
-					     " q80=0x%016" PRIx64 " n=%llu\n", // PREFIX-FIX7
+					     " q80=0x%016" PRIx64 " n=%llu" // PREFIX-FIX7
+					     " written_exact=%u chosen_size=%llu reason=%s\n", // PREFIX-FIX8: selection summary
 					     a_base, a_index, a_sel_index, // PREFIX-FIX7
 					     static_cast<unsigned long long>(segments[static_cast<size_t>(a_index)].host_offset), // PREFIX-FIX7
 					     static_cast<unsigned long long>(segments[static_cast<size_t>(a_sel_index)].host_offset), // PREFIX-FIX7
-					     candidate_count, written_count, // PREFIX-FIX7
+					     candidate_count, written256_count, // PREFIX-FIX7
 					     a_words[236 / 4], a_words[240 / 4], // PREFIX-FIX7
 					     a_words[NativeBackend::kPrefixScanCountWordOffsetBytes / 4], // PREFIX-FIX7
-					     q32, q80, static_cast<unsigned long long>(n_log)); // PREFIX-FIX7
+					     q32, q80, static_cast<unsigned long long>(n_log), // PREFIX-FIX7
+					     written_exact_count, static_cast<unsigned long long>(a_sel_size), a_sel_reason); // PREFIX-FIX8
 					uint32_t shown = 0;                    // PREFIX-FIX7
 					for (uint32_t i = 0; i < segments.size() && shown < 8; ++i) { // PREFIX-FIX7
 						const auto& src = segments[i];    // PREFIX-FIX7
@@ -3613,7 +3648,7 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			    // PREFIX-WIRE: evidence captured by value (host snapshot
 			    // classification only; prestatus is this dispatch's
 			    // snapshot-slot word when present, else the live status word). // PRESTATUS-FIX
-			    [cache_ptr, scheduler_ptr, arena_ptr, snapshot_ptr, snapshot_posted, status_ptr, arena_base, span, a_rel, bpre_rel, bscan_rel, count, tick, bpre_scratch_rel, run_scan, prestatus_shape, status_slot_rel, // COMPARE-FIX2: +scheduler_ptr // PREFIX-FIX2: +snapshot_ptr/snapshot_posted // PREFIX-FIX6: +bpre_scratch_rel/run_scan // PRESTATUS-GATE: +prestatus_shape // PRESTATUS-FIX: +status_slot_rel
+			    [cache_ptr, scheduler_ptr, arena_ptr, snapshot_ptr, snapshot_posted, status_ptr, arena_base, a_base, span, a_rel, bpre_rel, bscan_rel, count, tick, bpre_scratch_rel, run_scan, prestatus_shape, status_slot_rel, // COMPARE-FIX2: +scheduler_ptr // PREFIX-FIX2: +snapshot_ptr/snapshot_posted // PREFIX-FIX6: +bpre_scratch_rel/run_scan // PRESTATUS-GATE: +prestatus_shape // PRESTATUS-FIX: +status_slot_rel // PREFIX-TRIAGE: +a_base (live guest A read)
 			     device, pool, pre_set, set, merge, evidence, ident_a_words = a_words]() mutable { // PREFIX-FIX1: record-time ident snapshot (pre-state oracle for the A-diff discriminator)
 				    // GATE-FIX B2/M2: compared/mismatched are the hoisted
 				    // site statics (scan_shadow_* next to scan_seen).
@@ -3855,6 +3890,52 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 							         static_cast<unsigned long long>(tick), a_disc.word_count, // PREFIX-FIX1
 							         a_disc.eq_native, a_disc.eq_ident_only, a_disc.neither, // PREFIX-FIX1
 							         a_disc.mismatched(), a_dump.c_str()); // PREFIX-FIX1
+							    // PREFIX-TRIAGE: decisive 4-way A-region dump. The three
+							    // candidate root causes are separated by reading the LIVE
+							    // guest A range once more AFTER Wait(tick) proved the
+							    // dispatch segment executed:
+							    //   ident    = record-time guest backing snapshot (pre-state)
+							    //   snapshot = post-dispatch copy of the SELECTED A twin (guest[])
+							    //   live_now = live guest backing at a_base read now (this download)
+							    //   native   = arena A post-state (native preamble/scan)
+							    // Per-word signature (I/S/L/N) -> conclusion:
+							    //   L==I (pre-state at drain)         -> (i) ordering: guest not executed
+							    //   L==N-ish post, S!=L              -> (ii) snapshot stale/misplaced
+							    //   L==S==I, N!=I                    -> (i) or (ii), cannot separate
+							    //   L!=I && L!=N && L!=S              -> (iii) snapshot source twin wrong
+							    //   L==S!=I, L!=N                    -> native side / arena twin differs
+							    // Read-only diagnostic: allow_register=false so it never
+							    // registers guest writes; counters/gate accounting are
+							    // untouched. Runs only inside the existing MISMATCH-log
+							    // throttle, so the +1 download stays sampled 1/64.
+							    std::array<uint32_t, 64> live_a_words {}; // PREFIX-TRIAGE
+							    bool live_ok = CompareSyncDownload(*cache_ptr, *scheduler_ptr, a_base, 256, tick, false); // PREFIX-TRIAGE: extra read after Wait(tick), never register
+							    live_ok = LibKernel::Memory::TryReadBacking(a_base, live_a_words.data(), sizeof(live_a_words)) && live_ok; // PREFIX-TRIAGE
+							    uint32_t live_eq_ident = 0, live_eq_native = 0, live_eq_snapshot = 0; // PREFIX-TRIAGE
+							    std::string triage_dump; // PREFIX-TRIAGE
+							    uint32_t    triage_shown = 0; // PREFIX-TRIAGE
+							    for (uint32_t w = 0; w < a_disc_words; ++w) { // PREFIX-TRIAGE
+								    const uint32_t i_word = ident_a_words[w];        // PREFIX-TRIAGE
+								    const uint32_t s_word = guest[a_disc_base + w];  // PREFIX-TRIAGE
+								    const uint32_t l_word = live_a_words[w];         // PREFIX-TRIAGE
+								    const uint32_t n_word = native[a_disc_base + w]; // PREFIX-TRIAGE
+								    if (live_ok) {                                  // PREFIX-TRIAGE
+									    if (l_word == i_word) ++live_eq_ident;       // PREFIX-TRIAGE
+									    if (l_word == n_word) ++live_eq_native;      // PREFIX-TRIAGE
+									    if (l_word == s_word) ++live_eq_snapshot;    // PREFIX-TRIAGE
+								    }                                               // PREFIX-TRIAGE
+								    if (i_word == s_word && s_word == l_word && l_word == n_word) continue; // PREFIX-TRIAGE
+								    if (live_ok && triage_shown < 64) {              // PREFIX-TRIAGE: never print an unproven live word
+									    triage_dump += fmt::format(" w{}:{:08x}/{:08x}/{:08x}/{:08x};", w, i_word, s_word, l_word, n_word); // PREFIX-TRIAGE: w:ident/snapshot/live/native
+									    ++triage_shown;                             // PREFIX-TRIAGE
+								    }                                               // PREFIX-TRIAGE
+							    }                                                   // PREFIX-TRIAGE
+							    if (!live_ok) triage_dump = "<live-unavailable>"; // PREFIX-TRIAGE
+							    LOGF("[prefixscan-shadow] A-triage PREFIX-TRIAGE tick=%llu branch=%s merge=%d " // PREFIX-TRIAGE
+							         "live_ok=%d words=%u live_eq_ident=%u live_eq_native=%u live_eq_snapshot=%u dump=%s\n", // PREFIX-TRIAGE
+							         static_cast<unsigned long long>(tick), branch, merge ? 1 : 0, // PREFIX-TRIAGE
+							         live_ok ? 1 : 0, a_disc_words, live_eq_ident, live_eq_native, // PREFIX-TRIAGE
+							         live_eq_snapshot, triage_dump.c_str()); // PREFIX-TRIAGE
 							    // PREFIX-FIX7: raw A-copy tail w32..47, ALL words (not only
 							    // mismatches): fmt w:ident/guest/native. Distinguishes a
 							    // stale-zero twin (guest==native==0 while ident nonzero) from

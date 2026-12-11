@@ -1,4 +1,5 @@
 #include <relinker/pipeline/RelinkerPipeline.hpp>
+#include <l4/Redirect.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
 #include <relinker/analysis/UnusedNidFilter/PltCompactor.hpp>
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
@@ -543,6 +544,7 @@ RelinkResult RelinkerPipeline::Relink() {
 
     std::vector<std::pair<ByteCount, std::string>> exportedSymbols;
     std::vector<VirtualAddress> exportedFunctions;
+    std::map<VirtualAddress, std::uint64_t> exportedFunctionSizes;
     if (hasTag(DT_OS_SYMTABSZ)) {
         const auto symbolBytes = getTagValue(DT_OS_SYMTABSZ);
         if (symbolBytes % symEntSize != 0 || dynSymTabOffset > raw.size() || symbolBytes > raw.size() - dynSymTabOffset)
@@ -598,8 +600,10 @@ RelinkResult RelinkerPipeline::Relink() {
             }
             exportedSymbols.emplace_back(off, std::move(name));
             const auto binding = symbol[4] >> 4;
-            if ((binding == STB_GLOBAL || binding == STB_WEAK) && type == STT_FUNC && section != SHN_ABS)
+            if ((binding == STB_GLOBAL || binding == STB_WEAK) && type == STT_FUNC && section != SHN_ABS) {
                 exportedFunctions.push_back(value);
+                if (size != 0) exportedFunctionSizes[value] = size;
+            }
         }
     }
     for (const auto& function : unwindFunctions) {
@@ -658,6 +662,153 @@ RelinkResult RelinkerPipeline::Relink() {
         { std::ostringstream message; message << "PLT compaction: " << pltCount << " -> " << compacted.SlotCount << "\n"; progress.Message(message.str()); }
         pltCount = compacted.SlotCount;
     }
+
+    // L4-BOOT2: the redirect hook runs after the unused-NID filter and PLT
+    // compaction (so Unused and the reference lists are final) and before the
+    // dynamic section is rebuilt (so a repurposed slot can still be re-added).
+    std::vector<RelinkPatch> l4Patches;
+    {
+        const auto l4Requests = L4::SelectRedirectsFromEnvironment();
+        if (!l4Requests.empty()) {
+            const auto hex = [](const std::uint64_t value) {
+                std::ostringstream text;
+                text << "0x" << std::hex << value;
+                return text.str();
+            };
+
+            // Import slots come from the unfiltered references; Unused is the
+            // real answer of the unused-NID analysis: a slot is unused only
+            // when no surviving reference targets it.
+            std::vector<L4::ImportSlot> l4Imports;
+            for (const auto& ref : originalNidRefs) {
+                if (ref.RelocationTypeValue != R_X86_64_JUMP_SLOT) continue;
+                const bool unused = std::none_of(nidRefs.begin(), nidRefs.end(), [&](const NidReference& kept) {
+                    return kept.RelocationAddress == ref.RelocationAddress;
+                });
+                l4Imports.push_back({ref.Nid, ref.RelocationAddress, 0, ref.RelocationTableOffset, unused});
+            }
+
+            // Exact starts only: the patch rewrites the first bytes at the
+            // redirect VA, so a range that merely contains it is not a bound
+            // for that entry.
+            const auto functionRange = [&](const std::uint64_t address) -> std::optional<std::pair<std::uint64_t, std::uint64_t>> {
+                for (const auto& function : unwindFunctions)
+                    if (function.Begin == address && function.End > function.Begin)
+                        return std::pair{function.Begin, function.End - function.Begin};
+                const auto exported = exportedFunctionSizes.find(address);
+                if (exported != exportedFunctionSizes.end())
+                    return std::pair{address, exported->second};
+                return std::nullopt;
+            };
+            const auto entryBytes = [&](const std::uint64_t address, const std::uint64_t size) {
+                std::vector<std::uint8_t> bytes;
+                for (const auto& [segment, segmentVAddr, segmentFileOffset] : executableSegments) {
+                    static_cast<void>(segmentFileOffset);
+                    if (address < segmentVAddr || address - segmentVAddr >= segment.size()) continue;
+                    const auto offset = static_cast<std::size_t>(address - segmentVAddr);
+                    const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(size, segment.size() - offset));
+                    bytes.assign(segment.begin() + static_cast<std::ptrdiff_t>(offset), segment.begin() + static_cast<std::ptrdiff_t>(offset + count));
+                    break;
+                }
+                return bytes;
+            };
+
+            std::vector<L4::FunctionRange> l4Functions;
+            for (const auto& request : l4Requests) {
+                L4::FunctionRange function{request.Entry->GuestVa, 0, {}, {}};
+                if (const auto range = functionRange(request.Entry->GuestVa)) {
+                    function.Size = range->second;
+                    function.EntryBytes = entryBytes(range->first, range->second);
+                }
+                function.ExpectedPrefix.assign(request.Entry->ExpectedPrefix.begin(), request.Entry->ExpectedPrefix.end());
+                l4Functions.push_back(std::move(function));
+            }
+
+            std::set<std::string> l4Libraries(neededLibraries.begin(), neededLibraries.end());
+            for (const auto& module : importModules) l4Libraries.insert(module.second);
+            auto l4Plan = L4::PlanRedirects(l4Requests, l4Imports, l4Functions, l4Libraries);
+            for (const auto& diagnostic : l4Plan.Diagnostics) progress.Message(diagnostic + "\n");
+
+            const auto overlaps = [](const FileByteOffset left, const std::size_t leftSize, const FileByteOffset right, const std::size_t rightSize) {
+                return left < right + rightSize && right < left + leftSize;
+            };
+            const auto patchOverlaps = [&](const FileByteOffset offset, const std::size_t size) {
+                for (const auto* ranges : {&patches, &syscallPatches, &l4Patches})
+                    for (const auto& existing : *ranges)
+                        if (overlaps(offset, size, existing.Offset, existing.Bytes.size())) return true;
+                return false;
+            };
+
+            std::size_t applied = 0;
+            for (const auto& patch : l4Plan.Patches) {
+                const auto rename = std::find_if(l4Plan.Renames.begin(), l4Plan.Renames.end(), [&](const L4::SymbolRename& candidate) { return candidate.ImportIndex == patch.ImportIndex; });
+                if (rename == l4Plan.Renames.end()) continue;
+
+                const auto found = std::find_if(executableSegments.begin(), executableSegments.end(), [&](const auto& executable) {
+                    return patch.FunctionVa >= std::get<1>(executable) && patch.FunctionVa - std::get<1>(executable) < std::get<0>(executable).size();
+                });
+                if (found == executableSegments.end()) {
+                    progress.Message("L4 patch at " + hex(patch.FunctionVa) + " is outside every executable segment; rename not applied\n");
+                    continue;
+                }
+                const auto& [segmentBytes, segmentVAddr, segmentFileOffset] = *found;
+                const auto segmentOffset = patch.FunctionVa - segmentVAddr;
+                if (patch.Bytes.size() > segmentBytes.size() - segmentOffset) {
+                    progress.Message("L4 patch at " + hex(patch.FunctionVa) + " exceeds its executable segment; rename not applied\n");
+                    continue;
+                }
+                const FileByteOffset fileOffset = segmentFileOffset + segmentOffset;
+                if (patchOverlaps(fileOffset, patch.Bytes.size())) {
+                    progress.Message("L4 patch at " + hex(patch.FunctionVa) + " overlaps another relink patch; rename not applied\n");
+                    continue;
+                }
+
+                const std::uint64_t gotAddress = l4Imports[rename->ImportIndex].GotAddress;
+                const auto targets = [&](const std::vector<NidReference>& references) {
+                    return std::any_of(references.begin(), references.end(), [&](const NidReference& ref) { return ref.RelocationAddress == gotAddress; });
+                };
+                const bool inNidRefs = targets(nidRefs);
+                const bool inDynamicRefs = targets(dynamicRefs);
+                if (inNidRefs != inDynamicRefs) {
+                    progress.Message("L4 import slot " + hex(gotAddress) + " is inconsistent between reference lists; rename not applied\n");
+                    continue;
+                }
+                if (inNidRefs) {
+                    for (auto* references : {&nidRefs, &dynamicRefs})
+                        for (auto& ref : *references) {
+                            if (ref.RelocationAddress != gotAddress) continue;
+                            ref.Nid = rename->NewSymbol;
+                            if (!rename->NativeLibrary.empty()) ref.Library = rename->NativeLibrary;
+                        }
+                } else {
+                    // The slot was filtered out of both lists. Keep it at the
+                    // end of the PLT table so the loader still fills its GOT
+                    // slot with the native symbol the entry jump targets.
+                    const auto original = std::find_if(originalNidRefs.begin(), originalNidRefs.end(), [&](const NidReference& ref) {
+                        return ref.RelocationTypeValue == R_X86_64_JUMP_SLOT && ref.RelocationAddress == gotAddress;
+                    });
+                    if (original == originalNidRefs.end() || pltCount == std::numeric_limits<std::uint32_t>::max()) {
+                        progress.Message("L4 import slot " + hex(gotAddress) + " cannot be re-added to the PLT table; rename not applied\n");
+                        continue;
+                    }
+                    NidReference readded = *original;
+                    readded.Nid = rename->NewSymbol;
+                    if (!rename->NativeLibrary.empty()) readded.Library = rename->NativeLibrary;
+                    readded.RelocationTableOffset = dynJmpRelOffset + static_cast<FileByteOffset>(pltCount) * relaEntSize;
+                    ++pltCount;
+                    nidRefs.push_back(readded);
+                    dynamicRefs.push_back(std::move(readded));
+                }
+
+                l4Patches.push_back({fileOffset, patch.Bytes});
+                ++applied;
+            }
+            // Applied, not planned: a patch refused above did not rename anything.
+            L4::AddStaticallyRedirectedCalls(applied);
+            L4::AddGuestMemoryDependenciesRemoved(applied);
+        }
+    }
+
     auto dynSection = dynamicSectionBuilder->BuildDynamicSection(dynamicRefs, neededLibraries, dynJmpRelOffset, pltCount);
     for (const auto& ref : dynamicRefs) {
         if (!ref.Library.empty()) continue;
@@ -754,6 +905,7 @@ RelinkResult RelinkerPipeline::Relink() {
     }
 
     patches.insert(patches.end(), std::make_move_iterator(syscallPatches.begin()), std::make_move_iterator(syscallPatches.end()));
+    patches.insert(patches.end(), std::make_move_iterator(l4Patches.begin()), std::make_move_iterator(l4Patches.end()));
     progress.Report({Domain::ProgressStage::Imports, {}, 1, 1});
     return RelinkResult{std::move(entries), std::move(programHeaders), std::move(dynSection), gotVAddr, std::move(patches)};
 }

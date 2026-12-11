@@ -1492,3 +1492,68 @@ pattern match before any address is trusted.
   dep-block gates) go through the same review + A/B env discipline as
   all other waves. Existing safeguards (evidence gates, sanity-skip
   over clamp, ring-timeout stop rule) remain in force.
+
+## 22. Accelerated L3/L4 transition (2026-12-11, user directive)
+
+Effort allocation: ~70% L3 engine-level HLE implementation/runtime
+integration, ~20% L4 partial static graphics reconstruction
+feasibility, ~5% supporting L2 GPU-operation HLE, ~5% essential
+L1/shared correctness+stability. GTA VI sole target; RX 580
+Polaris/GFX8 + RADV primary.
+
+### L3 immediate implementation rules
+- Activate EXISTING modules (prefix-scan, visibility, argsgen,
+  meshlet, render-graph) rather than adding standalone prototypes.
+- Intercept complete engine functions and interconnected rendering
+  subsystems before PM4 generation; contracts via targeted Ghidra
+  decompilation + runtime GDB verification + private dumps.
+- Persistent native GPU resources and explicit native-pass
+  dependencies; progressively eliminate guest BDA and sparse-mirror
+  intermediates.
+- Original-renderer stability and the 900 s gate are NOT
+  prerequisites for module integration. Modules validate through
+  focused differential and runtime tests independently
+  (e.g. PREFIX-DIFF-TEST serial/fuzz oracle vs native simulation).
+
+### L4 experimental workstream (isolated, reversible)
+Prototype in the existing relinker + RE database: version-aware
+static identification (fingerprints, never bare RAs), relink-time
+redirection to independently implemented native functions,
+generated ABI-compatible entry points/replacement tables, direct
+native module invocation without hash recognition/token matching/
+PM4 generation, graphics resource structure reconstruction,
+interconnected function-group replacement, static shader/pipeline
+specialization, native initialization of selected subsystems.
+Start with one small well-understood function with a fully proven
+calling convention, side effects, synchronization and output
+contract; reuse L3 implementations. Env-gated, default OFF.
+L5 / full engine reconstruction out of scope.
+
+### Tracked architectural metrics
+native engine functions executed; statically redirected calls;
+PM4 packets eliminated (native_pct); guest-memory dependencies
+removed; native render-pass coverage; measured GPU execution time.
+Reported honestly per run; no fabrication.
+
+## 23. OSS reference program (2026-12-11)
+
+Targeted architectural references are investigated in parallel with the
+L3/L4 workstreams; each investigation must return a concrete prototype
+or seam-specific integration proposal, not a research-only report.
+
+Priority references: UnleashedRecomp (title-specific native graphics
+architecture), E9Patch (static relink-time function replacement for L4),
+XenosRecomp (AOT shader workflow), Frida-gum (native interception for
+contract validation). Supporting: revng (structure/ABI recovery),
+Mesa RADV hang-debugging docs + RenderDoc + RGA (Polaris hang
+attribution), niagara/meshoptimizer/GPUPrefixSums/ParallelSort (native
+visibility, indirect generation, geometry, scan/sort algorithms),
+shadPS4 + VMA (GPU infrastructure), XenonRecomp, Zelda64Recomp,
+N64ModernRuntime, e9syscall.
+
+License policy: exact license and pinned revision audited per project.
+GPL-incompatible code is architectural reference only; no copied code.
+Reuse only where the license is compatible with this project's
+GPL-2.0 family, and only after audit. No redundant frameworks and no
+second renderer: every adopted technique integrates into the existing
+native_backend / relinker architecture.
