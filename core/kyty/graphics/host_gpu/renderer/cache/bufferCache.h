@@ -277,17 +277,24 @@ public:
 	// no such part carries a proven tick. Mirrors the query above but reads
 	// the separate m_proven_write_ticks domain, which is fed ONLY by
 	// execution-proven paths: (a) the ProcessWriteBuffer wrapper's page
-	// registration (write-bitmap drain: a hardware-witnessed shader store)
-	// and (b) RegisterProvenGpuWrites (fence-wait completed). It is
-	// deliberately NOT fed by the ObtainRange bind path
-	// (ObtainSynchronizedRange marks ranges written at bind time),
-	// PrepareShaderBda/NoteHeapShaderWrites bind windows, or NoteGpuWrites
-	// generally (all of which manufacture "written" evidence for ranges
-	// this dispatch merely bound -- the FB3C-P1 bind-manufacture BLOCKER).
-	// Tradeoff (accepted, FB3C-P2): a producer writing only through SSBO
-	// bindings that never arm the write bitmap yields NO proven evidence,
-	// so while the skipped-producer registry is armed the DispatchIndirectThreads
-	// freshness gate blocks such consumers (escape:
+	// registration (write-bitmap drain: a hardware-witnessed shader store),
+	// (b) RegisterProvenGpuWrites (fence-wait completed), and
+	// (c) PROVEN-BY-EXEC NoteProvenWrite (renderCompute.cpp stamps written
+	// bound-buffer ranges at each dispatch's SUCCESS tail, after the guest
+	// dispatch is recorded: bind alone never stamps). It is deliberately
+	// NOT fed by the ObtainRange bind path (ObtainSynchronizedRange marks
+	// ranges written at bind time), PrepareShaderBda/NoteHeapShaderWrites
+	// bind windows, or NoteGpuWrites generally (all of which manufacture
+	// "written" evidence for ranges this dispatch merely bound -- the
+	// FB3C-P1 bind-manufacture BLOCKER).
+	// Tradeoff updated (PROVEN-BY-EXEC): SSBO producers no longer rely on
+	// the write bitmap -- feed (c) stamps their written bound ranges at
+	// record time, so run 6801's never-fired proven arm now populates for
+	// legitimately dispatched producers. Remaining gap: producers whose
+	// writes are BDA-qword only (no written bound range to stamp) still
+	// yield NO proven evidence from feed (c); feed (a) covers those only
+	// when the write bitmap is armed. While the skipped-producer registry
+	// is armed the freshness gate blocks such consumers (escape:
 	// KYTY_FB3C_FRESHNESS_RELEASE=0 restores legacy drift release). If a
 	// legitimately-dispatched producer shows this, the 6799-style logs
 	// would show repeated [fb3c-freshness] blocked lines for the same
@@ -322,6 +329,22 @@ public:
 	// FB3C-P2: also stamps m_proven_write_ticks for the exact range at the
 	// registration-time CurrentTick (post-fence; see bufferCache.cpp).
 	void RegisterProvenGpuWrites(uint64_t vaddr, uint64_t size); // COMPARE-FIX4; FB3C-P2 proven-tick feed (b)
+	// PROVEN-BY-EXEC: stamp the proven domain ONLY (feed (c) above) at
+	// m_scheduler.CurrentTick() for [vaddr,size), under
+	// m_readback_state_mutex -- a mirror of RegisterProvenGpuWrites'
+	// proven Assign WITHOUT its NoteGpuWrites/authoritative-Add: callers
+	// stamp written ranges already bound by RebindBuffers in the same op,
+	// and the bind path already entered written ranges (or their
+	// reach/proven-writes subranges on subrange-Add paths) into
+	// m_gpu_modified_ranges, which is the set LatestProvenGpuWriteTick
+	// intersects -- visibility is intersection-based, so a proven Assign
+	// alone is visible exactly on the entered subranges (fail-safe
+	// underclaim outside them; PROVEN-BY-EXEC-REVIEW MINOR-2). The caller
+	// owns the execution proof (dispatch recorded, gates passed); this
+	// seam performs no waiting and must never be called for dispatches
+	// that were skipped/blocked/clamped-only. Invalid/empty ranges are
+	// dropped silently (never EXIT), matching RegisterProvenGpuWrites.
+	void NoteProvenWrite(uint64_t vaddr, uint64_t size); // PROVEN-BY-EXEC; FB3C-P2 proven-tick feed (c)
 	template <typename Func>
 	void ConsumeCpuWrites(CpuWriteConsumer consumer, uint64_t vaddr, uint64_t size, Func&& func) {
 		m_memory_tracker.ConsumeCpuWrites(consumer, vaddr, size, std::forward<Func>(func));
@@ -742,7 +765,7 @@ private:
 	WriteTicks                                        m_write_ticks;
 	// FB3C-P2: execution-proven write ticks (see LatestProvenGpuWriteTick).
 	// Guarded by m_readback_state_mutex, exactly like m_write_ticks
-	// (Assign under the lock in the two proven feed paths; Latest under
+	// (Assign under the lock in the three proven feed paths; Latest under
 	// the lock in the query). Never fed by CommitWriteTicks/NoteGpuWrites.
 	WriteTicks                                        m_proven_write_ticks; // FB3C-P2
 	std::vector<std::pair<uint64_t, uint64_t>>        m_pending_writes;

@@ -214,6 +214,34 @@ public:
 		return Element(head);
 	}
 
+	// LABEL-STALL2: bounded consumer-side scan of the next `bound` queued
+	// elements without popping (FIFO peek for the compute-pipeline guard).
+	// Consumer-thread only, like TryPeek/Pop: the caller must be the single
+	// consumer, i.e. head is its own next index and no other thread pops or
+	// moves the scanned elements. Safety: slots in [head, tail_snapshot)
+	// were constructed by the producer before its release-store of m_tail
+	// (Construct), so the acquire load of m_tail here makes them visible and
+	// fully built; the slot at tail_snapshot (being written now) is never
+	// read, and slots < tail_snapshot cannot be recycled until this consumer
+	// advances m_head past them (producer waits for space at capacity).
+	// Does not touch m_consumer_tail, so it cannot disturb Pop/TryPop.
+	template <typename Predicate>
+	[[nodiscard]] bool AnyWithin(size_t bound, Predicate&& predicate) const {
+		const auto head = m_head.load(std::memory_order_relaxed);
+		const auto tail = m_tail.load(std::memory_order_acquire);
+		if (tail <= head) {
+			return false;
+		}
+		const auto available = static_cast<size_t>(std::min<uint64_t>(tail - head, m_capacity));
+		const auto count     = std::min(bound, available);
+		for (size_t i = 0; i < count; i++) {
+			if (predicate(*Element(head + i))) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	void Stop() {
 		m_stopped.store(true, std::memory_order_seq_cst);
 		m_consumer_signal.fetch_add(1, std::memory_order_seq_cst);
@@ -241,6 +269,10 @@ private:
 
 	T* Element(uint64_t index) {
 		return std::launder(reinterpret_cast<T*>(m_slots[index & m_mask].storage));
+	}
+
+	const T* Element(uint64_t index) const {
+		return std::launder(reinterpret_cast<const T*>(m_slots[index & m_mask].storage));
 	}
 
 	void Construct(uint64_t tail, T&& value) {

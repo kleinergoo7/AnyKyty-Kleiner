@@ -1325,6 +1325,32 @@ static std::span<const std::pair<uint64_t, uint64_t>> ProducerRangesOf(const Pre
 	return ranges;
 }
 
+// PROVEN-BY-EXEC: stamp execution-proven write ticks for a successfully
+// recorded dispatch's WRITTEN bound buffers. Range enumeration mirrors
+// RebindBuffers exactly (descriptors.cpp): program.info.buffers[i] with
+// resource.written, resolved through resource.descriptor_index into
+// bindings.buffer_sources (BufferSource{address,size} carries no written
+// flag -- written-ness lives on the resource). Called ONLY from dispatch
+// SUCCESS tails (guest dispatch recorded, gates passed); blocked/skipped
+// attempts (dep/freshness gate, DispatchGuard refusal, no-pipeline,
+// suspect-window, native-replaced guest suppression, clamp-pass-only
+// records) all return or branch before those tails, so they stamp
+// nothing -- no manufactured evidence. Cost: one bounded loop over the
+// shader's buffer resources per successful dispatch (the same iteration
+// RebindBuffers already performs); NoteProvenWrite is a leaf map Assign
+// under m_readback_state_mutex -- no downloads, no waits.
+static void NoteProvenWrittenBuffers(BufferCache& cache, const PreparedBindings& bindings,
+                                     const ShaderRecompiler::IR::CompiledShaderInfo& program) { // PROVEN-BY-EXEC
+	for (const auto& resource: program.info.buffers) { // PROVEN-BY-EXEC
+		if (!resource.written || resource.descriptor_index == UINT32_MAX ||
+		    resource.descriptor_index >= bindings.buffer_sources.size()) {
+			continue; // PROVEN-BY-EXEC
+		} // PROVEN-BY-EXEC
+		const auto& source = bindings.buffer_sources[resource.descriptor_index]; // PROVEN-BY-EXEC
+		cache.NoteProvenWrite(source.address, source.size);                      // PROVEN-BY-EXEC
+	} // PROVEN-BY-EXEC
+} // PROVEN-BY-EXEC
+
 // BDA-S4-FIX (M1): the former ProducerRangesOf(vector<DescriptorValue>)
 // overload was deleted here -- grep showed no callers (only the
 // PreparedBindings overload above is used), and it called
@@ -5274,6 +5300,18 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		} else {
 			vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 		}
+		// PROVEN-BY-EXEC: SUCCESS tail -- stamp written bound buffers only
+		// when the guest dispatch was actually recorded above (dispatch /
+		// dispatchBase arms). The predicate mirrors NotePm4Dispatch
+		// below: op_ts_suspect (dispatch withheld) and the
+		// prefixscan/argsgen-replaced arms (guest suppressed, native op
+		// recorded instead) stamp nothing; check passes (rt_pass != 0)
+		// stamp nothing (live guest pass rt_pass==0 stamps when it runs).
+		// No-pipeline/RuntimeTablesFit returns at the lambda head precede
+		// this point entirely.
+		if (rt_pass == 0 && !op_ts_suspect && !prefixscan_replaced && !argsgen_replaced) { // PROVEN-BY-EXEC
+			NoteProvenWrittenBuffers(m_context.GetBufferCache(), bindings, program);         // PROVEN-BY-EXEC
+		} // PROVEN-BY-EXEC
 		// PREFIX-FIX2: post-dispatch snapshot copies, recorded AFTER the
 		// guest dispatch above in the same record lambda/stream (valid
 		// only on the sampled-shadow arm; guest-suppressed/suspect arms
@@ -5674,10 +5712,12 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	// query (verified: no ObtainRange/NoteGpuWrites/RegisterProven call in
 	// either helper). The loop calls no Consumer/ProducerRangesOfStage, so
 	// the thread_local span stays valid (BDA-S4-FIX M3 note above).
-	// Evidence is the PROVEN domain (LatestProvenGpuWriteTick: bitmap-drain
-	// or fence-proven ticks only -- bind registration at
-	// PrepareBindings/FindBuffers above can no longer manufacture it;
-	// FB3C-P1-REVIEW BLOCKER). Registry-active sampling moves with the
+	// Evidence is the PROVEN domain (LatestProvenGpuWriteTick: bitmap-drain,
+	// fence-proven, or PROVEN-BY-EXEC dispatch-success stamps only -- bind
+	// registration at PrepareBindings/FindBuffers above never stamps, and
+	// NoteProvenWrittenBuffers fires only after a recorded guest dispatch,
+	// so it cannot manufacture evidence here; FB3C-P1-REVIEW BLOCKER).
+	// Registry-active sampling moves with the
 	// snapshot (now post-bind): same-frame prune is idempotent, so sampling
 	// after PrepareBindings/FindBuffers observes the same live set the
 	// pre-bind sample did (REVIEW item 6). Only the scalar max proven tick
@@ -5868,11 +5908,14 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		// removes P1's effective one-attempt limitation: a freshness block
 		// is not retained/latched, the guest re-issues next tick and the
 		// proven tick (persisting in its domain) or a later confirmation
-		// can still release that re-issue. SSBO-only producers that never
-		// arm the write bitmap yield no proven tick (see bufferCache.h
-		// tradeoff): they block under a live registry until confirmation
-		// or the env0 escape (KYTY_FB3C_FRESHNESS_RELEASE=0 -> legacy
-		// drift release). Registry empty at snapshot -> legacy handling
+		// can still release that re-issue. PROVEN-BY-EXEC update: SSBO
+		// producers that never arm the write bitmap now yield a proven
+		// tick from their written bound buffers at dispatch-success
+		// record (see bufferCache.h); the remaining gap is BDA-qword-only
+		// producers (no written bound range), which still block under a
+		// live registry until confirmation or the env0 escape
+		// (KYTY_FB3C_FRESHNESS_RELEASE=0 -> legacy drift release).
+		// Registry empty at snapshot -> legacy handling
 		// below unchanged (healthy runs unaffected).
 		// CONFIRMED-ARM SOUNDNESS (FB3C-P2, verified): a key's confirmation
 		// cannot survive a re-skip of that key. Every NoteProducerSkipped
@@ -7405,6 +7448,14 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 			} else {
 				vk_buffer.dispatchIndirect(scratch_buffer->Handle(), scratch_offset);
 				m_context.GetCommandScheduler().NotePm4Dispatch();
+				// PROVEN-BY-EXEC: SUCCESS tail of the guest-execute
+				// else-branch (dep/freshness-blocked attempts take the
+				// fb3c_blocked branch above and never reach here; the
+				// vis_replaced arm suppresses the guest dispatch and
+				// stamps nothing; the clamp pass recorded earlier at
+				// ThreadPass::Record is NOT stamped -- clamp-only
+				// records prove no guest execution).
+				NoteProvenWrittenBuffers(m_context.GetBufferCache(), bindings, program); // PROVEN-BY-EXEC
 				if (vis_plan.active) {
 					// Shadow: native recorded AFTER the guest dispatch (the
 					// arena is disjoint scratch; guest outputs untouched).
@@ -7952,9 +8003,11 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		// (no second ConsumerRangesOf call), so the thread_local span behind
 		// consumer_ranges -- still needed by the taint block below -- is not
 		// refreshed. Evidence is the PROVEN domain only
-		// (LatestProvenGpuWriteTick: bitmap-drain / fence-proven; binds at
-		// PrepareBindings/FindBuffers above never stamp proven ticks, so the
-		// post-bind snapshot cannot manufacture evidence -- FB3C-P2).
+		// (LatestProvenGpuWriteTick: bitmap-drain / fence-proven /
+		// PROVEN-BY-EXEC dispatch-success stamps; binds at
+		// PrepareBindings/FindBuffers above never stamp proven ticks, and
+		// success-tail stamps fire only after a recorded guest dispatch,
+		// so the post-bind snapshot cannot manufacture evidence -- FB3C-P2).
 		// FB3C-P5 cpu_args: sampling is skipped when cpu_args (see gate):
 		// cpu_args args are host-read mirror words already freshness-checked
 		// at entry (no pending guest ops / GPU-dirty / GPU-modified over the
@@ -8264,6 +8317,19 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, false);
 			vk_buffer.dispatchIndirect(dispatch_buffer, dispatch_offset);
 			if (rt_pass == 0) m_context.GetCommandScheduler().NotePm4Dispatch(); // PM4-D2B (PM4-D2): check passes never count; sampled dispatches count 0 (PM4_COUNTERS §7.5 D2)
+			// PROVEN-BY-EXEC: SUCCESS tail -- this else-branch is the
+			// guest-execute arm (fb3c_blocked_indirect false: dep-blocked
+			// and freshness-blocked attempts branch above and stamp
+			// nothing; the DispatchGuard/clamp record inside
+			// RecordIndirectDispatchArgs is NOT stamped). The cpu_args
+			// Fits conjunct mirrors RecordIndirectDispatchArgs' refusal
+			// exactly: a guard-refused dispatch records a substituted
+			// ZERO command (a no-op) and must stamp nothing. rt_pass==0
+			// mirrors NotePm4Dispatch above; check passes stamp nothing.
+			if (rt_pass == 0 && (!cpu_args || DispatchGuard::Fits(args.x, args.y, args.z, // PROVEN-BY-EXEC
+			                                                      SafeWorkGroups(m_context.GetGraphics())))) { // PROVEN-BY-EXEC
+				NoteProvenWrittenBuffers(m_context.GetBufferCache(), bindings, program); // PROVEN-BY-EXEC
+			} // PROVEN-BY-EXEC
 			OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, true);
 		}
 		if (GpuBreadcrumbs::Enabled()) {
@@ -8672,6 +8738,14 @@ bool RenderExecutor::DeferredReplayRecordDirect(CommandBuffer& buffer, RetainedD
 	} else {
 		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 	}
+	// PROVEN-BY-EXEC: replay SUCCESS tail -- this replay record function
+	// records the guest dispatch itself (both arms above dispatch), so a
+	// completed replay is execution-proven exactly like the live
+	// DispatchDirect tail. All failure exits (null snapshot/module,
+	// RuntimeTablesFit) return false before this point and stamp
+	// nothing. Included deliberately: replay executes the producer
+	// work consumers wait on.
+	NoteProvenWrittenBuffers(m_context.GetBufferCache(), bindings, program); // PROVEN-BY-EXEC
 	OpTimestamps::Stamp(vk_buffer, op_ts_pair, true);
 	m_context.GetCommandScheduler().NotePm4Dispatch();
 	if (GpuBreadcrumbs::Enabled()) {
@@ -8811,6 +8885,11 @@ bool RenderExecutor::DeferredReplayRecordIndirectThreads(CommandBuffer& buffer, 
 		// clamp pass above already recorded into scratch.
 		vk_buffer.dispatchIndirect(scratch_buffer->Handle(), scratch_offset);
 		m_context.GetCommandScheduler().NotePm4Dispatch();
+		// PROVEN-BY-EXEC: replay SUCCESS tail (see
+		// DeferredReplayRecordDirect). The clamp pass recorded above
+		// into scratch is NOT stamped; failure exits return false
+		// before this point.
+		NoteProvenWrittenBuffers(m_context.GetBufferCache(), bindings, program); // PROVEN-BY-EXEC
 		OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, true);
 	}
 	if (GpuBreadcrumbs::Enabled()) {
@@ -8955,6 +9034,12 @@ bool RenderExecutor::DeferredReplayRecordIndirect(CommandBuffer& buffer, Retaine
 	OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, false);
 	vk_buffer.dispatchIndirect(dispatch_buffer, dispatch_offset);
 	m_context.GetCommandScheduler().NotePm4Dispatch();
+	// PROVEN-BY-EXEC: replay SUCCESS tail (see
+	// DeferredReplayRecordDirect). The DispatchGuard refusal returns
+	// false before RecordIndirectDispatchArgs (and the substituted
+	// zero dispatch inside it is never reached for cpu_args records),
+	// so only a real recorded dispatchIndirect stamps here.
+	NoteProvenWrittenBuffers(m_context.GetBufferCache(), bindings, program); // PROVEN-BY-EXEC
 	OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, true);
 	if (GpuBreadcrumbs::Enabled()) {
 		GpuBreadcrumbs::Entry entry {};

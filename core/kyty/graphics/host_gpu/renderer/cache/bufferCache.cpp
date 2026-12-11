@@ -6217,6 +6217,30 @@ void BufferCache::RegisterProvenGpuWrites(uint64_t vaddr, uint64_t size) { // CO
 	m_proven_write_ticks.Assign(vaddr, vaddr + size, m_scheduler.CurrentTick()); // FB3C-P2
 }
 
+void BufferCache::NoteProvenWrite(uint64_t vaddr, uint64_t size) { // PROVEN-BY-EXEC
+	// PROVEN-BY-EXEC feed (c): mirror of RegisterProvenGpuWrites' proven
+	// Assign ONLY -- no NoteGpuWrites, no authoritative-set Add. Decision
+	// rationale: LatestProvenGpuWriteTick intersects the stamped range
+	// with m_gpu_modified_ranges, and the callers (renderCompute.cpp
+	// dispatch SUCCESS tails) stamp written ranges that RebindBuffers
+	// bound earlier in the same op; the bind path (ObtainSynchronizedRange
+	// for written resources) already entered those ranges into the
+	// authoritative set at record time, before the dispatch records.
+	// Tick source: record-time m_scheduler.CurrentTick() (producer op
+	// tick <= any later consumer gate tick in stream order; a producer
+	// recorded earlier in the SAME op stamps tick == gate tick, age 0 --
+	// correct, it executes before the consumer in the stream). Leaf map
+	// update under m_readback_state_mutex only; no waits, no downloads.
+	// Manufacture exclusion is the caller's contract (see header): this
+	// is called only after a guest dispatch was recorded with all gates
+	// passed -- never for dep/freshness-blocked, guard-skipped,
+	// no-pipeline, suspect-suppressed, native-replaced, or clamp-only
+	// attempts, all of which return/branch before the success tails.
+	if (size == 0 || !GuestRange {vaddr, size}.Valid()) return; // PROVEN-BY-EXEC: degrade, never EXIT
+	std::lock_guard readback_lock(m_readback_state_mutex);      // PROVEN-BY-EXEC
+	m_proven_write_ticks.Assign(vaddr, vaddr + size, m_scheduler.CurrentTick()); // PROVEN-BY-EXEC
+}
+
 void BufferCache::RecordUploadBatch() {
 	if (m_upload_batch_counts.empty()) {
 		return;

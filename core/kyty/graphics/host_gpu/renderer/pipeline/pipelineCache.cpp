@@ -5066,33 +5066,69 @@ std::chrono::milliseconds PipelineCache::SyncFrameBudgetMs() {
 }
 
 // LABEL-STALL: guard helpers (see pipelineCache.h). Parsed once.
+bool PipelineCache::LabelStallGuardEnabled() {
+	// LABEL-STALL2: default OFF (unset/empty/"0"); only exact "1" enables
+	// the FIFO-aware guard. The LABEL-STALL blanket default-on 100 ms guard
+	// measured harmful (6801 vs 6800 evidence in the header).
+	// LABEL-STALL3 (MINOR-1): exact match only — prefix values such as "10"
+	// or "1abc" must not enable; anything but exact "0"/"1" is logged+off.
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_LABEL_STALL_GUARD");
+		if (value == nullptr || value[0] == '\0') return false;
+		if (value[0] == '1' && value[1] == '\0') return true;  // LABEL-STALL3
+		if (value[0] == '0' && value[1] == '\0') return false; // LABEL-STALL3
+		PipelineCacheLog("label-stall guard: ignoring KYTY_LABEL_STALL_GUARD={} "
+		                 "(expected 0 or 1), guard disabled",
+		                 value);
+		return false;
+	}();
+	return enabled;
+}
+
 int64_t PipelineCache::LabelStallGuardMs() {
-	// KYTY_LABEL_STALL_GUARD=0 disables (default on, DepBlockEnabled-style);
-	// KYTY_LABEL_STALL_GUARD_MS default 100, 0 = no guard deadline.
+	// LABEL-STALL2: max wait before skipping when a callback is queued
+	// (only consulted when the guard is enabled); default 0 = immediate.
 	static const int64_t guard = [] {
-		const char* enabled = std::getenv("KYTY_LABEL_STALL_GUARD");
-		if (enabled != nullptr && enabled[0] == '0') return int64_t {0};
+		if (!LabelStallGuardEnabled()) return int64_t {0};
 		const char* value = std::getenv("KYTY_LABEL_STALL_GUARD_MS");
-		if (value == nullptr || value[0] == '\0') return int64_t {100};
+		if (value == nullptr || value[0] == '\0') return int64_t {0};
 		char*               end      = nullptr;
 		const long long     parsed   = std::strtoll(value, &end, 10);
 		constexpr long long maxValue = 3600000;
 		if (end == value || *end != '\0' || parsed < 0 || parsed > maxValue) {
 			PipelineCacheLog("label-stall guard: ignoring KYTY_LABEL_STALL_GUARD_MS={} "
-			                 "(expected 0..{} ms), using 100 ms",
+			                 "(expected 0..{} ms), using 0 ms (immediate)",
 			                 value, maxValue);
-			return int64_t {100};
+			return int64_t {0};
 		}
 		return static_cast<int64_t>(parsed);
 	}();
 	return guard;
 }
 
+bool PipelineCache::LabelStallCallbackQueued() const { // LABEL-STALL2
+	// Exec thread only: t_execute_scheduler is set solely by
+	// BeginExecuteThread on the execution thread, which is the single
+	// consumer of the queue GuestGpu peeks (SpscQueue::AnyWithin contract).
+	// Any other caller (warmup, CP, resolve) must not peek: in resolving
+	// mode m_operations belongs to the resolve thread as its consumer.
+	if (t_execute_scheduler == nullptr) {
+		return false;
+	}
+	auto* const render = m_render.load(std::memory_order_acquire);
+	if (render == nullptr) {
+		return false;
+	}
+	return render->GetGpu().CallbackWithinNextOps(LabelStallCallbackWindow);
+}
+
 std::optional<std::chrono::steady_clock::time_point>
-PipelineCache::LabelStallGuardDeadline(std::chrono::steady_clock::time_point start) {
-	const int64_t guard = LabelStallGuardMs();
-	if (guard <= 0) return std::nullopt;
-	return start + std::chrono::milliseconds {guard};
+PipelineCache::LabelStallGuardDeadline(std::chrono::steady_clock::time_point start, bool callback_queued) {
+	// LABEL-STALL2: no deadline unless the guard is on AND a callback is
+	// queued within the window; then start + guard ms (0 = start, i.e. the
+	// existing deadline checks fire immediately and the fetch is skipped).
+	if (!LabelStallGuardEnabled() || !callback_queued) return std::nullopt;
+	return start + std::chrono::milliseconds {LabelStallGuardMs()};
 }
 
 namespace {
@@ -8260,11 +8296,30 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 	// The guard bounds the TOTAL sync wait for this fetch (async segment
 	// here + foreground segment below, both anchored at
 	// sync_wait_started); on expiry the paths below take the existing
-	// budget-timeout exit (skip + background compile + dep-gate), so the
-	// exec FIFO reaches any RELEASE_MEM callback queued behind this
+	// budget-timeout exit (skip + dep-gate; a compile job already queued
+	// by the async/manifest lanes keeps running in the background), so
+	// the exec FIFO reaches any RELEASE_MEM callback queued behind this
 	// dispatch without waiting out a full compile. guard_binding marks
 	// the guard as the binding (earliest) deadline for budget logging.
-	const auto guard_deadline = LabelStallGuardDeadline(sync_wait_started);
+	// LABEL-STALL2: FIFO-aware — peek the exec queue once, here at the
+	// async-wait start (queue head = next op after the dispatch executing
+	// this fetch). A callback within LabelStallCallbackWindow ops makes
+	// the guard deadline binding (default immediate: every deadline check
+	// below fires and this fetch is skipped). LABEL-STALL3: "background
+	// compile" is job-dependent — async/manifest jobs already queued
+	// continue in the background, but a foreground job not yet queued at
+	// GUARD_MS=0 previously entry-aborted at its (already past) deadline;
+	// the LABEL-STALL3 pre-check below now skips before entering RunUntil and
+	// the compile is deferred until a later fetch after the callback
+	// drains; a GUARD_MS>0 foreground job queued before expiry does
+	// continue in the background worker (abandoned-harvest). No callback
+	// soon (or guard off, the default) => no guard deadline and the fetch
+	// compiles inline under the legacy per-compile/per-frame budgets
+	// only. Short-circuit keeps the peek (and its atomic loads) out of
+	// the default-off path entirely.
+	const bool callback_queued =
+	    LabelStallGuardEnabled() && LabelStallCallbackQueued(); // LABEL-STALL2
+	const auto guard_deadline = LabelStallGuardDeadline(sync_wait_started, callback_queued);
 	const std::optional<std::chrono::steady_clock::time_point> sync_deadline = EffectiveSyncDeadline(
 	    EffectiveSyncDeadline(
 	        sync_budget.count() > 0 ? std::optional {sync_wait_started + sync_budget} : std::nullopt,
@@ -8565,6 +8620,48 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 		const bool guard_fired = guard_deadline.has_value() && effective.has_value() &&
 		                         *guard_deadline == *effective; // LABEL-STALL
 		const auto deadline  = effective ? *effective : std::chrono::steady_clock::time_point::max();
+		// LABEL-STALL3 (MAJOR-1): foreground-entry early skip. If the guard
+		// deadline is already past here (FIFO-aware immediate guard at
+		// GUARD_MS=0, or the async segment consumed a GUARD_MS>0 budget),
+		// do not enter RunUntil at all. Previously this queued a foreground
+		// job whose deadline was already past, so CreatePipelineInternal
+		// entry-aborted it (shaders.cpp compile_deadline check) after a
+		// worker wakeup — no compile progress, only churn. Mirror the
+		// async-branch timeout exit (the sync_deadline checks in the
+		// async loop above: NoteSyncBudgetExceeded with guard budget
+		// naming, SkipLog NoPipeline, WantManifestCompute when manifest
+		// warm) plus the foreground-exit obligations the async site
+		// cannot have: a stolen manifest job may be held by now, so
+		// complete_manifest(false) exactly once (no-op when none held —
+		// the single return here cannot double-complete), and erase the
+		// default-inserted empty entry (m_compute_pipelines[module.id]
+		// above) as the foreground timed_out exits below do. stall /
+		// frame_wait / foreground_frame_wait are RAII and destruct on
+		// return. Async-handoff behavior above is untouched.
+		// Drain/recheck deliberately not mirrored here: probes above already
+		// served any landed pipeline; an abandoned result landing in the
+		// microseconds before this check is harvested by the next fetch's
+		// fn-entry drain.
+		// Residual (documented, LABEL-STALL3 out of scope): a GUARD_MS>0
+		// foreground job queued by an earlier fetch that timed out
+		// mid-compile keeps running in the background worker, but
+		// ForegroundCompile exposes no per-module in-flight query usable
+		// here, so a later fetch may queue a duplicate foreground compile
+		// for the same module instead of deduping against it.
+		if (guard_deadline.has_value() && std::chrono::steady_clock::now() >= *guard_deadline) { // LABEL-STALL3
+			NoteSyncBudgetExceeded(module.info.shader_hash,
+			                       std::chrono::duration_cast<std::chrono::milliseconds>(
+			                           std::chrono::steady_clock::now() - sync_wait_started)
+			                           .count(),
+			                       "compute-sync", foreground_frame_wait.FrameWaitedMs(std::chrono::steady_clock::now()),
+			                       foreground_frame_wait.FrameExhausted(std::chrono::steady_clock::now()),
+			                       guard_fired ? LabelStallGuardMs() : -1); // LABEL-STALL3 (mirror async guard_binding naming)
+			Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, module.info.shader_hash);
+			if (m_manifest_warm) WantManifestCompute(module.id);
+			complete_manifest(false);
+			m_compute_pipelines.erase(module.id);
+			return nullptr;
+		}
 		bool       timed_out = false;
 		auto       compiled  = m_foreground_compile.RunUntil(
 		    [this, &module, deadline] {

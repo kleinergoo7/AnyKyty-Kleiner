@@ -72,6 +72,13 @@ public:
 		m_label_compare_submits.fetch_add(1, std::memory_order_release);
 	}
 	uint64_t               EmitOperation(GpuOperation&& operation);
+	// LABEL-STALL2: FIFO peek for PipelineCache's label-stall guard. True
+	// when a Callback op sits within the next `bound` ops of the queue the
+	// execution thread consumes (m_resolved when resolving, else
+	// m_operations; queue head = next op after the one executing now).
+	// Exec-thread only: that thread is the single consumer of the scanned
+	// queue, which the SPSC peek contract requires (see SpscQueue::AnyWithin).
+	[[nodiscard]] bool     CallbackWithinNextOps(uint32_t bound) const noexcept;
 	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size, const void* value,
 	                    std::shared_ptr<std::atomic_bool> publication, GpuWriteSource source,
 	                    std::shared_ptr<const std::vector<uint32_t>> owned);

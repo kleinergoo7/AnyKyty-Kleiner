@@ -563,6 +563,19 @@ CommandProcessor& GuestGpu::GetProcessor(uint32_t queue_id) {
 	return *processor;
 }
 
+// LABEL-STALL2: scan only the queue this (execution) thread consumes. In
+// resolving mode that is m_resolved (producer: ResolveThread); m_operations
+// belongs to ResolveThread as consumer there, so peeking it from here would
+// race its pops. In direct mode the producer is the CP thread (EmitOperation
+// via CommandProcessor::Emit) and this thread is the consumer of
+// m_operations. Either way the SPSC single-consumer contract holds.
+bool GuestGpu::CallbackWithinNextOps(uint32_t bound) const noexcept { // LABEL-STALL2
+	const auto& operations = m_resolving ? m_resolved : m_operations;
+	return operations.AnyWithin(bound, [](const GpuOperation& operation) {
+		return operation.kind == GpuOperationKind::Callback;
+	});
+}
+
 uint64_t GuestGpu::EmitOperation(GpuOperation&& operation) {
 	const auto sequence = ++m_emitted;
 	operation.sequence  = sequence;

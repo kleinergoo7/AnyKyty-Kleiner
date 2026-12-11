@@ -888,12 +888,62 @@ private:
 	// compute, reset per flip while the exec thread lags behind several
 	// flips) budgets do not bound that aggregate latency. On guard expiry
 	// the existing timeout path skips the dispatch (SkipLog NoPipeline +
-	// dep-gate registration) and the compile continues in the background.
-	// KYTY_LABEL_STALL_GUARD=0 disables; KYTY_LABEL_STALL_GUARD_MS sets the
-	// budget (default 100; 0 disables the guard deadline).
+	// dep-gate registration). LABEL-STALL3 qualification of "background
+	// compile": async/manifest jobs already queued continue in the
+	// background; a foreground job not yet queued at GUARD_MS=0
+	// previously entry-aborted at its already-past deadline (compile deferred until
+	// a later fetch after the callback drains — the LABEL-STALL3
+	// foreground-entry pre-check now skips before entering RunUntil);
+	// a GUARD_MS>0 foreground job queued before expiry does continue in
+	// the background worker (abandoned-harvest).
+	//
+	// LABEL-STALL2 (FIFO-aware replacement for the blanket 100 ms guard,
+	// which measured harmful in 6801 vs 6800: skips 183->3605 and GPL
+	// stalls 117->722 by retry amplification, death earlier at frame 3157
+	// vs 4477; compiles historically finish in 100-274 ms, so a blanket
+	// 100 ms cut converts them into per-frame repeat skips):
+	// - Default OFF: KYTY_LABEL_STALL_GUARD unset/empty or exactly "0"
+	//   => no guard deadline at all (legacy per-compile 4000 ms +
+	//   per-frame budgets only), and the queue is not even peeked.
+	//   LABEL-STALL3 (MINOR-1): enable is exact-match — only exactly "1"
+	//   enables; "0" exactly disables silently; every other value
+	//   (incl. prefix matches "10"/"1abc") is logged and disables.
+	//   Guard-off does NOT restore the pre-LABEL-STALL per-segment
+	//   re-anchor semantics (MINOR-6): the per-compile deadline stays
+	//   anchored at sync_wait_started across segments.
+	// - KYTY_LABEL_STALL_GUARD=1 (exact) enables the FIFO-aware guard:
+	//   at the sync-fetch decision in GetComputePipeline the pending
+	//   exec queue is peeked once; a Callback op (the RELEASE_MEM lane,
+	//   GpuOperationKind::Callback) within the next
+	//   LabelStallCallbackWindow ops makes the guard deadline binding
+	//   (default immediate: skip this fetch now, the queued label
+	//   release is not starved; async/manifest jobs already queued
+	//   continue in the background, a not-yet-queued foreground job is
+	//   pre-check-skipped/deferred per the qualification above). No callback
+	//   queued soon => no guard deadline, compile inline as legacy.
+	//   LABEL-STALL3 (MINOR-2): the peek is a one-time snapshot at
+	//   sync_wait_started, so a callback produced after that snapshot
+	//   is missed by this fetch (false negative) and this fetch waits
+	//   inline under the legacy budgets; the next fetch re-peeks.
+	//   Window 32 chosen against queue depths (m_operations 4096,
+	//   m_resolved 256): during a mega-dispatch burst the submit-end
+	//   callback is thousands of ops away, so the guard stays silent in
+	//   the burst and fires only for fetches within 32 ops of a callback,
+	//   where skipping costs one dep-blocked dispatch (retained for
+	//   replay) instead of starving the label.
+	// - KYTY_LABEL_STALL_GUARD_MS (guard on only): max wait before the
+	//   skip when a callback is queued; default 0 = immediate. Ignored
+	//   when the guard is off or no callback is queued.
+	[[nodiscard]] static bool                  LabelStallGuardEnabled();
 	[[nodiscard]] static int64_t               LabelStallGuardMs();
+	// LABEL-STALL2: exec-thread-only FIFO peek (single-consumer contract);
+	// false on any other thread, without a render context, or when no
+	// callback is within LabelStallCallbackWindow ops of the queue head.
+	[[nodiscard]] bool                         LabelStallCallbackQueued() const;
 	[[nodiscard]] static std::optional<std::chrono::steady_clock::time_point>
-	                                             LabelStallGuardDeadline(std::chrono::steady_clock::time_point start);
+	                                             LabelStallGuardDeadline(std::chrono::steady_clock::time_point start,
+	                                                                     bool callback_queued);
+	static constexpr uint32_t                  LabelStallCallbackWindow = 32; // LABEL-STALL2
 	void                                       DrainAbandonedForegroundCompiles();
 	struct SyncFrameBegin {
 		uint64_t                                              frame_key   = 0;
