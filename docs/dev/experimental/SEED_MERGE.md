@@ -197,8 +197,12 @@ By default an incomplete/invalid source fails the whole merge (exit 3).
 `--skip-incomplete-sources` merges the complete sources only and reports
 each skip on stderr and in the summary (`SKIPPED: …`) — use it to build a
 candidate from the surviving runs, then decide promotion manually. Skips
-are whole-source: a source missing its `.kpm` contributes no files at all,
-even its file-union dirs, because its run cannot be shown coherent.
+are whole-source for structural incompleteness; since SEEDMERGE2 a source
+missing only its `.kpm` (fatal-exit runs never flush the manifest) still
+contributes its validated compute-v1/linked-v1 file union and `.use`, but
+zero M/P/T lines — its unflushed manifest lines are unknowable and refused
+loudly per source. Validated files are self-checksummed, so file-union
+membership does not depend on manifest coherence.
 
 ## Testing performed (2026-12-10, copies only)
 

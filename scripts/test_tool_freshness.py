@@ -40,6 +40,9 @@ seed_merge.py:
   * stale source with the flag omitted merges (gate is opt-in)
   * duplicate source, and base-also-as-source -> exit 4 (duplicate/aliased)
   * --fresh-after nan is a usage error (exit 5)
+  * kpm-less source (no .kpm) merges validated .use/files only, fabricates
+    no M/P/T lines (output kpm == base), is still --fresh-after gated, and
+    a kpm-less base is refused
 
 Minimal-layout notes (learned from the tools' parsers):
   frame-profile: one v3 meta line {version, counts, stages, threads,
@@ -302,15 +305,18 @@ def linked_blob(payload: bytes = b"linked-payload") -> bytes:
     return struct.pack("<Q", xxh3(payload)) + payload
 
 
-def make_seed(root: Path, *, is_source: bool, run_mtime: int, identity_mtime: int) -> Path:
+def make_seed(root: Path, *, is_source: bool, run_mtime: int, identity_mtime: int,
+              kpm_less: bool = False) -> Path:
     """Minimal valid seed dir; sources also carry one compute-v1 and one
     linked-v1 file. run_mtime applies to .kpm/.use/union files (the
-    freshness set); identity_mtime to .bin/.code/.renderer.bin."""
+    freshness set); identity_mtime to .bin/.code/.renderer.bin.
+    kpm_less omits .kpm entirely (fatal-exit run shape)."""
     root.mkdir(parents=True)
     (root / f"{STEM}.code").write_bytes(CODE_STORE)
     (root / f"{TITLE}.bin").write_bytes(b"B" * 128)
     (root / f"{TITLE}.renderer.bin").write_bytes(b"R" * 128)
-    (root / f"{STEM}.kpm").write_text(SOURCE_KPM if is_source else BASE_KPM, encoding="ascii")
+    if not kpm_less:
+        (root / f"{STEM}.kpm").write_text(SOURCE_KPM if is_source else BASE_KPM, encoding="ascii")
     (root / f"{STEM}.use").write_text(SOURCE_USE if is_source else BASE_USE, encoding="ascii")
     if is_source:
         cdir = root / f"{STEM}.compute-v1"
@@ -321,7 +327,8 @@ def make_seed(root: Path, *, is_source: bool, run_mtime: int, identity_mtime: in
         ldir.mkdir()
         (ldir / "aaaaaaaaaaaaaaaa.bin").write_bytes(linked_blob())
     for p in (root / f"{STEM}.kpm", root / f"{STEM}.use"):
-        set_mtime(p, run_mtime)
+        if p.exists():
+            set_mtime(p, run_mtime)
     for sub in (root / f"{STEM}.compute-v1", root / f"{TITLE}.linked-v1"):
         if sub.is_dir():
             for p in sub.iterdir():
@@ -445,6 +452,47 @@ def test_seed_merge(td: Path) -> None:
     r = merge(str(base), str(out), str(src), "--fresh-after", "nan")
     check("sm8 --fresh-after nan: exit 5, nothing written",
           r.returncode == 5 and not out.exists(),
+          f"rc={r.returncode} err={r.stderr[:300]!r}")
+
+    # sm9: kpm-less fresh source merges files+.use only; NO fabricated M/P/T.
+    # Output kpm must equal base kpm exactly; compute/linked files present;
+    # .use still wins the max-total pick; refusal loudly reported.
+    case = td / "sm9"; case.mkdir()
+    base = make_seed(case / "base", is_source=False, run_mtime=old, identity_mtime=old)
+    src = make_seed(case / "src", is_source=True, run_mtime=now, identity_mtime=old, kpm_less=True)
+    out = case / "out"
+    r = merge(str(base), str(out), str(src), "--fresh-after", str(now))
+    kpm = (out / f"{STEM}.kpm").read_text(encoding="ascii") if (out / f"{STEM}.kpm").exists() else ""
+    cname, cdata = compute_blob()
+    check("sm9 kpm-less source: exit 0, KPM-LESS refusal reported, no fabricated lines",
+          r.returncode == 0 and out.is_dir() and "KPM-LESS" in r.stdout
+          and "REFUSED" in r.stdout and "000000000002" not in kpm and kpm == BASE_KPM,
+          f"rc={r.returncode} out={r.stdout[:400]!r} err={r.stderr[:300]!r} kpm={kpm!r}")
+    check("sm9 kpm-less: validated compute/linked files copied, .use max pick wins",
+          (out / f"{STEM}.compute-v1" / cname).read_bytes() == cdata
+          and (out / f"{TITLE}.linked-v1" / "aaaaaaaaaaaaaaaa.bin").read_bytes() == linked_blob()
+          and (out / f"{STEM}.use").read_bytes() == (src / f"{STEM}.use").read_bytes(),
+          f"out={r.stdout[:400]!r}")
+
+    # sm10: kpm-less stale source still refused by --fresh-after (exit 3):
+    # freshness set is .use/compute/linked when .kpm is absent.
+    case = td / "sm10"; case.mkdir()
+    base = make_seed(case / "base", is_source=False, run_mtime=old, identity_mtime=old)
+    src = make_seed(case / "src", is_source=True, run_mtime=old, identity_mtime=now, kpm_less=True)
+    out = case / "out"
+    r = merge(str(base), str(out), str(src), "--fresh-after", str(now))
+    check("sm10 kpm-less stale source: exit 3, nothing written",
+          r.returncode == 3 and not out.exists() and "stale source" in r.stderr,
+          f"rc={r.returncode} err={r.stderr[:300]!r}")
+
+    # sm11: kpm-less BASE is refused (base always requires .kpm) — exit 3.
+    case = td / "sm11"; case.mkdir()
+    base = make_seed(case / "base", is_source=False, run_mtime=old, identity_mtime=old, kpm_less=True)
+    src = make_seed(case / "src", is_source=True, run_mtime=now, identity_mtime=now)
+    out = case / "out"
+    r = merge(str(base), str(out), str(src))
+    check("sm11 kpm-less base: exit 3, nothing written",
+          r.returncode == 3 and not out.exists() and ".kpm" in r.stderr,
           f"rc={r.returncode} err={r.stderr[:300]!r}")
 
 

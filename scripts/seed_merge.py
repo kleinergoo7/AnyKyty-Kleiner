@@ -39,6 +39,24 @@ merges (see ``sweep_stale_tmp_dirs``); sweep failures never abort a merge.
 Inputs are only ever read, never modified. See
 docs/dev/experimental/SEED_MERGE.md for the full design.
 
+KPM-less sources (fatal-exit runs): the manifest is flushed only by a
+30 s recorder thread / clean save (SaveManifestRecording), so a run that
+dies (watchdog, device-lost SIGSEGV) may leave a PipelineCache.run with
+``.use`` + compute-v1/linked-v1 but no ``.kpm``. Such a SOURCE (never the
+base, which always requires ``.kpm``) is accepted under every other gate
+(full-identity fingerprints, .use/code-store validation, per-file XXH3,
+--fresh-after) and contributes its validated ``.use`` (max-total policy)
+and compute-v1/linked-v1 file union — those files are content/key-
+addressed runtime lookups, validated internally here exactly as for
+kpm-ful sources. It contributes ZERO M/P/T lines: no line is ever
+fabricated. ``.use`` entries are bare shader hashes in visit order (no
+stage, specialization, or pipeline rendering state), and compute/linked
+filenames are one-way XXH3 digests, so the run's unflushed M/P/T lines
+cannot be derived soundly from the surviving artifacts; that remainder
+is reported as refused (see ``kpm-less`` report lines). Linked-v1 files
+whose compute module is absent from the merged kpm are inert orphans at
+runtime (never read), never an error.
+
 Freshness: ``--fresh-after EPOCH`` (seconds, float) refuses — as a
 validation failure (exit 3), or a loud skip with
 ``--skip-incomplete-sources`` — any *source* whose newest run-generated
@@ -154,12 +172,16 @@ class SeedFiles:
     unclean_markers: list[str] = field(default_factory=list)
 
 
-def discover_seed(root: Path, label: str) -> SeedFiles:
+def discover_seed(root: Path, label: str, require_kpm: bool = True) -> SeedFiles:
     """Locate the seed file set in *root*.
 
     Recognizes both a plain seed dir (seed-base-N) and a bench
     PipelineCache.run dir (same seed names plus .shaders/.unclean extras,
-    which are ignored apart from the unclean-marker report).
+    which are ignored apart from the unclean-marker report). With
+    ``require_kpm=False`` (sources only, never the base) a missing ``.kpm``
+    is tolerated — a fatal-exit run never flushed its manifest — while
+    every other required companion (``.code``/``.use``/``.bin``/
+    ``.renderer.bin``) stays required.
     """
     if not root.is_dir():
         raise ValidationFailure(f"{label}: not a directory: {root}")
@@ -192,7 +214,7 @@ def discover_seed(root: Path, label: str) -> SeedFiles:
         root=root,
         stem=stem,
         title=title,
-        kpm=pick(stem + ".kpm", required=True),
+        kpm=pick(stem + ".kpm", required=require_kpm),
         code=names[stem + ".code"],
         use=pick(stem + ".use", required=True),
         bin=names[title + ".bin"],
@@ -230,9 +252,14 @@ def _head(path: Path, n: int) -> bytes:
 
 
 def read_fingerprint(seeds: SeedFiles, label: str) -> Fingerprint:
-    assert seeds.kpm and seeds.code and seeds.bin and seeds.renderer_bin and seeds.use
-    kpm_header = _head(seeds.kpm, 4096).split(b"\n", 1)[0].decode("ascii", "replace")
-    m = KPM_HEADER_RE.match(kpm_header)
+    assert seeds.code and seeds.bin and seeds.renderer_bin and seeds.use
+    # kpm-less source: no header/format to fingerprint (kpm_format=None is
+    # the marker check_fingerprints uses to skip the kpm fields).
+    if seeds.kpm is not None:
+        kpm_header = _head(seeds.kpm, 4096).split(b"\n", 1)[0].decode("ascii", "replace")
+        m = KPM_HEADER_RE.match(kpm_header)
+    else:
+        kpm_header, m = "", None
     code_size = seeds.code.stat().st_size
     return Fingerprint(
         stem=seeds.stem,
@@ -258,10 +285,11 @@ def check_fingerprints(base_fp: Fingerprint, others: list[tuple[str, Fingerprint
             out.append(f"stem {fp.stem!r} != base {base_fp.stem!r}")
         if fp.title != base_fp.title:
             out.append(f"title {fp.title!r} != base {base_fp.title!r}")
-        if fp.kpm_header != base_fp.kpm_header:
-            out.append(f"kpm header {fp.kpm_header!r} != base {base_fp.kpm_header!r}")
-        if fp.kpm_format != EXPECTED_KPM_FORMAT:
-            out.append(f"kpm format v{fp.kpm_format} != supported v{EXPECTED_KPM_FORMAT}")
+        if fp.kpm_format is not None:  # kpm-less source: nothing to fingerprint
+            if fp.kpm_header != base_fp.kpm_header:
+                out.append(f"kpm header {fp.kpm_header!r} != base {base_fp.kpm_header!r}")
+            if fp.kpm_format != EXPECTED_KPM_FORMAT:
+                out.append(f"kpm format v{fp.kpm_format} != supported v{EXPECTED_KPM_FORMAT}")
         if fp.code_magic != CODE_MAGIC:
             out.append(f".code magic {fp.code_magic!r} != {CODE_MAGIC!r}")
         if fp.code_size != base_fp.code_size:
@@ -481,6 +509,7 @@ class LoadedSeed:
     renderer_sha256: str
     code_sha256: str
     use_sha256: str = ""
+    kpm_less: bool = False  # source had no .kpm (fatal-exit run); kpm is empty
 
 
 def newest_run_generated_mtime(seeds: SeedFiles) -> float:
@@ -496,9 +525,11 @@ def newest_run_generated_mtime(seeds: SeedFiles) -> float:
     return max((p.stat().st_mtime for p in candidates), default=0.0)
 
 
-def load_seed(root: Path, label: str, fresh_after: float | None = None) -> LoadedSeed:
-    seeds = discover_seed(root, label)
-    assert seeds.kpm and seeds.use and seeds.code and seeds.bin and seeds.renderer_bin
+def load_seed(
+    root: Path, label: str, fresh_after: float | None = None, require_kpm: bool = True
+) -> LoadedSeed:
+    seeds = discover_seed(root, label, require_kpm=require_kpm)
+    assert seeds.use and seeds.code and seeds.bin and seeds.renderer_bin
     if fresh_after is not None:
         newest = newest_run_generated_mtime(seeds)
         if newest < fresh_after:
@@ -508,7 +539,14 @@ def load_seed(root: Path, label: str, fresh_after: float | None = None) -> Loade
                 f"(possible stale replay / copied evidence); refusing to merge"
             )
     fp = read_fingerprint(seeds, label)
-    kpm = parse_kpm(seeds.kpm, label)
+    # KPM-less source: empty manifest (contributes no M/P/T lines — never
+    # fabricated); .use/file-union contributions are validated below/here.
+    kpm_less = seeds.kpm is None
+    kpm = (
+        KpmData(header="", modules={}, pipelines={}, layouts={})
+        if kpm_less
+        else parse_kpm(seeds.kpm, label)
+    )
     use = parse_use(seeds.use, label)
     code_hashes = scan_code_store(seeds.code, label)
     # per-source reference integrity: P refs resolve inside this source,
@@ -537,6 +575,7 @@ def load_seed(root: Path, label: str, fresh_after: float | None = None) -> Loade
         renderer_sha256=sha256_stream(seeds.renderer_bin),
         code_sha256=sha256_stream(seeds.code),
         use_sha256=use.sha256,
+        kpm_less=kpm_less,
     )
 
 
@@ -920,7 +959,9 @@ def run(args: argparse.Namespace) -> int:
     for root in source_roots:
         label = f"source {root}"
         try:
-            loaded_sources.append(load_seed(root, label, fresh_after=getattr(args, "fresh_after", None)))
+            loaded_sources.append(
+                load_seed(root, label, fresh_after=getattr(args, "fresh_after", None), require_kpm=False)
+            )
         except ValidationFailure as e:
             msg = f"incomplete/invalid source skipped: {root}: {e}"
             if args.skip_incomplete_sources:
@@ -1029,8 +1070,21 @@ def run(args: argparse.Namespace) -> int:
                 f"| added M+{a['M']} P+{a['P']} T+{a['T']} "
                 f"| compute new+{comp.added_per_source[seed.label]} identical={comp.identical_per_source[seed.label]} dropped={comp.dropped_per_source[seed.label]} "
                 f"| linked new+{linked.added_per_source[seed.label]} identical={linked.identical_per_source[seed.label]} dropped={linked.dropped_per_source[seed.label]}"
+                + (" | KPM-LESS (accepted, see below)" if seed.kpm_less else "")
                 + (f" | unclean markers present: {seed.seeds.unclean_markers}" if seed.seeds.unclean_markers else "")
             )
+        for seed in all_loaded:
+            if seed.kpm_less:
+                print(
+                    f"  KPM-LESS {seed.label}: no .kpm in source — M/P/T contribution REFUSED "
+                    "(0 lines; none fabricated: .use carries only bare shader-hash visit order "
+                    "and compute/linked filenames are one-way XXH3 keys, so this run's unflushed "
+                    "manifest lines are not derivable from the surviving artifacts — refused "
+                    "remainder count is unknowable, not zero-by-evidence). Its validated .use "
+                    "(subject to the max-total pick below) and compute-v1/linked-v1 files DO merge "
+                    "(new+/identical counts above); linked-v1 files whose compute module is absent "
+                    "from the merged kpm stay inert orphans at runtime, never an error."
+                )
         print(
             f"merged kpm: M={len(modules)} P={len(pipelines)} T={len(layouts)} "
             f"lines={len(modules) + len(pipelines) + len(layouts) + 1} bytes={len(merged_kpm.encode())} "

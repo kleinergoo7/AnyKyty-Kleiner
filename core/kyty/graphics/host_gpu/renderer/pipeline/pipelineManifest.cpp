@@ -322,6 +322,20 @@ struct PipelineCache::ManifestState {
 	std::unordered_set<uint64_t>           layout_keys;
 	std::unordered_map<uint64_t, std::pair<uint32_t, bool>> module_records;
 	bool                                                    dirty           = false;
+	// MANIFEST-SAVER: first-dirty timestamp + generation (bumped on every
+	// record) so the saver can flush ~5 s after the first new record instead
+	// of waiting for its 30 s tick (fatal exits never run the clean-exit
+	// saves), and so a save in flight while new records land does not clear
+	// those records' dirty flag.
+	std::chrono::steady_clock::time_point                 dirty_since {};
+	uint64_t                                              dirty_generation = 0;
+	void MarkDirty() {
+		if (!dirty) {
+			dirty_since = std::chrono::steady_clock::now();
+		}
+		dirty = true;
+		dirty_generation++;
+	}
 	uint32_t                                                added_modules   = 0;
 	uint32_t                                                added_pipelines = 0;
 
@@ -1882,11 +1896,29 @@ void PipelineCache::OpenManifest() {
 #if defined(__linux__)
 				pthread_setname_np(pthread_self(), "kytyManifestSav");
 #endif
-				constexpr auto Period = std::chrono::seconds(30);
-				auto           next   = std::chrono::steady_clock::now() + Period;
+				// MANIFEST-SAVER: the 30 s tick stays as fallback, but a dirty
+				// manifest also flushes 5 s after it first became dirty. Most
+				// bench runs die fatally (SIGSEGV/watchdog), so the clean-exit
+				// saves never run and this thread is the only flush; a new
+				// record landing just after a tick otherwise waits a full
+				// period and can be lost with the process. Fixed constants,
+				// no env knob: the write is a few MB and 5 s bounds the loss
+				// window in fatal runs without measurable cost.
+				constexpr auto Period       = std::chrono::seconds(30);
+				constexpr auto DirtyFlushAt = std::chrono::seconds(5);
+				auto           next         = std::chrono::steady_clock::now() + Period;
 				while (!stop.stop_requested()) {
 					std::this_thread::sleep_for(std::chrono::milliseconds(250));
-					if (std::chrono::steady_clock::now() >= next) {
+					const auto now = std::chrono::steady_clock::now();
+					bool       due = now >= next;
+					if (!due) {
+						std::scoped_lock lock(active_guard.state_ref.mutex);
+						due = active_guard.state_ref.dirty &&
+						      (active_guard.state_ref.dirty_since ==
+						           std::chrono::steady_clock::time_point {} ||
+						       now - active_guard.state_ref.dirty_since >= DirtyFlushAt);
+					}
+					if (due) {
 						SaveManifestRecording();
 						next = std::chrono::steady_clock::now() + Period;
 					}
@@ -4916,6 +4948,10 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 					    identity, static_cast<uint32_t>(state.recorded.modules.size()));
 					if (inserted) {
 						state.recorded.modules.push_back(std::move(*recorded));
+						// MANIFEST-SAVER: a module new to the recording must
+						// mark dirty like RecordModule does, or it only
+						// reaches disk if some later unrelated record sets it.
+						state.MarkDirty();
 					}
 					state.module_records[module->id] = {found->second, false};
 					if (module->plain != nullptr) {
@@ -5848,7 +5884,7 @@ void PipelineCache::RecordModule(const ProgramKey&                       key,
 	if (inserted) {
 		state.recorded.modules.push_back(std::move(record));
 		state.added_modules++;
-		state.dirty = true;
+		state.MarkDirty();
 	}
 	state.module_records[module.id] = {found->second, false};
 	if (module.plain != nullptr) {
@@ -5914,14 +5950,16 @@ bool PipelineCache::RecordPipeline(const GraphicsPipelineKey& key,
 	if (inserted) {
 		state.recorded.pipelines.push_back(record);
 		state.added_pipelines++;
-		state.dirty = true;
+		state.MarkDirty();
 		return true;
 	}
 	const auto merge =
 	    MergeFloatModes(state.recorded.pipelines[found->second].float_modes, float_modes);
-	state.dirty = state.dirty || merge.changed;
+	if (merge.changed) {
+		state.MarkDirty();
+	}
 	if (merge.mixed && state.mixed_float_modes.insert(found->second).second) {
-		state.dirty = true;
+		state.MarkDirty();
 	}
 	return true;
 }
@@ -5959,7 +5997,7 @@ void PipelineCache::RecordLayout(uint64_t key, const ShaderTessellationInputInfo
 	std::scoped_lock lock(state.mutex);
 	if (state.layout_keys.insert(key).second) {
 		state.recorded.tessellation_layouts.emplace_back(key, layout);
-		state.dirty = true;
+		state.MarkDirty();
 	}
 }
 
@@ -5972,7 +6010,7 @@ void PipelineCache::RecordManifestModuleForTest(const std::filesystem::path& pat
 	state.record_path = path;
 	state.recorded.modules.push_back(std::move(module));
 	++state.added_modules;
-	state.dirty = true;
+	state.MarkDirty();
 }
 
 void PipelineCache::QueueLargeComputeForTest(const ShaderModule& module, bool from_assets) {
@@ -6025,7 +6063,12 @@ void PipelineCache::SaveManifestRecording() {
 	uint32_t         added_pipelines = 0;
 	size_t           mixed           = 0;
 	size_t           unlinked        = 0;
+	uint64_t         generation      = 0;
 	{
+		// MANIFEST-SAVER: snapshot under a short lock (verified: the copy is
+		// the only long step here and no state.mutex holder waits on a
+		// compile), but dirty is cleared only after the rename below
+		// succeeds and only if no record landed meanwhile (generation).
 		std::scoped_lock lock(state.mutex);
 		if (!state.dirty) {
 			return;
@@ -6035,7 +6078,7 @@ void PipelineCache::SaveManifestRecording() {
 		added_pipelines = state.added_pipelines;
 		mixed           = state.mixed_float_modes.size();
 		unlinked        = state.unlinked_pipelines.size();
-		state.dirty     = false;
+		generation      = state.dirty_generation;
 	}
 	const auto with_modes =
 	    std::ranges::count_if(manifest.pipelines, [](const ManifestPipeline& pipeline) {
@@ -6044,16 +6087,59 @@ void PipelineCache::SaveManifestRecording() {
 	const auto bytes     = SaveManifest(manifest);
 	auto       temporary = state.record_path;
 	temporary += ".tmp";
-	Common::File::CreateDirectories(state.record_path.parent_path());
+	// MANIFEST-SAVER: every failure path logs loudly and re-arms dirty (so
+	// the saver retries ~5 s later) instead of silently returning with
+	// dirty already cleared, which lost the flush until an unrelated
+	// future record happened to set it again.
+	const auto fail = [&](const std::string& what) {
+		ManifestLog("Pipeline manifest: ERROR saving {}: {} ({} modules and {} pipelines "
+		            "not flushed; will retry)",
+		            Common::PathToString(state.record_path), what, manifest.modules.size(),
+		            manifest.pipelines.size());
+		std::scoped_lock lock(state.mutex);
+		state.dirty           = true;
+		state.dirty_since     = std::chrono::steady_clock::now();
+		state.dirty_generation++;
+	};
+	if (!Common::File::CreateDirectories(state.record_path.parent_path())) {
+		fail(fmt::format("cannot create parent directory {}",
+		                 Common::PathToString(state.record_path.parent_path())));
+		return;
+	}
 	{
 		Common::File file;
 		if (!file.Create(temporary)) {
+			fail(fmt::format("cannot create temporary file {}", Common::PathToString(temporary)));
 			return;
 		}
-		file.Write(bytes.data(), static_cast<uint32_t>(bytes.size()));
+		uint32_t written = 0;
+		file.Write(bytes.data(), static_cast<uint32_t>(bytes.size()), &written);
+		if (written != bytes.size()) {
+			std::error_code ignored;
+			std::filesystem::remove(temporary, ignored); // MANIFEST-SAVER-REVIEW m1: no stale .tmp on short-write failure
+			fail(fmt::format("short write to temporary file ({} of {} bytes)",
+			                 written, bytes.size()));
+			return;
+		}
 	}
 	std::error_code error;
 	std::filesystem::rename(temporary, state.record_path, error);
+	if (error) {
+		std::error_code ignored;
+		std::filesystem::remove(temporary, ignored);
+		fail(fmt::format("cannot rename temporary file over the recording: {}", error.message()));
+		return;
+	}
+	{
+		std::scoped_lock lock(state.mutex);
+		if (state.dirty_generation == generation) {
+			state.dirty       = false;
+			state.dirty_since = {};
+		} else {
+			state.dirty_since = std::chrono::steady_clock::now(); // MANIFEST-SAVER-REVIEW M2: records during write get a fresh 5s window (avoid back-to-back saves)
+		}
+		// Records landed while writing: stay dirty; the saver flushes them.
+	}
 	ManifestLog(
 	    "Pipeline manifest: wrote {} ({} modules, {} pipelines, {:.1f} KB; {} modules and {} "
 	    "pipelines new in this session; float modes of {} pipelines, {} of them drawn with more "
