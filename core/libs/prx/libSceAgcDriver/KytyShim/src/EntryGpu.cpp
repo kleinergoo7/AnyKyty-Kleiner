@@ -1983,11 +1983,13 @@ struct BuilderTraceWalk {
         // stamping condition -- it is stale across builds (runs 6794-6796:
         // 817d dispatches carry RA 0x2f91f70, trace guest_pc == CP cp_ra,
         // vs the run-6768 attribution 0x9330eb6), so stamped was always 0.
-        // Identity is now proven by the token match itself (mint RA == trace
-        // RA == cp_ra for the same dispatch) + hash + evidence gates.
+        // TOKEN-FIX8: token match (mint RA == trace RA == cp_ra) is
+        // parallel telemetry/kind-2 evidence only; it does NOT gate the
+        // stamp or any replacement (proof chains are in renderCompute).
         // ra_ok (guest_pc == L3ShadowBuilderRa) is still recorded as
         // telemetry (ra_conjunction / candidate.ra_ok) but never gates the
-        // stamp. The expected address likewise never gates stamping
+        // stamp; drain candidates remain RA-gated by design (log-only
+        // below). The expected address likewise never gates stamping
         // (telemetry only, counted at mint).
         if (L3ShadowEnabled() && kind == BuilderDispatchKind::Direct) {  // TOKEN-FIX7: stamp ungated by RA
             const bool ra_ok = record.guest_pc == L3ShadowBuilderRa;  // TOKEN-FIX7: telemetry only (stale const)

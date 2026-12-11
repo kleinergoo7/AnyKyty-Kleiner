@@ -2551,10 +2551,14 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 	// Hash (caller) AND builder RA present (cp_ra != 0, origins captured).
 	// The dominant-builder RA constant (0x9330eb6, run-6768 attribution) is
 	// stale across builds (evidence runs 6794-6796: cp_ra=0x2f91f70 for the
-	// 817d dispatches, == trace guest_pc); attribution is now via the token
-	// match itself (mint RA == trace RA == cp_ra) + shadow evidence. Hash
-	// gate, evidence gate (>=64 compares), validation and dep/op-ts gates
-	// below/above are untouched. RA==0 means the origin ring had no exact
+	// 817d dispatches, == trace guest_pc).
+	// TOKEN-FIX8: proof chain for replacement is shader hash (caller) +
+	// per-dispatch live validation (A/B ident, host-verified count, magic,
+	// subgroup/geometry) + >=64 zero-mismatch shadow evidence +
+	// combined-desc validation (dep/op-ts gates likewise untouched).
+	// Token match (mint RA == trace RA == cp_ra) is parallel
+	// telemetry/kind-2 evidence only, NOT a conjunct of prefix replacement.
+	// RA==0 means the origin ring had no exact
 	// match (or origins env off): fail safe. Shadow (sampled) needs no RA.
 	if (replace_candidate) {
 		if (input.builder_ra != 0) {  // TOKEN-FIX7: was == kPrefixScanDominantBuilderRa (stale)
@@ -5440,6 +5444,10 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 			//     ComputeDispatchTrace when KYTY_COMPUTE_DISPATCH_ORIGINS=1;
 			//     RA 0/unknown falls back), AND shadow evidence has
 			//     accumulated >=64 deferred compares with zero mismatches.
+			//     TOKEN-FIX8: token match is parallel telemetry/kind-2
+			//     evidence only, NOT a conjunct here; the VIS chain is
+			//     fb3c hash + nonzero RA + extended evidence gate +
+			//     geometry/SRT ident + desc validation above.
 			// Ordering (load-bearing): the host snapshot (SRT record words; q72 ident diag)
 			// must precede the guest dispatchIndirect record, because
 			// DownloadMemorySync appends its copy at the current record point

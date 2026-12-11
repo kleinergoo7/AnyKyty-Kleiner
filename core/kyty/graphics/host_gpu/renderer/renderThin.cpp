@@ -384,8 +384,9 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 			// Direct dispatches are exempt from dep-blocking (B3), so
 			// this runs before the SkippedProducerIntersects decline
 			// below; the shared site still gates on the op-ts suspect
-			// window, and replacement additionally requires the ENC2
-			// builder RA (hash AND RA). Shadow needs no RA. On
+			// window, and replacement additionally requires nonzero
+			// builder RA (origins captured; hash AND builder_ra != 0);
+			// TOKEN-FIX7. Shadow needs no RA. On
 			// replacement the native op is already recorded: mark
 			// served/native and return without CommitThinDispatch.
 			if (thin_hash == NativeBackend::kPrefixScanGuestShaderHash && args_addr == 0 &&
@@ -914,7 +915,8 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 	// L3-SCAN4: 817d shadow/replacement at the thin-resolved site, before
 	// CommitThinDispatch (segments from the freshly prepared stage
 	// buffers). Same gating as the record path: op-ts suspect blocks,
-	// replacement requires hash AND the ENC2 builder RA, shadow does not.
+	// replacement requires nonzero builder RA (origins captured;
+	// TOKEN-FIX7), shadow does not.
 	// If replacement fires, the native op is recorded and thin replay is
 	// suppressed (return true without CommitThinDispatch).
 	if (program.shader_hash == NativeBackend::kPrefixScanGuestShaderHash && args_addr == 0 &&

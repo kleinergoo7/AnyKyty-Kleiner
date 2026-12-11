@@ -206,20 +206,24 @@ class CommandScheduler;
 namespace Libs::Graphics::NativeBackend {
 
 inline constexpr uint64_t kPrefixScanGuestShaderHash       = 0x817d9d2f8e73938dull;
-// L3-SCAN4 / ENCLOSING_ROUTINES_2 §6.1: dominant builder return address for
-// the 817d stub30 dispatch site (99% purity over the 6768 builder trace,
-// ENC2 §1). Replacement requires hash AND this RA conjunctively: the same
-// RA also fires for >=10 other shaders from the enclosing translator, so RA
-// alone is not a safe gate, and the hash alone does not prove this dispatch
-// came from the attributed enclosing routine. Guest VA kept in-tree per the
-// existing in-tree guest-VA constant precedent (e.g. watchdog stub).
+// L3-SCAN4 / ENCLOSING_ROUTINES_2 §6.1 (historical, run-6768): dominant
+// builder return address for the 817d stub30 dispatch site (99% purity
+// over the 6768 builder trace, ENC2 §1). The former claim that
+// replacement requires hash AND this RA conjunctively is retired: the
+// same RA also fires for >=10 other shaders from the enclosing
+// translator, so RA alone is not a safe gate, and the hash alone does
+// not prove this dispatch came from the attributed enclosing routine.
+// Guest VA kept in-tree per the existing in-tree guest-VA constant
+// precedent (e.g. watchdog stub).
 // TOKEN-FIX7: STALE across builds (evidence runs 6794-6796: 817d cp_ra ==
 // trace guest_pc == 0x2f91f70) and no longer a gate anywhere -- the
-// replacement conjunct is now cp_ra != 0 (origins captured), with
-// attribution via token match + shadow evidence. Kept as a historical /
-// telemetry reference value only (no code gate or log line uses it after
-// TOKEN-FIX7; verified repo-wide -- sole former use was the renderCompute
-// gate); do not reintroduce as a conjunct without re-deriving it per build.
+// replacement gate is now cp_ra != 0 (builder_ra != 0, origins captured).
+// TOKEN-FIX8: token match is parallel telemetry/kind-2 evidence only,
+// NOT a replacement conjunct (proof chain is in renderCompute). Kept as
+// a historical / telemetry reference value only (no code gate or log
+// line uses it after TOKEN-FIX7; verified repo-wide -- sole former use
+// was the renderCompute gate); do not reintroduce as a conjunct without
+// re-deriving it per build.
 inline constexpr uint64_t kPrefixScanDominantBuilderRa     = 0x9330eb6ull;
 inline constexpr uint32_t kPrefixScanCountWordOffsetBytes  = 108;
 inline constexpr uint32_t kPrefixScanWorkgroupSize         = 64;
