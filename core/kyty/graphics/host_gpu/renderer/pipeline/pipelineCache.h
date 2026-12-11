@@ -873,9 +873,27 @@ private:
 	// anchored at the first sync wait when neither is available). The
 	// effective deadline of each wait is min(per-compile, frame remaining).
 	[[nodiscard]] static std::chrono::milliseconds SyncFrameBudgetMs();
+	// LABEL-STALL: budget_ms >= 0 overrides the printed per-compile budget
+	// (used when the binding deadline was the label-stall guard, below).
 	void                                       NoteSyncBudgetExceeded(uint64_t hash, int64_t waited_ms,
 	                                                                  const char* kind, int64_t frame_waited_ms = -1,
-	                                                                  bool frame_exceeded = false);
+	                                                                  bool frame_exceeded = false, int64_t budget_ms = -1);
+	// LABEL-STALL guard: total synchronous-wait budget (async segment +
+	// foreground segment combined, anchored at the wait start) for one
+	// compute pipeline fetch on the execute thread. The exec thread runs
+	// dispatch ops and RELEASE_MEM label callbacks in one FIFO, so every
+	// preceding dispatch's compile wait delays the label callback (and,
+	// via bounded op/pending-write queues, the CP walk that would register
+	// the label); the per-compile (4000 ms) + per-frame (2x8000 ms for
+	// compute, reset per flip while the exec thread lags behind several
+	// flips) budgets do not bound that aggregate latency. On guard expiry
+	// the existing timeout path skips the dispatch (SkipLog NoPipeline +
+	// dep-gate registration) and the compile continues in the background.
+	// KYTY_LABEL_STALL_GUARD=0 disables; KYTY_LABEL_STALL_GUARD_MS sets the
+	// budget (default 100; 0 disables the guard deadline).
+	[[nodiscard]] static int64_t               LabelStallGuardMs();
+	[[nodiscard]] static std::optional<std::chrono::steady_clock::time_point>
+	                                             LabelStallGuardDeadline(std::chrono::steady_clock::time_point start);
 	void                                       DrainAbandonedForegroundCompiles();
 	struct SyncFrameBegin {
 		uint64_t                                              frame_key   = 0;

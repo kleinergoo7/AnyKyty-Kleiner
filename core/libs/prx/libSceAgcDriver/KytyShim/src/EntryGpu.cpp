@@ -795,6 +795,7 @@ struct BuilderTraceRecord {
     std::uint64_t data_addr = 0;
     std::uint64_t guest_pc = 0;
     std::uint32_t ordinal = 0;
+    std::uint32_t queue = 0;  // TRACE-QUEUE (WP-RE3): submit queue id (0=gfx CP, 0x20..=compute pipes)
     BuilderDispatchKind kind = BuilderDispatchKind::Direct;
 };
 
@@ -857,11 +858,11 @@ struct BuilderTraceState {
                                                                                   : "indirect_threads";
             std::fprintf(file,
                          "{\"tick\":%llu,\"submit_serial\":%llu,\"ordinal\":%u,\"kind\":\"%s\","
-                         "\"data_addr\":%llu,\"guest_pc\":%llu}\n",
+                         "\"data_addr\":%llu,\"guest_pc\":%llu,\"queue\":%u}\n",  // TRACE-QUEUE
                          static_cast<unsigned long long>(record.tick),
                          static_cast<unsigned long long>(record.submit_serial), record.ordinal, kind,
                          static_cast<unsigned long long>(record.data_addr),
-                         static_cast<unsigned long long>(record.guest_pc));
+                         static_cast<unsigned long long>(record.guest_pc), record.queue);  // TRACE-QUEUE
             ++ring_tail;
             wrote = true;
         }
@@ -2120,6 +2121,7 @@ struct BuilderTraceWalk {
         record.ordinal = ordinal++;
         record.kind = kind;
         record.data_addr = data_addr;
+        record.queue = queue;  // TRACE-QUEUE (WP-RE3): walk queue threaded by TraceBuilderDispatches
         record.guest_pc = CaptureBuilderOrigin(packet, count);
         BuilderTrace().Push(record);
         // TOKEN-FIX4: walk_data_addr = the walk's COMPUTE_PGM_LO/HI state at

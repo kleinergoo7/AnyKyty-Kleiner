@@ -5065,6 +5065,36 @@ std::chrono::milliseconds PipelineCache::SyncFrameBudgetMs() {
 	return budget;
 }
 
+// LABEL-STALL: guard helpers (see pipelineCache.h). Parsed once.
+int64_t PipelineCache::LabelStallGuardMs() {
+	// KYTY_LABEL_STALL_GUARD=0 disables (default on, DepBlockEnabled-style);
+	// KYTY_LABEL_STALL_GUARD_MS default 100, 0 = no guard deadline.
+	static const int64_t guard = [] {
+		const char* enabled = std::getenv("KYTY_LABEL_STALL_GUARD");
+		if (enabled != nullptr && enabled[0] == '0') return int64_t {0};
+		const char* value = std::getenv("KYTY_LABEL_STALL_GUARD_MS");
+		if (value == nullptr || value[0] == '\0') return int64_t {100};
+		char*               end      = nullptr;
+		const long long     parsed   = std::strtoll(value, &end, 10);
+		constexpr long long maxValue = 3600000;
+		if (end == value || *end != '\0' || parsed < 0 || parsed > maxValue) {
+			PipelineCacheLog("label-stall guard: ignoring KYTY_LABEL_STALL_GUARD_MS={} "
+			                 "(expected 0..{} ms), using 100 ms",
+			                 value, maxValue);
+			return int64_t {100};
+		}
+		return static_cast<int64_t>(parsed);
+	}();
+	return guard;
+}
+
+std::optional<std::chrono::steady_clock::time_point>
+PipelineCache::LabelStallGuardDeadline(std::chrono::steady_clock::time_point start) {
+	const int64_t guard = LabelStallGuardMs();
+	if (guard <= 0) return std::nullopt;
+	return start + std::chrono::milliseconds {guard};
+}
+
 namespace {
 // Per-frame budget for synchronous binary-probe pipeline creation
 // (KYTY_PROBE_FRAME_BUDGET_MS, default 200; 0 = unlimited).
@@ -5986,7 +6016,7 @@ void PipelineCache::DrainDeferredProducersOncePerFrame() {
 }
 
 void PipelineCache::NoteSyncBudgetExceeded(uint64_t hash, int64_t waited_ms, const char* kind,
-                                           int64_t frame_waited_ms, bool frame_exceeded) {
+                                           int64_t frame_waited_ms, bool frame_exceeded, int64_t budget_ms) {
 	if (frame_exceeded) {
 		const uint64_t frame_key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key;
 		if (frame_key != 0) {
@@ -6003,16 +6033,18 @@ void PipelineCache::NoteSyncBudgetExceeded(uint64_t hash, int64_t waited_ms, con
 		first = m_sync_budget_logged.insert(key).second;
 	}
 	if (!first) return;
+	// LABEL-STALL: budget_ms >= 0 names the guard budget that actually fired.
+	const int64_t shown_budget = budget_ms >= 0 ? budget_ms : SyncCompileBudgetMs().count();
 	if (frame_waited_ms >= 0) {
 		PipelineCacheLog("[kyty-sync-budget] {} 0x{:016x} waited {} ms exceeds budget {} ms "
 		                 "(frame_waited {} ms, frame_budget {} ms{}); "
 		                 "draw/dispatch skipped this frame, compile continues in background",
-		                 kind, hash, waited_ms, SyncCompileBudgetMs().count(), frame_waited_ms,
+		                 kind, hash, waited_ms, shown_budget, frame_waited_ms,
 		                 SyncFrameBudgetMs().count(), frame_exceeded ? ", frame budget exhausted" : "");
 	} else {
 		PipelineCacheLog("[kyty-sync-budget] {} 0x{:016x} waited {} ms exceeds budget {} ms; "
 		                 "draw/dispatch skipped this frame, compile continues in background",
-		                 kind, hash, waited_ms, SyncCompileBudgetMs().count());
+		                 kind, hash, waited_ms, shown_budget);
 	}
 }
 
@@ -8224,9 +8256,22 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 	// foreground compile (its own segment) so no time is double counted.
 	// Compute=true: producer-aware 2x frame budget (Class R, see header).
 	SyncFrameWait frame_wait {this, true};
+	// LABEL-STALL: fold the label-stall guard into this wait's deadline.
+	// The guard bounds the TOTAL sync wait for this fetch (async segment
+	// here + foreground segment below, both anchored at
+	// sync_wait_started); on expiry the paths below take the existing
+	// budget-timeout exit (skip + background compile + dep-gate), so the
+	// exec FIFO reaches any RELEASE_MEM callback queued behind this
+	// dispatch without waiting out a full compile. guard_binding marks
+	// the guard as the binding (earliest) deadline for budget logging.
+	const auto guard_deadline = LabelStallGuardDeadline(sync_wait_started);
 	const std::optional<std::chrono::steady_clock::time_point> sync_deadline = EffectiveSyncDeadline(
-	    sync_budget.count() > 0 ? std::optional {sync_wait_started + sync_budget} : std::nullopt,
-	    frame_wait.Deadline());
+	    EffectiveSyncDeadline(
+	        sync_budget.count() > 0 ? std::optional {sync_wait_started + sync_budget} : std::nullopt,
+	        frame_wait.Deadline()),
+	    guard_deadline);
+	const bool guard_binding = guard_deadline.has_value() && sync_deadline.has_value() &&
+	                           *guard_deadline == *sync_deadline;
 	// Frame-budget memo (see graphics path): fail fast on repeat lookups
 	// unless the pipeline landed in the ready map meanwhile. The compute map
 	// was already probed above, so only the ready map needs re-checking.
@@ -8283,7 +8328,8 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 				                           std::chrono::steady_clock::now() - sync_wait_started)
 				                           .count(),
 				                       "compute-sync", frame_wait.FrameWaitedMs(std::chrono::steady_clock::now()),
-				                       frame_wait.FrameExhausted(std::chrono::steady_clock::now()));
+				                       frame_wait.FrameExhausted(std::chrono::steady_clock::now()),
+				                       guard_binding ? LabelStallGuardMs() : -1); // LABEL-STALL
 				Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, module.info.shader_hash);
 				if (m_manifest_warm) WantManifestCompute(module.id);
 				return nullptr;
@@ -8402,7 +8448,8 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 				                           std::chrono::steady_clock::now() - sync_wait_started)
 				                           .count(),
 				                       "compute-sync", frame_wait.FrameWaitedMs(std::chrono::steady_clock::now()),
-				                       frame_wait.FrameExhausted(std::chrono::steady_clock::now()));
+				                       frame_wait.FrameExhausted(std::chrono::steady_clock::now()),
+				                       guard_binding ? LabelStallGuardMs() : -1); // LABEL-STALL
 				Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, module.info.shader_hash);
 				if (m_manifest_warm) WantManifestCompute(module.id);
 				return nullptr;
@@ -8416,7 +8463,8 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 			                                   : std::chrono::steady_clock::now() + WaitEasePeriod;
 			if (!m_async_finished.wait_until(lock, wake_by, [&] {
 				    return m_foreground_compile.Cancelled() || m_async_stopping || !m_async_pending_compute.contains(module.id);
-			    })) {
+			    }) &&
+			    !(sync_deadline && std::chrono::steady_clock::now() >= *sync_deadline)) { // LABEL-STALL-REVIEW MINOR-1: no ease past deadline
 				lookup_profile.Switch(LookupSeg::CompEase);
 				EaseMemoryWhileWaiting(lock);
 			}
@@ -8503,9 +8551,19 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 		LogComputeDispatchOrigin(module, "sync");
 #endif
 		const auto budget    = SyncCompileBudgetMs();
+		// LABEL-STALL: anchor the per-compile deadline at sync_wait_started
+		// (start of the async segment above), not at this segment's start.
+		// Previously each segment got a fresh now+budget, so one dispatch
+		// could wait up to budget in the async segment and up to budget
+		// again in the foreground segment. The guard deadline (also
+		// anchored at sync_wait_started) folds in as the third bound.
 		const auto effective = EffectiveSyncDeadline(
-		    budget.count() > 0 ? std::optional {std::chrono::steady_clock::now() + budget} : std::nullopt,
-		    foreground_frame_wait.Deadline());
+		    EffectiveSyncDeadline(
+		        budget.count() > 0 ? std::optional {sync_wait_started + budget} : std::nullopt,
+		        foreground_frame_wait.Deadline()),
+		    guard_deadline);
+		const bool guard_fired = guard_deadline.has_value() && effective.has_value() &&
+		                         *guard_deadline == *effective; // LABEL-STALL
 		const auto deadline  = effective ? *effective : std::chrono::steady_clock::time_point::max();
 		bool       timed_out = false;
 		auto       compiled  = m_foreground_compile.RunUntil(
@@ -8529,9 +8587,10 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 		if (!compiled) {
 			if (timed_out) {
 				NoteSyncBudgetExceeded(module.info.shader_hash,
-				                       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count(),
+				                       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - sync_wait_started).count(), // LABEL-STALL-REVIEW MINOR-2: anchor at sync_wait_started (deadline anchor)
 				                       "compute-sync", foreground_frame_wait.FrameWaitedMs(std::chrono::steady_clock::now()),
-				                       foreground_frame_wait.FrameExhausted(std::chrono::steady_clock::now()));
+				                       foreground_frame_wait.FrameExhausted(std::chrono::steady_clock::now()),
+				                       guard_fired ? LabelStallGuardMs() : -1); // LABEL-STALL
 				Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, module.info.shader_hash);
 				if (m_manifest_warm) WantManifestCompute(module.id);
 			} else {
@@ -8552,9 +8611,10 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 			if ((budget.count() > 0 && std::chrono::steady_clock::now() >= deadline) ||
 			    foreground_frame_wait.FrameExhausted(std::chrono::steady_clock::now())) {
 				NoteSyncBudgetExceeded(module.info.shader_hash,
-				                       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count(),
+				                       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - sync_wait_started).count(), // LABEL-STALL-REVIEW MINOR-2
 				                       "compute-sync", foreground_frame_wait.FrameWaitedMs(std::chrono::steady_clock::now()),
-				                       foreground_frame_wait.FrameExhausted(std::chrono::steady_clock::now()));
+				                       foreground_frame_wait.FrameExhausted(std::chrono::steady_clock::now()),
+				                       guard_fired ? LabelStallGuardMs() : -1); // LABEL-STALL
 			}
 			Common::SkipLog::Fail(Common::SkipLog::Cause::NoPipeline, module.info.shader_hash);
 			if (m_manifest_warm) WantManifestCompute(module.id);
