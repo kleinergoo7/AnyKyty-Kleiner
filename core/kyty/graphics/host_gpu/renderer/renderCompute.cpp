@@ -77,7 +77,8 @@ extern "C" __attribute__((weak)) bool AgcDriverL3BuilderShadowConsumeNext_nid_no
 // DispatchDirect site below; ConsumeNext decl kept for compatibility).
 extern "C" __attribute__((weak)) bool AgcDriverL3BuilderShadowPeekNext_nid_no_patch(
     std::uint64_t* packetAddr, std::uint64_t* callerReturn, std::uint64_t* dataAddr, std::uint64_t* builderSeq,
-    std::uint64_t* submitSerial, std::uint32_t* ordinal, std::uint32_t* stamped, std::uint32_t* groups);
+    std::uint64_t* submitSerial, std::uint32_t* ordinal, std::uint32_t* stamped, std::uint32_t* groups,
+    std::uint64_t* stampedDataAddr);  // TOKEN-FIX4
 extern "C" __attribute__((weak)) bool AgcDriverL3BuilderShadowConsumeIfSeq_nid_no_patch(std::uint64_t builderSeq);
 // TOKEN-FIX-6792: stale-head drop (strong in EntryGpu.cpp; weak here so
 // DLL mode / an older shim null-skips the drop instead of failing the link).
@@ -103,7 +104,8 @@ extern "C" bool AgcDriverL3BuilderShadowConsumeNext_nid_no_patch(std::uint64_t* 
 // ENC-M1: see the weak branch above.
 extern "C" bool AgcDriverL3BuilderShadowPeekNext_nid_no_patch(
     std::uint64_t* packetAddr, std::uint64_t* callerReturn, std::uint64_t* dataAddr, std::uint64_t* builderSeq,
-    std::uint64_t* submitSerial, std::uint32_t* ordinal, std::uint32_t* stamped, std::uint32_t* groups);
+    std::uint64_t* submitSerial, std::uint32_t* ordinal, std::uint32_t* stamped, std::uint32_t* groups,
+    std::uint64_t* stampedDataAddr);  // TOKEN-FIX4
 extern "C" bool AgcDriverL3BuilderShadowConsumeIfSeq_nid_no_patch(std::uint64_t builderSeq);
 // TOKEN-FIX-6792: see the weak branch above.
 extern "C" bool AgcDriverL3BuilderShadowDropHeadIfSeq_nid_no_patch(std::uint64_t builderSeq);
@@ -2350,6 +2352,36 @@ bool RenderExecutor::BeginGenericCheck(const ShaderComputeInputInfo& exact, cons
 	       m_generic_check->Begin(*generic.stage.module, *exact.stage.module);
 }
 
+// COMPARE-RELOCATE: post a shadow-compare body for execution on the GPU
+// execution thread between GpuOperations (GuestGpu::PostUrgentCommand,
+// drained by GuestGpu::ExecutionThread after the current operation's
+// Execute returns and before the next operation starts), instead of
+// CommandScheduler::DeferHostOperation (RunOperation, where BUFFER-GUARD
+// early-outs every DownloadMemorySync, so compared stayed 0 forever).
+// The literal PM4 EmitCallback route is not usable from these record
+// sites: EmitCallback is CommandProcessor-private and, in pipelined
+// mode, may only be produced by the CP thread (m_operations is SPSC);
+// these sites run inside CommandProcessor::Execute on the execution
+// thread, so emitting there would violate the SPSC producer contract
+// (and, non-pipelined, would execute inline before the guest dispatch
+// is even recorded). PostUrgentCommand lands on the same execution
+// thread at the next operation boundary -- after this dispatch op,
+// guest dispatch included, has finished recording -- which is exactly
+// the stream position an EmitCallback packet emitted here would get.
+// Payloads move into a UniqueFunction (heap-erased, no triviality or
+// size constraint, unlike CommandStream::Record), so the existing
+// by-value captures carry over unchanged. Non-pipelined mode has no
+// execution thread/urgent drain; it keeps the DeferHostOperation
+// fallback (residual gap: compares there still hit BUFFER-GUARD).
+static void PostShadowCompare(CommandScheduler& scheduler, Common::UniqueFunction<void>&& compare) {
+	auto& gpu = scheduler.Context().GetGpu();
+	if (gpu.Pipelined()) {
+		gpu.PostUrgentCommand(std::move(compare), false); // COMPARE-RELOCATE
+	} else {
+		scheduler.DeferHostOperation(std::move(compare)); // COMPARE-RELOCATE fallback (non-pipelined only)
+	}
+}
+
 // L3-SCAN4 shared dispatch-site implementation (record lambda + thin sites).
 // Extracted verbatim from the DispatchDirect record lambda (L3-SCAN3) with
 // only mechanical substitutions (guest segments / scheduler / RA inputs)
@@ -2903,7 +2935,12 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 				    &evidence, NativeBackend::kPrefixScanPreambleInitBytes,
 				    run_scan ? uint64_t {count} * 4 : uint64_t {0});
 			}
-			// Deferred FULL-span compare (branch logged per compare).
+			// COMPARE-RELOCATE: FULL-span compare posted to the execution
+			// thread (PostShadowCompare); runs after this dispatch op
+			// (guest included) finishes recording, before the next op --
+			// stream-adjacent, and arena reuse by a later shadow dispatch
+			// cannot overwrite the arena first (single-threaded drain).
+			// Branch logged per compare; counter protocol unchanged.
 			auto* const cache_ptr = &cache;
 			Buffer* const arena_ptr = scan_arena;
 			const uint64_t tick = scheduler.CurrentTick();
@@ -2911,7 +2948,7 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			const vk::DescriptorPool pool = scan_pool;
 			const bool merge    = merge_branch;
 			Buffer* const status_ptr = scan_status;
-			scheduler.DeferHostOperation(
+			PostShadowCompare(scheduler, // COMPARE-RELOCATE (was DeferHostOperation/RunOperation)
 			    // PREFIX-WIRE: evidence captured by value (host snapshot
 			    // classification only; prestatus stays the live status word).
 			    [cache_ptr, arena_ptr, status_ptr, arena_base, span, a_rel, bpre_rel, bscan_rel, count, tick,
@@ -3804,6 +3841,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 				// blocking. On a miss the peeked-head stale/K=16 path below runs
 				// unchanged. Null symbol (DLL/older shim): peek sequence unchanged.
 				uint64_t token_packet = 0, token_seq = 0, token_serial = 0, token_data = 0, token_ra = 0;
+				uint64_t token_stamped_data = 0;  // TOKEN-FIX4: peek/scan stamped_data_addr (effective source)
 				uint32_t token_ordinal = 0, token_stamped = 0;
 				uint32_t token_groups[3] = {0, 0, 0};  // ENC-M1: matched/peeked token dims
 				bool scan_found = false;
@@ -3825,7 +3863,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 						token_groups[0] = raw_groups[0];  // equal by the scan predicate
 						token_groups[1] = raw_groups[1];
 						token_groups[2] = raw_groups[2];
-						(void)scan_stamped_data;  // recorded scan-side; match path threads seq/serial/ordinal/data as before
+						token_stamped_data = scan_stamped_data;  // TOKEN-FIX4 (scan_data out is already effective)
 					}
 				}
 				// ENC-M1: weak-symbol guard (DLL mode: shim TU replaced, peek /
@@ -3850,9 +3888,17 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 					// ENC-M1: peek only (no pop, kind=1 ack not yet written).
 					if (scan_found || AgcDriverL3BuilderShadowPeekNext_nid_no_patch(&token_packet, &token_ra, &token_data,  // TOKEN-SCANPOP: scan hit skips peek (already popped scan-side)
 					                                                  &token_seq, &token_serial, &token_ordinal,
-					                                                  &token_stamped, token_groups)) {
+					                                                  &token_stamped, token_groups,
+					                                                  &token_stamped_data)) {  // TOKEN-FIX4
+						// TOKEN-FIX4: effective data (stamped walk value wins;
+						// mint field is 0 since derivation moved to stamp).
+						// Scan path token_data is already effective EntryGpu-side
+						// and token_stamped_data is its stamped value, so this
+						// yields the same effective on both paths.
+						const uint64_t token_data_eff =
+						    token_stamped_data != 0 ? token_stamped_data : token_data;
 						const bool data_match =
-						    token_stamped != 0 && token_data == cp_data;
+						    token_stamped != 0 && token_data_eff == cp_data;
 						const bool ra_match =
 						    token_stamped != 0 && token_ra != 0 && token_ra == cp_ra;
 						// ENC-M1/TOKEN-SCANPOP: token groups vs live RAW counts (no hardcoded 1x1x1, never converted workgroup_counts).
@@ -3884,7 +3930,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 								l3_kind2_matched = true;
 								l3_kind2_seq = token_seq;
 								l3_kind2_serial = token_serial;
-								l3_kind2_data = token_data;
+								l3_kind2_data = token_data_eff;  // TOKEN-FIX4: ack.data == effective (matches kind=1 ack + drain identity)
 								l3_kind2_cp_data = cp_data;
 								l3_kind2_token_ra = token_ra;
 								l3_kind2_cp_ra = cp_ra;
@@ -3974,7 +4020,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 								     "mismatched=%llu empty=%llu\n",
 								     reason, static_cast<unsigned long long>(token_seq),
 								     static_cast<unsigned long long>(token_serial), token_ordinal, token_stamped,
-								     token_data, cp_data, token_ra, cp_ra, token_packet, program.shader_hash,
+								     token_data_eff, cp_data, token_ra, cp_ra, token_packet, program.shader_hash,  // TOKEN-FIX5 MINOR-1: log effective (stamped-preferred) data the classify used, not raw token_data
 								     thread_group_x, thread_group_y, thread_group_z, token_groups[0],
 								     token_groups[1], token_groups[2],
 								     static_cast<unsigned long long>(
@@ -4170,7 +4216,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		// flag word *(SRT_s2+4744)+136, OUT_hi = C[5] iff s6 != 0).
 		// KYTY_ARGSGEN_SHADOW=1: every 64th dispatch records the native op
 		// into a scratch arena (real counters/flag read-only), the guest
-		// dispatch still runs, and a deferred op compares the OUT words
+		// dispatch still runs, and a stream-ordered compare (COMPARE-RELOCATE) compares the OUT words
 		// against the guest outputs. KYTY_ARGSGEN_REPLACE=1 (default OFF):
 		// every non-sampled validated dispatch records the native op into
 		// the REAL buffers and suppresses the guest dispatch below (op-ts /
@@ -4605,7 +4651,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 							const uint64_t tick         = m_context.GetCommandScheduler().CurrentTick();
 							const vk::Device device     = graphics.device;
 							const vk::DescriptorPool pool = argsgen_pool;
-							m_context.GetCommandScheduler().DeferHostOperation(
+							PostShadowCompare(m_context.GetCommandScheduler(), // COMPARE-RELOCATE (was DeferHostOperation/RunOperation)
 							    // ARGSGEN-WIRE: counters_base/flag_guest added for the
 							    // mismatch-only stage test below (diagnostic only).
 							    [cache_ptr, arena_ptr, lo_base, hi_base, counters_base, flag_guest,
@@ -6536,7 +6582,11 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 					const vk::Device  device      = vis_graphics.device;
 					const vk::DescriptorPool pool = vis_pool;
 					vk::DescriptorSet set         = vis_plan.set;
-					vis_scheduler.DeferHostOperation(
+					// COMPARE-RELOCATE: guest dispatchIndirect was recorded
+					// above in this same op and the native op just below it;
+					// the urgent drain runs this compare on the execution
+					// thread after the op completes (guest included).
+					PostShadowCompare(vis_scheduler, // COMPARE-RELOCATE (was DeferHostOperation/RunOperation)
 					    [cache_ptr, arena_ptr, s_guest, srt_guest, live, count, header_off, arena_span, tick,
 					     terminator_slot, c_guest, pre_ticket, pre_ticket_ok, pre_a148, pre_a148_ok,
 					     device, pool, set]() mutable {

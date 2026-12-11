@@ -26,8 +26,18 @@
 // records RA + derived data_addr as-is; no expected-address gate exists at
 // mint/stamp/drain any more (expected addr is telemetry baseline only,
 // KYTY_L3_BUILDER_SHADOW_DATA_ADDR). The CP-side match in renderCompute.cpp
-// (token_data == cs_regs.data_addr, token_ra == cp_ra, hash == 817d) is the
-// sole authority. This file's behavior is unchanged by TOKEN-DERIVE.
+// (effective token data == cs_regs.data_addr, token_ra == cp_ra, hash == 817d)
+// is the sole authority; effective data is the token's stamped_data_addr
+// when present, else its mint-time data_addr (TOKEN-FIX5 MINOR-2; the
+// builder passes 0 since TOKEN-FIX4, so the stamped walk value governs).
+// This file's behavior is unchanged by TOKEN-DERIVE.
+// TOKEN-FIX4: data_addr derivation moved from this builder to the EntryGpu
+// stamp walk (BuilderTraceWalk tracks COMPUTE_PGM_LO/HI across the whole
+// submit). The builder-side forward scan of the current buffer prefix
+// returned 0 for almost every dispatch (PGM state set in earlier/indirect
+// buffers; run 6795: minted=53, unresolved=11846), starving the token ring.
+// This builder now always passes data_addr=0; EntryGpu admits zero-data
+// tokens and the effective data at match time is the stamped walk value.
 // Strong declaration (required): the guest loader resolves
 // AgcDriver*_nid_no_patch by NID across PRX boundaries (same as
 // AgcDriverRecordComputePacketOrigin); a weak undefined symbol stays null
@@ -42,11 +52,10 @@ extern "C" void AgcDriverL3BuilderShadowRecord_nid_no_patch(const std::uint32_t*
 
 namespace {
 
-// The CP consumer re-proves token_data/token_ra and shader_hash == 817d
-// before logging a match.
-constexpr std::uint32_t kComputePgmLo = 0x20cu;  // COMPUTE_PGM_LO (pm4.h mirror)
-constexpr std::uint32_t kComputePgmHi = 0x20du;  // COMPUTE_PGM_HI (pm4.h mirror)
-constexpr std::uint64_t kMaxShadowScanDw = 1ull << 20;
+// TOKEN-FIX4: the builder-side DeriveComputeDataAddr forward scan (and its
+// kComputePgmLo/Hi + scan-cap constants) is deleted: derivation now lives in
+// the EntryGpu stamp walk, which sees the full submit stream. Builder cost
+// of the mint is zero beyond the record call itself.
 
 bool L3ShadowEnabled() {
     static const bool enabled = [] {
@@ -56,57 +65,9 @@ bool L3ShadowEnabled() {
     return enabled;
 }
 
-// Best-effort data_addr (shader guest address) for the packet just emitted:
-// forward PM4 parse of buffer->bottom..packet tracking the last
-// SET_SH_REG COMPUTE_PGM_LO/HI writes, mirroring the EntryGpu builder-trace
-// walk and pm4Handlers.cpp decode exactly (LO: addr bits 8..39, HI: byte at
-// bits 40..47). Returns 0 (unresolved, host-side drops+counts the token) on
-// a malformed/oversized/non-type-3 prefix, an indirect-register write, a
-// clear-state/context-state reset, or when no LO/HI write precedes the
-// packet. The builder has no module-registry lookup API (host renderer
-// state is not reachable from this guest-side TU); the CP consumer's
-// resolved program (shader_hash + cs_regs.data_addr) is the authoritative
-// check. TOKEN-DERIVE: this derivation no longer gates minting on the
-// derived VALUE -- EntryGpu records it as-is and drops only the unresolved
-// (0 = no COMPUTE_PGM pair derived) case, counted there.
-std::uint64_t DeriveComputeDataAddr(const CommandBuffer* buffer, const std::uint32_t* packet) {
-    if (buffer == nullptr || buffer->bottom == nullptr || packet == nullptr || packet < buffer->bottom) return 0;
-    const std::uint64_t count = static_cast<std::uint64_t>(packet - buffer->bottom);
-    if (count == 0 || count > kMaxShadowScanDw) return 0;
-    std::uint64_t data_addr = 0;
-    std::uint64_t position = 0;
-    while (position < count) {
-        const std::uint32_t header = buffer->bottom[position];
-        if (header == 0x80000000u || (header & 0x3fffff00u) == 0x3fff1000u) {
-            ++position;
-            continue;
-        }
-        if ((header >> 30u) != 3u) return 0;
-        const std::uint64_t length = static_cast<std::uint64_t>(((header >> 16u) & 0x3fffu) + 2u);
-        if (length < 2u || length > count - position) return 0;
-        const std::uint32_t opcode = (header >> 8u) & 0xffu;
-        const std::uint32_t* body = buffer->bottom + position + 1;
-        const std::uint64_t body_count = length - 1;
-        if (opcode == 0x76u && body_count >= 2u) {  // SET_SH_REG
-            for (std::uint64_t i = 1; i < body_count; ++i) {
-                const std::uint32_t reg = body[0] + static_cast<std::uint32_t>(i - 1);
-                if (reg == kComputePgmLo) {
-                    data_addr &= 0xFFFFFF00000000FFull;
-                    data_addr |= static_cast<std::uint64_t>(body[i]) << 8u;
-                } else if (reg == kComputePgmHi) {
-                    data_addr &= 0xFFFF00FFFFFFFFFFull;
-                    data_addr |= (static_cast<std::uint64_t>(body[i]) & 0xffu) << 40u;
-                }
-            }
-        } else if (opcode == 0x63u || opcode == 0x12u) {  // SET_SH_REG_IND / CLEAR_STATE
-            data_addr = 0;
-        } else if (opcode == 0x10u && ((header >> 2u) & 0x3fu) == 0x1au) {  // NOP R_CONTEXT_STATE
-            data_addr = 0;
-        }
-        position += length;
-    }
-    return data_addr;
-}
+// TOKEN-FIX4: DeriveComputeDataAddr deleted (see namespace note above). The
+// CP consumer's resolved program (shader_hash + cs_regs.data_addr) remains
+// the authoritative check; the stamp walk supplies the effective data_addr.
 
 }  // namespace
 
@@ -125,7 +86,9 @@ std::uint32_t* APS5_VABI sceAgcCbDispatch(CommandBuffer* buf, std::uint32_t thre
     // rewrite (a different domain from builder threadGroup*). Groups are
     // recorded as-is: EntryGpu L3ShadowRecordToken stores token.groups[0..2]
     // verbatim from these params, and the CP match (token_ra == cp_ra,
-    // token_data == cs data_addr, hash == 817d) remains the sole authority.
+    // effective token data == cs data_addr, hash == 817d) remains the sole
+    // authority (TOKEN-FIX5 MINOR-2: effective = stamped_data_addr if
+    // present else mint data_addr; builder passes 0 since TOKEN-FIX4).
     // TOKEN-GROUP ring pressure: record-all now offers every CbDispatch
     // (25k+/run observed in builder-trace) to EntryGpu's 4096-slot ring.
     // EntryGpu drops at mint on try_lock failure or a full ring (dropped
@@ -136,6 +99,10 @@ std::uint32_t* APS5_VABI sceAgcCbDispatch(CommandBuffer* buf, std::uint32_t thre
     // classifications, which occur only at 817d-hash dispatches, and most
     // later tokens may still be dropped at mint capacity while unconsumed
     // tokens occupy the ring (log-only; drops counted at mint).
+    // TOKEN-FIX4 ring pressure: admission is now limited by capacity only
+    // (zero-data tokens are admitted; derive moved to the stamp walk), so
+    // ~12k previously-unresolved offers/run now contend for the same
+    // 4096 slots -- drops at mint (try_lock/full) are counted in `dropped`.
     // SCANPOP-MINORS: CP-side scan-pop now leapfrogs stamped matches
     // (TOKEN-SCANPOP); head-bound behavior remains only for
     // unstamped/non-matching heads (K=16 stale-drop) and mint-capacity
@@ -150,7 +117,10 @@ std::uint32_t* APS5_VABI sceAgcCbDispatch(CommandBuffer* buf, std::uint32_t thre
         // CP-side caller (0x2f91f70 class), not the trace PC.
         if (true) {
             if (const auto record_token = &AgcDriverL3BuilderShadowRecord_nid_no_patch; record_token != nullptr) {
-                record_token(packet, static_cast<std::uint64_t>(caller_return), DeriveComputeDataAddr(buf, packet),
+                // TOKEN-FIX4: data_addr=0 always at mint (derivation moved to
+                // the EntryGpu stamp walk); RA + groups recorded as-is. The
+                // shadow-off single-bool gate above remains first.
+                record_token(packet, static_cast<std::uint64_t>(caller_return), 0,
                              threadGroupX, threadGroupY, threadGroupZ);
             }
         }

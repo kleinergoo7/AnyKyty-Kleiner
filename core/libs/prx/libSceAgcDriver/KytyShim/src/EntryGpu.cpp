@@ -919,27 +919,34 @@ std::uint64_t CaptureBuilderOrigin(const std::uint32_t* packet, std::uint32_t co
 // TOKEN-DERIVE rework, section 12). Authority split after TOKEN-DERIVE:
 //   mint   = record-all: the stub30 builder (libSceAgc Cb/src/Dispatch.cpp,
 //            sceAgcCbDispatch) records one token per dispatch (record-all) when
-//            KYTY_L3_BUILDER_SHADOW=1, RA and builder-derived data_addr stored
-//            AS-IS. No expected-address (and no RA) rejection at mint: the
-//            baked-in expected constant broke on any layout/session variance
-//            (run-6768 default 0xa8f5600 vs recent runs' 0xa957a00 cluster ->
-//            queue empty 7/7). The only mint drop left is derived
-//            data_addr == 0 (packet derived no COMPUTE_PGM LO/HI pair:
-//            value-independent pre-filter, counted as unresolved) plus
-//            bounded-ring pressure (counted, see below).
+//            KYTY_L3_BUILDER_SHADOW=1, RA stored AS-IS and data_addr == 0
+//            always (TOKEN-FIX4: derivation moved to the stamp walk; the
+//            builder-side prefix scan returned 0 for ~all dispatches whose
+//            PGM state was set in earlier/indirect buffers, run 6795
+//            minted=53/unresolved=11846). No expected-address (and no RA)
+//            rejection at mint: the baked-in expected constant broke on any
+//            layout/session variance (run-6768 default 0xa8f5600 vs recent
+//            runs' 0xa957a00 cluster -> queue empty 7/7). Zero-data tokens
+//            are admitted; the only mint drops left are bounded-ring
+//            pressure (try_lock/full, counted as dropped).
 //   stamp  = bind to submit: TraceBuilderDispatches stamps each queued token
 //            with (submit_serial, ordinal) by exact packet address, recording
-//            the trace-walk data_addr as-is (stamped_data_addr). The stamp
-//            RA conjunction (trace guest_pc == builder RA) is retained as a
-//            recorded gate for Phase-2 drain use; the address is never a
-//            stamp gate.
+//            the trace-walk data_addr as-is (stamped_data_addr; the walk
+//            tracks COMPUTE_PGM_LO/HI across the whole submit incl. indirect
+//            inners -- see BuilderTraceWalk). Unresolved is repurposed:
+//            counted at stamp time iff walk_data == 0 AND token.data == 0.
+//            The stamp RA conjunction (trace guest_pc == builder RA) is
+//            retained as a recorded gate for Phase-2 drain use; the address
+//            is never a stamp gate.
 //   CP     = verify (the real authority, renderCompute.cpp, read-only here):
-//            token_data == cs_regs.data_addr AND shader_hash == 817d AND
-//            token_ra == cp_ra at the DispatchDirect 817d gate.
+//            effective_data == cs_regs.data_addr AND shader_hash == 817d AND
+//            token_ra == cp_ra at the DispatchDirect 817d gate, where
+//            effective_data = stamped_data_addr != 0 ? stamped_data_addr :
+//            token.data_addr (TOKEN-FIX4; scan-match and CP classify agree).
 //   drain  = telemetry / log-only would-suppress decision (section 11):
-//            data check is self-consistency token.data_addr ==
-//            candidate.data_addr (builder-derived vs trace-walk, same walk),
-//            never == the expected constant; ack identity vs token and
+//            data check is effective(token) == candidate.data_addr (walk
+//            value at dispatch; candidate capture is the walk data), never
+//            == the expected constant; ack identity vs effective(token) and
 //            kind >= 2 retained (ENC-FIX). suppressed stays 0.
 // The expected address (env KYTY_L3_BUILDER_SHADOW_DATA_ADDR, default the
 // run-6768 cluster) now ONLY steers the telemetry baseline: mismatches are
@@ -1000,7 +1007,9 @@ inline std::uint64_t L3ShadowExpectedDataAddr() {
 struct L3ShadowToken {
     std::uint64_t packet_addr = 0;
     std::uint64_t caller_return = 0;  // builder RA recorded as-is at mint
-    std::uint64_t data_addr = 0;      // builder-derived at mint, recorded as-is
+    std::uint64_t data_addr = 0;      // TOKEN-FIX4: builder passes 0 always at
+                                      // mint (derivation moved to stamp walk);
+                                      // nonzero only from legacy minters
     std::uint64_t stamped_data_addr = 0;  // trace-walk data_addr at stamp time,
                                           // recorded as-is (TOKEN-DERIVE); the
                                           // drain compares mint vs walk values
@@ -1013,6 +1022,14 @@ struct L3ShadowToken {
                                        // at stamp time (Phase-2 gate input, section 11)
     std::uint32_t groups[3] = {0, 0, 0};
 };
+
+// TOKEN-FIX4: effective data = stamped walk value when present, else the
+// mint-time field. This is the single definition every comparison site must
+// use (scan predicate, peek classify, kind=1/kind=2 ack identity, drain
+// checks): stamped_data_addr != 0 ? stamped_data_addr : data_addr.
+inline std::uint64_t L3ShadowEffectiveData(const L3ShadowToken& token) {
+    return token.stamped_data_addr != 0 ? token.stamped_data_addr : token.data_addr;
+}
 
 // One token stamped during a single TraceBuilderDispatches walk, captured
 // into a per-walk stack-local vector by BuilderTraceWalk (owned by the
@@ -1104,6 +1121,13 @@ struct L3ShadowState {
     std::atomic<std::uint64_t> suppress_fb_ack_kind1_only {0};
     std::atomic<std::uint64_t> suppress_fb_ack_identity {0};
     std::atomic<std::uint64_t> suppress_fb_ack_present_token_gone {0};
+    // TOKEN-FIX5: per-queue cross-submit walk seed (queue -> terminal walk
+    // data_addr). Bounded fixed array under mutex (try_lock at access sites:
+    // contended/absent seed reads as 0 = the safe no-match direction);
+    // clear-all on overflow (legal queues are 0 + 0x20..0x57 = 57 < 64).
+    inline static constexpr std::size_t WalkSeedSlots = 64;
+    std::array<std::pair<std::uint32_t, std::uint64_t>, WalkSeedSlots> walk_seeds{};
+    std::size_t walk_seed_count = 0;  // guarded by mutex
 };
 
 L3ShadowState& L3Shadow() {
@@ -1201,28 +1225,25 @@ void L3ShadowAdvanceTailLocked(L3ShadowState& state) {  // TOKEN-SCANPOP (caller
 // the builder forwards (Cb/src/Dispatch.cpp gates on shadow only --
 // TOKEN-GROUP record-all, no 1x1x1 conjunct: builder threadGroup* params
 // are the real thread counts, e.g. 559x1x1, recorded verbatim as groups)
-// is recorded with its RA and builder-derived data_addr AS-IS. Neither the
-// expected address nor the builder RA rejects here any more -- both are
-// counted as telemetry mismatches only (addr_vs_expected_mismatch /
-// ra_vs_expected_mismatch). The CP-side match (token_data == cs data_addr,
-// token_ra == cp_ra, hash == 817d) remains the sole authority; mint sits
-// under a bounded 4096 ring with try_lock so record-all can never block a
-// guest builder thread or grow memory (overflow = dropped, counted).
-// Sole remaining mint filter: data_addr == 0, i.e. the builder derived no
-// COMPUTE_PGM LO/HI pair for this packet (unresolved). That is a
-// value-independent pre-filter, not an expected-address filter.
+// is recorded with its RA AS-IS. Neither the expected address nor the
+// builder RA rejects here any more -- both are counted as telemetry
+// mismatches only (addr_vs_expected_mismatch / ra_vs_expected_mismatch).
+// The CP-side match (effective_data == cs data_addr, token_ra == cp_ra,
+// hash == 817d) remains the sole authority; mint sits under a bounded
+// 4096 ring with try_lock so record-all can never block a guest builder
+// thread or grow memory (overflow = dropped, counted).
+// TOKEN-FIX4: zero-data tokens are admitted (the builder now passes
+// data_addr == 0 always; derivation lives in the stamp walk). Admission
+// is limited by capacity only (try_lock/full => dropped). `unresolved`
+// is repurposed to stamp time (see L3ShadowStampToken), not mint.
 void L3ShadowRecordToken(const std::uint32_t* packet, std::uint64_t caller_return, std::uint64_t data_addr,
                          std::uint32_t thread_group_x, std::uint32_t thread_group_y, std::uint32_t thread_group_z) {
     if (!L3ShadowEnabled() || packet == nullptr) return;
     auto& state = L3Shadow();
-    if (data_addr == 0) {
-        state.unresolved.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
     if (caller_return != L3ShadowBuilderRa) {
         state.ra_vs_expected_mismatch.fetch_add(1, std::memory_order_relaxed);
     }
-    if (data_addr != L3ShadowExpectedDataAddr()) {
+    if (data_addr != 0 && data_addr != L3ShadowExpectedDataAddr()) {  // TOKEN-FIX4: 0 = not-yet-derived, not a mismatch
         state.addr_vs_expected_mismatch.fetch_add(1, std::memory_order_relaxed);
     }
     L3ShadowToken token;
@@ -1269,6 +1290,12 @@ bool L3ShadowStampToken(std::uint64_t packet_addr, std::uint64_t submit_serial, 
             token.ra_conjunction = ra_conjunction ? 1u : 0u;
             token.stamped_data_addr = walk_data_addr;
             state.stamped.fetch_add(1, std::memory_order_relaxed);
+            // TOKEN-FIX4: unresolved repurposed to stamp time -- a token
+            // that reached stamp still without any data (walk found no
+            // COMPUTE_PGM pair in this submit AND mint carried none).
+            if (walk_data_addr == 0 && token.data_addr == 0) {
+                state.unresolved.fetch_add(1, std::memory_order_relaxed);
+            }
             return true;
         }
     }
@@ -1291,7 +1318,7 @@ bool L3ShadowConsumeToken(std::uint64_t* builder_seq, std::uint64_t* submit_seri
     if (builder_seq != nullptr) *builder_seq = token.builder_seq;
     if (submit_serial != nullptr) *submit_serial = token.submit_serial;
     if (ordinal != nullptr) *ordinal = token.ordinal;
-    if (data_addr != nullptr) *data_addr = token.data_addr;
+    if (data_addr != nullptr) *data_addr = L3ShadowEffectiveData(token);  // TOKEN-FIX4: no stamped out-param here, return effective
     if (caller_return != nullptr) *caller_return = token.caller_return;
     if (stamped != nullptr) *stamped = token.stamped;
     // Phase-2 prep (section 11): CP ack, kind=1 (popped at the CP 817d gate;
@@ -1302,7 +1329,7 @@ bool L3ShadowConsumeToken(std::uint64_t* builder_seq, std::uint64_t* submit_seri
     // unstamped pop has no (serial, ordinal) key); only when suppression was
     // requested+shadowed (otherwise Phase-1 behavior is byte-identical).
     if (token.stamped != 0 && L3SuppressEnabled())
-        L3ShadowAckInsertLocked(token.submit_serial, token.ordinal, token.builder_seq, token.data_addr, 1u);
+        L3ShadowAckInsertLocked(token.submit_serial, token.ordinal, token.builder_seq, L3ShadowEffectiveData(token), 1u);  // TOKEN-FIX4
     state.ring[state.ring_tail % L3ShadowState::RingSlots] = L3ShadowToken{};
     ++state.ring_tail;
     state.consumed.fetch_add(1, std::memory_order_relaxed);
@@ -1318,9 +1345,12 @@ bool L3ShadowConsumeToken(std::uint64_t* builder_seq, std::uint64_t* submit_seri
 // the caller classifies the snapshot against its live dispatch and, only
 // on a match, pops via L3ShadowConsumeIfSeqToken with the peeked
 // builder_seq.
+// TOKEN-FIX4: trailing stamped_data_addr out-param (mirrors the scan API)
+// so the CP classify can compute effective data for head tokens (data_addr
+// stays the raw mint field, now usually 0).
 bool L3ShadowPeekToken(std::uint64_t* packet_addr, std::uint64_t* caller_return, std::uint64_t* data_addr,
                        std::uint64_t* builder_seq, std::uint64_t* submit_serial, std::uint32_t* ordinal,
-                       std::uint32_t* stamped, std::uint32_t* groups) {
+                       std::uint32_t* stamped, std::uint32_t* groups, std::uint64_t* stamped_data_addr) {
     auto& state = L3Shadow();
     std::lock_guard lock(state.mutex);
     L3ShadowAdvanceTailLocked(state);  // TOKEN-SCANPOP: head is the first live token, never a tombstone
@@ -1335,6 +1365,7 @@ bool L3ShadowPeekToken(std::uint64_t* packet_addr, std::uint64_t* caller_return,
     if (stamped != nullptr) *stamped = token.stamped;
     if (groups != nullptr)
         for (std::size_t axis = 0; axis < 3u; ++axis) groups[axis] = token.groups[axis];
+    if (stamped_data_addr != nullptr) *stamped_data_addr = token.stamped_data_addr;  // TOKEN-FIX4
     return true;
 }
 
@@ -1354,7 +1385,7 @@ bool L3ShadowConsumeIfSeqToken(std::uint64_t expected_builder_seq) {
     const auto& token = state.ring[state.ring_tail % L3ShadowState::RingSlots];
     if (token.builder_seq != expected_builder_seq) return false;
     if (token.stamped != 0 && L3SuppressEnabled())
-        L3ShadowAckInsertLocked(token.submit_serial, token.ordinal, token.builder_seq, token.data_addr, 1u);
+        L3ShadowAckInsertLocked(token.submit_serial, token.ordinal, token.builder_seq, L3ShadowEffectiveData(token), 1u);  // TOKEN-FIX4
     state.ring[state.ring_tail % L3ShadowState::RingSlots] = L3ShadowToken{};
     ++state.ring_tail;
     state.consumed.fetch_add(1, std::memory_order_relaxed);
@@ -1388,8 +1419,11 @@ bool L3ShadowDropHeadIfSeqToken(std::uint64_t expected_builder_seq) {
 // TOKEN-SCANPOP: scan-pop consume. Under the leaf mutex, scans
 // [ring_tail, ring_head) in ring (FIFO insertion) order for the FIRST
 // (oldest queued) token that is stamped and matches ALL of
-// (data_addr == query_data_addr, caller_return == query_caller_ra,
-// groups == query groups). This breaks head-of-line blocking: a matching
+// (effective_data == query_data_addr, caller_return == query_caller_ra,
+// groups == query groups). TOKEN-FIX4: effective_data prefers the stamped
+// walk value (mint data is now 0); the data_addr out-param returns the
+// EFFECTIVE value (== query on a hit) so ack.data == effective everywhere.
+// This breaks head-of-line blocking: a matching
 // token deep in the ring is consumed even when the head is an old
 // unstamped/non-matching token, instead of waiting for K=16 stale-head
 // drops to clear ~4k non-matching tokens one head at a time.
@@ -1438,18 +1472,19 @@ bool L3ShadowConsumeMatchingToken(std::uint64_t query_data_addr, std::uint64_t q
         auto& token = state.ring[index % L3ShadowState::RingSlots];
         if (token.builder_seq == 0) continue;  // TOKEN-SCANPOP: tombstone, already consumed by an earlier scan
         if (token.stamped == 0) continue;
-        if (token.data_addr != query_data_addr) continue;
+        const std::uint64_t effective_data = L3ShadowEffectiveData(token);  // TOKEN-FIX4
+        if (effective_data != query_data_addr) continue;
         if (token.caller_return != query_caller_ra) continue;
         if (token.groups[0] != groups[0] || token.groups[1] != groups[1] || token.groups[2] != groups[2]) continue;
         if (packet_addr != nullptr) *packet_addr = token.packet_addr;
         if (caller_return != nullptr) *caller_return = token.caller_return;
-        if (data_addr != nullptr) *data_addr = token.data_addr;
+        if (data_addr != nullptr) *data_addr = effective_data;  // TOKEN-FIX4: effective, not raw mint field
         if (builder_seq != nullptr) *builder_seq = token.builder_seq;
         if (submit_serial != nullptr) *submit_serial = token.submit_serial;
         if (ordinal != nullptr) *ordinal = token.ordinal;
         if (stamped_data_addr != nullptr) *stamped_data_addr = token.stamped_data_addr;
         if (token.stamped != 0 && L3SuppressEnabled())
-            L3ShadowAckInsertLocked(token.submit_serial, token.ordinal, token.builder_seq, token.data_addr, 1u);
+            L3ShadowAckInsertLocked(token.submit_serial, token.ordinal, token.builder_seq, effective_data, 1u);  // TOKEN-FIX4
         token = L3ShadowToken{};  // TOKEN-SCANPOP: tombstone (builder_seq == 0 dead marker)
         L3ShadowAdvanceTailLocked(state);  // TOKEN-SCANPOP: reclaim head slot(s) immediately when the match was the head
         state.consumed.fetch_add(1, std::memory_order_relaxed);
@@ -1477,7 +1512,7 @@ void L3ShadowCounters(std::uint64_t* minted, std::uint64_t* dropped, std::uint64
 }
 
 // Explicit CP ack (kind=2): reserved for main to call from renderCompute.cpp
-// after BOTH the Phase-1 classification matched (stamped, token_data ==
+// after BOTH the Phase-1 classification matched (stamped, effective_data ==
 // cs_regs.data_addr, token_ra == CP RA, token raw groups == CP raw
 // dispatch counts -- TOKEN-SCANPOP: raw domain both sides, never the
 // converted workgroup_counts and never a hardcoded 1x1x1) AND a native op was recorded
@@ -1682,13 +1717,13 @@ void L3ShadowLogTokenCounters() {
 // INDIRECT_BUFFER inners, which are not part of the outer span at all.
 // Decision per candidate requires ALL of (precedence order): suppress env
 // on, shadow env on, token still queued and stamped (with packet_addr ==
-// candidate.packet_addr), token.data_addr == candidate.data_addr
-// (self-consistency: builder-derived mint value vs trace-walk capture from
-// the same walk; TOKEN-DERIVE -- never == the expected constant), RA
-// conjunction record present (trace guest_pc AND token.ra_conjunction AND
-// token.caller_return), CP ack recorded for (serial, ordinal) with
-// ack.kind == 2 AND ack.builder_seq/data_addr ==
-// token.builder_seq/data_addr. Any failure => fallback, counted by reason,
+// candidate.packet_addr), effective(token) == candidate.data_addr
+// (candidate capture is the trace-walk value at dispatch; TOKEN-FIX4
+// effective prefers stamped_data_addr from that same walk -- never == the
+// expected constant), RA conjunction record present (trace guest_pc AND
+// token.ra_conjunction AND token.caller_return), CP ack recorded for
+// (serial, ordinal) with ack.kind == 2 AND ack.builder_seq/data_addr ==
+// token.builder_seq/effective(token). Any failure => fallback, counted by reason,
 // guest packet kept (always). Fresh tokens therefore normally log fallback
 // reason=no_cp_ack: that is the causality proof, not a bug.
 void L3SuppressDrainDecide(const std::vector<L3StampedCandidate>& candidates) {
@@ -1756,12 +1791,14 @@ void L3SuppressDrainDecide(const std::vector<L3StampedCandidate>& candidates) {
                 // MINOR-3: cheap identity guard; mismatch counts as token_gone.
                 reason = L3SuppressReason::kTokenGone;
                 seq = found->builder_seq;
-            } else if (found->data_addr != candidate.data_addr) {
-                // TOKEN-DERIVE: self-consistency (mint-derived vs walk-derived
-                // data_addr for the same stamped packet), not == expected.
+            } else if (L3ShadowEffectiveData(*found) != candidate.data_addr) {  // TOKEN-FIX4
+                // TOKEN-DERIVE self-consistency, TOKEN-FIX4 form: effective
+                // (stamped walk value, else mint field) vs the candidate's
+                // walk capture for the same stamped packet, not == expected.
                 // found->stamped_data_addr was recorded from this same walk
-                // value at stamp time; the mint-vs-walk comparison above is
-                // the independent cross-check.
+                // value at stamp time, so a freshly stamped token passes by
+                // construction; a mint-only (unstamped-value) token is still
+                // cross-checked against the walk capture.
                 reason = L3SuppressReason::kDataAddr;
                 seq = found->builder_seq;
             } else if (!candidate.ra_ok || found->ra_conjunction == 0 || found->caller_return != L3ShadowBuilderRa) {
@@ -1770,7 +1807,7 @@ void L3SuppressDrainDecide(const std::vector<L3StampedCandidate>& candidates) {
             } else if (!ack.present || ack.kind == 0) {
                 reason = L3SuppressReason::kNoCpAck;
                 seq = found->builder_seq;
-            } else if (ack.builder_seq != found->builder_seq || ack.data_addr != found->data_addr) {
+            } else if (ack.builder_seq != found->builder_seq || ack.data_addr != L3ShadowEffectiveData(*found)) {  // TOKEN-FIX4
                 // MAJOR-2: ack identity must equal the queued token's identity.
                 reason = L3SuppressReason::kAckIdentityMismatch;
                 seq = found->builder_seq;
@@ -1829,6 +1866,7 @@ constexpr std::uint32_t kPm4SetShRegIndirect = 0x63;
 constexpr std::uint32_t kPm4SetShReg = 0x76;
 constexpr std::uint32_t kPm4Nop = 0x10;
 constexpr std::uint32_t kPm4RContextState = 0x1A;  // pm4.h R_CONTEXT_STATE
+constexpr std::uint32_t kPm4RDispatchReset = 0x09;  // TOKEN-FIX5: pm4.h R_DISPATCH_RESET
 constexpr std::uint32_t kComputePgmLo = 0x20C;     // pm4.h COMPUTE_PGM_LO
 constexpr std::uint32_t kComputePgmHi = 0x20D;     // pm4.h COMPUTE_PGM_HI
 constexpr std::uint32_t kUseThreadDimensions = 1u << 5u;  // COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS
@@ -1841,11 +1879,53 @@ std::uint32_t Pm4PacketSizeDw(std::uint32_t header) {
     return ((header >> 16u) & 0x3fffu) + 2u;
 }
 
+// TOKEN-FIX5: cross-submit seed accessors for the L3ShadowState walk_seeds
+// map. try_lock only (the submit path must never block on the token mutex):
+// a contended load reads 0 and a contended store is skipped, both of which
+// only ever bias toward a stamp mismatch (safe no-match direction), never
+// toward a false match.
+inline std::uint64_t L3WalkSeedLoad(std::uint32_t queue) {
+    auto& shadow = L3Shadow();
+    std::unique_lock lock(shadow.mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return 0;
+    for (std::size_t i = 0; i < shadow.walk_seed_count; ++i) {
+        if (shadow.walk_seeds[i].first == queue) return shadow.walk_seeds[i].second;
+    }
+    return 0;
+}
+
+inline void L3WalkSeedStore(std::uint32_t queue, std::uint64_t data_addr) {
+    auto& shadow = L3Shadow();
+    std::unique_lock lock(shadow.mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    for (std::size_t i = 0; i < shadow.walk_seed_count; ++i) {
+        if (shadow.walk_seeds[i].first == queue) {
+            shadow.walk_seeds[i].second = data_addr;
+            return;
+        }
+    }
+    if (shadow.walk_seed_count >= L3ShadowState::WalkSeedSlots) {
+        shadow.walk_seeds.fill({});
+        shadow.walk_seed_count = 0;  // TOKEN-FIX5: simple clear-all on overflow
+    }
+    shadow.walk_seeds[shadow.walk_seed_count++] = {queue, data_addr};
+}
+
+inline void L3WalkSeedClear(std::uint32_t queue) {
+    auto& shadow = L3Shadow();
+    std::unique_lock lock(shadow.mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    for (std::size_t i = 0; i < shadow.walk_seed_count; ++i) {
+        if (shadow.walk_seeds[i].first == queue) shadow.walk_seeds[i].second = 0;
+    }
+}
+
 struct BuilderTraceWalk {
     std::uint64_t tick = 0;
     std::uint64_t serial = 0;
     std::uint32_t ordinal = 0;
-    std::uint64_t data_addr = 0;
+    std::uint32_t queue = 0;  // TOKEN-FIX5: per-queue seed identity
+    std::uint64_t data_addr = 0;  // TOKEN-FIX5: seeded per-queue in TraceBuilderDispatches
     bool stopped = false;
     std::uint32_t budget = kWalkBudgetDw;
     std::unordered_set<std::uint64_t> visited;
@@ -1876,6 +1956,14 @@ struct BuilderTraceWalk {
         record.data_addr = data_addr;
         record.guest_pc = CaptureBuilderOrigin(packet, count);
         BuilderTrace().Push(record);
+        // TOKEN-FIX4: walk_data_addr = the walk's COMPUTE_PGM_LO/HI state at
+        // this dispatch (member data_addr, updated by the SET_SH_REG cases in
+        // Walk below in encounter order and persisted across INDIRECT_BUFFER
+        // recursion -- it lives on the walk object, not per-span). Stamped
+        // into token.stamped_data_addr and captured into the drain candidate
+        // below; mint-time data_addr is 0 now (builder derivation deleted),
+        // so this walk value is the primary data source.
+        const std::uint64_t walk_data_addr = data_addr;  // TOKEN-FIX4
         // L3 shadow token stamp (Phase 1; TOKEN-DERIVE section 12): bind the
         // queued builder token for this exact packet to (submit_serial,
         // ordinal) at the submit seam, recording the walk data_addr as-is.
@@ -1887,7 +1975,7 @@ struct BuilderTraceWalk {
             record.guest_pc == L3ShadowBuilderRa) {
             const bool stamped_ok = L3ShadowStampToken(reinterpret_cast<std::uint64_t>(packet), record.submit_serial,
                                                        record.ordinal, record.guest_pc == L3ShadowBuilderRa,
-                                                       record.data_addr);
+                                                       walk_data_addr);  // TOKEN-FIX4
             // Phase-2 prep: hand every stampable candidate (stamped or not --
             // the drain distinguishes via stamped_ok) to the submit drain.
             // Only collected when suppression was requested, so shadow-only
@@ -1895,7 +1983,7 @@ struct BuilderTraceWalk {
             if (L3SuppressRequested()) {
                 if (suppress_candidates.size() < kL3MaxSuppressCandidatesPerWalk) {
                     suppress_candidates.push_back(L3StampedCandidate{
-                        reinterpret_cast<std::uint64_t>(packet), record.submit_serial, record.data_addr,
+                        reinterpret_cast<std::uint64_t>(packet), record.submit_serial, walk_data_addr,  // TOKEN-FIX4: walk data
                         record.ordinal, record.guest_pc == L3ShadowBuilderRa, stamped_ok});
                 } else {
                     L3Shadow().suppress_candidates_overflow.fetch_add(1, std::memory_order_relaxed);
@@ -1959,6 +2047,17 @@ struct BuilderTraceWalk {
                 continue;
             }
             switch (opcode) {
+                // TOKEN-FIX4: PGM_LO/HI tracking (regs 0x20C/0x20D, pm4.h
+                // COMPUTE_PGM_LO/HI; masks/shifts exactly as the CP handler
+                // HwShSetCsRegister in pm4Handlers.cpp: LO keeps bits 0..7,
+                // addr = value<<8 (bits 8..39); HI keeps all but bits 40..47,
+                // addr |= (value&0xff)<<40). State persists across the whole
+                // submit walk (member data_addr; INDIRECT_BUFFER recursion
+                // shares it, in encounter order).
+                // TOKEN-FIX5: CLEAR_STATE and NOP R_CONTEXT_STATE no longer
+                // clear it (CP evidence below); only NOP R_DISPATCH_RESET
+                // zeroes it (CpOpDispatchReset -> cp.Reset(), which resets
+                // m_sh_ctx). Indirect SH writes are decoded (bounded).
                 case kPm4SetShReg: {
                     if (body.size() >= 2u) {
                         for (std::size_t i = 1; i < body.size(); ++i) {
@@ -1974,15 +2073,77 @@ struct BuilderTraceWalk {
                     }
                     break;
                 }
-                case kPm4SetShRegIndirect:
-                    data_addr = 0;  // staged writes are not decoded here
+                case kPm4SetShRegIndirect: {
+                    // TOKEN-FIX5: decode like CpOpIndirectShRegs
+                    // (pm4Handlers.cpp:1195-1247) + LoadedRegisters (pm4.h):
+                    // body must be exactly 4 dwords {addr_lo & ~3, addr_hi,
+                    // control, count & 0x3fff}; the register data lives in
+                    // guest memory at that address, either contiguous values
+                    // from (control & 0xffff) upward or, when control bit 31
+                    // is set, interleaved {reg_offset, value} pairs there.
+                    // Registers are normalized by & ~0x70000000 (CP
+                    // NormalizeRegisterOffset); entry 0xffffffff is skipped.
+                    // Only COMPUTE_PGM_LO/HI entries apply (HwShSetCsRegister
+                    // masks, identical to the direct case above); all other
+                    // regs are ignored here. Malformed/truncated/unmapped/
+                    // over-budget bodies stop processing this packet only,
+                    // retaining the prior data_addr (never zeroed).
+                    if (body.size() == 4u) {
+                        const std::uint32_t count = body[3] & 0x3fffu;
+                        if (count != 0u) {
+                            const std::uint64_t address =
+                                (body[0] & ~0x3ull) | (static_cast<std::uint64_t>(body[1]) << 32u);
+                            const std::uint32_t control = body[2];
+                            const bool interleaved = (control & 0x80000000u) != 0;
+                            const std::uint32_t needed = interleaved ? count * 2u : count;
+                            if (address != 0 && needed <= budget &&
+                                Libs::LibKernel::Memory::IsFullyMapped(
+                                    address, static_cast<std::size_t>(needed) * sizeof(std::uint32_t))) {
+                                budget -= needed;
+                                const auto* data = reinterpret_cast<const std::uint32_t*>(address);
+                                for (std::uint32_t i = 0; i < count; ++i) {
+                                    const std::uint32_t raw =
+                                        interleaved ? data[i * 2u] : (control & 0xffffu) + i;
+                                    if (raw == 0xffffffffu) continue;
+                                    const std::uint32_t reg = raw & ~0x70000000u;
+                                    const std::uint32_t value =
+                                        interleaved ? data[i * 2u + 1u] : data[i];
+                                    if (reg == kComputePgmLo) {
+                                        data_addr &= 0xFFFFFF00000000FFull;
+                                        data_addr |= static_cast<std::uint64_t>(value) << 8u;
+                                    } else if (reg == kComputePgmHi) {
+                                        data_addr &= 0xFFFF00FFFFFFFFFFull;
+                                        data_addr |= (static_cast<std::uint64_t>(value) & 0xffu) << 40u;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     break;
+                }
                 case kPm4ClearState:
-                    data_addr = 0;
+                    // TOKEN-FIX5: retain data_addr. CP CpOpClearState
+                    // (pm4Handlers.cpp:979) -> ApplyContextStateOperation(
+                    // Clear) (graphicsRun.cpp:1130) resets only m_ctx;
+                    // m_sh_ctx (holding cs_regs.data_addr) is untouched.
                     break;
-                case kPm4Nop:
-                    if (((header >> 2u) & 0x3fu) == kPm4RContextState) data_addr = 0;
+                case kPm4Nop: {
+                    const std::uint32_t r = (header >> 2u) & 0x3fu;
+                    if (r == kPm4RDispatchReset) {
+                        // TOKEN-FIX5: CpOpDispatchReset (pm4Handlers.cpp:601)
+                        // -> cp.Reset() (graphicsRun.cpp:1091) resets
+                        // m_sh_ctx/m_ucfg/m_ctx, so the walk state and the
+                        // per-queue seed both go to 0.
+                        data_addr = 0;
+                        L3WalkSeedClear(queue);
+                    }
+                    // TOKEN-FIX5: R_CONTEXT_STATE retains data_addr: CP
+                    // CpOpContextState (pm4Handlers.cpp:990) ->
+                    // ApplyContextStateOperation Push/Pop/PushClear/Clear
+                    // operate on m_ctx only (graphicsRun.cpp:1130-1150);
+                    // m_sh_ctx is never touched.
                     break;
+                }
                 case kPm4DispatchDirect:
                     if (body.size() == 4u) NoteDispatch(packet, 5, BuilderDispatchKind::Direct);
                     break;
@@ -2007,7 +2168,7 @@ struct BuilderTraceWalk {
     }
 };
 
-std::vector<L3StampedCandidate> TraceBuilderDispatches(const Packet& descriptor) {
+std::vector<L3StampedCandidate> TraceBuilderDispatches(const Packet& descriptor, std::uint32_t queue) {  // TOKEN-FIX5: queue threaded from SubmitDescriptor
     std::vector<L3StampedCandidate> candidates;
     if (!BuilderTraceEnabled() || descriptor.addr == nullptr || descriptor.dw_num == 0) return candidates;
     auto& trace = BuilderTrace();
@@ -2015,12 +2176,22 @@ std::vector<L3StampedCandidate> TraceBuilderDispatches(const Packet& descriptor)
     if (trace.file == nullptr) return candidates;
     try {
         BuilderTraceWalk walk;
+        walk.queue = queue;  // TOKEN-FIX5
         walk.serial = trace.serial.fetch_add(1, std::memory_order_relaxed) + 1;
         if (auto* renderer = state().renderer.load(std::memory_order_acquire))
             walk.tick = renderer->GetCommandScheduler().CurrentTick();
+        // TOKEN-FIX5: seed this walk's PGM state from the previous submit on
+        // the same queue (CP m_sh_ctx likewise persists across submits on a
+        // queue). Residual: GuestGpu::SuspendPoint (graphicsRun.cpp:2775,
+        // cp.Reset() at :2791) resets m_sh_ctx CP-side with no packet in any
+        // submit stream, so it is invisible to this walk; a stale seed then
+        // stamps a data_addr the CP no longer has, which mismatches CP
+        // cs_regs.data_addr -- the safe no-match direction only.
+        walk.data_addr = L3WalkSeedLoad(queue);
         const std::uint64_t outer = reinterpret_cast<std::uint64_t>(descriptor.addr);
         walk.visited.insert(((outer >> 2u) * 0x9e3779b97f4a7c15ull) ^ descriptor.dw_num);
         walk.Walk({descriptor.addr, descriptor.dw_num}, 0);
+        L3WalkSeedStore(queue, walk.data_addr);  // TOKEN-FIX5: terminal seed for the next submit on this queue
         candidates = std::move(walk.suppress_candidates);
     } catch (...) {
         // Tracing must never disturb the submit path. Candidates collected
@@ -2495,7 +2666,7 @@ void SubmitDescriptor(const Packet& descriptor, std::uint32_t queue) {
     // L3 builder trace: per-dispatch guest-PC records for this submit (no-op
     // single cached-bool check when KYTY_BUILDER_TRACE is off). Also returns
     // the Phase-2 stampable candidates for the drain decision below.
-    const auto l3_stamped_candidates = TraceBuilderDispatches(descriptor);
+    const auto l3_stamped_candidates = TraceBuilderDispatches(descriptor, queue);  // TOKEN-FIX5: queue for per-queue walk seed
     // RG-INTEGRATE render-graph production recorder: record + match-log
     // only (no-op single cached-bool check when
     // KYTY_NATIVE_BACKEND_RENDER_GRAPH is off; never suppresses/replays).
@@ -2796,14 +2967,16 @@ extern "C" bool AgcDriverL3BuilderShadowConsumeNext_nid_no_patch(std::uint64_t* 
 
 // ENC-M1: strong symbols like ConsumeNext. PeekNext returns the head token's
 // fields (packet_addr, caller_return, data_addr, builder_seq, submit_serial,
-// ordinal, stamped, groups[0..2]) without popping; false iff the ring is
-// empty. ConsumeIfSeq pops only when the head builder_seq matches.
+// ordinal, stamped, groups[0..2], stamped_data_addr) without popping; false
+// iff the ring is empty. ConsumeIfSeq pops only when the head builder_seq
+// matches. TOKEN-FIX4: trailing stampedDataAddr out-param.
 extern "C" bool AgcDriverL3BuilderShadowPeekNext_nid_no_patch(std::uint64_t* packetAddr, std::uint64_t* callerReturn,
                                                               std::uint64_t* dataAddr, std::uint64_t* builderSeq,
                                                               std::uint64_t* submitSerial, std::uint32_t* ordinal,
-                                                              std::uint32_t* stamped, std::uint32_t* groups) {
+                                                              std::uint32_t* stamped, std::uint32_t* groups,
+                                                              std::uint64_t* stampedDataAddr) {  // TOKEN-FIX4
     return KytyShim::Entry::L3ShadowPeekToken(packetAddr, callerReturn, dataAddr, builderSeq, submitSerial, ordinal,
-                                              stamped, groups);
+                                              stamped, groups, stampedDataAddr);  // TOKEN-FIX4
 }
 
 extern "C" bool AgcDriverL3BuilderShadowConsumeIfSeq_nid_no_patch(std::uint64_t builderSeq) {
