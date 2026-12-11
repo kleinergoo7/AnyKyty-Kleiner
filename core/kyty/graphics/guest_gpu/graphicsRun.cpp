@@ -101,6 +101,23 @@ constexpr size_t OperationQueueSize = 4096;
 constexpr size_t ResolvedQueueSize = 256;
 constexpr uint32_t ExternalLabelPollUs = 1000;
 
+// LABEL-PARK: per-queue parking of a submission whose PM4 walk suspended
+// (WAIT_REG_MEM and other SuspendPm4 sites). Default on; KYTY_LABEL_PARK=0
+// restores the legacy global behavior (unblock-all on any completion/yield
+// and on the no-selection wait) exactly. Exact "0"/"1" only, matching
+// LabelExecSeqVerifyEnabled's env contract below.
+static bool LabelParkEnabled() {
+	static const bool enabled = [] {
+		const char*            value = std::getenv("KYTY_LABEL_PARK");
+		const std::string_view text {value == nullptr ? "" : value};
+		if (!text.empty() && text != "0" && text != "1") {
+			EXIT("invalid KYTY_LABEL_PARK: %s (0 or 1)\n", value);
+		}
+		return text != "0";
+	}();
+	return enabled;
+}
+
 static bool TableContinueEnabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_TABLE_XPR");
@@ -2751,6 +2768,77 @@ bool GuestGpu::WaitForIdleUntil(std::chrono::steady_clock::time_point deadline) 
 	return true;
 }
 
+// LABEL-PARK: resume predicate for a parked queue front. Reuses the exact
+// pass conditions CompareMemory/SampleWait already maintain on the probe --
+// parking never samples memory itself and never arms/consumes an exec-seq
+// sequence (an armed probe keeps execution_sequence; the retry re-entry at
+// the top of CompareMemory still owns the LABEL-FIX1/2 verify-and-consume).
+//   probe Passed/Retry          -> SampleWait (exec thread) completed; retry
+//                                  re-entry consumes it (Passed) or re-samples
+//                                  (Retry) exactly as legacy unblock-all did.
+//   probe Failed + retry due    -> existing ExternalLabelPollUs host_retry
+//                                  cadence; re-entry re-emits SampleWait.
+//   probe exec-seq armed + done -> m_executed reached the armed sequence;
+//                                  re-entry verifies (LABEL-FIX2) then decides.
+//   no probe (MemSemaphore counter==0, WaitForLabelOnCpu tick, indirect
+//   fetch/register-read gated on m_executed) -> resumable only on an explicit
+//   recheck wake (label progress / timed poll / a completion elsewhere) or
+//   when the gating execution sequence is reached; re-entry rechecks the
+//   counter/tick cheaply and emits nothing when still blocked. Gating the
+//   no-probe case prevents a park/unpark hot spin when it is the only queue.
+bool GuestGpu::ParkResumeReady(const Submission& submission, bool allow_noprobe_recheck) const {
+	if (submission.type != SubmissionType::Commands) return true;
+	const auto& execution = submission.execution;
+	if (const auto& probe = execution.m_wait_probe) {
+		if (probe->execution_sequence != 0 &&
+		    m_executed.Load() >= probe->execution_sequence) {
+			return true;
+		}
+		using Result = Pm4Execution::WaitResult;
+		switch (probe->result.load(std::memory_order_acquire)) {
+			case Result::Passed:
+			case Result::Retry: return true;
+			case Result::Failed:
+				return std::chrono::steady_clock::now() >= probe->host_retry;
+			case Result::Pending: return false;
+		}
+		return false;
+	}
+	if (!execution.m_buffer_stack.empty() &&
+	    execution.m_buffer_stack.back().fetch_sequence != 0) {
+		return m_executed.Load() >= execution.m_buffer_stack.back().fetch_sequence;
+	}
+	if (execution.m_register_read) {
+		return m_executed.Load() >= execution.m_register_read->sequence;
+	}
+	return allow_noprobe_recheck;
+}
+
+// LABEL-PARK: unpark every queue front whose wait is resumable (see above).
+// m_queue_mutex must be held; CP thread only. Returns true if any front was
+// unblocked. Per-queue order is untouched: only the front (the parked
+// submission itself) can be unblocked, never a later submit behind it.
+bool GuestGpu::UnparkReadyLocked(bool allow_noprobe_recheck) {
+	bool unblocked_any = false;
+	const auto now     = std::chrono::steady_clock::now();
+	for (auto& queue: m_queues) {
+		if (queue.empty()) continue;
+		auto& front = queue.front();
+		if (!front.blocked || front.parked_since == std::chrono::steady_clock::time_point {}) {
+			continue;
+		}
+		if (!ParkResumeReady(front, allow_noprobe_recheck)) continue;
+		if (m_parked_now != 0) m_parked_now--;
+		m_park_resume_count++;
+		m_park_max_us = std::max(m_park_max_us,
+		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - front.parked_since).count()));
+		front.parked_since = {};
+		front.blocked      = false;
+		unblocked_any      = true;
+	}
+	return unblocked_any;
+}
+
 void GuestGpu::ThreadRun(void* data) {
 	auto* gpu = static_cast<GuestGpu*>(data);
 	EXIT_IF(gpu == nullptr);
@@ -2822,6 +2910,27 @@ void GuestGpu::ThreadRun(void* data) {
 				}
 				if (selected_queue < 0) {
 					gpu->m_processing = false;
+					if (LabelParkEnabled() && !gpu->m_stopping) { // LABEL-PARK
+						// Every non-empty queue front is parked. Resume only
+						// fronts whose wait passes (probe/exec-seq/no-probe
+						// recheck per ParkResumeReady); never unblock-all.
+						// Sleep bounded at the existing poll cadence: Enqueue
+						// and NotifyLabelProgress both Signal m_work_available,
+						// and host_retry deadlines expire on this cadence.
+						// Legacy waited indefinitely here when all probes were
+						// Pending, sleeping the single CP thread with fresh
+						// submits queued behind parked fronts.
+						const bool progress = std::exchange(gpu->m_label_progress, false);
+						if (gpu->UnparkReadyLocked(progress)) {
+							continue;
+						}
+						gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, ExternalLabelPollUs);
+						(void)std::exchange(gpu->m_label_progress, false);
+						if (gpu->UnparkReadyLocked(true)) {
+							continue;
+						}
+						continue;
+					}
 					if (!std::exchange(gpu->m_label_progress, false)) {
 						const bool poll_external = std::ranges::any_of(gpu->m_queues, [](const auto& queue) {
 							if (queue.empty()) return false;
@@ -2903,16 +3012,54 @@ void GuestGpu::ThreadRun(void* data) {
 		}
 #endif
 		if (submission.yielded) {
-			for (auto& queue: gpu->m_queues) {
-				if (!queue.empty()) {
-					queue.front().blocked = false;
+			// LABEL-PARK: legacy unblocked every parked front here; parking
+			// keeps other queues' parks (the yielded submission itself is
+			// re-pushed unblocked below and round-robin moves past it).
+			if (!LabelParkEnabled()) {
+				for (auto& queue: gpu->m_queues) {
+					if (!queue.empty()) {
+						queue.front().blocked = false;
+					}
 				}
+			} else {
+				// LABEL-PARK-REVIEW MAJOR-1: a yield may be the signal a
+				// parked waiter was waiting for (YieldIfWaitedOn); recheck
+				// parks predicate-gated (yielded submission not yet
+				// re-pushed, so only genuine parked fronts are candidates).
+				(void)gpu->UnparkReadyLocked(true); // LABEL-PARK-REVIEW MAJOR-1
 			}
 		}
 		if (!complete) {
 			submission.blocked = !submission.yielded;
+			if (LabelParkEnabled() && submission.blocked) { // LABEL-PARK
+				// Park this queue only: the submission (cursor stack in its
+				// Pm4Execution + span, exactly as legacy Blocked retention)
+				// stays at its queue front; selection skips blocked fronts
+				// and same-queue later submits stay behind it. Other queues
+				// keep being selected above. Resume via UnparkReadyLocked.
+				submission.parked_since = std::chrono::steady_clock::now();
+				gpu->m_park_count++;
+				gpu->m_parked_now++;
+				const auto now = submission.parked_since;
+				if (gpu->m_park_count <= 3 ||
+				    now - gpu->m_last_park_log >= std::chrono::seconds {5}) {
+					gpu->m_last_park_log = now;
+					LOGF("[kyty-label-park] event=park queue=%u parked_total=%llu "
+					     "parked_now=%llu resumed_total=%llu max_us=%llu result=parked\n",
+					     submission.queue_id,
+					     static_cast<unsigned long long>(gpu->m_park_count),
+					     static_cast<unsigned long long>(gpu->m_parked_now),
+					     static_cast<unsigned long long>(gpu->m_park_resume_count),
+					     static_cast<unsigned long long>(gpu->m_park_max_us));
+				}
+			}
 			gpu->m_queues[submission.queue_id].push_front(std::move(submission));
 			gpu->m_submission_count++;
+		} else if (LabelParkEnabled()) { // LABEL-PARK
+			// A completion may have signaled a parked no-probe wait
+			// (MemSemaphore counter) or just made a probe resumable; let
+			// UnparkReadyLocked decide per front instead of unblocking all.
+			(void)gpu->UnparkReadyLocked(true);
 		} else {
 			for (auto& queue: gpu->m_queues) {
 				if (!queue.empty()) {

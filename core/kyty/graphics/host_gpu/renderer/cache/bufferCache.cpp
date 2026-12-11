@@ -2832,6 +2832,7 @@ void BufferCache::TakeOrderedCopies(std::vector<vk::BufferCopy>& copies, uint64_
 			regions.push_back(m_ordered_direct[last].second);
 		}
 		RecordMirrorUpload(*m_guest_mirror, native, m_ordered_direct[first].first, regions, &written);
+		NoteProvenUploads(regions); // PROVEN-BY-EXEC2: direct ordered copies recorded above (staged remainder stamps via RecordUpload)
 		first = last;
 	}
 	m_host_view->NoteReach();
@@ -3184,6 +3185,32 @@ uint64_t BufferCache::LatestProvenGpuWriteTick(uint64_t vaddr, uint64_t size) { 
 		const auto tick = m_proven_write_ticks.Latest(begin, end); // FB3C-P2
 		if (tick != UINT64_MAX) latest = std::max(latest, tick); // FB3C-P2
 	}); // FB3C-P2
+	// PROVEN-BY-EXEC2 visibility decision (feed (d), uploads): the query
+	// ALSO counts proven ticks over m_proven_upload_ranges. Uploaded
+	// ranges are deliberately NOT Added to m_gpu_modified_ranges:
+	// authoritative means "device bytes are NEWER than backing", which is
+	// false for uploads (device copy == backing source). Adding them
+	// would (i) arm SynchronizeRange's F1 download-before-upload
+	// (bufferCache.cpp SynchronizeRange, !is_written +
+	// HasAuthoritativeGpuModified): after a later CPU rewrite of the
+	// backing, the download would copy the OLDER device bytes over the
+	// newer CPU bytes and re-upload the stale copy -- data regression;
+	// (ii) fight WriteAroundGpuWrites/ApplyReplayedWritesBatch, which
+	// Subtract host-sourced ranges from the authoritative set;
+	// (iii) disable the stream-buffer fast path and pin blocks in
+	// give-back/eviction for ranges that need no download. Tracker
+	// CPU-dirty cannot serve as the visibility set either: uploads
+	// CONSUME it (RegionManager::ConsumeCpuDirtyRanges Unsets the bits
+	// while enumerating, before the copies are even recorded; only the
+	// set/range sync passes keep pages busy), so at consumer-gate time
+	// (after the consumer's own bind uploads) it is already clear. The
+	// dedicated set is read ONLY here, so upload evidence has zero
+	// arbitration/eviction side effects; staleness is bounded by the
+	// gate's freshness window exactly like every other proven tick.
+	m_proven_upload_ranges.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t end) { // PROVEN-BY-EXEC2
+		const auto tick = m_proven_write_ticks.Latest(begin, end); // PROVEN-BY-EXEC2
+		if (tick != UINT64_MAX) latest = std::max(latest, tick); // PROVEN-BY-EXEC2
+	}); // PROVEN-BY-EXEC2
 	return latest; // FB3C-P2
 }
 
@@ -3321,6 +3348,7 @@ void BufferCache::RecordUpload(std::span<const vk::BufferCopy> copies, vk::Buffe
 		auto& command = m_scheduler.Current();
 		command.EndRendering();
 		RecordMirrorUpload(*m_guest_mirror, command.Handle(), source, copies);
+		NoteProvenUploads(copies); // PROVEN-BY-EXEC2: recorded into the stream above; queued-batch copies stamp at flush instead
 	}
 }
 
@@ -6241,6 +6269,42 @@ void BufferCache::NoteProvenWrite(uint64_t vaddr, uint64_t size) { // PROVEN-BY-
 	m_proven_write_ticks.Assign(vaddr, vaddr + size, m_scheduler.CurrentTick()); // PROVEN-BY-EXEC
 }
 
+void BufferCache::NoteProvenUploads(std::span<const vk::BufferCopy> copies) { // PROVEN-BY-EXEC2
+	// PROVEN-BY-EXEC2 feed (d): host->device upload completion. Callers
+	// invoke this ONLY after the upload copies were recorded into the
+	// stream (RecordUpload non-batch branch, RecordUploadBatch flush --
+	// all three recording arms -- and TakeOrderedCopies' direct groups),
+	// so the stamp is execution-ordered before every later consumer in
+	// the stream; copies merely collected (NoteUpload, inside
+	// ForEachUploadRange) or queued into a pending batch stamp nothing.
+	// Tick source: record-time m_scheduler.CurrentTick() (same tick the
+	// batch invariant pins RecordUploadBatch to). Copies carry flat
+	// mirror dstOffsets; each is split at mirror segment boundaries via
+	// ContiguousSize so a copy spanning a segment/window gap stamps only
+	// the guest bytes actually uploaded (FlatGuestAddress re-derives the
+	// guest address per chunk; out-of-mirror offsets yield UINT64_MAX
+	// and are skipped). One lock hold for the whole span; leaf RangeSet/
+	// WriteTicks updates only, no waits, no downloads. Visibility lives
+	// in m_proven_upload_ranges (see LatestProvenGpuWriteTick) -- no
+	// authoritative Add, no NoteGpuWrites (an upload note would also
+	// manufacture m_write_ticks/pending evidence for a device copy that
+	// equals backing, the FB3C-P1 bind-manufacture class).
+	if (copies.empty() || m_guest_mirror == nullptr) return; // PROVEN-BY-EXEC2
+	std::lock_guard readback_lock(m_readback_state_mutex);   // PROVEN-BY-EXEC2
+	const auto      tick = m_scheduler.CurrentTick();        // PROVEN-BY-EXEC2
+	for (const auto& copy: copies) {                         // PROVEN-BY-EXEC2
+		for (uint64_t done = 0; done < copy.size;) {         // PROVEN-BY-EXEC2
+			const auto guest = FlatGuestAddress(copy.dstOffset + done); // PROVEN-BY-EXEC2
+			if (guest == UINT64_MAX) break;                  // PROVEN-BY-EXEC2
+			const auto chunk = m_guest_mirror->ContiguousSize(guest, copy.size - done); // PROVEN-BY-EXEC2
+			if (chunk == 0 || !GuestRange {guest, chunk}.Valid()) break; // PROVEN-BY-EXEC2
+			m_proven_upload_ranges.Add(guest, chunk);        // PROVEN-BY-EXEC2
+			m_proven_write_ticks.Assign(guest, guest + chunk, tick); // PROVEN-BY-EXEC2
+			done += chunk;                                   // PROVEN-BY-EXEC2
+		}                                                    // PROVEN-BY-EXEC2
+	}                                                        // PROVEN-BY-EXEC2
+}
+
 void BufferCache::RecordUploadBatch() {
 	if (m_upload_batch_counts.empty()) {
 		return;
@@ -6250,12 +6314,14 @@ void BufferCache::RecordUploadBatch() {
 	command.EndRendering();
 	const auto native = command.Handle();
 	if (m_upload_batch_counts.size() > 1 && ScatterUploadBatch(native)) {
+		NoteProvenUploads(m_upload_batch_copies); // PROVEN-BY-EXEC2: scatter dispatch recorded inside ScatterUploadBatch
 		m_upload_batch_counts.clear();
 		m_upload_batch_copies.clear();
 		return;
 	}
 	if (m_guest_mirror->Storage(0).bytes < m_guest_mirror->Size()) {
 		RecordMirrorUpload(*m_guest_mirror, native, m_staging_buffer.Handle(), m_upload_batch_copies);
+		NoteProvenUploads(m_upload_batch_copies); // PROVEN-BY-EXEC2
 		m_upload_batch_counts.clear();
 		m_upload_batch_copies.clear();
 		return;
@@ -6268,6 +6334,7 @@ void BufferCache::RecordUploadBatch() {
 	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion, 1,
 	                       &before, 0, nullptr, 0, nullptr);
 	CopyMirror(*m_guest_mirror, native, m_staging_buffer.Handle(), m_upload_batch_copies, MirrorCopy::Upload);
+	NoteProvenUploads(m_upload_batch_copies); // PROVEN-BY-EXEC2: copies recorded above, before the flush returns to any consumer
 	vk::MemoryBarrier after {};
 	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 	after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;

@@ -2588,24 +2588,48 @@ static bool CompareSyncDownload(BufferCache& cache, CommandScheduler& scheduler,
 	return ok; // COMPARE-FIX2
 }
 
-// PREFIX-FIX2: record the post-dispatch snapshot copies. Mechanism mirrors
-// the arena PRE-copies in the sampled-shadow arm below EXACTLY
-// (ShaderAccessBarrier(compute) + vk_buffer.copyBuffer on the same
-// CommandRecorder): the barrier makes the just-recorded guest compute
-// writes visible to the transfer copies, and the trailing transfer
-// barrier makes the copies complete before any later op in the stream
-// rewrites the guest ranges (the rebuild hazard this snapshot exists to
-// defeat on the read side). Stream order at every call site is
-// guest dispatch recorded FIRST, this helper second -- both go through
-// the caller's CommandRecorder (stream or direct), so recording order is
-// execution order within the tick segment Wait(tick) later waits.
+// PREFIX-FIX2: record the post-dispatch snapshot copies. The copies
+// themselves mirror the arena PRE-copies in the sampled-shadow arm
+// below (vk_buffer.copyBuffer on the same CommandRecorder), and the
+// trailing transfer barrier makes the copies complete before any later
+// op in the stream rewrites the guest ranges (the rebuild hazard this
+// snapshot exists to defeat on the read side). Stream order at every
+// call site is guest dispatch recorded FIRST, this helper second --
+// both go through the caller's CommandRecorder (stream or direct), so
+// recording order is execution order within the tick segment
+// Wait(tick) later waits.
+// PREFIX-FIX4: the leading barrier must NOT reuse ShaderAccessBarrier
+// (the arena pre-copy barrier, deliberately unchanged below). Audit of
+// ShaderAccessBarrier (pipeline/shaderResourceBarrier.cpp): it emits
+// srcStage=source_stages (here eComputeShader), dstStage=eAllCommands,
+// srcAccess=eShaderRead|eShaderWrite, dstAccess=eMemoryRead|
+// eMemoryWrite. The stages cover transfer and eMemoryRead is de jure
+// a superset of all reads, but dstAccess never names eTransferRead
+// explicitly, and empirically that generic dependency did not flush
+// the just-dispatched compute writes to transfer-visible memory for
+// the vkCmdCopyBuffer source reads (transfer-read access) in this
+// same command buffer (run-6802: snapshot read the ident pre-state
+// for all 39 init-written A words). The arena pre-copies are not in
+// this position -- they read
+// buffers written by PREVIOUS ops, whose completion the surrounding
+// tick/fence machinery already proved. Fix below: an explicit
+// eComputeShader -> eTransfer memory barrier with
+// srcAccess=eShaderRead|eShaderWrite (the guest writes) and
+// dstAccess=eTransferRead|eTransferWrite, following the in-tree
+// shader-write -> transfer-copy precedent in lodStats.cpp.
 void NativeBackend::RecordPrefixScanShadowSnapshot(const PrefixScanShadowSnapshot& snapshot) { // PREFIX-FIX2
 	if (!snapshot.valid || snapshot.command_buffer == nullptr || snapshot.snapshot_buffer == VK_NULL_HANDLE ||
 	    snapshot.copy_count == 0 || snapshot.copy_count > 3) {
 		return;
 	}
 	const auto vk_buffer = snapshot.command_buffer->Handle(); // PREFIX-FIX2
-	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader); // PREFIX-FIX2: guest writes -> transfer reads
+	// PREFIX-FIX4: explicit compute-write -> transfer-read barrier before the copies (see audit above; ShaderAccessBarrier's generic eMemoryRead/eMemoryWrite dstAccess never names eTransferRead).
+	const vk::MemoryBarrier ready { // PREFIX-FIX4
+	    .srcAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite, // PREFIX-FIX4: guest compute writes (reads kept from the audited barrier; harmless superset)
+	    .dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite}; // PREFIX-FIX4: vkCmdCopyBuffer src reads (+ dst writes)
+	vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, // PREFIX-FIX4
+	                          vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {}, 1, &ready, 0, nullptr, 0,
+	                          nullptr); // PREFIX-FIX4
 	for (uint32_t i = 0; i < snapshot.copy_count; ++i) { // PREFIX-FIX2
 		const auto&      copy   = snapshot.copies[i];      // PREFIX-FIX2
 		const vk::BufferCopy region {copy.src_offset, copy.dst_offset, copy.size}; // PREFIX-FIX2

@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/dispatchGuard.h" // PROVEN-BY-EXEC2: cpu_args Fits conjunct mirror
 #include "graphics/host_gpu/renderer/drawTemplates.h"
 #include "graphics/host_gpu/renderer/dynamicState.h"
 #include "graphics/host_gpu/renderer/lodStats.h"
@@ -461,8 +462,21 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 				}
 			}
 		}
+		// PROVEN-BY-EXEC3: proven_ranges derived from the VALIDATED
+		// bound.buffers enumeration (written + address + size). This
+		// caller reaches here only after ValidateBoundStageResources
+		// succeeded above (bound.reads.StillValid() plus the
+		// re-obtain expected-descriptor compare), so these learn-time
+		// guest ranges are re-validated for THIS dispatch. The local
+		// vector lives through the CommitThinDispatch call.
+		std::vector<std::pair<uint64_t, uint64_t>> proven_ranges; // PROVEN-BY-EXEC3
+		for (const auto& buf: bound.buffers) {                    // PROVEN-BY-EXEC3
+			if (buf.written && buf.address != 0 && buf.size != 0) { // PROVEN-BY-EXEC3
+				proven_ranges.emplace_back(buf.address, buf.size); // PROVEN-BY-EXEC3
+			} // PROVEN-BY-EXEC3
+		} // PROVEN-BY-EXEC3
 		CommitThinDispatch(buffer, bound, cs_regs, group_counts, args_addr, cpu_args, indirect_args,
-		                   local_shader_data, {}, {}, {});
+		                   local_shader_data, {}, {}, {}, proven_ranges); // PROVEN-BY-EXEC3
 		// PREFIX-FIX2: snapshot copies recorded AFTER CommitThinDispatch
 		// recorded the guest dispatch (same stream/tick segment); no-op
 		// unless the sampled-shadow arm filled the descriptor above.
@@ -529,6 +543,12 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, plan.pipeline);
 	m_context.NoteFirstGuestCommand(true);
 	vk_buffer.dispatch(group_counts[0], group_counts[1], group_counts[2]);
+	// PROVEN-BY-EXEC2: plain-plan Direct success tail stamps NOTHING --
+	// the plan carries no captured buffer ranges (only push/pipeline
+	// facts; plan.writes is a bare bool), so written ranges are
+	// unavailable here without new capture machinery. Documented gap:
+	// plain-plan thin producers still yield no proven feed-(c) evidence;
+	// feed (a)/(d) may still cover their inputs.
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	m_deferred_barrier       = true;
 	m_deferred_barrier_queue = m_guest_queue;
@@ -690,7 +710,8 @@ void RenderExecutor::CommitThinDispatch(CommandBuffer& buffer, BoundDispatchEntr
                                         const vk::DispatchIndirectCommand& indirect_args,
                                         std::span<const uint32_t> shader_data, std::span<const uint32_t> srt_override,
                                         std::span<const vk::DescriptorBufferInfo> buffer_override,
-                                        std::span<const vk::DescriptorBufferInfo> uniform_override) {
+                                        std::span<const vk::DescriptorBufferInfo> uniform_override,
+                                        std::span<const std::pair<uint64_t, uint64_t>> proven_ranges) { // PROVEN-BY-EXEC3
 	(void)cs_regs;
 	EmitBoundImagesAndBarriers(buffer, bound.images, bound.touched_tick);
 	buffer.EndRendering();
@@ -749,6 +770,45 @@ void RenderExecutor::CommitThinDispatch(CommandBuffer& buffer, BoundDispatchEntr
 		vk_buffer.dispatch(groups[0], groups[1], groups[2]);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+	// PROVEN-BY-EXEC2: SUCCESS tail -- the guest dispatch was recorded
+	// above (direct or dispatchIndirect) with every thin gate passed
+	// (dep decline, CoversMeta refusal, validation all returned before
+	// CommitThinDispatch; the prefix-scan native-replacement tails
+	// return true WITHOUT reaching this function and stamp nothing, as
+	// do guard-refused attempts: see the Fits conjunct below). Stamp
+	// the caller-supplied proven_ranges (PROVEN-BY-EXEC3): each
+	// caller vouches provenance for THIS dispatch -- the bound caller
+	// (TryThinDispatch) derives them from bound.buffers only after
+	// ValidateBoundStageResources re-validated that entry
+	// (StillValid + re-obtain expected-descriptor compare), while the
+	// resolved caller (TryThinResolvedDispatch) passes the fresh
+	// written_ranges PrepareThinStageResources derived in the
+	// current dispatch. CommitThinDispatch no longer reads
+	// bound.buffers itself: no descriptor-equality assumption is
+	// made between a (possibly learn-time) entry and the actual
+	// dispatch, so stale learn-time ranges can never be credited
+	// with the current tick (PROVEN-BY-EXEC2-REVIEW BLOCKER-1,
+	// FB3C-P1 manufacture class).
+	// The cpu_args Fits conjunct mirrors RecordIndirectDispatchArgs'
+	// refusal exactly (renderCompute.cpp SafeWorkGroups: device limits
+	// capped by DispatchGuard policy): a guard-refused cpu_args
+	// dispatch records a substituted ZERO command (a no-op) inside
+	// RecordIndirectDispatchArgs above and must stamp nothing.
+	bool proven_executed = true; // PROVEN-BY-EXEC2
+	if (args_addr != 0 && cpu_args) { // PROVEN-BY-EXEC2
+		const auto& limits = m_context.GetGraphics().GetPhysicalDeviceProperties().limits; // PROVEN-BY-EXEC2
+		const uint32_t device[3] {std::max(limits.maxComputeWorkGroupCount[0], 1u),          // PROVEN-BY-EXEC2
+		                          std::max(limits.maxComputeWorkGroupCount[1], 1u),          // PROVEN-BY-EXEC2
+		                          std::max(limits.maxComputeWorkGroupCount[2], 1u)};         // PROVEN-BY-EXEC2
+		proven_executed = DispatchGuard::Fits(indirect_args.x, indirect_args.y, indirect_args.z, // PROVEN-BY-EXEC2
+		                                      DispatchGuard::MakeLimits(device));                  // PROVEN-BY-EXEC2
+	} // PROVEN-BY-EXEC2
+	if (proven_executed) { // PROVEN-BY-EXEC2
+		auto& buffer_cache = m_context.GetBufferCache(); // PROVEN-BY-EXEC2
+		for (const auto& [addr, sz]: proven_ranges) {    // PROVEN-BY-EXEC3
+			buffer_cache.NoteProvenWrite(addr, sz); // PROVEN-BY-EXEC3 (zero/invalid guarded inside NoteProvenWrite)
+		} // PROVEN-BY-EXEC3
+	} // PROVEN-BY-EXEC2
 	m_deferred_barrier            = true;
 	m_deferred_barrier_queue      = m_guest_queue;
 	OwnThin().current->m_served   = true;
@@ -990,8 +1050,13 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 			return true;
 		}
 	}
+	// PROVEN-BY-EXEC3: written_ranges is fresh from the
+	// PrepareThinStageResources call above in THIS dispatch
+	// (resource.written -> (address, size) at Prepare's write site),
+	// never the resolved entry's learn-time bound.buffers. Still in
+	// scope here (declared alongside local_shader_data).
 	CommitThinDispatch(buffer, bound, cs_regs, groups, args_addr, cpu_args, indirect_args, local_shader_data,
-	                   snapshot.flattened_srt, stage_buffers, stage_uniforms);
+	                   snapshot.flattened_srt, stage_buffers, stage_uniforms, written_ranges); // PROVEN-BY-EXEC3
 	// PREFIX-FIX2: snapshot copies recorded AFTER CommitThinDispatch
 	// recorded the guest dispatch (same stream/tick segment); no-op
 	// unless the sampled-shadow arm filled the descriptor above.

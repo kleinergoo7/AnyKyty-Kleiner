@@ -129,6 +129,11 @@ private:
 		Pm4Execution              execution;
 		bool                      blocked         = false;
 		bool                      yielded         = false;
+		// LABEL-PARK: set when this submission parks its queue front (Blocked
+		// result); cleared on resume. Diagnostic duration accounting only --
+		// the park itself is the existing blocked flag + Pm4Execution cursor
+		// retained in this deque entry (no new storage/lifetime).
+		std::chrono::steady_clock::time_point parked_since {};
 		uint64_t                  flip_request_id = 0;
 		uint64_t                  scout_sequence  = 0;
 #if defined(ANYPS5_KYTY)
@@ -159,6 +164,15 @@ private:
 	std::atomic_uint32_t                           m_pending_commands {0};
 	uint32_t                                       m_next_queue        = 0;
 	uint32_t                                       m_submission_count  = 0;
+	// LABEL-PARK counters (CP/ThreadRun thread only; deque mutated under
+	// m_queue_mutex). Park episodes counted per Blocked re-park as well.
+	uint64_t                                       m_park_count        = 0;
+	uint64_t                                       m_park_resume_count = 0;
+	uint64_t                                       m_parked_now        = 0;
+	uint64_t                                       m_park_max_us       = 0;
+	std::chrono::steady_clock::time_point          m_last_park_log {};
+	bool                                           ParkResumeReady(const Submission& submission, bool allow_noprobe_recheck) const; // LABEL-PARK
+	bool                                           UnparkReadyLocked(bool allow_noprobe_recheck); // LABEL-PARK: m_queue_mutex held
 	bool                                           m_processing        = false;
 	bool                                           m_label_progress    = false;
 	bool                                           m_accepting         = true;

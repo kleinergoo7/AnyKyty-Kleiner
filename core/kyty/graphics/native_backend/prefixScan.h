@@ -823,6 +823,14 @@ inline bool PrefixScanIntegrationEnabled() {
 // the guest dispatch has been recorded (same CommandRecorder stream), so
 // execution order is guest dispatch -> snapshot copies. No-op when
 // !snapshot.valid. Implemented in renderCompute.cpp next to the site.
+// PREFIX-FIX4: the helper records an explicit eComputeShader ->
+// eTransfer barrier (srcAccess eShaderRead|eShaderWrite,
+// dstAccess eTransferRead|eTransferWrite) before the copies, so this
+// dispatch's shader writes are visible to the copies' transfer reads;
+// the former ShaderAccessBarrier leading barrier (dstAccess
+// eMemoryRead|eMemoryWrite) never named eTransferRead and empirically
+// let the copies read the pre-dispatch state (run-6802). Trailing
+// barrier and per-tick suppression/counter protocol are unchanged.
 void RecordPrefixScanShadowSnapshot(const PrefixScanShadowSnapshot& snapshot);
 
 // Host-side models (no Vulkan), used by the offline correctness proof

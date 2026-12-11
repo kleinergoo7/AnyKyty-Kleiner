@@ -281,7 +281,13 @@ public:
 	// (b) RegisterProvenGpuWrites (fence-wait completed), and
 	// (c) PROVEN-BY-EXEC NoteProvenWrite (renderCompute.cpp stamps written
 	// bound-buffer ranges at each dispatch's SUCCESS tail, after the guest
-	// dispatch is recorded: bind alone never stamps). It is deliberately
+	// dispatch is recorded: bind alone never stamps), and
+	// (d) PROVEN-BY-EXEC2 host->device UPLOADS (NoteProvenUploads, called
+	// from RecordUpload/RecordUploadBatch/TakeOrderedCopies AFTER the
+	// upload copies are recorded into the stream): CPU-built contents
+	// (e.g. segment templates no GPU dispatch ever writes) get the same
+	// "contents were written before a later consumer reads" evidence.
+	// It is deliberately
 	// NOT fed by the ObtainRange bind path (ObtainSynchronizedRange marks
 	// ranges written at bind time), PrepareShaderBda/NoteHeapShaderWrites
 	// bind windows, or NoteGpuWrites generally (all of which manufacture
@@ -304,7 +310,12 @@ public:
 	// m_gpu_modified_ranges; bitmap pages enter that set via the wrapper's
 	// NoteGpuWrites except resident+CPU-dirty subranges (pre-existing
 	// NoteGpuWrites marking rule), and RegisterProvenGpuWrites adds its
-	// range unconditionally.
+	// range unconditionally. PROVEN-BY-EXEC2 upload evidence (feed (d))
+	// is the ONE exception: it counts where the range is in
+	// m_proven_upload_ranges instead (see LatestProvenGpuWriteTick in
+	// bufferCache.cpp for why uploaded ranges are deliberately NOT Added
+	// to m_gpu_modified_ranges and why tracker CPU-dirty cannot serve as
+	// the visibility set).
 	[[nodiscard]] uint64_t LatestProvenGpuWriteTick(uint64_t vaddr, uint64_t size); // FB3C-P2
 	// F5: drain the fault buffer at most once per scheduler tick.
 	void               DrainFaultsOncePerTick();
@@ -333,7 +344,9 @@ public:
 	// m_scheduler.CurrentTick() for [vaddr,size), under
 	// m_readback_state_mutex -- a mirror of RegisterProvenGpuWrites'
 	// proven Assign WITHOUT its NoteGpuWrites/authoritative-Add: callers
-	// stamp written ranges already bound by RebindBuffers in the same op,
+	// (renderCompute.cpp dispatch SUCCESS tails; renderThin.cpp
+	// CommitThinDispatch tail, PROVEN-BY-EXEC2) stamp written ranges
+	// already bound by RebindBuffers/the thin bind in the same op,
 	// and the bind path already entered written ranges (or their
 	// reach/proven-writes subranges on subrange-Add paths) into
 	// m_gpu_modified_ranges, which is the set LatestProvenGpuWriteTick
@@ -345,6 +358,15 @@ public:
 	// that were skipped/blocked/clamped-only. Invalid/empty ranges are
 	// dropped silently (never EXIT), matching RegisterProvenGpuWrites.
 	void NoteProvenWrite(uint64_t vaddr, uint64_t size); // PROVEN-BY-EXEC; FB3C-P2 proven-tick feed (c)
+	// PROVEN-BY-EXEC2 upload feed (d): stamp the proven domain AND the
+	// dedicated m_proven_upload_ranges visibility set for host->device
+	// upload copies (flat mirror dstOffsets, split at mirror segment
+	// boundaries) -- called ONLY after the copies are recorded into the
+	// stream (RecordUpload non-batch branch, RecordUploadBatch flush,
+	// TakeOrderedCopies direct groups), never when copies are merely
+	// collected (NoteUpload) or queued into a pending batch. Deliberately
+	// does NOT Add to m_gpu_modified_ranges (see LatestProvenGpuWriteTick).
+	void NoteProvenUploads(std::span<const vk::BufferCopy> copies); // PROVEN-BY-EXEC2; FB3C-P2 proven-tick feed (d)
 	template <typename Func>
 	void ConsumeCpuWrites(CpuWriteConsumer consumer, uint64_t vaddr, uint64_t size, Func&& func) {
 		m_memory_tracker.ConsumeCpuWrites(consumer, vaddr, size, std::forward<Func>(func));
@@ -680,6 +702,15 @@ private:
 	Buffer                                            m_null_buffer;
 	mutable std::mutex                                m_readback_state_mutex;
 	RangeSet                                          m_gpu_modified_ranges;
+	// PROVEN-BY-EXEC2: uploaded ranges carrying proven evidence (feed (d)).
+	// Visibility-only set for LatestProvenGpuWriteTick: NO other consumer
+	// reads it (F1 arbitration, eviction/download, give-back all key off
+	// m_gpu_modified_ranges alone), so upload evidence cannot perturb
+	// download-before-upload or eviction. Guarded by
+	// m_readback_state_mutex like m_proven_write_ticks. Entries are not
+	// subtracted on download/evict (proven ticks are never cleared either);
+	// the freshness gate's tick window bounds staleness.
+	RangeSet                                          m_proven_upload_ranges; // PROVEN-BY-EXEC2
 	std::map<uint64_t, uint64_t> m_wait_labels;
 	struct TraceWriters {
 		RangeSet shader;

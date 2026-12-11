@@ -1239,7 +1239,8 @@ private:
 	                        const vk::DispatchIndirectCommand& indirect_args,
 	                        std::span<const uint32_t> shader_data, std::span<const uint32_t> srt_override,
 	                        std::span<const vk::DescriptorBufferInfo> buffer_override,
-	                        std::span<const vk::DescriptorBufferInfo> uniform_override);
+	                        std::span<const vk::DescriptorBufferInfo> uniform_override,
+	                        std::span<const std::pair<uint64_t, uint64_t>> proven_ranges); // PROVEN-BY-EXEC3
 	[[nodiscard]] bool VertexBuffersMayReadOcclusion(const ShaderVertexInputInfo& vs_input_info) const;
 	static void AcquireDrawVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
 	                                     PreparedVertexBuffers& prepared);
