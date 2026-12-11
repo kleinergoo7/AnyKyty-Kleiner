@@ -935,9 +935,11 @@ std::uint64_t CaptureBuilderOrigin(const std::uint32_t* packet, std::uint32_t co
 //            tracks COMPUTE_PGM_LO/HI across the whole submit incl. indirect
 //            inners -- see BuilderTraceWalk). Unresolved is repurposed:
 //            counted at stamp time iff walk_data == 0 AND token.data == 0.
-//            The stamp RA conjunction (trace guest_pc == builder RA) is
-//            retained as a recorded gate for Phase-2 drain use; the address
-//            is never a stamp gate.
+//            TOKEN-FIX7: the stamp RA conjunction (trace guest_pc == builder
+//            RA, stale 0x9330eb6) is no longer a stamp gate -- recorded as
+//            telemetry (ra_conjunction / ra_ok) for Phase-2 drain use only
+//            (drain candidate capture stays RA-gated); the address is never
+//            a stamp gate either.
 //   CP     = verify (the real authority, renderCompute.cpp, read-only here):
 //            effective_data == cs_regs.data_addr AND shader_hash == 817d AND
 //            token_ra == cp_ra at the DispatchDirect 817d gate, where
@@ -1864,6 +1866,11 @@ constexpr std::uint32_t kPm4IndirectBuffer = 0x3F;
 constexpr std::uint32_t kPm4Rewind = 0x59;
 constexpr std::uint32_t kPm4SetShRegIndirect = 0x63;
 constexpr std::uint32_t kPm4SetShReg = 0x76;
+constexpr std::uint32_t kPm4SetUconfigReg = 0x79;        // TOKEN-FIX6: pm4.h IT_SET_UCONFIG_REG
+constexpr std::uint32_t kPm4SetUconfigRegIndex = 0x7A;   // TOKEN-FIX6: pm4.h IT_SET_UCONFIG_REG_INDEX
+constexpr std::uint32_t kSqThreadTraceUserdata2 = 0x342;  // TOKEN-FIX6: pm4.h SQ_THREAD_TRACE_USERDATA_2
+constexpr std::uint32_t kUserdataTagResetQueue = 0xCE000000u;  // TOKEN-FIX6: pm4.h USERDATA_TAG_RESET_QUEUE
+constexpr std::uint32_t kResetQueueShState = 1u << 1u;  // TOKEN-FIX6: pm4.h ResetQueueOp::ShState
 constexpr std::uint32_t kPm4Nop = 0x10;
 constexpr std::uint32_t kPm4RContextState = 0x1A;  // pm4.h R_CONTEXT_STATE
 constexpr std::uint32_t kPm4RDispatchReset = 0x09;  // TOKEN-FIX5: pm4.h R_DISPATCH_RESET
@@ -1882,8 +1889,11 @@ std::uint32_t Pm4PacketSizeDw(std::uint32_t header) {
 // TOKEN-FIX5: cross-submit seed accessors for the L3ShadowState walk_seeds
 // map. try_lock only (the submit path must never block on the token mutex):
 // a contended load reads 0 and a contended store is skipped, both of which
-// only ever bias toward a stamp mismatch (safe no-match direction), never
-// toward a false match.
+// bias a per-token stamp toward mismatch/no-match. TOKEN-FIX6 (correction):
+// that is a bias, not a guarantee -- a stale seed value can still coincide
+// with a later dispatch's CP data (same RA/groups) under scan-pop matching,
+// so seed correctness must not be relied on for suppression decisions (the
+// drain remains log-only; ack identity checks mitigate).
 inline std::uint64_t L3WalkSeedLoad(std::uint32_t queue) {
     auto& shadow = L3Shadow();
     std::unique_lock lock(shadow.mutex, std::try_to_lock);
@@ -1968,23 +1978,34 @@ struct BuilderTraceWalk {
         // queued builder token for this exact packet to (submit_serial,
         // ordinal) at the submit seam, recording the walk data_addr as-is.
         // Sequential after the origin/trace locks above (no lock nesting);
-        // no-ops unless KYTY_L3_BUILDER_SHADOW=1 and the trace guest_pc is
-        // the builder RA (stamp RA conjunction retained). The expected
-        // address no longer gates stamping (telemetry only, counted at mint).
-        if (L3ShadowEnabled() && kind == BuilderDispatchKind::Direct &&
-            record.guest_pc == L3ShadowBuilderRa) {
+        // no-ops unless KYTY_L3_BUILDER_SHADOW=1. TOKEN-FIX7: the stamp RA
+        // conjunct (trace guest_pc == L3ShadowBuilderRa) is REMOVED from the
+        // stamping condition -- it is stale across builds (runs 6794-6796:
+        // 817d dispatches carry RA 0x2f91f70, trace guest_pc == CP cp_ra,
+        // vs the run-6768 attribution 0x9330eb6), so stamped was always 0.
+        // Identity is now proven by the token match itself (mint RA == trace
+        // RA == cp_ra for the same dispatch) + hash + evidence gates.
+        // ra_ok (guest_pc == L3ShadowBuilderRa) is still recorded as
+        // telemetry (ra_conjunction / candidate.ra_ok) but never gates the
+        // stamp. The expected address likewise never gates stamping
+        // (telemetry only, counted at mint).
+        if (L3ShadowEnabled() && kind == BuilderDispatchKind::Direct) {  // TOKEN-FIX7: stamp ungated by RA
+            const bool ra_ok = record.guest_pc == L3ShadowBuilderRa;  // TOKEN-FIX7: telemetry only (stale const)
             const bool stamped_ok = L3ShadowStampToken(reinterpret_cast<std::uint64_t>(packet), record.submit_serial,
-                                                       record.ordinal, record.guest_pc == L3ShadowBuilderRa,
-                                                       walk_data_addr);  // TOKEN-FIX4
+                                                       record.ordinal, ra_ok,
+                                                       walk_data_addr);  // TOKEN-FIX4 (ra_ok arg TOKEN-FIX7)
             // Phase-2 prep: hand every stampable candidate (stamped or not --
             // the drain distinguishes via stamped_ok) to the submit drain.
             // Only collected when suppression was requested, so shadow-only
-            // runs keep Phase-1 behavior exactly.
-            if (L3SuppressRequested()) {
+            // runs keep Phase-1 behavior exactly. TOKEN-FIX7: candidate
+            // capture STAYS RA-gated (is ra_ok) -- the stamp ungates above,
+            // but drain candidate selection is not widened (telemetry-only
+            // drain, candidate semantics unchanged).
+            if (L3SuppressRequested() && ra_ok) {  // TOKEN-FIX7: drain candidate stays RA-gated
                 if (suppress_candidates.size() < kL3MaxSuppressCandidatesPerWalk) {
                     suppress_candidates.push_back(L3StampedCandidate{
                         reinterpret_cast<std::uint64_t>(packet), record.submit_serial, walk_data_addr,  // TOKEN-FIX4: walk data
-                        record.ordinal, record.guest_pc == L3ShadowBuilderRa, stamped_ok});
+                        record.ordinal, ra_ok, stamped_ok});  // TOKEN-FIX7: ra_ok telemetry (== guest_pc == L3ShadowBuilderRa)
                 } else {
                     L3Shadow().suppress_candidates_overflow.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -2085,10 +2106,16 @@ struct BuilderTraceWalk {
                     // NormalizeRegisterOffset); entry 0xffffffff is skipped.
                     // Only COMPUTE_PGM_LO/HI entries apply (HwShSetCsRegister
                     // masks, identical to the direct case above); all other
-                    // regs are ignored here. Malformed/truncated/unmapped/
-                    // over-budget bodies stop processing this packet only,
-                    // retaining the prior data_addr (never zeroed).
-                    if (body.size() == 4u) {
+                    // regs are ignored here. TOKEN-FIX6 (MINOR-1): malformed
+                    // bodies (size != 4, null addr, unmapped, or over-budget;
+                    // count == 0 still returns early CP-side, no stop) stop
+                    // the whole walk (stopped=true, mirroring the CP abort in
+                    // CpOpIndirectShRegs: EXIT on wrong length / null addr),
+                    // retaining the prior data_addr (never zeroed); earlier
+                    // dispatches in this walk keep their stamps.
+                    if (body.size() != 4u) {
+                        stopped = true;  // TOKEN-FIX6
+                    } else {
                         const std::uint32_t count = body[3] & 0x3fffu;
                         if (count != 0u) {
                             const std::uint64_t address =
@@ -2096,9 +2123,11 @@ struct BuilderTraceWalk {
                             const std::uint32_t control = body[2];
                             const bool interleaved = (control & 0x80000000u) != 0;
                             const std::uint32_t needed = interleaved ? count * 2u : count;
-                            if (address != 0 && needed <= budget &&
-                                Libs::LibKernel::Memory::IsFullyMapped(
+                            if (address == 0 || needed > budget ||
+                                !Libs::LibKernel::Memory::IsFullyMapped(
                                     address, static_cast<std::size_t>(needed) * sizeof(std::uint32_t))) {
+                                stopped = true;  // TOKEN-FIX6
+                            } else {
                                 budget -= needed;
                                 const auto* data = reinterpret_cast<const std::uint32_t*>(address);
                                 for (std::uint32_t i = 0; i < count; ++i) {
@@ -2118,6 +2147,26 @@ struct BuilderTraceWalk {
                                 }
                             }
                         }
+                    }
+                    break;
+                }
+                case kPm4SetUconfigReg:  // TOKEN-FIX6
+                case kPm4SetUconfigRegIndex: {  // TOKEN-FIX6
+                    // TOKEN-FIX6 (MAJOR-2): RESET_QUEUE mirror of
+                    // CpOpSetUconfigReg (pm4Handlers.cpp:1443-1453, read-only)
+                    // -> CommandProcessor::ResetQueue (graphicsRun.cpp:1114-
+                    // 1128): ShState bit resets m_sh_ctx (cs_regs.data_addr).
+                    // Short/malformed bodies are ignored (retain state),
+                    // matching walk tolerance elsewhere. CP additionally
+                    // requires (KYTY_PM4_R(cmd_id)==1 || IsAsyncComputeQueue());
+                    // omitting that conjunct here over-approximates resets --
+                    // accepted safe direction (may clear where CP retains,
+                    // biasing stamps toward no-match, never inventing a PGM).
+                    if (body.size() >= 2u && body[0] == kSqThreadTraceUserdata2 &&
+                        (body[1] & 0xff000000u) == kUserdataTagResetQueue &&
+                        (body[1] & kResetQueueShState) != 0u) {
+                        data_addr = 0;
+                        L3WalkSeedClear(queue);
                     }
                     break;
                 }
@@ -2185,8 +2234,13 @@ std::vector<L3StampedCandidate> TraceBuilderDispatches(const Packet& descriptor,
         // queue). Residual: GuestGpu::SuspendPoint (graphicsRun.cpp:2775,
         // cp.Reset() at :2791) resets m_sh_ctx CP-side with no packet in any
         // submit stream, so it is invisible to this walk; a stale seed then
-        // stamps a data_addr the CP no longer has, which mismatches CP
-        // cs_regs.data_addr -- the safe no-match direction only.
+        // stamps a data_addr the CP no longer has, which for that token
+        // mismatches CP cs_regs.data_addr (biases toward no-match).
+        // TOKEN-FIX6 (correction): no-match is not guaranteed -- the stale
+        // value can coincide with a later dispatch's CP data (same RA/groups)
+        // under cross-dispatch scan-pop matching, so do not rely on seed
+        // correctness for suppression decisions (drain remains log-only; ack
+        // identity checks mitigate).
         walk.data_addr = L3WalkSeedLoad(queue);
         const std::uint64_t outer = reinterpret_cast<std::uint64_t>(descriptor.addr);
         walk.visited.insert(((outer >> 2u) * 0x9e3779b97f4a7c15ull) ^ descriptor.dw_num);

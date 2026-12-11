@@ -213,6 +213,13 @@ inline constexpr uint64_t kPrefixScanGuestShaderHash       = 0x817d9d2f8e73938du
 // alone is not a safe gate, and the hash alone does not prove this dispatch
 // came from the attributed enclosing routine. Guest VA kept in-tree per the
 // existing in-tree guest-VA constant precedent (e.g. watchdog stub).
+// TOKEN-FIX7: STALE across builds (evidence runs 6794-6796: 817d cp_ra ==
+// trace guest_pc == 0x2f91f70) and no longer a gate anywhere -- the
+// replacement conjunct is now cp_ra != 0 (origins captured), with
+// attribution via token match + shadow evidence. Kept as a historical /
+// telemetry reference value only (no code gate or log line uses it after
+// TOKEN-FIX7; verified repo-wide -- sole former use was the renderCompute
+// gate); do not reintroduce as a conjunct without re-deriving it per build.
 inline constexpr uint64_t kPrefixScanDominantBuilderRa     = 0x9330eb6ull;
 inline constexpr uint32_t kPrefixScanCountWordOffsetBytes  = 108;
 inline constexpr uint32_t kPrefixScanWorkgroupSize         = 64;
@@ -692,8 +699,9 @@ struct PrefixScanPreambleGpuInputs {
 // the record path: KYTY_PREFIXSCAN_SHADOW=1 samples every 64th 817d
 // dispatch into a scratch arena with a deferred full-span compare (no RA
 // required); KYTY_PREFIXSCAN_REPLACE=1 replaces non-sampled dispatches
-// only when hash (caller-checked) AND builder_ra ==
-// kPrefixScanDominantBuilderRa AND every existing proof gate passes.
+// only when hash (caller-checked) AND builder_ra != 0 (TOKEN-FIX7: was ==
+// kPrefixScanDominantBuilderRa, stale across builds -- see the constant)
+// AND every existing proof gate passes.
 // A segment is one bound buffer: guest address/size plus its current host
 // buffer/offset (null buffer = unusable for segment resolution).
 struct PrefixScanSiteSegment {

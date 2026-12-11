@@ -2385,7 +2385,8 @@ static void PostShadowCompare(CommandScheduler& scheduler, Common::UniqueFunctio
 // L3-SCAN4 shared dispatch-site implementation (record lambda + thin sites).
 // Extracted verbatim from the DispatchDirect record lambda (L3-SCAN3) with
 // only mechanical substitutions (guest segments / scheduler / RA inputs)
-// plus the ENC2 §6.1 builder-RA conjunction on the replacement arm.
+// plus a builder-RA-present (nonzero) conjunct on the replacement arm
+// (TOKEN-FIX7: ungated from the stale ENC2 dominant-RA constant).
 NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
     const PrefixScanSiteInput& input) {
 	if (!PrefixScanIntegrationEnabled() || input.command_buffer == nullptr || input.graphics == nullptr ||
@@ -2546,11 +2547,17 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 		return !preamble_failed && preamble_pipeline.pipeline != nullptr &&
 		       preamble_pipeline.layout != nullptr && preamble_pipeline.set_layout != nullptr;
 	};
-	// ENC2 §6.1 replacement gate: hash (caller) AND dominant builder RA.
-	// Shadow (sampled) does not require RA; replacement does. RA==0 means
-	// the origin ring had no exact match (or origins env off): fail safe.
+	// TOKEN-FIX7: replacement RA conjunct ungated from the stale constant.
+	// Hash (caller) AND builder RA present (cp_ra != 0, origins captured).
+	// The dominant-builder RA constant (0x9330eb6, run-6768 attribution) is
+	// stale across builds (evidence runs 6794-6796: cp_ra=0x2f91f70 for the
+	// 817d dispatches, == trace guest_pc); attribution is now via the token
+	// match itself (mint RA == trace RA == cp_ra) + shadow evidence. Hash
+	// gate, evidence gate (>=64 compares), validation and dep/op-ts gates
+	// below/above are untouched. RA==0 means the origin ring had no exact
+	// match (or origins env off): fail safe. Shadow (sampled) needs no RA.
 	if (replace_candidate) {
-		if (input.builder_ra == kPrefixScanDominantBuilderRa) {
+		if (input.builder_ra != 0) {  // TOKEN-FIX7: was == kPrefixScanDominantBuilderRa (stale)
 			ra_match.fetch_add(1, std::memory_order_relaxed);
 		} else {
 			const uint64_t n_ra = (input.builder_ra == 0 ? ra_unknown : ra_mismatch).fetch_add(1, std::memory_order_relaxed) + 1;
@@ -3718,8 +3725,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		// tick (same pattern as the probe above / L3-SCAN2 shadow).
 		// L3-SCAN4: the body now lives in TryPrefixScanAtDispatchSite
 		// (above), shared with the thin-replay sites in renderThin.cpp;
-		// replacement additionally requires the ENC2 §6.1 builder RA
-		// (kPrefixScanDominantBuilderRa) via ComputeDispatchTrace::current
+		// replacement additionally requires a nonzero builder RA
+		// (cp_ra, TOKEN-FIX7: was kPrefixScanDominantBuilderRa, stale across
+		// builds) via ComputeDispatchTrace::current
 		// (KYTY_COMPUTE_DISPATCH_ORIGINS=1), shadow does not.
 		// ENC-IMPL Phase 1 (ENCLOSING_ROUTINES_2.md section 10): additive
 		// shadow-token consumption for the 817d dispatch. Pops the oldest
@@ -5427,7 +5435,8 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 			//     best-scored layout candidate_count, sentinel live mask,
 			//     live-NaN screen, capacities/alignment/
 			//     disjointness via ValidateVisibilityDesc, subgroup 64), the
-			//     ENC2 builder RA matches (kVisBuilderRa below, via
+			//     builder RA present/nonzero (TOKEN-FIX7: was kVisBuilderRa
+			//     == 0x9357eb9, stale across builds; via
 			//     ComputeDispatchTrace when KYTY_COMPUTE_DISPATCH_ORIGINS=1;
 			//     RA 0/unknown falls back), AND shadow evidence has
 			//     accumulated >=64 deferred compares with zero mismatches.
@@ -5538,8 +5547,12 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 			static bool                                vis_tried = false;
 			static bool                                vis_failed = false;
 			static Buffer*                             vis_arena = nullptr;
-			// ENC2 fb3c builder RA (private; shadow does not require it).
-			constexpr uint64_t                                  kVisBuilderRa = 0x9357eb9ull;
+			// TOKEN-FIX7: the stale fb3c builder-RA constant (0x9357eb9,
+			// run-6768-era attribution) is retired -- evidence run 6793:
+			// fb3c caller_return=0x2c705ca. Replacement now requires only a
+			// nonzero caller_return (see the RA gate below); shadow needs
+			// none. No remaining use of the constant (gate + its log line
+			// removed), so the local definition is deleted.
 			constexpr uint64_t                                  kVisEvidenceMin = 64;
 			constexpr uint64_t                                  kVisDiversityAll = 0xfull; // GATE-FIX B1
 			auto&                                               vis_cache       = m_context.GetBufferCache();
@@ -5718,7 +5731,12 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 							vis_graphics.device.updateDescriptorSets(4, writes.data(), 0, nullptr);
 							return set;
 						};
-						// ENC2 RA conjunction (replacement only; shadow needs none).
+						// TOKEN-FIX7: RA gate ungated to nonzero (replacement only;
+						// shadow needs none). caller_return != 0 (origins captured)
+						// suffices -- the stale kVisBuilderRa == 0x9357eb9 conjunct
+						// is retired (evidence run 6793: fb3c caller_return=
+						// 0x2c705ca). All other VIS gates below (evidence incl.
+						// ticket_compared, diversity, dep-block-first) unchanged.
 						uint64_t vis_ra = 0;
 						if (replace_candidate) {
 							vis_ra = ComputeDispatchTrace::current.caller_return;
@@ -5734,17 +5752,9 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 								}
 								return;
 							}
-							if (vis_ra != kVisBuilderRa) {
-								const uint64_t n = vis_note_fallback(VisRaMismatch, "ra-gate");
-								if (n <= 8) {
-									LOGF("[visibility-replace] ra-gate miss builder_ra=0x%016" PRIx64
-									     " want=0x%" PRIx64 " tick=%llu n=%llu\n",
-									     vis_ra, kVisBuilderRa,
-									     static_cast<unsigned long long>(vis_scheduler.CurrentTick()),
-									     static_cast<unsigned long long>(n));
-								}
-								return;
-							}
+							// TOKEN-FIX7: stale-RA mismatch arm removed -- nonzero
+							// caller_return (checked above) now passes this gate;
+							// VisRaMismatch bucket retained and stays 0.
 							// GATE-FIX B1/M2: extended evidence gate.
 							// Acquire loads, mismatched first per pair.
 							// Requires shadow + countword evidence >=64
