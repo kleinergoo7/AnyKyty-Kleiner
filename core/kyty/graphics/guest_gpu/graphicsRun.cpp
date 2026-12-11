@@ -1565,6 +1565,244 @@ const char* SlowLabelWaitResult(Pm4Execution::WaitResult result) {
 	return "unknown";
 }
 
+// LABEL-FIX1 (RE1 P1 trace + P3 exec-seq verify): env gates are read once
+// (function-local statics), so with trace off every call below is one cached
+// bool load. KYTY_LABEL_TRACE=1 enables [kyty-label-trace] lines (default
+// OFF). KYTY_LABEL_EXECSEQ_VERIFY defaults to 1 (verify the backing label
+// value on the execution-sequence pass before treating it as done); 0
+// restores the legacy unchecked pass for A/B. Invalid values follow the
+// KYTY_LABELS_AROUND_GPU_WRITES precedent in this TU (EXIT).
+bool LabelTraceEnabled() {
+	static const bool enabled = [] {
+		const char*            value = std::getenv("KYTY_LABEL_TRACE");
+		const std::string_view text {value == nullptr ? "" : value};
+		if (!text.empty() && text != "0" && text != "1") {
+			EXIT("invalid KYTY_LABEL_TRACE: %s (0 or 1)\n", value);
+		}
+		return text == "1";
+	}();
+	return enabled;
+}
+
+bool LabelExecSeqVerifyEnabled() {
+	static const bool enabled = [] {
+		const char*            value = std::getenv("KYTY_LABEL_EXECSEQ_VERIFY");
+		const std::string_view text {value == nullptr ? "" : value};
+		if (!text.empty() && text != "0" && text != "1") {
+			EXIT("invalid KYTY_LABEL_EXECSEQ_VERIFY: %s (0 or 1)\n", value);
+		}
+		return text != "0";
+	}();
+	return enabled;
+}
+
+// LABEL-FIX1: trace throttle (superseded in shape by LABEL-FIX2 below --
+// see the LABEL-FIX2 block; retained only for the rationale that a
+// first-3-only cap could never show per-ref producer writes).
+// LABEL-FIX2 (MAJOR-2): rekeyed from per-address to per-(address, kind,
+// value). The old per-address first-64 cap could suppress the first event
+// of a new kind/ref at a busy address -- exactly the decisive
+// producer/consumer pair a stall diagnosis needs. The value key is the
+// written value for release_* and the wait reference for
+// wait_pass/execseq_*; kind folds (event, source/route) into a small enum
+// so distinct routes/sources at the same address/value each get their own
+// decisive first line. Emission per key: the first event always emits,
+// subsequent same-key events (retries/polls) emit only every 64th; a key's
+// total is always counted, and total_out now reports that per-key total
+// (was per-address), so a first-of-key line reads total=1. Volume: refs
+// and per-slot release values are monotonic, so distinct keys are bounded
+// by slots x kinds x distinct refs/values in a run (thousands of refs x
+// tens of slots x ~5 kinds ~ up to ~10^5-10^6 candidates in a 600 s
+// diagnostic run); the run-wide cap below keeps output finite regardless:
+// after LabelTraceGlobalCap emitted trace lines, only every 1024th
+// emission candidate (first-of-key or 64th repeat) is emitted, so total
+// lines <= cap + candidates_after_cap/1024 <= cap + total_events/1024.
+// The tracked map is cleared wholesale at the tracked cap (pre-existing
+// shape); after a clear a key may re-emit a first line, but the global cap
+// still bounds the total.
+enum class LabelTraceKind : uint32_t {
+	Unknown          = 0,
+	ReleaseSubmitCp  = 1,
+	ReleaseExecDefer = 2,
+	ReleaseExecGpu   = 3,
+	ReleaseExecDrain = 4,
+	ReleaseExecImm   = 5,
+	WaitPassPending  = 6,
+	WaitPassGpuCmp   = 7,
+	WaitPassBacking  = 8,
+	WaitPassWriter   = 9,
+	ExecSeqBlocked        = 10,
+	ExecSeqChecked        = 11, // value_ok
+	ExecSeqCheckedLegacy  = 12, // unchecked_legacy (verify off)
+	ExecSeqCheckedUnread  = 13, // unreadable_fallthrough (LABEL-FIX2 MAJOR-1)
+};
+
+uint32_t LabelTraceKindId(std::string_view event, std::string_view source) {
+	if (event == "release_submit" && source == "cp") return static_cast<uint32_t>(LabelTraceKind::ReleaseSubmitCp);
+	if (event == "release_exec" && source == "defer") return static_cast<uint32_t>(LabelTraceKind::ReleaseExecDefer);
+	if (event == "release_exec" && source == "gpu") return static_cast<uint32_t>(LabelTraceKind::ReleaseExecGpu);
+	if (event == "release_exec" && source == "drain") return static_cast<uint32_t>(LabelTraceKind::ReleaseExecDrain);
+	if (event == "release_exec" && source == "immediate") return static_cast<uint32_t>(LabelTraceKind::ReleaseExecImm);
+	if (event == "wait_pass" && source == "pending_label") return static_cast<uint32_t>(LabelTraceKind::WaitPassPending);
+	if (event == "wait_pass" && source == "gpu_compare") return static_cast<uint32_t>(LabelTraceKind::WaitPassGpuCmp);
+	if (event == "wait_pass" && source == "backing") return static_cast<uint32_t>(LabelTraceKind::WaitPassBacking);
+	if (event == "wait_pass" && source == "writer_known") return static_cast<uint32_t>(LabelTraceKind::WaitPassWriter);
+	if (event == "execseq_blocked" && source == "exec-seq") return static_cast<uint32_t>(LabelTraceKind::ExecSeqBlocked);
+	if (event == "execseq_checked" && source == "exec-seq") return static_cast<uint32_t>(LabelTraceKind::ExecSeqChecked);
+	return static_cast<uint32_t>(LabelTraceKind::Unknown);
+}
+
+struct LabelTraceKey {
+	uint64_t address = 0;
+	uint64_t value   = 0;
+	uint32_t kind    = 0;
+	bool operator==(const LabelTraceKey& other) const {
+		return address == other.address && value == other.value && kind == other.kind;
+	}
+};
+
+struct LabelTraceKeyHash {
+	size_t operator()(const LabelTraceKey& key) const noexcept {
+		uint64_t hash = key.address + 0x9e3779b97f4a7c15ULL;
+		hash ^= key.value + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
+		hash ^= static_cast<uint64_t>(key.kind) + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
+		return static_cast<size_t>(hash);
+	}
+};
+
+struct LabelTraceThrottle {
+	uint64_t total = 0;
+};
+std::mutex                                   g_label_trace_mutex;
+std::unordered_map<LabelTraceKey, LabelTraceThrottle, LabelTraceKeyHash> g_label_trace;
+constexpr uint64_t                           LabelTraceSampleEvery = 64;
+constexpr uint64_t                           LabelTraceGlobalCap = 300'000;
+constexpr uint64_t                           LabelTraceGlobalSampleEvery = 1024;
+constexpr size_t                             LabelTraceMaxTracked = 262'144;
+// LABEL-FIX2: run-wide count of emitted [kyty-label-trace] lines (emission
+// candidates admitted by the per-key rule); see the cap rule above.
+std::atomic<uint64_t>                        g_label_trace_emitted {0};
+// LABEL-FIX1: always-on count of exec-seq passes blocked by P3 verification
+// (incremented whether or not the throttled line emits).
+std::atomic<uint64_t>                        g_label_execseq_blocked {0};
+// LABEL-FIX2 (MAJOR-1): always-on count of exec-seq passes that fell through
+// to legacy re-evaluation because the backing label was unreadable. Kept
+// distinct from g_label_execseq_blocked (which counts readable predicate
+// failures actually blocked); reported by LogLabelSummary.
+std::atomic<uint64_t>                        g_label_execseq_unreadable {0};
+std::mutex                                   g_label_execseq_blocked_mutex;
+std::unordered_map<uint64_t, SlowLabelWaitThrottle> g_label_execseq_blocked_waits;
+
+bool LabelTraceMayEmit(uint32_t kind, uint64_t address, uint64_t value, uint64_t* total_out) {
+	bool emit = false;
+	{
+		std::lock_guard lock(g_label_trace_mutex);
+		const LabelTraceKey key {address, value, kind};
+		auto              it = g_label_trace.find(key);
+		if (it == g_label_trace.end()) {
+			if (g_label_trace.size() >= LabelTraceMaxTracked) g_label_trace.clear();
+			it = g_label_trace.emplace(key, LabelTraceThrottle {}).first;
+		}
+		auto& throttle = it->second;
+		throttle.total++;
+		*total_out = throttle.total;
+		emit       = throttle.total == 1 || throttle.total % LabelTraceSampleEvery == 0;
+	}
+	if (!emit) return false;
+	// LABEL-FIX2: run-wide cap. The ticket counts admitted candidates, not
+	// raw events; beyond the cap only every 1024th candidate emits.
+	const uint64_t ticket = g_label_trace_emitted.fetch_add(1, std::memory_order_relaxed) + 1;
+	return ticket <= LabelTraceGlobalCap || ticket % LabelTraceGlobalSampleEvery == 0;
+}
+
+// LABEL-FIX1: same first-3-then-period shape as SlowLabelWaitMayEmit, on a
+// separate map so blocked-pass lines never consume slow-wait emits.
+bool LabelExecSeqBlockedMayEmit(uint64_t address, int64_t now_ns) {
+	std::lock_guard lock(g_label_execseq_blocked_mutex);
+	auto            it = g_label_execseq_blocked_waits.find(address);
+	if (it == g_label_execseq_blocked_waits.end()) {
+		if (g_label_execseq_blocked_waits.size() >= SlowLabelWaitMaxTracked) {
+			g_label_execseq_blocked_waits.clear();
+		}
+		it = g_label_execseq_blocked_waits.emplace(address, SlowLabelWaitThrottle {}).first;
+	}
+	auto& throttle = it->second;
+	if (throttle.emits >= SlowLabelWaitFirstEmits && now_ns - throttle.last_emit_ns < SlowLabelWaitPeriodNs) {
+		return false;
+	}
+	throttle.emits++;
+	throttle.last_emit_ns = now_ns;
+	return true;
+}
+
+// LABEL-FIX1 P3: throttled always-on line for an exec-seq pass blocked
+// because the backing label value did not satisfy the wait predicate.
+void LogLabelExecSeqBlocked(uint64_t address, uint64_t reference, uint64_t mask, uint32_t function,
+                            uint64_t observed, bool observed_valid, uint32_t queue, uint64_t exec_seq,
+                            uint64_t blocked_total) {
+	const auto now_ns = SlowLabelClockNs(std::chrono::steady_clock::now());
+	if (!LabelExecSeqBlockedMayEmit(address, now_ns)) return;
+	::Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-label] exec-pass-rejected addr=0x{:016x} func={} ref=0x{:016x} mask=0x{:016x} "
+	    "observed=0x{:016x} observed_valid={} queue={} exec_seq={} blocked_total={} result=blocked\n",
+	    address, function, reference, mask, observed, observed_valid ? 1 : 0, queue, exec_seq, blocked_total));
+}
+
+// LABEL-FIX1 P1(b/c): wait-release / exec-seq-check trace. submit is the
+// guest submission id where the calling thread owns it (command-processor
+// thread sites) and 0 where it does not (scheduler/execution-thread
+// SampleWait sites); tick is the dependency/label tick when known, else 0.
+// LABEL-FIX2 (MAJOR-2): throttled per (address, kind, reference); see
+// LabelTraceMayEmit. LABEL-FIX2 MINOR(b): exec_seq is an execution-sequence
+// threshold (not a tick); when non-zero it is appended as its own
+// exec_seq= token so the tick field is never overloaded with a sequence
+// value. All other sites pass 0 and keep the original line shape.
+void TraceLabelEvent(const char* event, const char* source, uint64_t address, uint64_t reference,
+                     uint64_t observed, bool observed_valid, uint32_t queue, uint64_t tick, uint64_t submit,
+                     uint64_t exec_seq, const char* result) {
+	if (!LabelTraceEnabled()) return;
+	uint64_t total = 0;
+	// LABEL-FIX2: execseq_checked's three results are decisive in different
+	// ways, so they throttle as distinct kinds (same address/ref may emit
+	// one first line each); every other event throttles by (event, source).
+	uint32_t kind = LabelTraceKindId(event, source);
+	if (std::string_view(event) == "execseq_checked") {
+		if (std::string_view(result) == "unreadable_fallthrough") {
+			kind = static_cast<uint32_t>(LabelTraceKind::ExecSeqCheckedUnread);
+		} else if (std::string_view(result) == "unchecked_legacy") {
+			kind = static_cast<uint32_t>(LabelTraceKind::ExecSeqCheckedLegacy);
+		}
+	}
+	if (!LabelTraceMayEmit(kind, address, reference, &total)) return;
+	auto line = fmt::format(
+	    "[kyty-label-trace] ev={} source={} addr=0x{:016x} ref=0x{:016x} observed=0x{:016x} "
+	    "observed_valid={} queue={} tick={} submit={} total={} result={}\n",
+	    event, source, address, reference, observed, observed_valid ? 1 : 0, queue, tick, submit, total,
+	    result);
+	if (exec_seq != 0) {
+		if (const auto pos = line.rfind(" result="); pos != std::string::npos) {
+			line.insert(pos, fmt::format(" exec_seq={}", exec_seq));
+		}
+	}
+	::Log::WriteToConsoleAndLog(line);
+}
+
+// LABEL-FIX1 P1(a): RELEASE_MEM label-write trace. route is cp (packet seen
+// by the command processor, sequence known), defer/gpu/immediate/drain
+// (write committed in ExecuteReleaseMem; submit/sequence not carried on
+// the execution-thread callback, so 0 there).
+// LABEL-FIX2 (MAJOR-2): throttled per (address, kind, written value).
+void TraceLabelRelease(const char* event, const char* route, uint64_t address, uint64_t value,
+                       uint32_t bytes, uint64_t tick, uint64_t submit, uint64_t sequence) {
+	if (!LabelTraceEnabled()) return;
+	uint64_t total = 0;
+	if (!LabelTraceMayEmit(LabelTraceKindId(event, route), address, value, &total)) return;
+	::Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-label-trace] ev={} route={} addr=0x{:016x} value=0x{:016x} bytes={} tick={} submit={} "
+	    "seq={} total={}\n",
+	    event, route, address, value, bytes, tick, submit, sequence, total));
+}
+
 void MaybeLogSlowLabelWait(const std::shared_ptr<Pm4Execution::WaitProbe>& probe, uint32_t queue,
                            Pm4Execution::WaitResult result) {
 	if (!probe->condition.wait || probe->slow_wait_started == std::chrono::steady_clock::time_point {}) return;
@@ -1645,6 +1883,9 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 #if defined(ANYPS5_KYTY)
 			probe->slow_wait_observed       = label->value;
 			probe->slow_wait_observed_valid = true;
+			TraceLabelEvent("wait_pass", "pending_label", address, reference, label->value, true, // LABEL-FIX1 P1(b)
+			                m_pipeline != nullptr ? m_pipeline->m_current_queue : 0, label->tick, 0, 0,
+			                "passed"); // LABEL-FIX2: exec_seq=0 (tick carries the pending-label tick)
 #endif
 			probe->result.store(Result::Passed, std::memory_order_release);
 			if (notifier != nullptr) notifier->NotifyLabelProgress();
@@ -1733,6 +1974,13 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 			output->Invalidate(0, sizeof(uint32_t));
 			uint32_t passed;
 			std::memcpy(&passed, output->Mapped().data(), sizeof(passed));
+#if defined(ANYPS5_KYTY)
+			if (passed != 0) { // LABEL-FIX1 P1(b): GPU-side compare pass; value stays on device, hence not sampled here.
+				TraceLabelEvent("wait_pass", "gpu_compare", probe->condition.address,
+				                probe->condition.reference, 0, false, 0, probe->dependency_tick, 0, 0,
+				                "passed"); // LABEL-FIX2: exec_seq=0
+			}
+#endif
 			if (!passed && probe->condition.wait) {
 				probe->host_retry = std::chrono::steady_clock::now() +
 				                    std::chrono::microseconds(ExternalLabelPollUs);
@@ -1763,6 +2011,13 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 	if (wait && !passed) {
 		probe->host_retry = std::chrono::steady_clock::now() + std::chrono::microseconds(ExternalLabelPollUs);
 	}
+#if defined(ANYPS5_KYTY)
+	if (passed && wait) { // LABEL-FIX1 P1(b): real-signal pass via the CPU backing copy.
+		TraceLabelEvent("wait_pass", "backing", address, reference, value, true,
+		                m_pipeline != nullptr ? m_pipeline->m_current_queue : 0, probe->dependency_tick, 0, 0,
+		                "passed"); // LABEL-FIX2: exec_seq=0 (tick carries the probe dependency tick)
+	}
+#endif
 	probe->result.store(passed ? Result::Passed : Result::Failed, std::memory_order_release);
 	if (notifier != nullptr) notifier->NotifyLabelProgress();
 }
@@ -1780,7 +2035,78 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 			return std::nullopt;
 		}
 #if defined(ANYPS5_KYTY)
-		MaybeLogSlowLabelWaitDone(probe, m_pipeline != nullptr ? m_pipeline->m_current_queue : 0, "exec_done");
+		// LABEL-FIX1 (P3): execution reaching the armed sequence is not, by
+		// itself, proof the label reached ref (6797 exec_done lines carried
+		// no sampled value). Unless KYTY_LABEL_EXECSEQ_VERIFY=0, re-read the
+		// backing value and require the wait's own predicate.
+		// LABEL-FIX2 MINOR(a): this read is a backing-copy read only
+		// (FindBackingPointer+CopyFromGuest, guarded by GuestRange::Valid,
+		// a non-null single backing pointer -- a split run has none -- and
+		// !MayFaultOnGpuRead). It is NOT the same read SampleWait performs:
+		// SampleWait takes the backing pointer only when the range is
+		// cached and not GPU-image-modified and otherwise copies directly
+		// from the guest VA (reinterpret_cast<const void*>(address)), and
+		// the arming read further below additionally requires no pending
+		// writer, no pending guest operations, and a not-GPU-modified
+		// region. Those omitted guards are exactly why a failed/absent
+		// backing read here proves nothing about the real signal.
+		// LABEL-FIX2 (MAJOR-1): readable-only blocking. Block ONLY when the
+		// backing value was readable AND fails the predicate: consume the
+		// armed sequence, leave the probe pending as Failed with the usual
+		// external-poll retry (the next CompareMemory entry then reaches
+		// SampleWait, whose pending-label/GPU-compare paths can still pass
+		// on a real signal the backing copy has not caught up with), and
+		// count+log throttled. When unreadable (invalid range / no backing
+		// pointer / may-fault), do NOT block: count in
+		// g_label_execseq_unreadable (always-on, distinct from the blocked
+		// counter), trace execseq_checked result=unreadable_fallthrough,
+		// and fall through to the unchanged legacy re-evaluation below
+		// exactly as HEAD did (probe reset + writer/publication/barrier
+		// logic preserved). Readable pass likewise falls through, with
+		// the sampled value recorded for the slow-wait done line.
+		// KYTY_LABEL_EXECSEQ_VERIFY=0 (or !wait) is untouched legacy.
+		const uint32_t queue         = m_pipeline != nullptr ? m_pipeline->m_current_queue : 0;
+		const uint64_t exec_sequence = probe->execution_sequence;
+		const bool     verify        = wait && LabelExecSeqVerifyEnabled();
+		bool           verified      = !verify;
+		bool           readable      = false;
+		uint64_t       observed      = 0;
+		if (verify && GuestRange {address, bytes}.Valid()) {
+			if (const auto* backing = LibKernel::Memory::FindBackingPointer(address, bytes);
+			    backing != nullptr && !LibKernel::Memory::MayFaultOnGpuRead(address, bytes)) {
+				CopyFromGuest(&observed, backing, bytes);
+				readable = true;
+				verified = TestWaitRegMemValue(observed, reference, mask, function);
+			}
+		}
+		if (verify && readable && !verified) { // LABEL-FIX2 MAJOR-1: the only blocking case
+			const uint64_t blocked_total =
+			    g_label_execseq_blocked.fetch_add(1, std::memory_order_relaxed) + 1;
+			probe->slow_wait_observed       = observed;
+			probe->slow_wait_observed_valid = true;
+			probe->execution_sequence = 0;
+			probe->result.store(Result::Failed, std::memory_order_release);
+			probe->host_retry = std::chrono::steady_clock::now() +
+			                    std::chrono::microseconds(ExternalLabelPollUs);
+			LogLabelExecSeqBlocked(address, reference, mask, function, observed, readable, queue,
+			                       exec_sequence, blocked_total);
+			TraceLabelEvent("execseq_blocked", "exec-seq", address, reference, observed, readable, queue, // LABEL-FIX1 P1(c)
+			                probe->dependency_tick, m_submit_id, 0, "blocked"); // LABEL-FIX2: exec_seq=0
+			SuspendPm4();
+			return std::nullopt;
+		}
+		const bool unreadable = verify && !readable; // LABEL-FIX2 MAJOR-1
+		if (unreadable) {
+			g_label_execseq_unreadable.fetch_add(1, std::memory_order_relaxed);
+		}
+		if (readable) {
+			probe->slow_wait_observed       = observed;
+			probe->slow_wait_observed_valid = true;
+		}
+		TraceLabelEvent("execseq_checked", "exec-seq", address, reference, observed, readable, queue, // LABEL-FIX1 P1(c): check passed (or legacy unchecked); release still goes through re-evaluation below.
+		                probe->dependency_tick, m_submit_id, 0, // LABEL-FIX2: exec_seq=0
+		                unreadable ? "unreadable_fallthrough" : (verify ? "value_ok" : "unchecked_legacy"));
+		MaybeLogSlowLabelWaitDone(probe, queue, "exec_done");
 #endif
 		probe.reset();
 	}
@@ -1843,6 +2169,13 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 					m_pipeline->NotifyLabelProgress();
 				}, {}, GuestMemoryEffects::Tracked, GpuCopyBarrier::None);
 				Common::FrameProfile::Count(Counter::CpWaitPoint);
+#if defined(ANYPS5_KYTY)
+				if (passed && wait) { // LABEL-FIX1 P1(b): known pending-write value satisfies the predicate.
+					TraceLabelEvent("wait_pass", "writer_known", address, reference, value, true,
+					                m_pipeline != nullptr ? m_pipeline->m_current_queue : 0, 0, m_submit_id, 0,
+					                "passed"); // LABEL-FIX2: exec_seq=0
+				}
+#endif
 				return passed;
 			}
 		} else if (count_instruction && wait) {
@@ -1863,6 +2196,16 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 				if (passed || !wait) {
 					if (ready) {
 						if (wait) Common::FrameProfile::Count(Counter::CpWaitHostReady);
+#if defined(ANYPS5_KYTY)
+						if (passed && wait) { // LABEL-FIX1 P1(b): backing value already satisfies the predicate and execution is ready.
+							// LABEL-FIX2 MINOR(b): tick is the real dependency tick; the
+							// untracked-guest-write threshold `required` is an execution
+							// sequence, reported as exec_seq= (not tick=).
+							TraceLabelEvent("wait_pass", "backing", address, reference, value, true,
+							                m_pipeline != nullptr ? m_pipeline->m_current_queue : 0,
+							                m_label_dependency_tick, m_submit_id, required, "passed");
+						}
+#endif
 						return passed;
 					}
 					if (wait && !ready) {
@@ -4184,6 +4527,19 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 			break;
 		default: break;
 	}
+#if defined(ANYPS5_KYTY)
+	// LABEL-FIX1 P1(a)/P2: the producer packet reached the command
+	// processor (submit/sequence recorded). data_sel 3 (clock) has no known
+	// value until execution and data_sel 5 (GDS) is not a scalar label
+	// write, so neither emits a submit line; committed-write lines for
+	// 1/2/3 are in ExecuteReleaseMem below.
+	if (data_sel == 1 || data_sel == 2) {
+		TraceLabelRelease("release_submit", "cp", destination,
+		                  data_sel == 1 ? uint64_t {static_cast<uint32_t>(data)} : data,
+		                  static_cast<uint32_t>(data_sel == 1 ? sizeof(uint32_t) : sizeof(uint64_t)), 0,
+		                  m_submit_id, sequence);
+	}
+#endif
 }
 
 #if defined(ANYPS5_KYTY)
@@ -4269,7 +4625,22 @@ void CommandProcessor::LogLabelSummary() {
 		addresses = stats.addresses.size();
 		stats.addresses.clear();
 	}
+	// LABEL-FIX2 (MAJOR-1): lifetime exec-seq P3 counters. Loaded (not
+	// taken) so blocked_total/unreadable_total keep the same lifetime
+	// semantics as the exec-pass-rejected lines; printed even when this
+	// window had no GPU-ordered/drained labels, since an unreadable
+	// fallthrough must stay observable with trace off.
+	const auto log_execseq_summary = [&] {
+		const auto blocked_total    = g_label_execseq_blocked.load(std::memory_order_relaxed);
+		const auto unreadable_total = g_label_execseq_unreadable.load(std::memory_order_relaxed);
+		if (blocked_total + unreadable_total != 0) {
+			::Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-label] execseq summary blocked_total={} unreadable_total={}\n", blocked_total,
+			    unreadable_total));
+		}
+	};
 	if (gpu_ordered + drains == 0) {
+		log_execseq_summary();
 		return;
 	}
 	::Log::WriteToConsoleAndLog(fmt::format(
@@ -4286,6 +4657,7 @@ void CommandProcessor::LogLabelSummary() {
 	    immediate, drains, gpu_ordered, reason(LabelOrder::Reason::NotDeferable), reason(LabelOrder::Reason::Clock),
 	    reason(LabelOrder::Reason::AroundOff), reason(LabelOrder::Reason::GpuLabelUnavailable), fmt::join(waits, "/"),
 	    static_cast<double>(drain_ns) / 1e6, fmt::join(wait_ms, "/")));
+	log_execseq_summary(); // LABEL-FIX2 (MAJOR-1)
 }
 
 bool CommandProcessor::LabelsAroundGpuWrites() {
@@ -4346,9 +4718,17 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 				if (data_sel == 1) {
 					const auto value = static_cast<uint32_t>(data);
 					m_renderer.WriteFromCompletion(address, &value, sizeof(value));
+#if defined(ANYPS5_KYTY)
+					TraceLabelRelease("release_exec", "defer", reinterpret_cast<uint64_t>(address), value, // LABEL-FIX1 P1(a)
+					                  sizeof(value), GetScheduler().CurrentTick(), 0, 0);
+#endif
 				} else {
 					const uint64_t value = data_sel == 3 ? Sync::ReadReferenceClock() : data;
 					m_renderer.WriteFromCompletion(address, &value, sizeof(value));
+#if defined(ANYPS5_KYTY)
+					TraceLabelRelease("release_exec", "defer", reinterpret_cast<uint64_t>(address), value, // LABEL-FIX1 P1(a)
+					                  sizeof(value), GetScheduler().CurrentTick(), 0, 0);
+#endif
 				}
 				g_deferred_labels.fetch_sub(1, std::memory_order_release);
 				if (publication) {
@@ -4375,6 +4755,11 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 			if (buffers.WriteGpuLabel(vaddr, payload, size)) {
 				g_label_stats.gpu_ordered.fetch_add(1, std::memory_order_relaxed);
 				NoteLabelAddress(vaddr);
+#if defined(ANYPS5_KYTY)
+				TraceLabelRelease("release_exec", "gpu", vaddr, // LABEL-FIX1 P1(a)
+				                  data_sel == 1 ? uint64_t {value32} : data, static_cast<uint32_t>(size),
+				                  GetScheduler().CurrentTick(), 0, 0);
+#endif
 				g_deferred_labels.fetch_add(1, std::memory_order_relaxed);
 				GetScheduler().DeferLabelWrite(
 				    [this, publication] {
@@ -4432,6 +4817,17 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 		}
 		default: EXIT("unknown release_mem data selector: %" PRIu32 "\n", data_sel);
 	}
+#if defined(ANYPS5_KYTY)
+	// LABEL-FIX1 P1(a): immediate/drain committed write (data_sel 3 already
+	// replaced by the clock read in the switch; data_sel 5 excluded above).
+	if (data_sel >= 1 && data_sel <= 3) {
+		TraceLabelRelease("release_exec", drained ? "drain" : "immediate",
+		                  reinterpret_cast<uint64_t>(address),
+		                  data_sel == 1 ? uint64_t {static_cast<uint32_t>(data)} : data,
+		                  static_cast<uint32_t>(data_sel == 1 ? sizeof(uint32_t) : sizeof(uint64_t)),
+		                  GetScheduler().CurrentTick(), 0, 0);
+	}
+#endif
 
 	if (interrupt) {
 		DeferEopInterrupt(interrupt_context_id);

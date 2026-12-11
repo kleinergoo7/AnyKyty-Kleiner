@@ -3158,6 +3158,35 @@ bool BufferCache::HasAuthoritativeGpuModified(uint64_t vaddr, uint64_t size) {
 	return m_gpu_modified_ranges.Intersects(vaddr, size);
 }
 
+// FB3C-P1: see bufferCache.h. Mirrors HasAuthoritativeGpuModified's lock;
+// WriteTicks::Latest returns UINT64_MAX for tick-unknown subranges, which
+// count as no evidence (skipped, never poisoned into the max).
+uint64_t BufferCache::LatestAuthoritativeGpuWriteTick(uint64_t vaddr, uint64_t size) { // FB3C-P1
+	if (size == 0 || !GuestRange {vaddr, size}.Valid()) return 0; // FB3C-P1
+	std::scoped_lock lock(m_readback_state_mutex); // FB3C-P1
+	uint64_t         latest = 0; // FB3C-P1
+	m_gpu_modified_ranges.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t end) { // FB3C-P1
+		const auto tick = m_write_ticks.Latest(begin, end); // FB3C-P1
+		if (tick != UINT64_MAX) latest = std::max(latest, tick); // FB3C-P1
+	}); // FB3C-P1
+	return latest; // FB3C-P1
+}
+
+// FB3C-P2: mirror of LatestAuthoritativeGpuWriteTick over the proven
+// domain (see bufferCache.h for the feed paths and tradeoff). Same lock,
+// same UINT64_MAX-skip (a subrange with gaps in proven coverage counts as
+// no evidence, never poisoned into the max), 0 = no proven evidence.
+uint64_t BufferCache::LatestProvenGpuWriteTick(uint64_t vaddr, uint64_t size) { // FB3C-P2
+	if (size == 0 || !GuestRange {vaddr, size}.Valid()) return 0; // FB3C-P2
+	std::scoped_lock lock(m_readback_state_mutex); // FB3C-P2
+	uint64_t         latest = 0; // FB3C-P2
+	m_gpu_modified_ranges.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t end) { // FB3C-P2
+		const auto tick = m_proven_write_ticks.Latest(begin, end); // FB3C-P2
+		if (tick != UINT64_MAX) latest = std::max(latest, tick); // FB3C-P2
+	}); // FB3C-P2
+	return latest; // FB3C-P2
+}
+
 void BufferCache::DrainFaultsOncePerTick() {
 	// F5b: drain once per NEW refault batch (ring advance), not once per
 	// tick: a refault landing after this tick's drain (same recording tick)
@@ -6063,6 +6092,26 @@ void BufferCache::ProcessWriteBuffer(FaultManager::PagesHandler&& handler) {
 		    for (const auto page: pages) {
 			    NoteGpuWrites(page, CACHING_PAGESIZE, HeapWriteSource::Shader);
 		    }
+		    // FB3C-P2 proven feed (a): every drained bitmap page witnessed a
+		    // real shader store (hardware-proven GPU write), so stamp the
+		    // proven domain for the whole page. Tick source: drain-time
+		    // m_scheduler.CurrentTick(), sampled once per drain batch --
+		    // it is >= the producing dispatch's tick, i.e. conservative-
+		    // fresh (a late drain makes an older write look fresher than
+		    // it was; acceptable because the bitmap bit itself proves the
+		    // write happened before this drain, and the freshness window
+		    // in the consumer gate is measured from here). Assign is a
+		    // leaf map update under m_readback_state_mutex, mirroring
+		    // CommitWriteTicks' locking of m_write_ticks. NOTE: this is
+		    // the ONLY place bitmap pages stamp proven ticks; NoteGpuWrites
+		    // itself (bind paths, heap windows) must never stamp them.
+		    { // FB3C-P2
+			    const auto proven_tick = m_scheduler.CurrentTick(); // FB3C-P2: drain-time tick
+			    std::lock_guard readback_lock(m_readback_state_mutex); // FB3C-P2
+			    for (const auto page: pages) { // FB3C-P2
+				    m_proven_write_ticks.Assign(page, page + CACHING_PAGESIZE, proven_tick); // FB3C-P2
+			    } // FB3C-P2
+		    } // FB3C-P2
 		    static std::atomic<int64_t> last_report {0};
 		    const auto                  now      = SteadyNs();
 		    const auto                  previous = last_report.load(std::memory_order_relaxed);
@@ -6148,6 +6197,24 @@ void BufferCache::NoteGpuWrites(uint64_t vaddr, uint64_t size, HeapWriteSource w
 		cursor = finish;
 	});
 	if (cursor < finish_all) written(cursor, finish_all, false, false);
+}
+
+void BufferCache::RegisterProvenGpuWrites(uint64_t vaddr, uint64_t size) { // COMPARE-FIX4
+	if (size == 0 || !GuestRange {vaddr, size}.Valid()) return; // COMPARE-FIX4: degrade, never EXIT (NoteGpuWrites below would)
+	NoteGpuWrites(vaddr, size, HeapWriteSource::Shader); // COMPARE-FIX4: epochs/hot-pages/mirror Use/pending tick/tracker-unless-CPU-dirty + authoritative for marked/non-resident/unrequested parts
+	std::lock_guard readback_lock(m_readback_state_mutex); // COMPARE-FIX4
+	if (m_gpu_modified_ranges.Add(vaddr, size)) { // COMPARE-FIX4: unconditional remainder (resident+requested+CPU-dirty), cf. ObtainSynchronizedRange:3703
+		NoteGpuModifiedChange(vaddr, size, true); // COMPARE-FIX4
+	}
+	// FB3C-P2 proven feed (b): the caller proved execution by fence-wait
+	// (see header), so stamp the proven domain for the exact range,
+	// unconditionally (even when the authoritative Add above was a no-op
+	// because bind registration already added it -- the proof is new).
+	// Tick source: registration-time m_scheduler.CurrentTick(), i.e.
+	// post-fence (>= the producing dispatch's tick, conservative-fresh
+	// exactly as in the bitmap-drain feed). Assign under the same
+	// m_readback_state_mutex hold as the Add, leaf map update only.
+	m_proven_write_ticks.Assign(vaddr, vaddr + size, m_scheduler.CurrentTick()); // FB3C-P2
 }
 
 void BufferCache::RecordUploadBatch() {

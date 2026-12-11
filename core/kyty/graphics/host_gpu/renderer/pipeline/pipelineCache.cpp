@@ -5469,6 +5469,23 @@ std::vector<std::pair<uint64_t, uint64_t>> PipelineCache::SkippedProducerKeysInt
 	return keys;
 }
 
+// FB3C-P1: see pipelineCache.h. Same early returns / lock / prune path as
+// SkippedProducerIntersects; answers registry emptiness only.
+bool PipelineCache::HasLiveSkippedProducers() { // FB3C-P1
+	if (!DepBlockEnabled()) return false; // FB3C-P1
+	const uint64_t frame_key = BeginSyncFrameWait(std::chrono::steady_clock::now()).frame_key; // FB3C-P1
+	if (frame_key == 0) return false; // FB3C-P1
+	bool                   live = false; // FB3C-P1
+	std::vector<uint64_t> capped; // FB3C-P1
+	{ // FB3C-P1
+		std::scoped_lock lock(m_sync_budget_mutex); // FB3C-P1
+		capped = PruneSkippedProducersLocked(frame_key); // FB3C-P1
+		live   = !m_skipped_producer_ranges.empty(); // FB3C-P1
+	} // FB3C-P1
+	LogSkippedProducerCapExpiry(capped, SkippedProducerMaxFlips); // FB3C-P1
+	return live; // FB3C-P1
+}
+
 // ---------------------------------------------------------------------
 // DEFER-EXEC deferred-producer queue (see pipelineCache.h). Queue state
 // is guarded by m_sync_budget_mutex, mirroring the Workstream-B registry

@@ -1102,7 +1102,8 @@ struct L3ShadowState {
     std::atomic<std::uint64_t> consumed {0};
     std::atomic<std::uint64_t> stale_dropped {0};  // TOKEN-FIX-6792: head drops via DropHeadIfSeq (not consumed-as-matched)
     std::atomic<std::uint64_t> scan_matched {0};  // TOKEN-SCANPOP: scan-pop consumes (subset of consumed)
-    std::atomic<std::uint64_t> evicted_unstamped {0};  // TOKEN-FIX8: mint-full evictions of oldest unstamped live tokens (stamped never evicted)
+    std::atomic<std::uint64_t> evicted_unstamped {0};  // TOKEN-FIX8: mint-full evictions of oldest unstamped live tokens
+    std::atomic<std::uint64_t> evicted_stamped_stale {0};  // TOKEN-FIX9: mint-full evictions of a STALE stamped ring head (serial age > kL3StampedStaleSerialHorizon; fresh stamped tokens never evicted)
     // Phase-2 prep (section 11). suppress_applied is NEVER incremented by
     // this workstream (excision deferred to main; the guest span is always
     // submitted untouched) and exists so summaries/logs state it explicitly.
@@ -1206,6 +1207,26 @@ L3AckLookupResult L3ShadowAckLookupLocked(std::uint64_t serial, std::uint32_t or
 // first-mint call site in L3ShadowRecordToken can reuse the same path.
 void L3ShadowLogTokenCounters();
 
+// TOKEN-FIX9: stamped-head staleness horizon, in submit_serial units (the
+// token records submit_serial at stamp time but no stamp tick, so serial
+// age is the available clock; BuilderTrace().serial is that same counter).
+// Justification from measured CP lag: run 6797 submit->classify lagged 524
+// ticks (~59 serials at the early ~8.9 ticks/serial rate); run 6798's CP
+// submit-scan lagged the builder by at most ~101 submits (dispatches for
+// submission 4569 discovered while builder serials reached 4670). 1024 is
+// ~10x that worst observed lag, yet << RingSlots (4096) and << the 3829-
+// submit walk-no-rows gap, so a stuck stamped head ages out in-run and
+// mint progress resumes; an 8192 horizon would exceed the whole 6798 run
+// (death at serial 4670, head stamped at 506-619) and never fire.
+// TOKEN-FIX9-REVIEW caveat: CP classify lag in serial units has NO hard
+// upper bound (builder can outrun CP >1024 submits; 6797 heads aged
+// >=3852 serials legitimately while dead). False eviction is therefore
+// possible in theory; impact today is telemetry/suppression-candidate
+// loss only (drain log-only, guest span untouched). Revisit horizon
+// basis (stamp-tick vs CP progress) before excision relies on tokens;
+// monitor evicted_stamped_stale vs consumed/token_gone per run.
+inline constexpr std::uint64_t kL3StampedStaleSerialHorizon = 1024;  // TOKEN-FIX9
+
 // TOKEN-SCANPOP: tombstone advancement. A scan-consumed token below the
 // head is tombstoned in place (slot cleared to L3ShadowToken{}, i.e.
 // builder_seq == 0 is the dead marker; see L3ShadowConsumeMatchingToken);
@@ -1267,8 +1288,9 @@ void L3ShadowRecordToken(const std::uint32_t* packet, std::uint64_t caller_retur
         // TOKEN-FIX8: mint-full unstamped eviction. Under this same
         // try_lock hold (bounded scan over the live span, span <=
         // RingSlots), tombstone the OLDEST live unstamped token
-        // (builder_seq != 0 && stamped == 0; stamped tokens are skipped,
-        // never evicted here) exactly like scan-pop tombstones (slot
+        // (builder_seq != 0 && stamped == 0; stamped tokens are skipped
+        // by this scan -- TOKEN-FIX9 may still tombstone a stale stamped
+        // HEAD below) exactly like scan-pop tombstones (slot
         // cleared to L3ShadowToken{}: builder_seq == 0 dead marker,
         // packet_addr cleared, so L3ShadowStampToken's seq==0 guard and
         // all later scans skip it). Then re-check capacity: only a
@@ -1279,12 +1301,13 @@ void L3ShadowRecordToken(const std::uint32_t* packet, std::uint64_t caller_retur
         // ring_head % RingSlots == ring_tail % RingSlots, so appending
         // without room would overwrite the head token. If still full
         // (all live tokens stamped, or the eviction was interior),
-        // drop the new token as before (dropped++).
+        // TOKEN-FIX9 first tries the stale stamped head, then drops the
+        // new token as before (dropped++).
         bool evicted = false;  // TOKEN-FIX8
         for (std::uint64_t index = state.ring_tail, scanned = 0;  // TOKEN-FIX8
              index < state.ring_head && scanned < L3ShadowState::RingSlots; ++index, ++scanned) {  // TOKEN-FIX8: scan bounded to ring size
             auto& queued = state.ring[index % L3ShadowState::RingSlots];  // TOKEN-FIX8
-            if (queued.builder_seq != 0 && queued.stamped == 0) {  // TOKEN-FIX8: stamped tokens NEVER evicted here
+            if (queued.builder_seq != 0 && queued.stamped == 0) {  // TOKEN-FIX8: stamped tokens skipped by this scan (TOKEN-FIX9 head-only stale exception below)
                 queued = L3ShadowToken{};  // TOKEN-FIX8: tombstone (builder_seq == 0 dead marker, as in scan-pop)
                 evicted = true;  // TOKEN-FIX8
                 break;  // TOKEN-FIX8: oldest unstamped only
@@ -1293,6 +1316,29 @@ void L3ShadowRecordToken(const std::uint32_t* packet, std::uint64_t caller_retur
         if (evicted) {  // TOKEN-FIX8
             state.evicted_unstamped.fetch_add(1, std::memory_order_relaxed);  // TOKEN-FIX8
             L3ShadowAdvanceTailLocked(state);  // TOKEN-FIX8: reclaim head slot(s) iff the tombstone run reaches the head
+        }
+        if (state.ring_head - state.ring_tail >= L3ShadowState::RingSlots) {  // TOKEN-FIX9: admission still impossible (eviction interior or none found)
+            // TOKEN-FIX9: head-of-line progress. An unstamped eviction
+            // behind a stamped head frees no span (6798: 114 stamped at
+            // the head never drain because only the never-dispatched 817d
+            // ENC block consumes them, evicted_unstamped saturated at
+            // 4096-114 and every later mint dropped). If the live head is
+            // stamped and stale (serial age beyond the horizon above --
+            // the CP had ~10x its worst observed lag to reach it and did
+            // not), tombstone the head only, freeing exactly one slot;
+            // repeated mints walk successive stale heads one at a time.
+            // Fresh stamped heads are never touched. O(1): after
+            // AdvanceTailLocked the head slot is ring_tail itself.
+            L3ShadowAdvanceTailLocked(state);  // TOKEN-FIX9: head is live (or ring empty, excluded by the full check)
+            auto& head = state.ring[state.ring_tail % L3ShadowState::RingSlots];  // TOKEN-FIX9
+            const std::uint64_t now_serial = BuilderTrace().serial.load(std::memory_order_relaxed);  // TOKEN-FIX9: latest allocated submit serial
+            if (head.builder_seq != 0 && head.stamped != 0 && head.submit_serial != 0 &&  // TOKEN-FIX9
+                now_serial > head.submit_serial &&  // TOKEN-FIX9: monotonic, guards unsigned wrap
+                now_serial - head.submit_serial > kL3StampedStaleSerialHorizon) {  // TOKEN-FIX9: strictly beyond horizon
+                head = L3ShadowToken{};  // TOKEN-FIX9: tombstone (builder_seq == 0 dead marker, as in scan-pop/unstamped eviction)
+                state.evicted_stamped_stale.fetch_add(1, std::memory_order_relaxed);  // TOKEN-FIX9
+                L3ShadowAdvanceTailLocked(state);  // TOKEN-FIX9: reclaim the freed head slot
+            }
         }
         if (state.ring_head - state.ring_tail >= L3ShadowState::RingSlots) {  // TOKEN-FIX8: capacity re-check under the same hold
             state.dropped.fetch_add(1, std::memory_order_relaxed);
@@ -1630,7 +1676,7 @@ void L3SuppressLogSummary() {
                  "ack_kind1_only=%llu ack_identity_mismatch=%llu ack_present_token_gone=%llu ack_evicted=%llu "
                  "minted=%llu dropped=%llu addr_vs_expected_mismatch=%llu rejected_addr=%llu "
                  "ra_vs_expected_mismatch=%llu rejected_ra=%llu unresolved=%llu stamped=%llu consumed=%llu "
-                 "stale_dropped=%llu scan_matched=%llu candidates_overflow=%llu evicted_unstamped=%llu excision=deferred\n",  // TOKEN-FIX-6792; TOKEN-FIX8: evicted_unstamped appended
+                 "stale_dropped=%llu scan_matched=%llu candidates_overflow=%llu evicted_unstamped=%llu evicted_stamped_stale=%llu excision=deferred\n",  // TOKEN-FIX-6792; TOKEN-FIX8: evicted_unstamped appended; TOKEN-FIX9: evicted_stamped_stale appended
                  static_cast<unsigned long long>(state.suppress_would.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.suppress_applied.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(fallbacks),
@@ -1657,7 +1703,8 @@ void L3SuppressLogSummary() {
                  static_cast<unsigned long long>(state.stale_dropped.load(std::memory_order_relaxed)),  // TOKEN-FIX-6792
                  static_cast<unsigned long long>(state.scan_matched.load(std::memory_order_relaxed)),  // TOKEN-SCANPOP
                  static_cast<unsigned long long>(state.suppress_candidates_overflow.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(state.evicted_unstamped.load(std::memory_order_relaxed)));  // TOKEN-FIX8
+                 static_cast<unsigned long long>(state.evicted_unstamped.load(std::memory_order_relaxed)),  // TOKEN-FIX8
+                 static_cast<unsigned long long>(state.evicted_stamped_stale.load(std::memory_order_relaxed)));  // TOKEN-FIX9
     std::fflush(stderr);
 }
 
@@ -1706,7 +1753,7 @@ void L3ShadowLogTokenCounters() {
                  "ra_vs_expected_mismatch=%llu rejected_ra=%llu unresolved=%llu "
                  "stamped=%llu consumed=%llu stale_dropped=%llu scan_matched=%llu queue_depth=%llu ack_evicted=%llu ack_kind1_only=%llu "  // TOKEN-FIX-6792
                  "ack_identity_mismatch=%llu ack_present_token_gone=%llu candidates_overflow=%llu "
-                 "would_suppress=%llu evicted_unstamped=%llu suppressed=0\n",  // TOKEN-FIX8: evicted_unstamped appended
+                 "would_suppress=%llu evicted_unstamped=%llu evicted_stamped_stale=%llu suppressed=0\n",  // TOKEN-FIX8: evicted_unstamped appended; TOKEN-FIX9: evicted_stamped_stale appended
                  static_cast<unsigned long long>(state.minted.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.dropped.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.addr_vs_expected_mismatch.load(std::memory_order_relaxed)),
@@ -1725,7 +1772,8 @@ void L3ShadowLogTokenCounters() {
                  static_cast<unsigned long long>(state.suppress_fb_ack_present_token_gone.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.suppress_candidates_overflow.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.suppress_would.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(state.evicted_unstamped.load(std::memory_order_relaxed)));  // TOKEN-FIX8
+                 static_cast<unsigned long long>(state.evicted_unstamped.load(std::memory_order_relaxed)),  // TOKEN-FIX8
+                 static_cast<unsigned long long>(state.evicted_stamped_stale.load(std::memory_order_relaxed)));  // TOKEN-FIX9
     std::fflush(stderr);
 }
 
@@ -2311,6 +2359,21 @@ struct BuilderTraceWalk {
     }
 };
 
+// TOKEN-FIX9 (6798 walk-no-rows, serials 620-4448 absent from
+// builder-trace): no walk change. The serial is allocated below BEFORE
+// Walk() (and after the enabled/file gates), so the gap serials entered
+// this function and ran the walk; a per-submit Flush() drains the trace
+// ring, so gap-wide Push drops would need >65536 rows in a single submit
+// (largest observed mega: 18732). Zero rows therefore means these submits
+// presented no exact-shape dispatch packet to the walk before a stop
+// guard -- consistent with dispatch-less rewind/sync submits while the
+// Cb builder kept minting into an under-construction buffer later
+// submitted as the mega serials (mint is at packet-write time, not
+// submit time; minted growth in the gap does not imply dispatched
+// submits). A stop-before-first-dispatch variant cannot be excluded
+// from the trace alone (no first-packet words are logged here); the
+// discriminating evidence is the tap file's per-submit words. Ring
+// progress is fixed independently in L3ShadowRecordToken (TOKEN-FIX9).
 std::vector<L3StampedCandidate> TraceBuilderDispatches(const Packet& descriptor, std::uint32_t queue) {  // TOKEN-FIX5: queue threaded from SubmitDescriptor
     std::vector<L3StampedCandidate> candidates;
     if (!BuilderTraceEnabled() || descriptor.addr == nullptr || descriptor.dw_num == 0) return candidates;

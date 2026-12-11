@@ -1003,6 +1003,11 @@ public:
 	// consumer captures (renderCompute.cpp).
 	[[nodiscard]] std::vector<std::pair<uint64_t, uint64_t>> SkippedProducerKeysIntersecting(
 	                                            std::span<const std::pair<uint64_t, uint64_t>> ranges);
+	// FB3C-P1: read-only query -- is the skipped-producer registry non-empty
+	// after the usual lazy prune? Freshness-positive release for
+	// DispatchIndirectThreads arms only in this dep-starved regime; an
+	// empty registry keeps the legacy non-intersection release.
+	[[nodiscard]] bool                         HasLiveSkippedProducers(); // FB3C-P1
 	// Wider window (in guest flips) for cross-frame staleness: a producer
 	// skipped in flip F leaves its output buffer unwritten for F..F+n, and
 	// consumers in those flips still read garbage (Class R 673b/673c).

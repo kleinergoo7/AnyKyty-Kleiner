@@ -1410,3 +1410,85 @@ unchanged.
     fb3c device-side corruption class + frozen scene; 900 s gate +
     gameplay/G1 still NOT achieved.
 
+
+## 21. Systematic decompilation / RE workstream (2026-12-11)
+
+A dedicated reverse-engineering workstream now runs alongside wave
+integration, converting guest-code ground truth into correctness fixes
+and genuine L3 implementations. It is implementation-coupled: every
+finding lands as code, env-gated instrumentation, or a
+rejected-with-evidence entry in the same wave. No research-only output.
+
+### Tooling and storage
+- Ghidra Headless (primary decompilation/structure recovery/call-graph
+  batch analysis), radare2 (fast xref/instruction/signature sweeps),
+  Capstone (scripted fingerprinting), GDB (runtime verification: the
+  relinked executable runs guest CPU code natively, so guest functions
+  are inspected directly where mappings permit — pattern-verified
+  breakpoint sites, load-base deltas — combined with host-side
+  instrumentation).
+- All proprietary artifacts (flat images, Ghidra projects, decompiled
+  pseudocode, RE database, gdb plans) live in persistent private
+  storage outside the public repository. Public commits contain only
+  independently implemented compatibility code and publication-safe
+  behavioral documentation.
+- Persistent private RE database: function identities, masked
+  signatures, call-graph neighborhoods, inferred structures, argument
+  contracts, confidence levels, verification tiers (static ->
+  decompiled -> runtime-corroborated -> instrumented), and links to
+  implementing commits. Seeded from PLT maps and prior trace
+  attribution; RE1/RE4 findings merged idempotently.
+
+### Version-aware identification
+Functions are identified by normalized masked signatures plus
+call-graph relationships and constants, never by hardcoded return
+addresses alone (addresses are build-scoped hints). This is a direct
+lesson of the stale-RA stamp failure (TOKEN-FIX7): two translator
+generations coexist in the image, and a 24-byte prologue is shared
+between different routines, so fingerprints must be masked and
+neighborhood-aware. Per-VA dump<->runtime equivalence is verified by
+pattern match before any address is trusted.
+
+### Work packages (parallel, disjoint ownership; main integrates)
+- RE0 tooling/images/database/GDB helpers. Complete; main-exe Ghidra
+  analysis runs serialized against GPU runs.
+- RE1 frame scheduling + completion signaling: reconstructed the
+  RELEASE_MEM/WAIT_REG_MEM label chain (slots stride 0x40, seven
+  compute pipes); stalls are producer-losing races (slot sits at
+  ref-1; drifting ref per run), plus a verified host defect
+  (execution-sequence releases without backing-value verification).
+  Landed as LABEL-FIX1/2 (value-verified release + per-ref trace).
+- RE4 enclosing routines (prefix-scan/visibility/argsgen): located
+  both translator generations with masked fingerprints; contracts
+  corroborate native modules and the VIS ident correction.
+- FB3C-ARGS provenance: the fatal 6798 dispatch released by
+  range-set drift onto an unwritten allocation interior (coherent
+  segment-directory contents, no logged producer write).
+- FB3C-P1/P2/P3 freshness-positive dep release for
+  indirect-threads dispatches: execution-proven write-tick domain
+  (bitmap-drain + fence-proven registrations only; bind-time stamps
+  cannot manufacture evidence), gate-range snapshot, and a
+  replay-confirmed arm with retained-record guards mirroring the
+  replay pass.
+- RE2 watchdog/abort callers, RE3 GPU job scheduling/deps, RE5
+  AGC/descriptor/geometry/render-pass ground truth, RE6 settings /
+  resolution / expensive-feature reductions for RX 580 follow in
+  wave order.
+
+### RE gates
+- RE-G1 database seeded + fingerprints recorded (done).
+- RE-G2 signaling chain identified + instrumented (6799 trace run).
+- RE-G3 first decompile-driven correctness fix validated live
+  (freshness-positive release / label verification).
+- RE-G4 enclosing-routine contracts complete for all targeted L3
+  modules (argsgen draw-slot writer remains runtime-watchpoint-only).
+
+### Standing rules
+- No decompiled code, dump contents, or session VAs in public commits;
+  behavioral contracts and independently written code only.
+- Runtime verification (GDB + host instrumentation) outranks static
+  inference; disagreements are recorded as findings.
+- RE findings that touch shared infrastructure (bufferCache ticks,
+  dep-block gates) go through the same review + A/B env discipline as
+  all other waves. Existing safeguards (evidence gates, sanity-skip
+  over clamp, ring-timeout stop rule) remain in force.

@@ -379,11 +379,26 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 					}
 				}
 			}
+			// COMPARE-FIX5: dep decline FIRST (mirrors thin-resolved site):
+			// a dep-declined dispatch must never reach TryPrefixScanAtDispatchSite
+			// (which posts sampled shadow compare / may register proven writes
+			// via CompareSyncDownload) and never CommitThinDispatch.
+			if (!dep_ranges.empty() &&
+			    m_context.GetPipelineCache().SkippedProducerIntersects(dep_ranges)) { // COMPARE-FIX5
+				static std::atomic<uint32_t> thin_bound_dep_logged {0};
+				if (thin_bound_dep_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+					LOGF("GPU: declined thin-bound dispatch shader 0x%016llx (dependency-blocked: "
+					     "producer skipped)\n",
+					     static_cast<unsigned long long>(thin_hash));
+				}
+				Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
+				                      thin_hash);
+				return false;
+			}
 			// L3-SCAN4: 817d shadow/replacement at the thin-bound site
 			// (thin replay bypasses the DispatchDirect record lambda).
-			// Direct dispatches are exempt from dep-blocking (B3), so
-			// this runs before the SkippedProducerIntersects decline
-			// below; the shared site still gates on the op-ts suspect
+			// COMPARE-FIX5: runs only after the dep decline above; the
+			// shared site still gates on the op-ts suspect
 			// window, and replacement additionally requires nonzero
 			// builder RA (origins captured; hash AND builder_ra != 0);
 			// TOKEN-FIX7. Shadow needs no RA. On
@@ -442,18 +457,6 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 					op->m_served             = true;
 					return true;
 				}
-			}
-			if (!dep_ranges.empty() &&
-			    m_context.GetPipelineCache().SkippedProducerIntersects(dep_ranges)) {
-				static std::atomic<uint32_t> thin_bound_dep_logged {0};
-				if (thin_bound_dep_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-					LOGF("GPU: declined thin-bound dispatch shader 0x%016llx (dependency-blocked: "
-					     "producer skipped)\n",
-					     static_cast<unsigned long long>(thin_hash));
-				}
-				Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
-				                      thin_hash);
-				return false;
 			}
 		}
 		CommitThinDispatch(buffer, bound, cs_regs, group_counts, args_addr, cpu_args, indirect_args,

@@ -1646,6 +1646,59 @@ static std::span<const std::pair<uint64_t, uint64_t>> ConsumerRangesOf(RenderCon
 // executes, reads the store for replay, or calls NoteProducerReplayed.
 // Gates are exact-"1" env strings, cached like other in-file gates; when
 // off, call sites skip before any copy and behavior is unchanged.
+// FB3C-P1: freshness-positive dep release for DispatchIndirectThreads.
+// KYTY_FB3C_FRESHNESS_RELEASE (default 1; exactly "0" = legacy
+// non-intersection/drift release). Window in scheduler ticks over which a
+// committed authoritative GPU-write tick counts as writer evidence;
+// KYTY_FB3C_FRESHNESS_WINDOW_TICKS overrides (clamped 1..2^20).
+// FB3C-P2: evidence is now the EXECUTION-PROVEN tick domain only
+// (LatestProvenGpuWriteTick: bitmap-drain / fence-proven registrations);
+// "committed authoritative" ticks are kept queryable in BufferCache but
+// no longer release this gate -- bind-time noting manufactures them.
+static bool Fb3cFreshnessReleaseEnabled() { // FB3C-P1
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_FB3C_FRESHNESS_RELEASE"); // FB3C-P1
+		return value == nullptr || std::strcmp(value, "0") != 0; // FB3C-P1
+	}(); // FB3C-P1
+	return enabled; // FB3C-P1
+} // FB3C-P1
+
+static uint64_t Fb3cFreshnessWindowTicks() { // FB3C-P1
+	static const uint64_t window = [] {
+		const char* value = std::getenv("KYTY_FB3C_FRESHNESS_WINDOW_TICKS"); // FB3C-P1
+		if (value == nullptr || value[0] == '\0') return uint64_t {4096}; // FB3C-P1
+		// FB3C-P3 (MINOR-3): skip leading ASCII whitespace -- strtoull
+		// skips it too, so "  -1" parsed (wrapped) while value[0]==' '
+		// defeated the '-' reject below and clamped to the 2^20 max.
+		const char* fb3c_value_begin = value; // FB3C-P3
+		while (*fb3c_value_begin == ' ' || *fb3c_value_begin == '\t' || // FB3C-P3
+		       *fb3c_value_begin == '\n' || *fb3c_value_begin == '\v' || // FB3C-P3
+		       *fb3c_value_begin == '\f' || *fb3c_value_begin == '\r') { // FB3C-P3
+			++fb3c_value_begin; // FB3C-P3
+		} // FB3C-P3
+		char*               end    = nullptr; // FB3C-P1
+		const auto          parsed = std::strtoull(value, &end, 10); // FB3C-P1
+		// FB3C-P2 (MINOR env): reject negatives explicitly (strtoull("-1")
+		// wraps to UINT64_MAX and would silently clamp to the 2^20 max)
+		// and log-and-default on any garbage, mirroring the in-file
+		// DeferredReplay* parsers below (~:1705) and the '-' reject in
+		// PipelineCache::DeferredDrainBudget (pipelineCache.cpp:5543).
+		// parsed==0 also defaults (a zero window would block every
+		// non-dep-blocked dispatch under a live registry).
+		// FB3C-P3 (MINOR-3): '-' and empty-after-skip are tested at the
+		// whitespace-skipped begin (empty-after-skip = garbage -> the
+		// same log-and-default, not the silent empty-string return).
+		if (end == value || *end != '\0' || *fb3c_value_begin == '-' || // FB3C-P2; FB3C-P3 (MINOR-3)
+		    *fb3c_value_begin == '\0' || parsed == 0) { // FB3C-P3 (MINOR-3)
+			LOGF("[fb3c-freshness] ignoring invalid KYTY_FB3C_FRESHNESS_WINDOW_TICKS=%s (expected 1..1048576), using 4096\n", // FB3C-P2
+			     value); // FB3C-P2
+			return uint64_t {4096}; // FB3C-P2
+		} // FB3C-P2
+		return std::min<uint64_t>(std::max<uint64_t>(parsed, 1), uint64_t {1} << 20u); // FB3C-P1 (clamp kept, FB3C-P2)
+	}(); // FB3C-P1
+	return window; // FB3C-P1
+} // FB3C-P1
+
 static bool DeferredReplayEnabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_DEFERRED_REPLAY");
@@ -1784,6 +1837,7 @@ struct DeferredReplayCounters {
 	std::atomic<uint64_t> requeued {0};
 	std::atomic<uint64_t> expired {0};
 	std::atomic<uint64_t> orphaned {0};
+	std::atomic<uint64_t> tainted {0}; // DEFER-PASS-FIX2 (MAJOR-3): recorded producer executions with inputs_tainted (confirmation suppressed post-tail)
 	std::atomic<uint64_t> live_match_dropped {0};
 	// DEFER-REPLAY3 outcome counters (consumer execution).
 	std::atomic<uint64_t> consumer_replayed {0};
@@ -2429,11 +2483,36 @@ static void PostShadowCompare(CommandScheduler& scheduler, Common::UniqueFunctio
 // a write path that neither binds written nor arms the write bitmap
 // (unproven BDA reach) still yields no copies -> compare-failed, never a
 // false ok, because ok requires this download to return true.
+// COMPARE-FIX4 root cause (run 6798: argsgen hi tracked=0 tracked_pre=0
+// drained=1) + fix: descriptor-SSBO outputs (argsgen lo/hi classified
+// written-only) are registered at BIND time (ObtainSynchronizedRange,
+// bufferCache.cpp:3703) BEFORE the hooks' ident downloads
+// (DownloadMemorySync(srt_s4,48)/flag-ptr downloads Subtract whole
+// TRACKER_PAGE_SIZE page runs, regionManager.h ForEachModifiedRange +
+// CollectDownloadCopies Subtract) and before sequential compare downloads
+// in the same lambda (argsgen lo before hi; VIS merged +152 before
+// count +148) -- a same-page earlier download consumes the later range's
+// tracking and nothing re-adds it (SSBO stores set no write-bitmap bit;
+// BDA/flat qword-loaded stores (prefix B_pre/B_scan, fb3c records) are
+// registered only via user-data DMA windows or an armed bitmap, neither
+// of which covers qword-loaded pointers / non-DMA shaders). Fix: after
+// Wait(tick) has PROVEN execution (and after the bitmap drain, so bitmap
+// registration wins where it exists) and only if still untracked,
+// RegisterProvenGpuWrites re-registers exactly [addr,size) -- the
+// dispatch output range the site itself verified. Deferred/no-drain
+// paths never register (tick guard inherited from the drain block).
+// COMPARE-FIX5: registration is only for ranges the corresponding guest
+// dispatch WRITES (shadow-compare output ranges), never for read-only
+// inputs. allow_register=false (staged argsgen mismatch diagnostics:
+// counters/flag words the dispatch only reads) restores exact
+// COMPARE-FIX3 behaviour (Wait+drain+download, no registration,
+// forced=0 in the log). Default true preserves all other call sites.
 static bool CompareSyncDownload(BufferCache& cache, CommandScheduler& scheduler, uint64_t addr, uint64_t size,
-                                uint64_t tick) { // COMPARE-FIX2
+                                uint64_t tick, bool allow_register = true) { // COMPARE-FIX2 // COMPARE-FIX5: allow_register
 	const bool deferred = CommandScheduler::InDeferredOperation(); // COMPARE-FIX2
 	bool       drained  = false; // COMPARE-FIX2: diagnostic only (sampled below before the download subtracts tracking)
 	bool       tracked_pre = false; // COMPARE-FIX3 (a): pre-drain sample; stays false when unsampled (deferred/no-drain degrade paths below)
+	bool       forced      = false; // COMPARE-FIX4: RegisterProvenGpuWrites attempted (drained+untracked only; never deferred/no-drain)
 	if (!deferred && scheduler.Active() && scheduler.Recording() && // COMPARE-FIX3 (c): Recording() conjunct, GC guard shape (renderContext.cpp:1798); tick<=CurrentTick keeps Wait off its EXIT_IF (commandScheduler.cpp:402)
 	    tick <= scheduler.CurrentTick()) { // COMPARE-FIX3 (c): any guard conjunct failing falls through to the bare download (deferred degrade path)
 		scheduler.Wait(tick);              // COMPARE-FIX2: submit+wait the guest segment (now Recording()-guarded, COMPARE-FIX3 (c))
@@ -2449,24 +2528,33 @@ static bool CompareSyncDownload(BufferCache& cache, CommandScheduler& scheduler,
 		scheduler.Wait(scheduler.CurrentTick());                          // COMPARE-FIX2: submit+wait the scan segment
 		scheduler.PopPendingOperations();                                 // COMPARE-FIX2: run scans inline (GC precedent)
 		drained = true;                                                  // COMPARE-FIX2
+		// COMPARE-FIX4: Wait(tick) above is the proof of execution (void Wait: returns only after the tick segment is submitted+waited, commandScheduler.cpp:401-412; tick<=CurrentTick guard above keeps it off its EXIT_IF). Register ONLY here -- inside the drained block, after the bitmap drain -- and ONLY if still untracked, so bitmap/bind registration wins where it exists and deferred/no-drain degrade paths keep pre-existing semantics.
+		if (allow_register && !cache.HasAuthoritativeGpuModified(addr, size)) { // COMPARE-FIX4 // COMPARE-FIX5: allow_register gate (false = COMPARE-FIX3, forced stays 0)
+			cache.RegisterProvenGpuWrites(addr, size);       // COMPARE-FIX4: exact compare range only
+			forced = true;                                   // COMPARE-FIX4: taxonomy marker (tracked re-sampled below)
+		}
 	}
 	// COMPARE-FIX2: tracked sampled after the drain but before DownloadMemorySync
 	// (Collect subtracts on success), so a false return below distinguishes
 	// "still untracked after the write scan" (copies.empty() expected) from
 	// "tracked but the download itself failed". Skipped in deferred context,
 	// where no blocking lock should be taken for a diagnostic.
+	// COMPARE-FIX4: in the drained path this sample is now post-registration
+	// (tracked_pre above remains the pre-drain/pre-registration evidence).
 	const bool tracked = !deferred && cache.HasAuthoritativeGpuModified(addr, size); // COMPARE-FIX2
 	const bool ok      = cache.DownloadMemorySync(addr, size); // COMPARE-FIX2
 	if (!ok) { // COMPARE-FIX2: throttled like the per-site compare-failed logs (<=8, then every 64th)
 		static std::atomic<uint64_t> sync_download_failed {0}; // COMPARE-FIX2
 		const uint64_t               n_failed = sync_download_failed.fetch_add(1, std::memory_order_relaxed) + 1; // COMPARE-FIX2
 		if (n_failed <= 8 || n_failed % 64 == 0) { // COMPARE-FIX2
-			LOGF("[compare-sync] download-failed reason=%s tracked=%d tracked_pre=%d drained=%d tick=%llu addr=0x%016llx size=%llu n_failed=%llu\n", // COMPARE-FIX2/COMPARE-FIX3 (a): tracked_pre appended after tracked, throttle unchanged
+			LOGF("[compare-sync] download-failed reason=%s tracked=%d tracked_pre=%d drained=%d forced=%d tick=%llu addr=0x%016llx size=%llu n_failed=%llu\n", // COMPARE-FIX2/COMPARE-FIX3 (a)/COMPARE-FIX4: forced appended after drained, throttle unchanged
 			     deferred ? "deferred-bare" : // COMPARE-FIX2
 			     !drained ? "no-drain" :      // COMPARE-FIX2
+			     forced && tracked ? "registered-forced-download-failed" : // COMPARE-FIX4: registration tracked it, download itself still failed (e.g. non-resident outside mirror span)
+			     forced ? "registered-forced-untracked" : // COMPARE-FIX4: registration attempted but range still untracked (invalid range dropped by the seam)
 			     tracked  ? "tracked-download-failed" :
 			                "untracked-after-write-scan", // COMPARE-FIX2
-			     tracked ? 1 : 0, tracked_pre ? 1 : 0, drained ? 1 : 0, static_cast<unsigned long long>(tick), // COMPARE-FIX3 (a): tracked_pre arg; taxonomy above unchanged
+			     tracked ? 1 : 0, tracked_pre ? 1 : 0, drained ? 1 : 0, forced ? 1 : 0, static_cast<unsigned long long>(tick), // COMPARE-FIX3 (a): tracked_pre arg; COMPARE-FIX4: forced arg
 			     static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size), // COMPARE-FIX2
 			     static_cast<unsigned long long>(n_failed)); // COMPARE-FIX2
 		}
@@ -4834,12 +4922,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 										    uint32_t staged_flag = 0;
 										    const uint64_t staged_bytes = write_hi ? 24u : 20u;
 										    bool staged_ok =
-										        CompareSyncDownload(*cache_ptr, *scheduler_ptr, counters_base, staged_bytes, tick); // COMPARE-FIX2 (was DownloadMemorySync)
+										        CompareSyncDownload(*cache_ptr, *scheduler_ptr, counters_base, staged_bytes, tick, false); // COMPARE-FIX2 (was DownloadMemorySync) // COMPARE-FIX5: staged read-only diagnostic, never register
 										    staged_ok = LibKernel::Memory::TryReadBacking(
 										                    counters_base, staged_counters.data(),
 										                    staged_bytes) &&
 										                staged_ok;
-										    staged_ok = CompareSyncDownload(*cache_ptr, *scheduler_ptr, flag_guest, 4, tick) && staged_ok; // COMPARE-FIX2 (was DownloadMemorySync)
+										    staged_ok = CompareSyncDownload(*cache_ptr, *scheduler_ptr, flag_guest, 4, tick, false) && staged_ok; // COMPARE-FIX2 (was DownloadMemorySync) // COMPARE-FIX5: staged read-only diagnostic, never register
 										    staged_ok = LibKernel::Memory::TryReadBacking(flag_guest, &staged_flag,
 										                                                  4) &&
 										                staged_ok;
@@ -5353,6 +5441,12 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		return;
 	}
 	auto& pipeline = *compiled;
+	// FB3C-P2: the P1 snapshot block that stood here is MOVED to just after
+	// consumer_ranges is computed below (gate-range snapshot: ProducerRangesOfStage
+	// ranges != the gate's ConsumerRangesOf ranges -- FB3C-P1-REVIEW MAJOR).
+	// The proven tick domain (LatestProvenGpuWriteTick) additionally makes
+	// the move safe against bind-manufacture even where bind noting precedes
+	// the snapshot: binds never stamp proven ticks.
 	if (!RuntimeTablesFit(input_info.stage)) {
 		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch);
 		return;
@@ -5367,6 +5461,52 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	// ConsumerRangesOf, no intervening Consumer/ProducerRangesOfStage
 	// call, NoteProducerSkipped copies synchronously).
 	const auto consumer_ranges = ConsumerRangesOf(m_context, input_info.stage, *descriptor_stage);
+	// FB3C-P2: freshness-positive writer-evidence snapshot, taken HERE --
+	// immediately after consumer_ranges (the exact span the dep gate below
+	// gates on; FB3C-P1 sampled ProducerRangesOfStage pre-bind, whose ranges
+	// differ from the gate's -- REVIEW MAJOR, now fixed by iterating THAT
+	// span). Still before every noting call in this function:
+	// PrepareSelfSizedBuffers, PrepareShaderBda (NoteHeapShaderWrites ->
+	// NoteGpuWrites bind windows), PrepareIndirectWriteTargets and
+	// RebindBuffers all follow below. ConsumerRangesOf itself notes
+	// nothing: ProducerRangesOf(bindings) reads prepared buffer_sources,
+	// the DMA-window decode reads user_data, and AppendExtendedStageRanges
+	// reads descriptors/MappedRanges + a read-only IsRegionGpuModified
+	// query (verified: no ObtainRange/NoteGpuWrites/RegisterProven call in
+	// either helper). The loop calls no Consumer/ProducerRangesOfStage, so
+	// the thread_local span stays valid (BDA-S4-FIX M3 note above).
+	// Evidence is the PROVEN domain (LatestProvenGpuWriteTick: bitmap-drain
+	// or fence-proven ticks only -- bind registration at
+	// PrepareBindings/FindBuffers above can no longer manufacture it;
+	// FB3C-P1-REVIEW BLOCKER). Registry-active sampling moves with the
+	// snapshot (now post-bind): same-frame prune is idempotent, so sampling
+	// after PrepareBindings/FindBuffers observes the same live set the
+	// pre-bind sample did (REVIEW item 6). Only the scalar max proven tick
+	// and the registry-active flag survive; consumed at the dep gate below.
+	// FB3C-P3 (MINOR-1): the max tick, the flag AND an owned copy of
+	// consumer_ranges survive: consumer_ranges is a span over
+	// ConsumerRangesOf's thread_local vector, refreshed by later calls
+	// before the gate, so the gate dep-block test and the confirmed-arm
+	// key query use the copy (no recompute at the gate); the tick loop
+	// below iterates the copy (identical content at copy time). The
+	// taint registration just below keeps its existing consumer_ranges
+	// use (pre-existing, unchanged).
+	// FB3C-P4 (MINOR-1): the copy is non-const solely so the gate below
+	// can overwrite it with a fresh ConsumerRangesOf recompute when
+	// freshness is NOT armed at the gate (legacy-mode exactness; see
+	// the gate). When armed it is never written after this initialization.
+	const bool     fb3c_freshness_armed = Fb3cFreshnessReleaseEnabled(); // FB3C-P2
+	std::vector<std::pair<uint64_t, uint64_t>> fb3c_consumer_ranges_snapshot { // FB3C-P3 (MINOR-1); FB3C-P4 (MINOR-1): non-const, see above
+	    consumer_ranges.begin(), consumer_ranges.end()}; // FB3C-P3 (MINOR-1)
+	uint64_t       fb3c_writer_tick     = 0; // FB3C-P2: max proven tick over consumer_ranges
+	bool           fb3c_registry_active = false; // FB3C-P2
+	if (fb3c_freshness_armed) { // FB3C-P2
+		for (const auto& [address, size]: fb3c_consumer_ranges_snapshot) { // FB3C-P2: gate span itself; FB3C-P3 (MINOR-1): over the copy
+			fb3c_writer_tick = std::max(fb3c_writer_tick, // FB3C-P2
+			                            m_context.GetBufferCache().LatestProvenGpuWriteTick(address, size)); // FB3C-P2
+		} // FB3C-P2
+		fb3c_registry_active = m_context.GetPipelineCache().HasLiveSkippedProducers(); // FB3C-P2
+	} // FB3C-P2
 	if (m_context.GetPipelineCache().SkippedProducerIntersects(consumer_ranges)) {
 		// DEFER3-FIX2 (MAJOR-2b): own-key invalidation immediately before
 		// the taint registration (this dispatch's outputs are now
@@ -5473,9 +5613,202 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		// cap) now subsumes its horizon for registered compute producers,
 		// BDA ranges included via ConsumerRangesOf. Residual gap: producers
 		// skipped outside the three compute registration sites.
-		const bool dep_blocked_threads = m_context.GetPipelineCache().SkippedProducerIntersects(
-		    ConsumerRangesOf(m_context, input_info.stage, *descriptor_stage));
-		if (dep_blocked_threads) {
+		// FB3C-P4 (MINOR-1): legacy-mode exactness. fb3c_gate_armed is the
+		// same predicate the freshness gate below uses (env-armed AND
+		// registry-active at snapshot). When it is false (env0, or the
+		// registry was inactive at snapshot) no freshness release can
+		// fire and tick evidence is unused, so restore HEAD behavior:
+		// recompute consumer ranges HERE at the gate instead of using
+		// the snapshot for the dep-block test (and, by construction,
+		// the keys query -- unreachable when disarmed, and snapshot-based
+		// when armed, where overwrite is skipped). Rationale: between
+		// snapshot and gate the bind/DMA preparation above (notably the
+		// uses_dma CacheDmaBases/PrepareShaderBda path and the rebinds)
+		// can change ConsumerRangesOf's result -- ProducerRangesOf over
+		// the prepared bindings plus the extended ranges (dma_windows /
+		// AppendExtendedStageRanges, incl. the IsRegionGpuModified
+		// filter) -- the uses_dma extended-range delta HEAD's
+		// gate-time recompute observed and the P3 snapshot-only dep
+		// test missed. Lifetime: ConsumerRangesOf returns a span over
+		// its thread_local vector, so the recomputed span is copied
+		// straight into the owned snapshot vector (assign) before any
+		// other ConsumerRangesOf call can refresh that thread_local;
+		// both the recompute result and the snapshot stay valid
+		// through the gate. When armed the snapshot is kept, so the
+		// dep test + keys stay consistent with the snapshot ranges the
+		// tick evidence was computed over (P3 behavior, unchanged).
+		const bool fb3c_gate_armed = fb3c_freshness_armed && fb3c_registry_active; // FB3C-P4 (MINOR-1)
+		if (!fb3c_gate_armed) { // FB3C-P4 (MINOR-1): legacy mode -> gate-time recompute (HEAD)
+			const auto fb3c_recomputed_ranges = ConsumerRangesOf(m_context, input_info.stage, *descriptor_stage); // FB3C-P4 (MINOR-1)
+			fb3c_consumer_ranges_snapshot.assign(fb3c_recomputed_ranges.begin(), // FB3C-P4 (MINOR-1): owned copy out of the thread_local span
+			                                     fb3c_recomputed_ranges.end()); // FB3C-P4 (MINOR-1)
+		} // FB3C-P4 (MINOR-1)
+		const bool dep_blocked_threads = m_context.GetPipelineCache().SkippedProducerIntersects( // FB3C-P3 (MINOR-1): snapshot copy; FB3C-P4 (MINOR-1): overwritten by gate recompute when disarmed
+		    fb3c_consumer_ranges_snapshot); // FB3C-P3 (MINOR-1); FB3C-P4 (MINOR-1)
+		// FB3C-P1/P2: freshness-positive release. Non-intersection alone is
+		// freshness-blind (run 6798: release at tick 56910 purely by VA
+		// rotation away from skipped-producer ranges; no producer ever
+		// wrote that allocation's interior -> sentinel-walk wedge ->
+		// device lost). When the skipped-producer registry is live
+		// (dep-starved regime; sampled at the snapshot above), evidence is
+		// EXECUTION-PROVEN only (FB3C-P2): (a) non-intersecting dispatches
+		// need a proven GPU-write tick (write-bitmap drain or fence-proven
+		// registration -- bufferCache m_proven_write_ticks; NOT merely
+		// "recorded": bind-time authoritative ticks/pending commits are
+		// deliberately excluded, they manufacture evidence from binding)
+		// over consumer_ranges within the freshness window, or (b)
+		// dep-blocked dispatches release when every OTHER intersecting
+		// skipped-producer key is replay-confirmed (DeferredKeyConfirmed)
+		// AND the FB3C-P3/FB3C-P4 guards below hold (no producer-kind
+		// retained record for any intersecting key incl. own; no
+		// any-kind retained record for ANY intersecting key
+		// (FB3C-P4); no any-kind retained record for the own key).
+		// Arm (b) was DEAD in P1 (it sat inside the !dep_blocked branch,
+		// where the intersecting-key set is empty by construction --
+		// REVIEW MAJOR); P2 moves it to the dep-blocked case, which also
+		// removes P1's effective one-attempt limitation: a freshness block
+		// is not retained/latched, the guest re-issues next tick and the
+		// proven tick (persisting in its domain) or a later confirmation
+		// can still release that re-issue. SSBO-only producers that never
+		// arm the write bitmap yield no proven tick (see bufferCache.h
+		// tradeoff): they block under a live registry until confirmation
+		// or the env0 escape (KYTY_FB3C_FRESHNESS_RELEASE=0 -> legacy
+		// drift release). Registry empty at snapshot -> legacy handling
+		// below unchanged (healthy runs unaffected).
+		// CONFIRMED-ARM SOUNDNESS (FB3C-P2, verified): a key's confirmation
+		// cannot survive a re-skip of that key. Every NoteProducerSkipped
+		// call site (all 7 in this file: the three !compiled sites and the
+		// three taint sites, plus the replay-tail taint) is immediately
+		// preceded by an unconditional DeferredKeyInvalidate for the same
+		// key, MaybeRetainDispatch invalidates its own key on any capture
+		// attempt, and m_skipped_producer_ranges is written only inside
+		// PipelineCache::NoteProducerSkipped. Re-registration therefore
+		// always erases confirmation first; DeferredKeyConfirmed can only
+		// be true for a generation confirmed after its latest skip.
+		// Residual (pre-existing, pass-documented): a producer executing
+		// LIVE with no retained record cannot be ordered against -- the
+		// arm inherits that gap, it does not widen it.
+		// FB3C-P3 (MINOR-2): that residual also covers the non-registering
+		// drop paths -- dispatches dropped before any skipped-producer
+		// registration or retained capture (e.g. the RuntimeTablesFit
+		// early return above in this function, graphics draws and other
+		// producers skipped outside the three compute registration
+		// sites): they leave no registry range and no retained record
+		// for the guards below (or the pass) to order against. These are
+		// pre-existing registry gaps the confirmed arm inherits; the
+		// FB3C-P3/FB3C-P4 guards below do not widen them (they only narrow the
+		// arm when a retained record IS present).
+		bool fb3c_tick_evidence      = false; // FB3C-P1
+		bool fb3c_confirmed_evidence = false; // FB3C-P2: dep-blocked confirmed arm (was dead in P1)
+		bool fb3c_freshness_blocked  = false; // FB3C-P1
+		bool fb3c_dep_confirmed_release = false; // FB3C-P2
+		if (fb3c_gate_armed) { // FB3C-P2 (registry condition kept from P1); FB3C-P4 (MINOR-1): shared armed predicate (see gate recompute above)
+			if (!dep_blocked_threads) { // FB3C-P2: tick-evidence arm (proven domain)
+				const auto fb3c_now = m_context.GetCommandScheduler().CurrentTick(); // FB3C-P1
+				fb3c_tick_evidence = fb3c_writer_tick != 0 && fb3c_writer_tick <= fb3c_now && // FB3C-P1
+				                     fb3c_now - fb3c_writer_tick <= Fb3cFreshnessWindowTicks(); // FB3C-P1
+				fb3c_freshness_blocked = !fb3c_tick_evidence; // FB3C-P2
+			} else { // FB3C-P2: confirmed arm -- dep-blocked but all other keys confirmed
+				// Keys source mirrors the capture site below / the replay
+				// pass: SkippedProducerKeysIntersecting over the gate ranges.
+				// FB3C-P3 (MINOR-1): over fb3c_consumer_ranges_snapshot (the
+				// copy taken at the snapshot), not a recompute -- the
+				// thread_local span may have been refreshed since.
+				// FB3C-P4 (MINOR-1): still snapshot here -- this arm is
+				// reachable only when fb3c_gate_armed, in which case the
+				// disarmed-gate overwrite above was skipped.
+				// Own key EXCLUDED from the CONFIRMED test only (below),
+				// mirroring the pass self-exclusion (latch_eval own-key
+				// skip, producer readiness continue): this dispatch's own
+				// taint registration above re-registered consumer_ranges
+				// under its own key and invalidated it, so including it
+				// in the confirmed test would make the arm vacuously
+				// false in exactly the dep-blocked case.
+				// FB3C-P3 (MAJOR-1) / FB3C-P4 (MAJOR-1): the confirmed
+				// test alone does NOT mirror the pass -- the pass
+				// consumer latch / execution re-check additionally
+				// require, for EVERY blocked key including the
+				// record's own key, (i) no retained PRODUCER record
+				// (producer_record_exists) and (ii) no earlier
+				// retained record of any kind
+				// (earlier_record_for_key_exists). Those are
+				// compensating guards the key-confirmation test cannot
+				// subsume (a confirmed key with a producer record still
+				// live in the store is mid-replay/re-skipped generation,
+				// not settled data). The FB3C-P3 guards below add the
+				// pass-equivalent conjuncts before release:
+				//   (a) NO producer-kind retained record exists for ANY
+				//       intersecting key INCLUDING the own key;
+				//   (b) FB3C-P4: NO any-kind retained record exists for
+				//       ANY intersecting key (not just the own key --
+				//       P3 restricted the any-kind scan to the own key,
+				//       so an other-key CONSUMER-kind record, which
+				//       (a) ignores, passed the gate while the pass
+				//       latch/re-check would block on it);
+				//   (c) NO any-kind retained record exists for the own
+				//       key (P3 (b), kept unconditional: the own key may
+				//       not be in fb3c_keys, where (b) would not scan it.
+				//       When own key IS in fb3c_keys, (b) subsumes (c)
+				//       for it; the redundant scan is kept as prescribed.)
+				// With (b) the guards are now pass-equivalent: the
+				// latch/re-check any-kind condition (ii) is applied to
+				// every blocked key, exactly as here over every
+				// intersecting key. In producer-only mode (consumer
+				// capture disabled, KYTY_DEFERRED_REPLAY_CONSUMERS off)
+				// the store holds producer-kind records only, so
+				// any-kind == producer-kind and (b) adds no blocking
+				// beyond (a) -- no semantic cost there.
+				// The gate dispatch is live (no retained seq of its
+				// own); every record in the store predates it, so the
+				// unconditional any-kind scans in (b)/(c) are the
+				// seq-scoped pass check against this dispatch.
+				// Producer-kind test is copied locally from the pass
+				// is_producer (the 3 producer kinds); the pass is not
+				// refactored. If any guard fails the arm does not
+				// release: legacy dep-block + capture-retained
+				// handling below applies.
+				const auto fb3c_keys = m_context.GetPipelineCache().SkippedProducerKeysIntersecting( // FB3C-P2; FB3C-P3 (MINOR-1): snapshot copy
+				    fb3c_consumer_ranges_snapshot); // FB3C-P3 (MINOR-1)
+				const std::pair<uint64_t, uint64_t> fb3c_own_key {program.shader_hash, // FB3C-P2
+				                                                  input_info.stage.module->id}; // FB3C-P2
+				const bool fb3c_has_other_key = std::ranges::any_of(fb3c_keys, [&](const auto& key) { // FB3C-P2
+					return key != fb3c_own_key; // FB3C-P2
+				}); // FB3C-P2
+				const bool fb3c_no_producer_record_for_keys = // FB3C-P3 (MAJOR-1a)
+				    std::ranges::all_of(fb3c_keys, [&](const auto& key) { // FB3C-P3 (MAJOR-1a)
+					    return std::ranges::none_of(m_retained_dispatches, [&](const auto& entry) { // FB3C-P3 (MAJOR-1a)
+						    // FB3C-P3: local copy of the pass is_producer kind test (3 producer kinds)
+						    const bool fb3c_is_producer =
+						        entry.kind == RetainedDispatchKind::ProducerDirect || // FB3C-P3
+						        entry.kind == RetainedDispatchKind::ProducerIndirectThreads || // FB3C-P3
+						        entry.kind == RetainedDispatchKind::ProducerIndirect; // FB3C-P3
+						    return fb3c_is_producer && entry.shader_hash == key.first && // FB3C-P3
+						           entry.module_id == key.second; // FB3C-P3
+					    }); // FB3C-P3 (MAJOR-1a)
+				    }); // FB3C-P3 (MAJOR-1a)
+				const bool fb3c_no_record_for_all_keys_any_kind = // FB3C-P4 (MAJOR-1): guard (b) extended to ALL intersecting keys, any kind
+				    std::ranges::all_of(fb3c_keys, [&](const auto& key) { // FB3C-P4 (MAJOR-1)
+					    return std::ranges::none_of(m_retained_dispatches, [&](const auto& entry) { // FB3C-P4 (MAJOR-1)
+						    return entry.shader_hash == key.first && // FB3C-P4 (MAJOR-1): any kind (no kind test)
+						           entry.module_id == key.second; // FB3C-P4 (MAJOR-1)
+					    }); // FB3C-P4 (MAJOR-1)
+				    }); // FB3C-P4 (MAJOR-1)
+				const bool fb3c_no_record_for_own_key = // FB3C-P3 (MAJOR-1b); FB3C-P4 (MAJOR-1): kept unconditional (own key may not be in fb3c_keys)
+				    std::ranges::none_of(m_retained_dispatches, [&](const auto& entry) { // FB3C-P3 (MAJOR-1b)
+					    return entry.shader_hash == fb3c_own_key.first && // FB3C-P3 (MAJOR-1b): any kind
+					           entry.module_id == fb3c_own_key.second; // FB3C-P3 (MAJOR-1b)
+				    }); // FB3C-P3 (MAJOR-1b)
+				fb3c_confirmed_evidence = fb3c_has_other_key && std::ranges::all_of(fb3c_keys, [&](const auto& key) { // FB3C-P2
+					return key == fb3c_own_key || // FB3C-P2: self-exclusion (confirmed test only; FB3C-P3 guards above cover the own key)
+					       DeferredKeyConfirmed(DeferredReplayStats(), key.first, key.second); // FB3C-P2
+				}) && fb3c_no_producer_record_for_keys && fb3c_no_record_for_all_keys_any_kind && // FB3C-P3 (MAJOR-1); FB3C-P4 (MAJOR-1): any-kind for ALL keys
+				    fb3c_no_record_for_own_key; // FB3C-P3 (MAJOR-1); FB3C-P4 (MAJOR-1): unconditional own-key scan kept
+				fb3c_dep_confirmed_release = fb3c_confirmed_evidence; // FB3C-P2; FB3C-P3 (MAJOR-1): guards included via fb3c_confirmed_evidence; FB3C-P4 (MAJOR-1)
+			} // FB3C-P2; FB3C-P3 (MAJOR-1)
+		} // FB3C-P2
+		const bool fb3c_blocked = dep_blocked_threads ? !fb3c_dep_confirmed_release // FB3C-P2
+		                                              : fb3c_freshness_blocked; // FB3C-P2
+		if (fb3c_blocked) { // FB3C-P2
 			// DEFER-REPLAY: consumer capture at the dep-block drop site
 			// (snapshot/input_info identical to producer captures; dep
 			// ranges recomputed here, blocked_by from the new key query).
@@ -5483,7 +5816,19 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 			// ProducerIndirectThreads site -- grid in guest args at args_addr.
 			// DEFER1-FIX2 (MINOR-5): {0,0,0} sentinel: grid in guest args
 			// buffer (literal, not workgroup_counts).
-			if (DeferredReplayCaptureEnabledFor(RetainedDispatchKind::ConsumerIndirectThreads)) {
+			// FB3C-P1/P2: freshness-only blocks are NOT retained: blocked_by
+			// would be empty, and the replay path
+			// (DeferredReplayRecordIndirectThreads) executes without this
+			// gate -- an empty blocked_by could read as vacuously ready
+			// and bypass the freshness check. Guest re-issue next tick is
+			// the retry (same deferral contract as dep-block above); not
+			// retained != one-attempt: re-issues re-evaluate both arms
+			// (proven tick persists, confirmations accumulate). A
+			// dep-blocked dispatch released by the confirmed arm never
+			// reaches this block (fb3c_blocked is false), so it is not
+			// captured either -- it executes live below.
+			if (dep_blocked_threads &&
+			    DeferredReplayCaptureEnabledFor(RetainedDispatchKind::ConsumerIndirectThreads)) { // FB3C-P1
 				const auto dep_ranges = ConsumerRangesOf(m_context, input_info.stage, *descriptor_stage);
 				const auto blocked_by =
 				    m_context.GetPipelineCache().SkippedProducerKeysIntersecting(dep_ranges);
@@ -5494,6 +5839,18 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 				                    blocked_by, m_context.GetCommandScheduler().CurrentTick(),
 				                    static_cast<uint64_t>(m_context.GetGpu().GetFrameNum()));
 			}
+			if (fb3c_freshness_blocked && !dep_blocked_threads) { // FB3C-P1
+				static std::atomic<uint64_t> fb3c_blocked_logged {0}; // FB3C-P1
+				const auto                   n = fb3c_blocked_logged.fetch_add(1, std::memory_order_relaxed) + 1; // FB3C-P1
+				if (n <= 16) { // FB3C-P1
+					LOGF("[fb3c-freshness] blocked shader=0x%016llx tick=%llu writer_tick=%llu window=%llu " // FB3C-P1
+					     "reason=producer-unwritten (no execution-proven gpu-write evidence for this allocation)\n", // FB3C-P2
+					     static_cast<unsigned long long>(program.shader_hash), // FB3C-P1
+					     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()), // FB3C-P1
+					     static_cast<unsigned long long>(fb3c_writer_tick), // FB3C-P1
+					     static_cast<unsigned long long>(Fb3cFreshnessWindowTicks())); // FB3C-P1
+				} // FB3C-P1
+			} // FB3C-P1
 			LOGF("GPU: skipped indirect-threads dispatch shader 0x%016llx (dependency-blocked: "
 			     "producer skipped, stale/unwritten producer data?)\n",
 			     static_cast<unsigned long long>(program.shader_hash));
@@ -5509,6 +5866,18 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 			// executes the equivalent dispatch natively, so the whole
 			// else-branch is covered). Groups mirror the capture literal
 			// std::array<uint32_t,3>{}; cpu words are {} as at capture.
+			if (fb3c_freshness_armed && fb3c_registry_active && (fb3c_tick_evidence || fb3c_confirmed_evidence)) { // FB3C-P1; FB3C-P2: confirmed=1 distinguishes the dep-blocked confirmed arm
+				static std::atomic<uint64_t> fb3c_released_logged {0}; // FB3C-P1
+				const auto                   n = fb3c_released_logged.fetch_add(1, std::memory_order_relaxed) + 1; // FB3C-P1
+				if (n <= 16) { // FB3C-P1
+					LOGF("[fb3c-freshness] released-evidence shader=0x%016llx tick=%llu writer_tick=%llu " // FB3C-P1
+					     "confirmed=%d (positive proven writer evidence under live skipped-producer registry)\n", // FB3C-P2
+					     static_cast<unsigned long long>(program.shader_hash), // FB3C-P1
+					     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()), // FB3C-P1
+					     static_cast<unsigned long long>(fb3c_writer_tick), // FB3C-P1
+					     fb3c_confirmed_evidence ? 1 : 0); // FB3C-P1
+				} // FB3C-P1
+			} // FB3C-P1
 			if (DeferredReplayEnabled() && DeferredReplayBudget() > 0 && !m_retained_dispatches.empty()) {
 				DeferredReplayLiveMatchDrop(RetainedDispatchKind::ConsumerIndirectThreads, input_info, cs_regs,
 				                            mode, args_addr, false, vk::DispatchIndirectCommand {},
@@ -5956,9 +6325,27 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 						// the scored buffer_sources scan is log-only control, never A.
 						uint64_t       srt_guest = 0;
 						VisSeg         srt_seg {};
+						VisSeg         srt_off56_seg {}; // VIS-IDENT2: resolved segment of A+off56 (accepted candidate only)
+						VisSeg         srt_off72_seg {}; // VIS-IDENT2: resolved segment of A+off72 (accepted candidate only)
 						const uint64_t kMask48 = UINT64_C(0x0000ffffffffffff);
 						const uint64_t kVisSrtTailSpan = 176; // VIS-FIX3 (§10.4: merged tail A+152..175 => offsets >=176)
 						const uint64_t kVisCount88Max  = 65536; // VIS-FIX3 (§10.4: *(A+88) NumRecords in [1,65536])
+						// VIS-IDENT2: guest offsets index the SAME allocation A, past the
+						// host-declared SRT descriptor extent. Cap 64MiB >> max legit span
+						// (65536*64=4MiB) + ticket/index regions; with the containing-source
+						// bound on A (seg.ok => A <= src.address+src.size, sizes <2^48
+						// aperture) A+off cannot wrap uint64 for off<=cap.
+						// VIS-IDENT3 (corrects VIS-IDENT2 rationale): run 6798's candidate
+						// (A=0x107dd4f200, span64==seg_remain==147712, off56/off72 22756/
+						// 32756 B past seg_remain) was NOT a real SRT -- EVIDENCE-6798 §6f:
+						// it is a 'PS5_' shader-segment descriptor and both targets are the
+						// exact starts of OTHER buffer_sources (different VkBuffers at
+						// host_offset 0), so HEAD's reject was correct for that candidate.
+						// Resolution past own segment is therefore continuity-gated below
+						// (same VkBuffer AND host_offset == seg.host_offset+off), and the
+						// 'PS5_' magic is rejected outright; inside-segment behavior and the
+						// 64MiB cap are unchanged.
+						const uint64_t kVisOffMax = uint64_t {64} << 20u; // VIS-IDENT2/VIS-IDENT3
 						{
 							std::array<uint64_t, 4> candidates {};
 							uint32_t                candidate_count = 0;
@@ -5990,19 +6377,31 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 							    [&](uint32_t idx, uint64_t addr, bool accepted, bool pass, const char* reject,
 							        uint64_t seg_remain, uint32_t src_idx, uint64_t off56, uint64_t off72,
 							        uint64_t count88, uint64_t span64, uint64_t q96, uint32_t w116,
-							        uint32_t w128) {
+							        uint32_t w128, uint32_t off56_seg_idx, uint64_t off56_seg_remain, // VIS-IDENT2
+							        uint32_t off72_seg_idx, uint64_t off72_seg_remain) {              // VIS-IDENT2
 								if (vis_srt_candidates_logged.fetch_add(1, std::memory_order_relaxed) >= 16) return;
+								// VIS-IDENT2: span64-relative deltas (off-span), clamped for garbage offs.
+								const int64_t d56_span = off56 >= span64
+								    ? static_cast<int64_t>(std::min<uint64_t>(off56 - span64, UINT64_C(0x7fffffffffffffff)))
+								    : -static_cast<int64_t>(std::min<uint64_t>(span64 - off56, UINT64_C(0x7fffffffffffffff)));
+								const int64_t d72_span = off72 >= span64
+								    ? static_cast<int64_t>(std::min<uint64_t>(off72 - span64, UINT64_C(0x7fffffffffffffff)))
+								    : -static_cast<int64_t>(std::min<uint64_t>(span64 - off72, UINT64_C(0x7fffffffffffffff)));
 								LOGF("[visibility] srt-candidate src=s4s5 idx=%u addr=0x%016" PRIx64
 								     " accepted=%d pass=%d reject=%s seg_remain=%llu src_idx=%u"
 								     " off56=0x%016" PRIx64 " off72=0x%016" PRIx64 " count88=0x%016" PRIx64
 								     " span64=%llu q56=0x%016" PRIx64 "/0x%016" PRIx64 " q72=0x%016" PRIx64
 								     "/0x%016" PRIx64 " q88=0x%016" PRIx64 "/0x%016" PRIx64 " q96=0x%016" PRIx64
-								     "/0x%016" PRIx64 " w116=0x%08" PRIx32 " w128=0x%08" PRIx32 " tick=%llu\n",
+								     "/0x%016" PRIx64 " w116=0x%08" PRIx32 " w128=0x%08" PRIx32 " tick=%llu"
+								     " off56_seg=%u/%llu off72_seg=%u/%llu d56_span=%lld d72_span=%lld\n", // VIS-IDENT2 appended
 								     idx, addr, accepted ? 1 : 0, pass ? 1 : 0, reject,
 								     static_cast<unsigned long long>(seg_remain), src_idx, off56, off72, count88,
 								     static_cast<unsigned long long>(span64), off56, off56 & kMask48, off72,
 								     off72 & kMask48, count88, count88 & kMask48, q96, q96 & kMask48, w116, w128,
-								     static_cast<unsigned long long>(vis_scheduler.CurrentTick()));
+								     static_cast<unsigned long long>(vis_scheduler.CurrentTick()),
+								     off56_seg_idx, static_cast<unsigned long long>(off56_seg_remain), // VIS-IDENT2
+								     off72_seg_idx, static_cast<unsigned long long>(off72_seg_remain), // VIS-IDENT2
+								     static_cast<long long>(d56_span), static_cast<long long>(d72_span)); // VIS-IDENT2
 							};
 							for (uint32_t i = 0; i < candidate_count; ++i) { // VIS-FIX3: first passing candidate wins; all distinct forms examined/logged
 								bool duplicate = false; // VIS-REWORK retained
@@ -6010,7 +6409,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 									if (candidates[j] == candidates[i]) duplicate = true;
 								}
 								if (duplicate) { // VIS-FIX3: logged (was silent continue); no read needed
-									vis_log_srt_candidate(i, candidates[i], false, false, "duplicate", 0, 0, 0, 0, 0, 0, 0, 0, 0);
+									vis_log_srt_candidate(i, candidates[i], false, false, "duplicate", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); // VIS-IDENT2: +4 zero args
 									continue;
 								}
 								const VisSeg seg = vis_find_segment(candidates[i], 4); // VIS-FIX3: any-segment probe (acceptance needs >=176 remaining below)
@@ -6019,7 +6418,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 									break; // VIS-FIX2 MINOR-2 retained: logging-only reads over budget skipped
 								}
 								if (!seg.ok) {
-									vis_log_srt_candidate(i, candidates[i], false, false, "no-segment", 0, 0, 0, 0, 0, 0, 0, 0, 0);
+									vis_log_srt_candidate(i, candidates[i], false, false, "no-segment", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); // VIS-IDENT2: +4 zero args
 									continue;
 								}
 								// VIS-FIX3: acceptance-required head read (unconditional while no
@@ -6029,9 +6428,22 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 								(void)vis_cache.DownloadMemorySync(candidates[i], head_bytes);
 								std::vector<uint8_t> head(static_cast<size_t>(head_bytes));
 								if (!LibKernel::Memory::TryReadBacking(candidates[i], head.data(), static_cast<size_t>(head_bytes))) {
-									vis_log_srt_candidate(i, candidates[i], false, false, "unreadable", seg.remaining, seg.source_index, 0, 0, 0, 0, 0, 0, 0);
+									vis_log_srt_candidate(i, candidates[i], false, false, "unreadable", seg.remaining, seg.source_index, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); // VIS-IDENT2: +4 zero args
 									continue;
 								}
+								// VIS-IDENT3: shader-magic belt, extracted FIRST (right after the
+								// head-readable check above; head is min(seg.remaining,136) and
+								// seg.ok guarantees >=4B, still size-guarded). It is consumed as
+								// the FIRST reject-chain term below so a 'PS5_' shader descriptor
+								// (6798 false candidate, EVIDENCE-6798 §6f) rejects cheaply ahead
+								// of all offset/size checks. Resolutions are still computed before
+								// the chain purely so off*_seg/d*_span log for shader-magic too
+								// (host-side scan only, no GPU read). No observed/predicted
+								// real-SRT head word equals 'PS5_' (§10 pins small counts at
+								// w14/w18/w22/w29/w32, not w0 -- residual risk accepted).
+								uint32_t       head_dword0 = 0; // VIS-IDENT3
+								if (head.size() >= 4) std::memcpy(&head_dword0, head.data(), sizeof(head_dword0)); // VIS-IDENT3
+								const bool shader_magic = head_dword0 == 0x5f525350u; // VIS-IDENT3: 'PS5_'
 								const uint64_t off56 = vis_get_qword(head, 56); // VIS-FIX3: BYTE OFFSET (§10.2 s8=A+off56)
 								const uint64_t off72 = vis_get_qword(head, 72); // VIS-FIX3: BYTE OFFSET (§10.2 s12=A+off72)
 								const uint64_t count88 = vis_get_qword(head, 88); // VIS-FIX3: s48 NumRecords (§10.2)
@@ -6040,32 +6452,80 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 								if (head.size() >= 120) std::memcpy(&cw116, head.data() + 116, sizeof(cw116));
 								if (head.size() >= 132) std::memcpy(&cw128, head.data() + 128, sizeof(cw128));
 								const uint64_t span64 = (count88 >= 1 && count88 <= kVisCount88Max) ? count88 * 64 : 0; // VIS-FIX3 stride-model span (log cross-check only)
+								// VIS-IDENT2: resolve A+off56/A+off72 against ANY buffer_source
+								// (host-side only; first-containing source, need=8) BEFORE the
+								// reject chain so both resolutions log even when the other fails.
+								// Only attempted for aligned, >=tail-span, <=cap offsets (see
+								// kVisOffMax: no uint64 wrap of A+off given seg.ok bounds A).
+								// VIS-IDENT3: any-source resolution is now LOGGING + unresolved
+								// detection only; ACCEPTANCE past own segment additionally needs
+								// the continuity predicate in the chain (same allocation).
+								VisSeg off56_seg {}; // VIS-IDENT2
+								VisSeg off72_seg {}; // VIS-IDENT2
+								if ((off56 & 3u) == 0 && off56 >= kVisSrtTailSpan && off56 <= kVisOffMax) {
+									off56_seg = vis_find_segment(candidates[i] + off56, 8); // VIS-IDENT2
+								}
+								if ((off72 & 3u) == 0 && off72 >= kVisSrtTailSpan && off72 <= kVisOffMax) {
+									off72_seg = vis_find_segment(candidates[i] + off72, 8); // VIS-IDENT2
+								}
 								const char* reject = nullptr;
-								if (seg.remaining < kVisSrtTailSpan) {
+								if (shader_magic) { // VIS-IDENT3: 'PS5_' shader descriptor, checked first (see extraction comment)
+									reject = "shader-magic"; // VIS-IDENT3
+								} else if (seg.remaining < kVisSrtTailSpan) {
 									reject = "too-small";
 								} else if (count88 == 0) {
 									reject = "guest-size-zero"; // VIS-FIX3: *(A+88)==0 fails closed
 								} else if (count88 > kVisCount88Max) {
 									reject = "guest-size-implausible";
-								} else if ((off56 & 3u) != 0 || off56 < kVisSrtTailSpan || off56 > seg.remaining - 4) {
-									reject = "offset56-implausible"; // VIS-FIX3: 4-aligned, >=176, A+off56 inside mapped segment
-								} else if ((off72 & 3u) != 0 || off72 < kVisSrtTailSpan || off72 > seg.remaining - 4) {
-									reject = "offset72-implausible"; // VIS-FIX3: 4-aligned, >=176, A+off72 inside mapped segment
+								} else if ((off56 & 3u) != 0 || off56 < kVisSrtTailSpan || off56 > kVisOffMax) {
+									reject = "offset56-implausible"; // VIS-IDENT2: 4-aligned, >=176, <=64MiB cap (was: <=seg.remaining-4)
+								} else if (!off56_seg.ok) {
+									reject = "offset56-unresolved"; // VIS-IDENT2: A+off56 in no buffer_source (fail-closed)
+								} else if (off56 + 4 > seg.remaining && // VIS-IDENT3: off56 > seg.remaining-4 (beyond own segment;
+								           !(off56_seg.buffer == seg.buffer && // VIS-IDENT3: +4 form avoids underflow; reaching here
+								             off56_seg.host_offset == seg.host_offset + off56)) { // host_offset is within a real VkBuffer and off<=cap, so the sum cannot wrap)
+									reject = "offset56-foreign"; // VIS-IDENT3: resolved, but a DIFFERENT allocation (6798 pattern)
+								} else if ((off72 & 3u) != 0 || off72 < kVisSrtTailSpan || off72 > kVisOffMax) {
+									reject = "offset72-implausible"; // VIS-IDENT2: 4-aligned, >=176, <=64MiB cap (was: <=seg.remaining-4)
+								} else if (!off72_seg.ok) {
+									reject = "offset72-unresolved"; // VIS-IDENT2: A+off72 in no buffer_source (fail-closed)
+								} else if (off72 + 4 > seg.remaining && // VIS-IDENT3: symmetric to off56 above
+								           !(off72_seg.buffer == seg.buffer &&
+								             off72_seg.host_offset == seg.host_offset + off72)) {
+									reject = "offset72-foreign"; // VIS-IDENT3: resolved, but a DIFFERENT allocation
 								}
-								// VIS-FIX3: the seg.remaining bound above is the physically mapped
-								// allocation containing A+off (§10.4 "A+off fully mapped"); span64
-								// (=64*count88, §10.4 stride model) is logged as a cross-check via
-								// off*_in_span64 in the ident line, NOT a hard gate, because the
-								// byte-step scaling model is unproven (§10.2 caveat) and the
-								// ticket/index regions may sit beyond the slot span.
+								// VIS-IDENT3 (corrects VIS-IDENT2): seg.remaining is this host
+								// descriptor's DECLARED extent (FindBuffers {Base48, GetSize()}),
+								// not necessarily the guest allocation bound, so a genuine SRT's
+								// ticket/index regions (§10.2: s8=A+*(A+56), s12=A+*(A+72)) may sit
+								// past it -- BUT only within the SAME host allocation: continuity
+								// requires resolved.buffer==seg.buffer AND resolved.host_offset==
+								// seg.host_offset+off (VisSeg fields from vis_find_segment:
+								// buffers[i].offset + guest-src.address). Inside-segment offsets
+								// (off <= seg.remaining-4) keep VIS-IDENT2 behavior unchanged
+								// (resolution must succeed; first-containing may return an
+								// overlapping foreign source -- dumps stay bounded by the resolved
+								// segment, fail-closed reads). Run 6798's candidate fails BOTH new
+								// gates: 'PS5_' magic (shader-magic, first) and, absent magic,
+								// targets at other sources' starts/host_offset 0 (offset*-foreign);
+								// HEAD's reject of it was correct (EVIDENCE-6798 §6f). >=176
+								// retained (header+tail occupy A+0..175, §10.4); span64 stays a
+								// logged cross-check only (d*_span appended), NOT a hard gate --
+								// byte-step scaling model unproven (§10.2 caveat).
 								const bool accepted_here = (reject == nullptr && srt_guest == 0); // VIS-FIX3 first-wins retained
 								if (accepted_here) {
 									srt_guest = candidates[i];
 									srt_seg = seg;
+									srt_off56_seg = off56_seg; // VIS-IDENT2: persist for dumps/snap_c
+									srt_off72_seg = off72_seg; // VIS-IDENT2: persist for dumps
 								}
 								vis_log_srt_candidate(i, candidates[i], accepted_here, reject == nullptr,
 								                       reject != nullptr ? reject : (accepted_here ? "none" : "not-first"),
-								                       seg.remaining, seg.source_index, off56, off72, count88, span64, cq96, cw116, cw128);
+								                       seg.remaining, seg.source_index, off56, off72, count88, span64, cq96, cw116, cw128,
+								                       off56_seg.ok ? off56_seg.source_index : 0, // VIS-IDENT2
+								                       off56_seg.ok ? off56_seg.remaining : 0,    // VIS-IDENT2
+								                       off72_seg.ok ? off72_seg.source_index : 0, // VIS-IDENT2
+								                       off72_seg.ok ? off72_seg.remaining : 0);   // VIS-IDENT2
 							} // VIS-FIX3 end s4:s5 candidate loop
 							// VIS-FIX3: scored buffer_sources scan DEMOTED to log-only side-by-side
 							// control (§10.4.2): computes exactly the old winner (+2 q72 plausible-
@@ -6163,7 +6623,8 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 								LOGF("[visibility] ident srt=0x%016" PRIx64 " remain=%llu q56=0x%016" PRIx64
 								     "/0x%016" PRIx64 " q72=0x%016" PRIx64 "/0x%016" PRIx64
 								     " q88=0x%016" PRIx64 "/0x%016" PRIx64 " q96=0x%016" PRIx64
-								     "/0x%016" PRIx64 " w128=0x%08" PRIx32 " alt_d88zero=%d tick=%llu off56=%llu off72=%llu count88=%llu span64=%llu off56_in_span64=%d off72_in_span64=%d\n",
+								     "/0x%016" PRIx64 " w128=0x%08" PRIx32 " alt_d88zero=%d tick=%llu off56=%llu off72=%llu count88=%llu span64=%llu off56_in_span64=%d off72_in_span64=%d"
+								     " off56_seg=%u/%llu off72_seg=%u/%llu d56_span=%lld d72_span=%lld\n", // VIS-IDENT2 appended
 								     srt_guest, static_cast<unsigned long long>(srt_seg.remaining), q56_raw,
 								     q56_raw & kMask48, q72_raw, q72_masked, q88_raw, q88_raw & kMask48, q96_raw,
 								     q96_raw & kMask48, w128, (q88_raw & kMask48) == 0 ? 1 : 0,
@@ -6171,7 +6632,15 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 								     // VIS-FIX3 appended ident fields (args for appended format tokens above).
 								     static_cast<unsigned long long>(vis_off56), static_cast<unsigned long long>(vis_off72),
 								     static_cast<unsigned long long>(vis_count88), static_cast<unsigned long long>(vis_span64),
-								     (vis_span64 != 0 && vis_off56 < vis_span64) ? 1 : 0, (vis_span64 != 0 && vis_off72 < vis_span64) ? 1 : 0);
+								     (vis_span64 != 0 && vis_off56 < vis_span64) ? 1 : 0, (vis_span64 != 0 && vis_off72 < vis_span64) ? 1 : 0,
+								     srt_off56_seg.ok ? srt_off56_seg.source_index : 0, // VIS-IDENT2
+								     static_cast<unsigned long long>(srt_off56_seg.ok ? srt_off56_seg.remaining : 0), // VIS-IDENT2
+								     srt_off72_seg.ok ? srt_off72_seg.source_index : 0, // VIS-IDENT2
+								     static_cast<unsigned long long>(srt_off72_seg.ok ? srt_off72_seg.remaining : 0), // VIS-IDENT2
+								     static_cast<long long>(static_cast<int64_t>(vis_off56) - // VIS-IDENT2: off-span (off<=64MiB cap at acceptance, span<=4MiB: fits int64)
+								                      static_cast<int64_t>(vis_span64)),
+								     static_cast<long long>(static_cast<int64_t>(vis_off72) - // VIS-IDENT2
+								                      static_cast<int64_t>(vis_span64)));
 							}
 						}
 						// VIS-FIX3: q72 diagnostic via RELATIVE addressing -- index region at
@@ -6189,15 +6658,15 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 								std::array<uint32_t, 16> q72_diag_words {};
 								uint32_t q72_diag_words_n = 0;
 								if ((q72_rel_guest & 3u) == 0) {
-									const VisSeg q72_seg = vis_find_segment(q72_rel_guest, 4);
+									const VisSeg q72_seg = srt_off72_seg; // VIS-IDENT2: resolved target segment (was vis_find_segment; may differ from srt_seg)
 									if (q72_seg.ok) {
 										q72_seg_found = true; // VIS-FIX2 MINOR-3 retained
 										q72_seg_remain = q72_seg.remaining;
 										q72_diag_bytes = std::min<uint64_t>(q72_seg.remaining, 64);
 									}
-									// VIS-FIX3: absolute-pointer fallback download removed -- the
-									// relative address is inside the SRT segment by construction
-									// (off72 + 4 <= seg.remaining validated at ident).
+									// VIS-IDENT2: absolute-pointer fallback download removed (VIS-FIX3
+									// retained); the relative address is inside the RESOLVED segment
+									// by construction (off72-unresolved rejected at ident).
 									if (q72_diag_bytes >= 4 && GuestRange {q72_rel_guest, q72_diag_bytes}.Valid() &&
 												LibKernel::Memory::IsFullyMapped(q72_rel_guest, q72_diag_bytes)) {
 										if (vis_cache.DownloadMemorySync(q72_rel_guest, q72_diag_bytes)) {
@@ -6267,8 +6736,8 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 							static std::atomic<uint32_t> c_ticket_logged {0};
 							if (c_ticket_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
 								const uint64_t c_guest_diag = srt_guest + vis_off56; // VIS-FIX3 relative (was q56_raw & kMask48)
-								const uint64_t c_diag_bytes = vis_off56 <= srt_seg.remaining
-								    ? std::min<uint64_t>(64, srt_seg.remaining - vis_off56) : 0; // VIS-FIX3 segment bound
+								const uint64_t c_diag_bytes = srt_off56_seg.ok // VIS-IDENT2: resolved-segment bound (was srt_seg.remaining-vis_off56)
+								    ? std::min<uint64_t>(64, srt_off56_seg.remaining) : 0; // VIS-IDENT2
 								std::array<uint64_t, 8> c_qwords {};
 								bool c_ok = false;
 								if (c_diag_bytes == 64 && (c_guest_diag & 3u) == 0 && GuestRange {c_guest_diag, 64}.Valid() &&
@@ -6624,7 +7093,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 							uint32_t snap_ticket     = 0;
 							bool     snap_ticket_ok  = false;
 							const uint64_t snap_c    = srt_guest + vis_off56; // VIS-FIX3: ticket addr A+*(A+56) (§10.2); was q56_raw & kMask48
-							if (snap_c != 0 && (snap_c & 3u) == 0 && GuestRange {snap_c, 4}.Valid() &&
+							if (snap_c != 0 && srt_off56_seg.ok && (snap_c & 3u) == 0 && GuestRange {snap_c, 4}.Valid() && // VIS-IDENT2: resolved-segment gate
 							    LibKernel::Memory::IsFullyMapped(snap_c, 4)) {
 								(void)vis_cache.DownloadMemorySync(snap_c, 4);
 								snap_ticket_ok =
@@ -8400,7 +8869,22 @@ void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
 	if (budget == 0) return; // capture-only (step-1 validation mode)
 	if (m_retained_dispatches.empty()) return;
 	// Grants: exactly one TakeReadyDeferredProducers call per pass.
-	const auto grants = m_context.GetPipelineCache().TakeReadyDeferredProducers(budget);
+	// DEFER-PASS-FIX (grant starvation): the grant budget is widened to
+	// the retained-store size (executions remain capped by `budget` via
+	// records_done below). TakeReadyDeferredProducers sorts ReadyToReplay
+	// first, so with budget == DeferredReplayBudget() (default 8) a Ready
+	// key ranked below top-8 (Ready -> first_tick asc -> blocks desc ordering; DEFER-PASS-FIX2) was never
+	// granted, never eligible below, and -- as an earlier retained
+	// blocker -- froze every downstream record behind it forever, while
+	// the top-8 keys requeued budget-free every pass (run 6798: attempts
+	// to 5948, replayed=0). Widening to store size grants every Ready
+	// entry that has a retained record (#ready keys with records <=
+	// store size); Ready entries without records can still waste slots
+	// (residual, accepted). Side effect: more PendingCompile entries are
+	// grant-refreshed (attempts++/last_tick) per pass, suppressing their
+	// tick expiry while the pass runs; capacity eviction still bounds.
+	const size_t grant_budget = std::max(budget, m_retained_dispatches.size()); // DEFER-PASS-FIX
+	const auto   grants       = m_context.GetPipelineCache().TakeReadyDeferredProducers(grant_budget); // DEFER-PASS-FIX
 	// DEFER3-FIX (MINOR-2): grant_matches / grant_matches_key below are
 	// intentionally hand-rolled rather than PipelineCache::
 	// DeferredProducerMatches -- that helper is declared in PipelineCache's
@@ -8896,11 +9380,17 @@ void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
 		// hence no seq to order by) can still stall -- conservative,
 		// unchanged.
 		bool                                     inputs_tainted = false; // DEFER2-FIX (B3); DEFER2-FIX2 (MAJOR-2a)
+		size_t                                   liveonly_tainting = 0; // DEFER-PASS-FIX2 (MAJOR-3/MINOR-2): live-only keys tainting THIS record; hoisted so the post-tail tainted log can report it
 		std::vector<std::pair<uint64_t, uint64_t>> output_ranges;      // DEFER2-FIX (B3): taint ranges (record erased later)
 		if (!consumer) {                                               // DEFER2-FIX (B3)
 			const auto intersecting =
 			    m_context.GetPipelineCache().SkippedProducerKeysIntersecting(record->dep_ranges);
 			bool blocked = false;
+			// DEFER-PASS-FIX: blocker + live-only diagnostics (stale-inputs log).
+			// DEFER-PASS-FIX2 (MINOR-1): argmin-blocker diagnostics (below);
+			// (MINOR-2): liveonly_tainting (hoisted above) counts only
+			// live-only keys that actually taint this record.
+			uint64_t blocked_hash {0}, blocked_module {0}, blocked_seq {UINT64_MAX};
 			for (const auto& key: intersecting) {
 				if (key.first == hash && key.second == module_id) continue;
 				// DEFER-TAINT-FIX: hoisted once per key (has_producer was
@@ -8919,9 +9409,10 @@ void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
 				// satisfied_this_pass stays first so && short-circuits
 				// the confirmed-before snapshot test when already
 				// satisfied this pass.
-				if (!satisfied_this_pass_contains(key.first, key.second) &&
-				    !confirmed_before_pass_contains(key.first, key.second) &&
-				    (!has_producer || has_earlier)) { // DEFER-TAINT-FIX
+				const bool taints_this = !satisfied_this_pass_contains(key.first, key.second) && // DEFER-PASS-FIX2 (MINOR-2): shared by taint + liveonly_tainting count below (semantics unchanged)
+				                       !confirmed_before_pass_contains(key.first, key.second) &&
+				                       (!has_producer || has_earlier); // DEFER-TAINT-FIX
+				if (taints_this) {
 					inputs_tainted = true; // DEFER2-FIX2 (MAJOR-2a); DEFER-TAINT-FIX
 				}
 				const bool satisfied = key_confirmed(key.first, key.second) &&
@@ -8932,9 +9423,60 @@ void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
 				// Retained-record keys block only backward in seq;
 				// downstream-only records (all seq > this record's seq)
 				// do not block.
-				if (has_producer ? (has_earlier && !satisfied)
-				                 : !key_confirmed(key.first, key.second)) { // DEFER-TAINT-FIX; DEFER-SEQ-FIX live-only gate in else arm
-					blocked = true;
+				// DEFER-PASS-FIX (live-only permanent stall, run 6798):
+				// the live-only else arm (!key_confirmed) is REMOVED as a
+				// blocker. A live-only K (skipped ranges registered, no
+				// retained producer record) cannot become confirmed in
+				// the current epoch absent a new capture or a live-confirm
+				// path (DEFER-PASS-FIX2: epoch-qualified -- a later
+				// retained recapture for K could confirm it, and a future
+				// live-confirm path could too; neither exists today):
+				// confirmation exists only at the pass success sites
+				// (DeferredKeyConfirm after NoteProducerReplayed>0, which
+				// need a retained record to replay), live execution drops
+				// records without confirming (DeferredReplayLiveMatchDrop),
+				// and pipeline install only flips deferred state
+				// (MarkProducerReadyLocked, no range release). Live-only
+				// blockers therefore stalled even the globally earliest
+				// retained producer indefinitely under that epoch (6798:
+				// 947 stale-inputs requeues, attempts to 5948, replayed=0,
+				// while drain reported ready_to_replay>0 -- drain readiness
+				// is pipeline presence only and never consulted this gate).
+				// Live-only K now only TAINTS (above): P executes but does
+				// not confirm (post-tail !inputs_tainted gate), and P's
+				// outputs are taint-registered as skipped ranges.
+				// DEFER-PASS-FIX2 consumer-safety conditionality: that
+				// registration blocks consumers ONLY while within the
+				// 64-flip skipped-range cap AND (once P's pipeline is
+				// present) the deferred entry for P remains resident AND
+				// the registration was accepted for NEW ranges
+				// (skipped-range registry <8192 at NoteProducerSkipped;
+				// refreshes of existing ranges always renew even at a
+				// full registry; entry eviction/expiry after pipeline
+				// presence, or cap expiry, drops the block). Direct
+				// (live) consumers never block
+				// on it. A freshness-positive release (positive proof
+				// P's outputs are usable, not merely absence of a blocking
+				// registration) is a required follow-up before consumers
+				// mode relies on this path; taint registration alone is
+				// not a consumer-safety proof.
+				// Retained-earlier blocking is unchanged (diag below).
+				if (!has_producer) {
+					if (taints_this) liveonly_tainting++; // DEFER-PASS-FIX2 (MINOR-2): only live-only keys that TAINT this record (!satisfied_this_pass && !confirmed_before_pass); diagnostic for requeue + tainted logs
+				} else if (has_earlier && !satisfied) {
+					blocked = true; // DEFER-PASS-FIX2 (MINOR-1): argmin over ALL retained blockers (diag only)
+					uint64_t key_min_seq = UINT64_MAX; // DEFER-PASS-FIX2 (MINOR-1): per-blocker earliest retained seq
+					for (const auto& entry: m_retained_dispatches) {
+						if (is_producer(entry.kind) && entry.shader_hash == key.first &&
+						    entry.module_id == key.second && entry.seq < key_min_seq) {
+							key_min_seq = entry.seq;
+						}
+					}
+					if (key_min_seq < blocked_seq) { // strict <: first-encountered key wins ties (DEFER-PASS-FIX2 MINOR-1)
+						blocked_hash   = key.first;
+						blocked_module = key.second;
+						blocked_seq    = key_min_seq;
+					}
 				}
 			}
 			if (blocked) {
@@ -8942,10 +9484,14 @@ void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
 				const uint64_t n = log_outcome(counters.requeued, "requeue");
 				if (n <= 16 || n % 64 == 0) {
 					LOGF("[kyty-defer-replay] requeue kind=%s shader=0x%016llx module=0x%016llx seq=%llu "
-					     "reason=stale-inputs attempts=%u requeued=%llu live_records=%zu\n",
+					     "reason=stale-inputs attempts=%u requeued=%llu live_records=%zu "
+					     "blocker=0x%016llx/0x%016llx bseq=%llu liveonly_tainting=%zu\n", // DEFER-PASS-FIX: blocker diag appended; DEFER-PASS-FIX2 (MINOR-1/2): argmin blocker, renamed liveonly_keys->liveonly_tainting
 					     DeferredReplayKindName(kind), static_cast<unsigned long long>(hash),
 					     static_cast<unsigned long long>(module_id), static_cast<unsigned long long>(seq),
-					     record->attempts, static_cast<unsigned long long>(n), m_retained_dispatches.size());
+					     record->attempts, static_cast<unsigned long long>(n), m_retained_dispatches.size(),
+					     static_cast<unsigned long long>(blocked_hash),
+					     static_cast<unsigned long long>(blocked_module),
+					     static_cast<unsigned long long>(blocked_seq), liveonly_tainting); // DEFER-PASS-FIX; DEFER-PASS-FIX2 (MINOR-2)
 				}
 				++index;
 				continue;
@@ -9040,6 +9586,20 @@ void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
 			// `counters` is the pass-local DeferredReplayStats() reference.
 			DeferredKeyInvalidate(counters, hash, module_id); // DEFER3-FIX2 (MAJOR-2b)
 			m_context.GetPipelineCache().NoteProducerSkipped(output_ranges, hash, module_id);
+			// DEFER-PASS-FIX2 (MAJOR-3): count + throttled-log tainted producer
+			// executions (recorded==true here, !consumer above). Throttle matches
+			// the replayed/requeue logs (first 16, then every 64th).
+			// DEFER-PASS-FIX2-REVIEW MINOR-2: live_records below is sampled
+			// pre-erase (includes this record); other outcome logs sample
+			// post-erase, so paired lines differ by one.
+			const uint64_t tn = counters.tainted.fetch_add(1, std::memory_order_relaxed) + 1; // DEFER-PASS-FIX2 (MAJOR-3)
+			if (tn <= 16 || tn % 64 == 0) { // DEFER-PASS-FIX2 (MAJOR-3): replayed-log throttle
+				LOGF("[kyty-defer-replay] tainted kind=%s shader=0x%016llx module=0x%016llx seq=%llu "
+				     "liveonly_tainting=%zu tainted_total=%llu live_records=%zu\n", // DEFER-PASS-FIX2 (MAJOR-3; MINOR-2: liveonly_tainting, was liveonly_keys)
+				     DeferredReplayKindName(kind), static_cast<unsigned long long>(hash),
+				     static_cast<unsigned long long>(module_id), static_cast<unsigned long long>(seq),
+				     liveonly_tainting, static_cast<unsigned long long>(tn), m_retained_dispatches.size());
+			}
 		}
 		if (found_after_tail) {
 			erase_at(tail_at);
@@ -9105,7 +9665,7 @@ void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
 			if (n <= 16 || n % 64 == 0) {
 				LOGF("[kyty-defer-replay] replayed kind=%s shader=0x%016llx module=0x%016llx seq=%llu "
 				     "replayed=%llu dropped_validation=%llu requeued=%llu expired=%llu orphaned=%llu "
-				     "live_match=%llu live_records=%zu\n",
+				     "live_match=%llu live_records=%zu tainted_total=%llu\n", // DEFER-PASS-FIX2 (MAJOR-3): tainted_total appended
 				     DeferredReplayKindName(kind), static_cast<unsigned long long>(hash),
 				     static_cast<unsigned long long>(module_id), static_cast<unsigned long long>(seq),
 				     static_cast<unsigned long long>(n),
@@ -9116,7 +9676,9 @@ void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
 				     static_cast<unsigned long long>(counters.orphaned.load(std::memory_order_relaxed)),
 				     static_cast<unsigned long long>(
 				         counters.live_match_dropped.load(std::memory_order_relaxed)),
-				     m_retained_dispatches.size());
+				     m_retained_dispatches.size(),
+				     static_cast<unsigned long long>(
+				         counters.tainted.load(std::memory_order_relaxed))); // DEFER-PASS-FIX2 (MAJOR-3)
 			}
 		}
 		// DEFER-REPLAY3: incremental producer confirmation. Step-2
@@ -9139,8 +9701,9 @@ void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
 		// entry/ranges) and do NOT push the key to the confirmed set
 		// (downstream consumers simply never latch on it; dep-expire/TTL
 		// path). The record itself is already erased above (execution
-		// happened). No dedicated throttled counter exists for this
-		// suppression at this site, so comment-only (no new log line).
+		// happened). DEFER-PASS-FIX2 (MAJOR-3): this suppression is now
+		// counted/throttled-logged at the taint-registration site above
+		// (counters.tainted / `tainted` log line); no separate log here.
 		if (!producer_record_exists(hash, module_id) && !key_dropped_or_expired(hash, module_id) &&
 		    !inputs_tainted) { // DEFER3-FIX2 (MAJOR-2c)
 			const uint32_t erased =

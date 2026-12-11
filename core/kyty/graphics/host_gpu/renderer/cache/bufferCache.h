@@ -265,6 +265,40 @@ public:
 	// GPU-modified set? (Dual-dirty overlap with a pending CPU upload is the
 	// only case where download-before-upload matters.)
 	[[nodiscard]] bool HasAuthoritativeGpuModified(uint64_t vaddr, uint64_t size);
+	// FB3C-P1: newest committed write tick (m_write_ticks) over the parts of
+	// [vaddr,size) currently in the authoritative GPU-modified set; 0 when no
+	// such part carries a committed tick (never written, pending-only, or
+	// tick-unknown). Read-only query for freshness-positive dep release
+	// (DispatchIndirectThreads); pending (uncommitted) writes deliberately
+	// do not count -- CommitWriteTicks stamps them at operation end.
+	[[nodiscard]] uint64_t LatestAuthoritativeGpuWriteTick(uint64_t vaddr, uint64_t size); // FB3C-P1
+	// FB3C-P2: newest EXECUTION-PROVEN write tick over the parts of
+	// [vaddr,size) currently in the authoritative GPU-modified set; 0 when
+	// no such part carries a proven tick. Mirrors the query above but reads
+	// the separate m_proven_write_ticks domain, which is fed ONLY by
+	// execution-proven paths: (a) the ProcessWriteBuffer wrapper's page
+	// registration (write-bitmap drain: a hardware-witnessed shader store)
+	// and (b) RegisterProvenGpuWrites (fence-wait completed). It is
+	// deliberately NOT fed by the ObtainRange bind path
+	// (ObtainSynchronizedRange marks ranges written at bind time),
+	// PrepareShaderBda/NoteHeapShaderWrites bind windows, or NoteGpuWrites
+	// generally (all of which manufacture "written" evidence for ranges
+	// this dispatch merely bound -- the FB3C-P1 bind-manufacture BLOCKER).
+	// Tradeoff (accepted, FB3C-P2): a producer writing only through SSBO
+	// bindings that never arm the write bitmap yields NO proven evidence,
+	// so while the skipped-producer registry is armed the DispatchIndirectThreads
+	// freshness gate blocks such consumers (escape:
+	// KYTY_FB3C_FRESHNESS_RELEASE=0 restores legacy drift release). If a
+	// legitimately-dispatched producer shows this, the 6799-style logs
+	// would show repeated [fb3c-freshness] blocked lines for the same
+	// consumer VA after the producer dispatch -- that pattern, not a
+	// silent wedge, is the detection signal. Visibility caveat (mirrors
+	// P1): evidence counts only where the range is also in
+	// m_gpu_modified_ranges; bitmap pages enter that set via the wrapper's
+	// NoteGpuWrites except resident+CPU-dirty subranges (pre-existing
+	// NoteGpuWrites marking rule), and RegisterProvenGpuWrites adds its
+	// range unconditionally.
+	[[nodiscard]] uint64_t LatestProvenGpuWriteTick(uint64_t vaddr, uint64_t size); // FB3C-P2
 	// F5: drain the fault buffer at most once per scheduler tick.
 	void               DrainFaultsOncePerTick();
 	// F3-extended (P4): drain the fault buffer before a span sync when any
@@ -276,6 +310,18 @@ public:
 	bool               ProcessUseBuffer(bool before_eviction = false);
 	void ProcessWriteBuffer(FaultManager::PagesHandler&& handler);
 	void NoteGpuWrites(uint64_t vaddr, uint64_t size, HeapWriteSource writer = HeapWriteSource::Immediate);
+	// COMPARE-FIX4: register an exact range the caller has PROVEN the device
+	// already wrote (fence-wait completed for the tick carrying the guest
+	// dispatch) into the authoritative GPU-modified set. NoteGpuWrites alone
+	// misses resident+requested+CPU-dirty subranges (tracker marking is
+	// unless-CPU-dirty), so the remainder is Added unconditionally here --
+	// the ObtainSynchronizedRange bind-path precedent. Invalid/empty ranges
+	// are dropped silently (never EXIT): compare helpers must degrade to
+	// compare-failed, not abort. Caller owns the proof; this seam performs
+	// no waiting and must never be called for unexecuted ranges.
+	// FB3C-P2: also stamps m_proven_write_ticks for the exact range at the
+	// registration-time CurrentTick (post-fence; see bufferCache.cpp).
+	void RegisterProvenGpuWrites(uint64_t vaddr, uint64_t size); // COMPARE-FIX4; FB3C-P2 proven-tick feed (b)
 	template <typename Func>
 	void ConsumeCpuWrites(CpuWriteConsumer consumer, uint64_t vaddr, uint64_t size, Func&& func) {
 		m_memory_tracker.ConsumeCpuWrites(consumer, vaddr, size, std::forward<Func>(func));
@@ -694,6 +740,11 @@ private:
 	GpuWriteEpochTracker                              m_gpu_write_epochs {TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE, TRACKER_REGION_SIZE};
 	uint64_t                                          m_readback_count = 0;
 	WriteTicks                                        m_write_ticks;
+	// FB3C-P2: execution-proven write ticks (see LatestProvenGpuWriteTick).
+	// Guarded by m_readback_state_mutex, exactly like m_write_ticks
+	// (Assign under the lock in the two proven feed paths; Latest under
+	// the lock in the query). Never fed by CommitWriteTicks/NoteGpuWrites.
+	WriteTicks                                        m_proven_write_ticks; // FB3C-P2
 	std::vector<std::pair<uint64_t, uint64_t>>        m_pending_writes;
 	struct InFlightReadback {
 		uint64_t                    begin    = 0;
