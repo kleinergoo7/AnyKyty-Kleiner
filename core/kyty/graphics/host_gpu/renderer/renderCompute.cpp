@@ -2677,6 +2677,45 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 	static std::atomic<uint64_t> scan_shadow_suppressed_same_tick {0}; // PREFIX-FIX3 MAJOR-1
 	static std::atomic<uint64_t> scan_snapshot_deferred {0};          // PREFIX-FIX3 MAJOR-2
 	static std::atomic<uint64_t> scan_evidence_gate_logged {0};
+	// PRESTATUS-GATE (PREFIX-FIX6-REVIEW MAJOR): host-side prestatus
+	// evidence for the REPLACE arm. The GPU preamble hard gates
+	// (magic/q32/q80) and soft divergence bits (count/s2) are only
+	// observable AFTER the gated op executes (status word binding 2
+	// of prefixScanPreamble.comp, read back in the deferred shadow
+	// compare below), so a pre-record readback cannot gate this
+	// dispatch: it would read a PREVIOUS dispatch's word (shared
+	// single-word buffer, scan_status) and stall the stream. The
+	// sound host-side form is aggregate: the REPLACE arm may fire
+	// only for a resolution shape whose last K sampled shadow
+	// compares all reported prestatus==ok, with no prestatus
+	// failure observed since. Keyed by resolution shape (a_tier,
+	// bpre_tier, bscan_tier) -- a shape that never sampled (or last
+	// sampled a failure) fails closed; see the tier plumbing at
+	// find_segment_pref below. K=8: samples arrive every 64th
+	// dispatch, so re-arming needs 8 consecutive clean samples
+	// spanning >=512 dispatches after a failure -- a systematic
+	// wrong-twin/divergence (sampled-failure prob ~1) never
+	// reopens, an intermittent one (per-sample fail prob q) passes
+	// with prob (1-q)^8, and a one-off transient costs only that
+	// bounded probation. Updated ONLY on ok (Wait-proven) compares;
+	// !ok compares prove nothing about the word and update nothing.
+	// Kill switch: KYTY_PREFIXSCAN_PRESTATUS_GATE, default ON; the
+	// exact value "0" disables (legacy behaviour, evidence gate only).
+	static constexpr uint64_t kPrestatusGateK = 8; // PRESTATUS-GATE
+	static const bool         prestatus_gate_enabled = [] { // PRESTATUS-GATE
+		const char* setting = std::getenv("KYTY_PREFIXSCAN_PRESTATUS_GATE"); // PRESTATUS-GATE
+		return !(setting != nullptr && std::string_view(setting) == "0"); // PRESTATUS-GATE
+	}();                                                                      // PRESTATUS-GATE
+	// PRESTATUS-GATE: shape index = ((bscan_tier*4)+bpre_tier)*2+a_tier
+	// with a_tier in [0,2), bpre_tier in [0,4), bscan_tier in [0,5)
+	// (4 = no-scan n/a) -> 40 reachable shapes.
+	static constexpr uint32_t               kPrestatusShapeCount = 40; // PRESTATUS-GATE
+	static std::atomic<uint64_t>            prestatus_consec_ok[kPrestatusShapeCount] {}; // PRESTATUS-GATE
+	static std::atomic<uint64_t>            prestatus_fail_by_shape[kPrestatusShapeCount] {}; // PRESTATUS-GATE
+	static std::atomic<uint64_t>            prestatus_ok_samples {0};    // PRESTATUS-GATE
+	static std::atomic<uint64_t>            prestatus_fail_samples {0};  // PRESTATUS-GATE
+	static std::atomic<uint64_t>            prestatus_gate_blocked {0};  // PRESTATUS-GATE
+	static std::atomic<uint64_t>            prestatus_gate_logged {0};   // PRESTATUS-GATE
 	const uint64_t dispatch_index    = scan_seen.fetch_add(1, std::memory_order_relaxed);
 	const bool     sampled_shadow    = PrefixScanShadowEnabled() && (dispatch_index % 64 == 0);
 	const bool     replace_candidate = PrefixScanReplaceEnabled() && !sampled_shadow;
@@ -2716,7 +2755,8 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			     "br_att_init_scan=%llu br_att_merge_scan=%llu "
 			     "br_rep_unknown=%llu br_rep_init_only=%llu br_rep_merge_only=%llu "
 			     "br_rep_init_scan=%llu br_rep_merge_scan=%llu "
-			     "shadow_supp_same_tick=%llu snapshot_deferred=%llu\n", // PREFIX-FIX3 MAJOR-1/2: appended hist fields
+			     "shadow_supp_same_tick=%llu snapshot_deferred=%llu "
+			     "prestatus_blocked=%llu prestatus_fail=%llu prestatus_ok=%llu\n", // PREFIX-FIX3 MAJOR-1/2: appended hist fields // PRESTATUS-GATE: appended prestatus fields
 			     static_cast<unsigned long long>(scan_ops.load()),
 			     static_cast<unsigned long long>(hist[0].load()),
 			     static_cast<unsigned long long>(hist[1].load()),
@@ -2742,7 +2782,10 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			     static_cast<unsigned long long>(branch_replaced[3].load()),
 			     static_cast<unsigned long long>(branch_replaced[4].load()),
 			     static_cast<unsigned long long>(scan_shadow_suppressed_same_tick.load()), // PREFIX-FIX3 MAJOR-1
-			     static_cast<unsigned long long>(scan_snapshot_deferred.load()));          // PREFIX-FIX3 MAJOR-2
+			     static_cast<unsigned long long>(scan_snapshot_deferred.load()),          // PREFIX-FIX3 MAJOR-2
+			     static_cast<unsigned long long>(prestatus_gate_blocked.load()),          // PRESTATUS-GATE
+			     static_cast<unsigned long long>(prestatus_fail_samples.load()),          // PRESTATUS-GATE
+			     static_cast<unsigned long long>(prestatus_ok_samples.load()));           // PRESTATUS-GATE
 		}
 	};
 	const auto note_fallback = [&](NativeBackend::PrefixScanReject reason, const char* what) {
@@ -2982,36 +3025,131 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			return src.buffer != VK_NULL_HANDLE && guest >= src.address &&            // PREFIX-FIX6
 			       guest - src.address <= src.size && need <= src.size - (guest - src.address); // PREFIX-FIX6
 		};                                                                              // PREFIX-FIX6
-		const auto find_segment_pref = [&](uint64_t guest, uint64_t need, int32_t preferred_index, // PREFIX-FIX6
-		                                   uint64_t preferred_address) {
+		// PREFIX-FIX7: A twin selection. a_index above is the FIRST 256B
+		// binding (L3-SCAN2); the guest may bind several 256B descriptors
+		// over the same guest VA (mirror twins at one a_base), and 6808
+		// evidence (§3, w38-43) shows the first is not necessarily the
+		// buffer this dispatch binds for the A struct: the A-copy was
+		// ZERO at A-tail words where ident (guest backing at a_base) is
+		// NONZERO, while the B_pre overlay words matched ident -- i.e.
+		// a stale/zero twin, not a genuine zero tail write.
+		//
+		// Per-candidate CONTENT cannot be read pre-record without an
+		// extra copy+wait: ident is TryReadBacking(a_base), which reads
+		// the guest backing at that VA and is identical for every twin,
+		// so it can never say WHICH host twin aliases it. The only
+		// pre-record signals are binding metadata. The A struct is the
+		// shader's read-write 256B binding, so prefer the UNIQUE 256B
+		// candidate containing a_base whose descriptor is statically
+		// written (seg.written: caller-filled from program.info.buffers
+		// here, already filled by both thin callers from
+		// bound.buffers/resource.written). A read-only mirror twin then
+		// loses even when it comes first. Ambiguous (zero or more than
+		// one written 256B candidate) keeps the legacy a_index choice --
+		// no regression without evidence. Candidates are logged on the
+		// sampled arm (throttled) so the next run exposes the actual
+		// twin mapping empirically.
+		int32_t a_sel_index = a_index; // PREFIX-FIX7
+		{
+			uint32_t candidate_count = 0; // PREFIX-FIX7
+			uint32_t written_count   = 0; // PREFIX-FIX7
+			int32_t  written_index   = -1; // PREFIX-FIX7
+			for (uint32_t i = 0; i < segments.size(); ++i) { // PREFIX-FIX7
+				const auto& src = segments[i];              // PREFIX-FIX7
+				if (!segment_contains(src, a_base, NativeBackend::kPrefixScanAStructBytes)) continue; // PREFIX-FIX7
+				++candidate_count;                        // PREFIX-FIX7
+				if (src.size == 256 && src.written && src.address == a_base) { // PREFIX-FIX7: exact A base only
+					++written_count;                      // PREFIX-FIX7
+					written_index = static_cast<int32_t>(i); // PREFIX-FIX7
+				}                                         // PREFIX-FIX7
+			}                                             // PREFIX-FIX7
+			if (written_count == 1 && written_index != a_index) { // PREFIX-FIX7
+				a_sel_index = written_index;              // PREFIX-FIX7
+			}                                             // PREFIX-FIX7
+			if (sampled_shadow) {                         // PREFIX-FIX7: sampled arm only (already 1/64)
+				static std::atomic<uint64_t> a_candidates_logged {0}; // PREFIX-FIX7
+				const uint64_t n_log = a_candidates_logged.fetch_add(1, std::memory_order_relaxed) + 1; // PREFIX-FIX7
+				if (n_log <= 32 || n_log % 64 == 0) {       // PREFIX-FIX7
+					LOGF("[prefixscan] A-candidates PREFIX-FIX7 base=0x%016" PRIx64 " first=%d chosen=%d " // PREFIX-FIX7
+					     "first_off=%llu chosen_off=%llu candidates=%u written256=%u " // PREFIX-FIX7
+					     "ident_magic=%08x/%08x count=%u q32=0x%016" PRIx64 // PREFIX-FIX7
+					     " q80=0x%016" PRIx64 " n=%llu\n", // PREFIX-FIX7
+					     a_base, a_index, a_sel_index, // PREFIX-FIX7
+					     static_cast<unsigned long long>(segments[static_cast<size_t>(a_index)].host_offset), // PREFIX-FIX7
+					     static_cast<unsigned long long>(segments[static_cast<size_t>(a_sel_index)].host_offset), // PREFIX-FIX7
+					     candidate_count, written_count, // PREFIX-FIX7
+					     a_words[236 / 4], a_words[240 / 4], // PREFIX-FIX7
+					     a_words[NativeBackend::kPrefixScanCountWordOffsetBytes / 4], // PREFIX-FIX7
+					     q32, q80, static_cast<unsigned long long>(n_log)); // PREFIX-FIX7
+					uint32_t shown = 0;                    // PREFIX-FIX7
+					for (uint32_t i = 0; i < segments.size() && shown < 8; ++i) { // PREFIX-FIX7
+						const auto& src = segments[i];    // PREFIX-FIX7
+						if (!segment_contains(src, a_base, NativeBackend::kPrefixScanAStructBytes)) continue; // PREFIX-FIX7
+						LOGF("[prefixscan] A-candidate PREFIX-FIX7 i=%u addr=0x%016" PRIx64 // PREFIX-FIX7
+						     " size=%llu off=%llu written=%d exact=%d a256=%d same_first=%d same_chosen=%d\n", // PREFIX-FIX7
+						     i, src.address, static_cast<unsigned long long>(src.size), // PREFIX-FIX7
+						     static_cast<unsigned long long>(src.host_offset), src.written ? 1 : 0, // PREFIX-FIX7
+						     src.address == a_base ? 1 : 0, src.size == 256 ? 1 : 0, // PREFIX-FIX7
+						     src.buffer == segments[static_cast<size_t>(a_index)].buffer ? 1 : 0, // PREFIX-FIX7
+						     src.buffer == segments[static_cast<size_t>(a_sel_index)].buffer ? 1 : 0); // PREFIX-FIX7
+						++shown;                          // PREFIX-FIX7
+					}                                     // PREFIX-FIX7
+				}                                         // PREFIX-FIX7
+			}                                             // PREFIX-FIX7
+		}                                                 // PREFIX-FIX7
+		// PREFIX-FIX7: an A twin is excluded from B resolution whether or
+		// not it is the selected A (both alias the A VA range the B rows
+		// can overlap; keeping a_index excluded preserves FIX6 behavior).
+		const auto is_a_twin = [&](uint32_t i) { // PREFIX-FIX7
+			return static_cast<int32_t>(i) == a_index || static_cast<int32_t>(i) == a_sel_index; // PREFIX-FIX7
+		}; // PREFIX-FIX7
+		// PRESTATUS-GATE: tier_out (nullable) reports which resolution
+		// path supplied the segment, for the prestatus shape key:
+		// 0 = nominal/exact-base binding distinct from A, 1 = identified
+		// B binding (b_index), 2 = any containing segment distinct
+		// from A, 3 = legacy first-containing fallback. Resolution
+		// itself is unchanged (same search order, same returns).
+		const auto find_segment_pref = [&](uint64_t guest, uint64_t need, int32_t preferred_index, // PREFIX-FIX6 // PRESTATUS-GATE: +tier_out
+		                                   uint64_t preferred_address, uint32_t* tier_out) {          // PRESTATUS-GATE
+			if (tier_out != nullptr) *tier_out = 3;                                                   // PRESTATUS-GATE: legacy fallback (default)
 			for (uint32_t i = 0; i < segments.size(); ++i) { // PREFIX-FIX6: nominal/exact-base binding, never the A twin
-				if (static_cast<int32_t>(i) == a_index) continue; // PREFIX-FIX6
+				if (is_a_twin(i)) continue; // PREFIX-FIX6 // PREFIX-FIX7: exclude every A twin
 				const auto& src = segments[i];                    // PREFIX-FIX6
 				if (src.address == preferred_address && segment_contains(src, guest, need)) { // PREFIX-FIX6
+					if (tier_out != nullptr) *tier_out = 0;       // PRESTATUS-GATE
 					return seg_from(src, guest);                  // PREFIX-FIX6
 				}                                               // PREFIX-FIX6
 			}                                                   // PREFIX-FIX6
 			if (preferred_index >= 0 && static_cast<size_t>(preferred_index) < segments.size() && // PREFIX-FIX6
-			    static_cast<int32_t>(preferred_index) != a_index) {                                  // PREFIX-FIX6
+			    !is_a_twin(static_cast<uint32_t>(preferred_index))) {                                // PREFIX-FIX6 // PREFIX-FIX7
 				const auto& src = segments[static_cast<size_t>(preferred_index)]; // PREFIX-FIX6: identified B binding
-				if (segment_contains(src, guest, need)) return seg_from(src, guest); // PREFIX-FIX6
+				if (segment_contains(src, guest, need)) {         // PREFIX-FIX6 // PRESTATUS-GATE: braces for tier report
+					if (tier_out != nullptr) *tier_out = 1;       // PRESTATUS-GATE
+					return seg_from(src, guest);                  // PREFIX-FIX6
+				}                                               // PRESTATUS-GATE
 			}                                                                                         // PREFIX-FIX6
 			for (uint32_t i = 0; i < segments.size(); ++i) { // PREFIX-FIX6: any containing segment distinct from A
-				if (static_cast<int32_t>(i) == a_index) continue; // PREFIX-FIX6
+				if (is_a_twin(i)) continue; // PREFIX-FIX6 // PREFIX-FIX7: exclude every A twin
 				const auto& src = segments[i];                    // PREFIX-FIX6
-				if (segment_contains(src, guest, need)) return seg_from(src, guest); // PREFIX-FIX6
+				if (segment_contains(src, guest, need)) {         // PREFIX-FIX6 // PRESTATUS-GATE: braces for tier report
+					if (tier_out != nullptr) *tier_out = 2;       // PRESTATUS-GATE
+					return seg_from(src, guest);                  // PREFIX-FIX6
+				}                                               // PRESTATUS-GATE
 			}                                                              // PREFIX-FIX6
 			return find_segment(guest, need);                              // PREFIX-FIX6: legacy fallback
 		};                                                                 // PREFIX-FIX6
-		const Seg a_seg = [&] { // PREFIX-FIX6: identified A binding (a_index) first, legacy fallback
-			if (a_index >= 0 && static_cast<size_t>(a_index) < segments.size() &&
-			    segment_contains(segments[static_cast<size_t>(a_index)], a_base,
+		uint32_t a_tier = 1; // PRESTATUS-GATE: 0 = identified A binding, 1 = legacy fallback
+		const Seg a_seg = [&] { // PREFIX-FIX6: identified A binding first, legacy fallback // PREFIX-FIX7: selected twin
+			if (a_sel_index >= 0 && static_cast<size_t>(a_sel_index) < segments.size() && // PREFIX-FIX7
+			    segment_contains(segments[static_cast<size_t>(a_sel_index)], a_base,
 			                     NativeBackend::kPrefixScanAStructBytes)) { // PREFIX-FIX6
-				return seg_from(segments[static_cast<size_t>(a_index)], a_base); // PREFIX-FIX6
+				a_tier = 0; // PRESTATUS-GATE
+				return seg_from(segments[static_cast<size_t>(a_sel_index)], a_base); // PREFIX-FIX6 // PREFIX-FIX7
 			}
 			return find_segment(a_base, NativeBackend::kPrefixScanAStructBytes); // PREFIX-FIX6
 		}();                                                                                 // PREFIX-FIX6
-		const Seg bpre_seg  = find_segment_pref(bpre_eff, NativeBackend::kPrefixScanPreambleInitBytes, b_index, bpre_nominal); // PREFIX-FIX6
+		uint32_t bpre_tier = 3; // PRESTATUS-GATE: overwritten by find_segment_pref
+		const Seg bpre_seg  = find_segment_pref(bpre_eff, NativeBackend::kPrefixScanPreambleInitBytes, b_index, bpre_nominal, &bpre_tier); // PREFIX-FIX6 // PRESTATUS-GATE: +&bpre_tier
 		if (!a_seg.ok || !bpre_seg.ok) {
 			note_fallback(NativeBackend::PrefixScanReject::NullBuffer, "a/bpre-identification");
 			return NativeBackend::PrefixScanSiteOutcome::Guest;
@@ -3019,8 +3157,9 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 		const bool run_scan = s2 && count != 0;
 		Seg bscan_seg;
 		uint32_t bscan_cap_elems = 0;
+		uint32_t bscan_tier = 4; // PRESTATUS-GATE: 4 = no-scan n/a (find_segment_pref overwrites when run_scan)
 		if (s2 && count != 0) {
-			bscan_seg       = find_segment_pref(bscan_guest, 4, b_index, bscan_guest); // PREFIX-FIX6: exact-base binding distinct from A twin, then B binding, then legacy
+			bscan_seg       = find_segment_pref(bscan_guest, 4, b_index, bscan_guest, &bscan_tier); // PREFIX-FIX6: exact-base binding distinct from A twin, then B binding, then legacy // PRESTATUS-GATE: +&bscan_tier
 			bscan_cap_elems = bscan_seg.ok ? static_cast<uint32_t>(std::min<uint64_t>(bscan_seg.remaining / 4, UINT32_MAX)) : 0;
 			const auto validation = NativeBackend::ValidatePrefixScanCount(
 			    count, NativeBackend::PrefixScanCountSource::BufferWord108HostVerified,
@@ -3033,6 +3172,12 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 				return NativeBackend::PrefixScanSiteOutcome::Guest;
 			}
 		}
+		// PRESTATUS-GATE: resolution-shape index for the prestatus
+		// aggregate (encoding at the statics above; <40 by tier ranges).
+		// Captured by value into the shadow compare and read by the
+		// REPLACE arm below -- both sides key on the tiers resolved
+		// for THIS dispatch, so a shape change re-proves from zero.
+		const uint32_t prestatus_shape = ((bscan_tier * 4u) + bpre_tier) * 2u + a_tier; // PRESTATUS-GATE
 		// PREFIX-WIRE: branch-aware evidence, built after B_scan
 		// segment/caps resolve. Log-only: no gate below reads it, and
 		// on classification failure execution proceeds exactly as
@@ -3344,6 +3489,20 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			// B twin's stale mirror (and vice versa), losing the union
 			// the single arena buffer (native side) naturally has.
 			uint64_t bpre_scratch_rel = 0; // PREFIX-FIX6
+			// PRESTATUS-FIX: snapshot-buffer status slot at
+			// [span+256, span+256+kPrefixScanPreambleStatusBytes),
+			// clear of the [span, span+128) B_pre scratch whether or
+			// not the scratch fits (independent fit guards, same
+			// 4MiB bound as the span guard above and the PREFIX-FIX6
+			// scratch guard below). 0 = unavailable (no caller
+			// out-slot, or the slot would exceed the 4MiB snapshot
+			// buffer): no copy is recorded and the compare keeps
+			// the legacy shared scan_status read (see compare).
+			uint64_t status_slot_rel = 0; // PRESTATUS-FIX: 0 = slot unavailable sentinel
+			if (snapshot_posted &&
+			    span + 256 + NativeBackend::kPrefixScanPreambleStatusBytes <= (uint64_t {4} << 20u)) { // PRESTATUS-FIX: fits snapshot buffer (span is 4B-aligned by the span guard above)
+				status_slot_rel = span + 256; // PRESTATUS-FIX
+			} // PRESTATUS-FIX
 			if (snapshot_posted) {                                          // PREFIX-FIX2
 				NativeBackend::PrefixScanShadowSnapshot snapshot_desc {};   // PREFIX-FIX2
 				snapshot_desc.valid           = true;                       // PREFIX-FIX2
@@ -3363,6 +3522,53 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 				}
 				*input.shadow_snapshot = snapshot_desc; // PREFIX-FIX2
 			}
+			// PRESTATUS-FIX: in-stream status snapshot, recorded
+			// inline here instead of as a fourth PrefixScanShadow-
+			// Snapshot copy in the caller-side helper: the caller
+			// records its guest dispatch + helper guest copies only
+			// AFTER this function returns, so recording here puts
+			// the copy in stream order
+			//   preamble compute (record_combined above, RecordRaw
+			//   into this same recorder/stream) -> status copy ->
+			//   guest dispatch -> guest snapshot copies ->
+			//   Wait(tick) in the deferred compare.
+			// The arena pre-copies above are the in-function
+			// precedent that direct recorder-copy records and
+			// RecordRaw records in this recorder keep recording
+			// order. No intervening REPLACE-arm preamble can
+			// execute between the preamble and this copy (later
+			// segments/ops are stream-ordered after it), and the
+			// guest dispatch never writes scan_status, so the slot
+			// holds THIS dispatch's own preamble word. Barriers
+			// mirror RecordPrefixScanShadowSnapshot's PREFIX-FIX4
+			// pair (see the audit there): leading
+			// eComputeShader -> eTransfer with eTransferRead named
+			// so the shader write is visible to vkCmdCopyBuffer's
+			// transfer read; trailing eTransfer -> eAllCommands
+			// publishes the slot write before later stream ops.
+			// Unavailable slot records nothing (legacy shared read
+			// in the compare, which never samples -- fail-closed).
+			// A replay-failed combined record (B3) leaves the slot
+			// stale-possibly-different from the shared word (at least
+			// as attributable); the guest still runs on this arm.
+			if (status_slot_rel != 0) { // PRESTATUS-FIX
+				const vk::MemoryBarrier ready { // PRESTATUS-FIX: mirror PREFIX-FIX4 leading barrier
+				    .srcAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite, // PRESTATUS-FIX: preamble compute writes (scan_status)
+				    .dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite}; // PRESTATUS-FIX: copy src read + slot write
+				vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, // PRESTATUS-FIX
+				                          vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {}, 1, &ready, 0,
+				                          nullptr, 0, nullptr); // PRESTATUS-FIX
+				const vk::BufferCopy region {0, status_slot_rel, // PRESTATUS-FIX: scan_status[0..4) -> snapshot slot
+				                             NativeBackend::kPrefixScanPreambleStatusBytes}; // PRESTATUS-FIX
+				vk_buffer.copyBuffer(static_cast<vk::Buffer>(scan_status->Handle()), // PRESTATUS-FIX
+				                     static_cast<vk::Buffer>(scan_snapshot->Handle()), 1, &region); // PRESTATUS-FIX
+				const vk::MemoryBarrier done { // PRESTATUS-FIX: mirror helper trailing barrier
+				    .srcAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite, // PRESTATUS-FIX
+				    .dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite}; // PRESTATUS-FIX
+				vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, // PRESTATUS-FIX
+				                          vk::PipelineStageFlagBits::eAllCommands, vk::DependencyFlags {}, 1, &done, 0,
+				                          nullptr, 0, nullptr); // PRESTATUS-FIX
+			} // PRESTATUS-FIX
 			// COMPARE-RELOCATE: FULL-span compare posted to the execution
 			// thread (PostShadowCompare); runs after this dispatch op
 			// (guest included) finishes recording, before the next op.
@@ -3396,8 +3602,9 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			Buffer* const status_ptr = scan_status;
 			PostShadowCompare(scheduler, // COMPARE-RELOCATE (was DeferHostOperation/RunOperation)
 			    // PREFIX-WIRE: evidence captured by value (host snapshot
-			    // classification only; prestatus stays the live status word).
-			    [cache_ptr, scheduler_ptr, arena_ptr, snapshot_ptr, snapshot_posted, status_ptr, arena_base, span, a_rel, bpre_rel, bscan_rel, count, tick, bpre_scratch_rel, run_scan, // COMPARE-FIX2: +scheduler_ptr // PREFIX-FIX2: +snapshot_ptr/snapshot_posted // PREFIX-FIX6: +bpre_scratch_rel/run_scan
+			    // classification only; prestatus is this dispatch's
+			    // snapshot-slot word when present, else the live status word). // PRESTATUS-FIX
+			    [cache_ptr, scheduler_ptr, arena_ptr, snapshot_ptr, snapshot_posted, status_ptr, arena_base, span, a_rel, bpre_rel, bscan_rel, count, tick, bpre_scratch_rel, run_scan, prestatus_shape, status_slot_rel, // COMPARE-FIX2: +scheduler_ptr // PREFIX-FIX2: +snapshot_ptr/snapshot_posted // PREFIX-FIX6: +bpre_scratch_rel/run_scan // PRESTATUS-GATE: +prestatus_shape // PRESTATUS-FIX: +status_slot_rel
 			     device, pool, pre_set, set, merge, evidence, ident_a_words = a_words]() mutable { // PREFIX-FIX1: record-time ident snapshot (pre-state oracle for the A-diff discriminator)
 				    // GATE-FIX B2/M2: compared/mismatched are the hoisted
 				    // site statics (scan_shadow_* next to scan_seen).
@@ -3424,7 +3631,11 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 						    scan_snapshot_deferred.fetch_add(1, std::memory_order_relaxed); // PREFIX-FIX3 MAJOR-2 (surfaced in [prefixscan] hist; compared/mismatched protocol untouched)
 					    }
 					    if (waited) { // PREFIX-FIX3 MINOR-1: structural guard -- never memcpy unproven snapshot/arena contents (consumers below already gate on ok)
-						    snapshot_ptr->Invalidate(0, span + (bpre_scratch_rel != 0 ? uint64_t {NativeBackend::kPrefixScanPreambleInitBytes} : uint64_t {0})); // PREFIX-FIX2 // PREFIX-FIX6: cover B_pre scratch image
+						    uint64_t snapshot_bytes = span + (bpre_scratch_rel != 0 ? uint64_t {NativeBackend::kPrefixScanPreambleInitBytes} : uint64_t {0}); // PREFIX-FIX2 // PREFIX-FIX6: cover B_pre scratch image
+						    if (status_slot_rel != 0) { // PRESTATUS-FIX: also cover the status slot read below
+							    snapshot_bytes = std::max(snapshot_bytes, status_slot_rel + NativeBackend::kPrefixScanPreambleStatusBytes); // PRESTATUS-FIX
+						    } // PRESTATUS-FIX
+						    snapshot_ptr->Invalidate(0, snapshot_bytes); // PREFIX-FIX2 // PREFIX-FIX6 // PRESTATUS-FIX
 						    std::memcpy(guest.data(), snapshot_ptr->Mapped().data(), span); // PREFIX-FIX2: guest side = post-dispatch snapshot (PREFIX-FIX1 discriminator below unchanged, now against snapshot content)
 						    if (bpre_scratch_rel != 0) { // PREFIX-FIX6: overlay the separate B_pre post image in guest store order (twin union; A-tail and B_scan words keep the flat-copy values)
 							    std::array<uint32_t, NativeBackend::kPrefixScanPreambleInitBytes / sizeof(uint32_t)> bpre_scratch {}; // PREFIX-FIX6
@@ -3476,9 +3687,14 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 					        native.data() + a_disc_base, a_disc_words); // PREFIX-FIX1
 				    }
 				    uint32_t pre_status = 0;
-				    status_ptr->Invalidate(0, NativeBackend::kPrefixScanPreambleStatusBytes);
-				    std::memcpy(&pre_status, status_ptr->Mapped().data(),
-				                NativeBackend::kPrefixScanPreambleStatusBytes);
+				    if (snapshot_posted && ok && status_slot_rel != 0) { // PRESTATUS-FIX: this dispatch's own word, snapshotted in-stream into the snapshot slot (Wait(tick)-proven and Invalidated with the guest read above); ok==waited on the snapshot path, so the slot is never read unproven
+					    std::memcpy(&pre_status, snapshot_ptr->Mapped().data() + status_slot_rel,
+					                NativeBackend::kPrefixScanPreambleStatusBytes); // PRESTATUS-FIX
+				    } else { // PRESTATUS-FIX: legacy shared-word read (slot unavailable; or !ok, where the word is inert -- sampled into the gate only under ok below, as before)
+					    status_ptr->Invalidate(0, NativeBackend::kPrefixScanPreambleStatusBytes);
+					    std::memcpy(&pre_status, status_ptr->Mapped().data(),
+					                NativeBackend::kPrefixScanPreambleStatusBytes);
+				    } // PRESTATUS-FIX
 				    const char* branch = merge ? "merge" : "init";
 				    // PREFIX-WIRE: host-snapshot evidence names/count/source
 				    // for this compare; not conflated with prestatus below.
@@ -3513,6 +3729,52 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 						         static_cast<unsigned long long>(n_failed));
 					    }
 				    }
+				    // PRESTATUS-GATE: sample this compare's prestatus
+				    // into the per-shape aggregate. PRESTATUS-FIX:
+				    // pre_status is normally this dispatch's OWN
+				    // word, copied in-stream from scan_status into
+				    // the snapshot status slot immediately after
+				    // the native preamble recorded (see the
+				    // recording site above) and read here after
+				    // Wait(tick) + Invalidate, so an intervening
+				    // REPLACE-arm preamble overwriting the shared
+				    // word between recording and this deferred
+				    // read can no longer pollute the sample:
+				    // consec_ok increments only from this shape's
+				    // own ok status, and a prestatus-fail line is
+				    // attributable to this dispatch. Residual
+				    // (fallback only): when the slot is unavailable
+				    // (no caller out-slot, or span+260 exceeds the
+				    // 4MiB snapshot buffer; status_slot_rel==0) the
+				    // legacy shared-word read above is used and
+				    // the pre-existing pollution window remains
+				    // (polluted nonzero fails closed; polluted ok
+				    // on a hard-gate shadow still surfaces as a
+				    // mismatch above, evidence gate). Only an ok
+				    // (Wait-proven) compare is a sample: !ok proves
+				    // nothing about the word (stale/never-written).
+				    // Any nonzero status -- hard gate OR soft
+				    // count/scan-enable divergence bit -- resets the
+				    // shape's consecutive-ok run to zero.
+				    if (ok && status_slot_rel != 0) { // PRESTATUS-GATE; PRESTATUS-FIX-REVIEW: slot-required -- shared-word fallback never samples (fail-closed)
+					    if (pre_status == NativeBackend::kPrefixScanPreambleStatusOk) { // PRESTATUS-GATE
+						    prestatus_consec_ok[prestatus_shape].fetch_add(1, std::memory_order_acq_rel); // PRESTATUS-GATE
+						    prestatus_ok_samples.fetch_add(1, std::memory_order_relaxed); // PRESTATUS-GATE
+					    } else { // PRESTATUS-GATE
+						    prestatus_consec_ok[prestatus_shape].store(0, std::memory_order_acq_rel); // PRESTATUS-GATE
+						    prestatus_fail_by_shape[prestatus_shape].fetch_add(1, std::memory_order_acq_rel); // PRESTATUS-GATE
+						    const uint64_t n_pre_fail = prestatus_fail_samples.fetch_add(1, std::memory_order_relaxed) + 1; // PRESTATUS-GATE
+						    if (n_pre_fail <= 8 || n_pre_fail % 64 == 0) { // PRESTATUS-GATE
+							    LOGF("[prefixscan-shadow] prestatus-fail shape=%u status=%s(0x%x) "
+							         "tick=%llu compared=%llu mismatched=%llu n=%llu\n", // PRESTATUS-GATE
+							         prestatus_shape, NativeBackend::PrefixScanPreambleStatusName(pre_status), pre_status, // PRESTATUS-GATE
+							         static_cast<unsigned long long>(tick), // PRESTATUS-GATE
+							         static_cast<unsigned long long>(n_compared), // PRESTATUS-GATE
+							         static_cast<unsigned long long>(n_mismatch), // PRESTATUS-GATE
+							         static_cast<unsigned long long>(n_pre_fail)); // PRESTATUS-GATE
+						    } // PRESTATUS-GATE
+					    } // PRESTATUS-GATE
+				    } // PRESTATUS-GATE
 				    if (ok && first == span / 4) {
 					    if (n_compared <= 8) {
 						    LOGF("[prefixscan-shadow] match branch=%s count=%u span=%llu "
@@ -3584,6 +3846,23 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 							         static_cast<unsigned long long>(tick), a_disc.word_count, // PREFIX-FIX1
 							         a_disc.eq_native, a_disc.eq_ident_only, a_disc.neither, // PREFIX-FIX1
 							         a_disc.mismatched(), a_dump.c_str()); // PREFIX-FIX1
+							    // PREFIX-FIX7: raw A-copy tail w32..47, ALL words (not only
+							    // mismatches): fmt w:ident/guest/native. Distinguishes a
+							    // stale-zero twin (guest==native==0 while ident nonzero) from
+							    // a genuine zero tail write (ident also zero) and shows which
+							    // tail words the overlay never touches. Same MISMATCH throttle
+							    // as above, A-region mismatches only.
+							    if (region_a != 0) { // PREFIX-FIX7
+								    std::string a_tail; // PREFIX-FIX7
+								    for (uint32_t w = 32; w < 48; ++w) { // PREFIX-FIX7
+									    a_tail += fmt::format("{}{}:{:08x}/{:08x}/{:08x}", // PREFIX-FIX7
+									                         w == 32 ? "" : " ", w, ident_a_words[w], // PREFIX-FIX7
+									                         guest[a_disc_base + w], native[a_disc_base + w]); // PREFIX-FIX7
+								    } // PREFIX-FIX7
+								    LOGF("[prefixscan-shadow] A-tail PREFIX-FIX7 tick=%llu "
+								         "fmt=w:ident/guest/native tail=%s\n", // PREFIX-FIX7
+								         static_cast<unsigned long long>(tick), a_tail.c_str()); // PREFIX-FIX7
+							    } // PREFIX-FIX7
 						    }
 					    }
 				    }
@@ -3632,6 +3911,44 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 				return NativeBackend::PrefixScanSiteOutcome::Guest;
 			}
 		}
+		// PRESTATUS-GATE: second necessary condition (the evidence
+		// gate above is unchanged and still checked first). The
+		// REPLACE arm records the native op and suppresses the guest
+		// dispatch, so a GPU-hard-gate return on THIS dispatch
+		// (magic/pointer/NaN: no stores) would silently lose the
+		// guest writes; the evidence gate only catches systematic
+		// wrong-twin shapes via sampled mismatches. Require the
+		// LAST K sampled compares for THIS resolution shape to all
+		// report prestatus==ok (consecutive-ok run >= K, no failure
+		// sampled since -- a failure stores 0, so run<K covers both
+		// "last was failure" and "never sampled"). Double-load with
+		// fail-total unchanged, mirroring GATE-FIX2's narrowing of
+		// the concurrent-compare race (residual: a failure landing
+		// after the final load is unseen by this decision, same
+		// honest window as the evidence gate). KYTY_PREFIXSCAN_
+		// PRESTATUS_GATE=0 (exact) skips this block entirely (legacy).
+		if (prestatus_gate_enabled) { // PRESTATUS-GATE
+			const uint64_t pre_consec_1 = prestatus_consec_ok[prestatus_shape].load(std::memory_order_acquire); // PRESTATUS-GATE
+			const uint64_t pre_fail_1   = prestatus_fail_by_shape[prestatus_shape].load(std::memory_order_acquire); // PRESTATUS-GATE
+			const uint64_t pre_consec_2 = prestatus_consec_ok[prestatus_shape].load(std::memory_order_acquire); // PRESTATUS-GATE
+			const uint64_t pre_fail_2   = prestatus_fail_by_shape[prestatus_shape].load(std::memory_order_acquire); // PRESTATUS-GATE
+			if (pre_consec_1 < kPrestatusGateK || pre_consec_2 < kPrestatusGateK || pre_fail_1 != pre_fail_2) { // PRESTATUS-GATE
+				note_fallback(NativeBackend::PrefixScanReject::InvalidArgument, "prestatus-gate"); // PRESTATUS-GATE
+				const uint64_t n_blocked = prestatus_gate_blocked.fetch_add(1, std::memory_order_relaxed) + 1; // PRESTATUS-GATE
+				const uint64_t n_logged  = prestatus_gate_logged.fetch_add(1, std::memory_order_relaxed) + 1; // PRESTATUS-GATE
+				if (n_logged <= 8 || n_logged % 64 == 0) { // PRESTATUS-GATE
+					LOGF("[prefixscan-replace] prestatus-gate blocked shape=%u consec_ok=%llu "
+					     "fail=%llu K=%llu tick=%llu n=%llu\n", // PRESTATUS-GATE
+					     prestatus_shape, // PRESTATUS-GATE
+					     static_cast<unsigned long long>(pre_consec_2), // PRESTATUS-GATE
+					     static_cast<unsigned long long>(pre_fail_2), // PRESTATUS-GATE
+					     static_cast<unsigned long long>(kPrestatusGateK), // PRESTATUS-GATE
+					     static_cast<unsigned long long>(scheduler.CurrentTick()), // PRESTATUS-GATE
+					     static_cast<unsigned long long>(n_blocked)); // PRESTATUS-GATE
+				} // PRESTATUS-GATE
+				return NativeBackend::PrefixScanSiteOutcome::Guest; // PRESTATUS-GATE
+			} // PRESTATUS-GATE
+		} // PRESTATUS-GATE
 		NativeBackend::PrefixScanDesc scan_desc {};
 		// Binding-relative offsets: the set binds the B_scan
 		// segment at its host offset, push offsets are 0.
@@ -4674,6 +4991,17 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 				}
 				scan_segments.push_back(seg);
 			}
+			// PREFIX-FIX7: static shader write property per descriptor
+			// (the same PrefixScanSiteSegment::written field the two
+			// thin-path callers already fill from bound.buffers /
+			// resource.written). Read by the content-independent A twin
+			// disambiguation in TryPrefixScanAtDispatchSite. One pass
+			// over the shader resources, no allocation.
+			for (const auto& resource: program.info.buffers) { // PREFIX-FIX7
+				if (resource.descriptor_index < scan_segments.size() && resource.written) { // PREFIX-FIX7
+					scan_segments[resource.descriptor_index].written = true; // PREFIX-FIX7
+				} // PREFIX-FIX7
+			} // PREFIX-FIX7
 			NativeBackend::PrefixScanSiteInput scan_input {};
 			scan_input.command_buffer = &buffer;
 			scan_input.graphics       = &m_context.GetGraphics();
@@ -5878,11 +6206,15 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	// -> blocked (producer-unwritten) while armed, exactly as intended.
 	// Disarmed (env0 / latch stale and registry inactive at snapshot) ->
 	// legacy handling at the gate, evidence unused.
-	// Non-fb3c shaders keep the pre-P6 max-over-consumer-ranges tick
-	// (uploads included): their s4:s5 pair is not an SRT and narrowing /
-	// GPU-only there would false-block CPU-produced args/buffers.
-	// Tradeoff: a CPU-only legit producer of the fb3c SRT range
-	// false-blocks while armed; env0 (FB3C_P6 escape) restores legacy.
+	// Non-fb3c shaders keep the max-over-consumer-ranges breadth (their
+	// s4:s5 pair is not an SRT; no args/SRT decode is added), but FB3C-P8
+	// makes that query GPU-only (uploads excluded) while armed: under a
+	// live registry a fresh upload cannot prove the GPU-visible data was
+	// executed (6808 e7a0 upload-stamp release). Disarmed keeps the
+	// pre-P8 uploads-included result (unused).
+	// Tradeoff: a CPU-only legit producer of the fb3c SRT range (or of a
+	// non-fb3c consumer range) false-blocks while armed; env0 (FB3C_P6
+	// escape) restores legacy.
 	const bool     fb3c_freshness_armed = Fb3cFreshnessReleaseEnabled(); // FB3C-P2: env gate; registry/latch arming below (FB3C-P6)
 	std::vector<std::pair<uint64_t, uint64_t>> fb3c_consumer_ranges_snapshot { // FB3C-P3 (MINOR-1); FB3C-P4 (MINOR-1): non-const, see above
 	    consumer_ranges.begin(), consumer_ranges.end()}; // FB3C-P3 (MINOR-1)
@@ -5981,10 +6313,17 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 				fb3c_writer_tick = m_context.GetBufferCache().LatestProvenGpuWriteTick( // FB3C-P6: GPU-only (excl. upload feed (d); FB3C-P7 separate upload domain)
 				    fb3c_evidence_addr, fb3c_evidence_size, false); // FB3C-P6
 			} // FB3C-P6
-		} else { // FB3C-P6: non-fb3c keeps pre-P6 consumer-max evidence (uploads included, default)
+		} else { // FB3C-P6: non-fb3c keeps max-over-consumer-ranges breadth (no args/SRT decode)
+			// FB3C-P8: while the gate is armed (registry live now or the
+			// armed latch is fresh) a fresh UPLOAD stamp cannot prove the
+			// GPU-visible args/buffers were executed -- 6808 e7a01e45
+			// released on an age-0 upload stamp. Query the GPU-only domain
+			// (include_uploads=false) over the same ranges; disarmed keeps
+			// the pre-P8 uploads-included result (unused by the gate).
+			const bool fb3c_uploads_allowed = !fb3c_gate_armed_snapshot; // FB3C-P8
 			for (const auto& [address, size]: fb3c_consumer_ranges_snapshot) { // FB3C-P2: gate span itself; FB3C-P3 (MINOR-1): over the copy
 				fb3c_writer_tick = std::max(fb3c_writer_tick, // FB3C-P2
-				                            m_context.GetBufferCache().LatestProvenGpuWriteTick(address, size)); // FB3C-P2
+				                            m_context.GetBufferCache().LatestProvenGpuWriteTick(address, size, fb3c_uploads_allowed)); // FB3C-P2; FB3C-P8 GPU-only when armed
 			} // FB3C-P2
 		} // FB3C-P6
 	} // FB3C-P2
@@ -8261,6 +8600,11 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		// PrepareBindings/FindBuffers above never stamp proven ticks, and
 		// success-tail stamps fire only after a recorded guest dispatch,
 		// so the post-bind snapshot cannot manufacture evidence -- FB3C-P2).
+		// FB3C-P8: while the gate is armed the query is GPU-only
+		// (include_uploads=false): under a live registry a fresh UPLOAD stamp
+		// cannot prove the GPU-visible args/buffers were executed (6808
+		// e7a01e45 released on an age-0 upload stamp). Max-over-ranges
+		// breadth is kept; no args-specific SRT decode is added here.
 		// FB3C-P5 cpu_args: sampling is skipped when cpu_args (see gate):
 		// cpu_args args are host-read mirror words already freshness-checked
 		// at entry (no pending guest ops / GPU-dirty / GPU-modified over the
@@ -8274,12 +8618,36 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		fb3c_consumer_ranges_snapshot.emplace_back(args_addr, sizeof(vk::DispatchIndirectCommand)); // FB3C-P5: gate-appended args range
 		uint64_t       fb3c_writer_tick     = 0; // FB3C-P5: max proven tick over the snapshot
 		bool           fb3c_registry_active = false; // FB3C-P5
+		bool           fb3c_gate_armed_snapshot = false; // FB3C-P8: env && (registry now || latch fresh); consumed at the gate
+		bool           fb3c_evidence_uploads_allowed = true; // FB3C-P8: query provenance (released log marker)
+		// FB3C-P8: armed latch, same semantics as the FB3C-P6 threads
+		// latch (registry live within the freshness window arms the gate
+		// even when this snapshot samples it empty). Kept per-function:
+		// the P6 path stays byte-identical and each gate's log attributes
+		// its own latch; the registry and tick domain are shared, so the
+		// two latches can only differ by an observation the other path
+		// made, which is a conservative (more arming) difference at worst.
+		static std::atomic<int64_t> fb3c_last_live_tick {-1}; // FB3C-P8: -1 = never sampled live (tick 0 stays distinguishable)
 		if (fb3c_freshness_armed && !cpu_args) { // FB3C-P5: GPU-read args only (cpu_args rationale above)
+			fb3c_registry_active = m_context.GetPipelineCache().HasLiveSkippedProducers(); // FB3C-P5; FB3C-P8: sampled before evidence
+			const auto fb3c_now_snapshot = m_context.GetCommandScheduler().CurrentTick(); // FB3C-P8
+			if (fb3c_registry_active) { // FB3C-P8: latch update on ANY classic-indirect snapshot sampling live
+				fb3c_last_live_tick.store(static_cast<int64_t>(fb3c_now_snapshot), std::memory_order_relaxed); // FB3C-P8
+			} // FB3C-P8
+			const auto fb3c_latch = fb3c_last_live_tick.load(std::memory_order_relaxed); // FB3C-P8
+			const bool fb3c_latch_fresh = fb3c_latch >= 0 && fb3c_now_snapshot >= static_cast<uint64_t>(fb3c_latch) && // FB3C-P8
+			                              fb3c_now_snapshot - static_cast<uint64_t>(fb3c_latch) <= Fb3cFreshnessWindowTicks(); // FB3C-P8: same reuse window as tick evidence
+			fb3c_gate_armed_snapshot = fb3c_registry_active || fb3c_latch_fresh; // FB3C-P8
+			// FB3C-P8: while armed, a fresh UPLOAD stamp cannot prove the
+			// GPU-visible args/buffers were executed (6808 e7a0 released on
+			// an age-0 upload stamp). Keep max-over-ranges breadth (no
+			// args-specific SRT decode here, unlike the fb3c threads path);
+			// disarmed keeps the pre-P8 uploads-included result (unused).
+			fb3c_evidence_uploads_allowed = !fb3c_gate_armed_snapshot; // FB3C-P8
 			for (const auto& [address, size]: fb3c_consumer_ranges_snapshot) { // FB3C-P5
 				fb3c_writer_tick = std::max(fb3c_writer_tick, // FB3C-P5
-				                            m_context.GetBufferCache().LatestProvenGpuWriteTick(address, size)); // FB3C-P5
+				                            m_context.GetBufferCache().LatestProvenGpuWriteTick(address, size, fb3c_evidence_uploads_allowed)); // FB3C-P5; FB3C-P8 GPU-only when armed
 			} // FB3C-P5
-			fb3c_registry_active = m_context.GetPipelineCache().HasLiveSkippedProducers(); // FB3C-P5
 		} // FB3C-P5
 		if (m_context.GetPipelineCache().SkippedProducerIntersects(consumer_ranges)) {
 			// DEFER3-FIX2 (MAJOR-2b): own-key invalidation immediately before
@@ -8400,8 +8768,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		// recording-identical, not execution-identical, and only the latter
 		// preserves legacy behavior.
 		// FB3C-P5 (FB3C-P4 MINOR-1 shape): fb3c_gate_armed is env-armed AND
-		// registry-active at snapshot AND GPU-args (!cpu_args; rationale at
-		// the snapshot). When false (env0, registry inactive at snapshot, or
+		// (registry-active at snapshot OR the FB3C-P8 armed latch is fresh)
+		// AND GPU-args (!cpu_args; rationale at the snapshot). When false
+		// (env0, registry inactive and latch stale at snapshot, or
 		// cpu_args) no freshness release/block can fire, so restore HEAD
 		// behavior exactly: recompute the gate ranges HERE (ConsumerRangesOf
 		// with the args range appended, as HEAD) instead of using the
@@ -8412,7 +8781,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		// ConsumerRangesOf call can refresh the thread_local. When armed the
 		// snapshot is kept, so dep test + keys stay consistent with the ranges
 		// the tick evidence was computed over (FB3C-P3/P4 behavior).
-		const bool fb3c_gate_armed = fb3c_freshness_armed && fb3c_registry_active && !cpu_args; // FB3C-P5
+		const bool fb3c_gate_armed = fb3c_freshness_armed && fb3c_gate_armed_snapshot && !cpu_args; // FB3C-P5; FB3C-P8: registry-now OR latch-fresh (cpu_args stays disarmed)
 		if (!fb3c_gate_armed) { // FB3C-P5: legacy mode -> gate-time recompute (HEAD)
 			const auto fb3c_recomputed_ranges = ConsumerRangesOf(m_context, input_info.stage, *descriptor_stage, args_addr,
 			                                                     sizeof(vk::DispatchIndirectCommand)); // FB3C-P5
@@ -8548,11 +8917,12 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 				const auto                   n = fb3c_released_logged.fetch_add(1, std::memory_order_relaxed) + 1; // FB3C-P5
 				if (n <= 16) { // FB3C-P5
 					LOGF("[fb3c-freshness] released-evidence-indirect shader=0x%016llx tick=%llu writer_tick=%llu " // FB3C-P5
-					     "confirmed=%d (positive proven writer evidence under live skipped-producer registry)\n", // FB3C-P5
+					     "confirmed=%d uploads_allowed=%d (positive proven writer evidence under live skipped-producer registry)\n", // FB3C-P5; FB3C-P8: query provenance marker
 					     static_cast<unsigned long long>(program.shader_hash), // FB3C-P5
 					     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()), // FB3C-P5
 					     static_cast<unsigned long long>(fb3c_writer_tick), // FB3C-P5
-					     fb3c_confirmed_evidence ? 1 : 0); // FB3C-P5
+					     fb3c_confirmed_evidence ? 1 : 0, // FB3C-P5
+					     fb3c_evidence_uploads_allowed ? 1 : 0); // FB3C-P8
 				} // FB3C-P5
 			} // FB3C-P5
 			if (rt_pass == 0 && DeferredReplayEnabled() && DeferredReplayBudget() > 0 &&
