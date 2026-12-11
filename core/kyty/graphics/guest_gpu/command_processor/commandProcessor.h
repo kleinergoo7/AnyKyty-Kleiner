@@ -143,6 +143,25 @@ private: // BUILD-FIX-2: end of the widened Wait* block; Pm4Execution state stay
 	bool                      m_yield         = false;
 	bool                      m_made_progress = false;
 	bool                      m_label_flush_queued = false;
+	// CP-FLIP-WAIT: set while a WAIT_FLIP_DONE packet is parked at the CP
+	// instead of blocking the execute thread inside FlipQueue::Wait. Non-null
+	// label => ParkResumeReady must consult the video-out predicate. after_seq
+	// is the Emit sequence of the last flip emitted before the wait (0 = none):
+	// the flip request cannot exist in the queue until that operation executed.
+	const uint64_t*           m_flip_wait_label    = nullptr;
+	uint64_t                  m_flip_wait_after    = 0;
+	bool                      m_flip_flush_queued  = false;
+	// CP-FLIP-WAIT: the RenderingWait packet (AnyPS5 libSceAgc) parked at the
+	// CP instead of blocking the execute thread in RenderingWait::Wait.
+	// ticket==0 means the buffer-reuse fence has not been captured yet (the
+	// flip operation must execute first); after is the same Emit-sequence gate
+	// as m_flip_wait_after.
+	bool                      m_rendering_wait          = false;
+	uint32_t                  m_rendering_wait_handle   = 0;
+	uint32_t                  m_rendering_wait_index    = 0;
+	uint64_t                  m_rendering_wait_ticket   = 0;
+	uint64_t                  m_rendering_wait_after    = 0;
+	bool                      m_rendering_flush_queued  = false;
 	uint64_t                  m_scout_sequence = 0;
 
 public:
@@ -239,6 +258,10 @@ public:
 	                    uint32_t mode, std::span<const uint32_t> packet = {});
 	void DispatchIndirect(uint64_t args_addr, uint32_t mode, std::span<const uint32_t> packet = {});
 	void WaitFlipDone(const uint64_t* label);
+	// CP-FLIP-WAIT: park on a video-out rendering wait. Returns false when this
+	// backend cannot expose a non-blocking fence (caller keeps the blocking
+	// host command); true when the wait was satisfied or parked.
+	bool WaitRendering(uint32_t handle, uint32_t index);
 	void ProcessPssr(const Pssr::Request& request);
 	void TriggerEvent(uint32_t event_type, uint32_t event_index, uint64_t event_address = 0);
 	void WriteLodStats(void* dst, uint32_t size, uint32_t control);

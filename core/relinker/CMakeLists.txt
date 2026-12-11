@@ -91,6 +91,8 @@ add_library(relinker_core STATIC
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/src/pipeline/RelinkerPipeline.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../libs/nid/src/NidCompute.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../libs/nid/src/Sha1.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/l4/src/Redirect.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/l4/src/NativeDescriptorPacker.cpp
 )
 target_include_directories(relinker_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../libs/nid/include)
 target_include_directories(relinker_core PUBLIC
@@ -99,6 +101,7 @@ target_include_directories(relinker_core PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/io/include
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/include
         ${CMAKE_CURRENT_SOURCE_DIR}/relinker/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/l4/include
 )
 
 target_compile_features(relinker_core PUBLIC cxx_std_20)
@@ -112,6 +115,17 @@ if(BUILD_TESTING)
     target_include_directories(console_progress_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cli/include ${CMAKE_CURRENT_SOURCE_DIR}/domain/include)
     add_test(NAME console_progress COMMAND console_progress_tests)
     set_tests_properties(console_progress PROPERTIES TIMEOUT 20)
+
+    # L4-BOOT2: GuestAbi.cpp is the runtime entry; it is compiled here so the
+    # standalone tests exercise it without the emulator.
+    add_test_executable(l4_standalone_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/l4/tests/L4StandaloneTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/l4/src/Redirect.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/l4/src/NativeDescriptorPacker.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/l4/src/GuestAbi.cpp)
+    target_include_directories(l4_standalone_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/l4/include)
+    add_test(NAME l4_standalone COMMAND l4_standalone_tests)
+    set_tests_properties(l4_standalone PROPERTIES TIMEOUT 20)
 
     add_test_executable(native_modules_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/cli/tests/NativeModulesTests.cpp

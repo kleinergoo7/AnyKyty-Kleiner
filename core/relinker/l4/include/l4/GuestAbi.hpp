@@ -1,0 +1,58 @@
+// L4-BOOT2
+#ifndef L4_GUESTABI_HPP
+#define L4_GUESTABI_HPP
+
+#include <l4/NativeDescriptorPacker.hpp>
+#include <cstdint>
+#include <span>
+
+namespace L4 {
+
+// Guest-ABI entry for the redirected descriptor packer (guest VA 0x175FE50).
+//
+// SysV x86-64 guest ABI: RDI = pointer to the 16-byte packed output (written
+// only on success), RSI = pointer to the input descriptor struct, RAX = the
+// guest return code. The descriptor layout is the overlapped one proven from
+// the decompile:
+//
+//   +0x00 qword base      +0x08 qword field1  (+0x0C word type)
+//   +0x10 dword field2    +0x14 dword stride  +0x18 qword size
+//   +0x20 qword field4    (+0x24 byte flags)
+//
+// The entry is exported as the plain C name "KytyL4DescriptorPacker". The
+// host module's post-build nid_patch step turns that export into its NID, and
+// the relinker renames the repurposed guest import to the same name, so the
+// dynamic loader binds the two by NID.
+extern "C" std::uint64_t KytyL4DescriptorPacker(std::uint64_t output, std::uint64_t descriptor);
+
+// Guest memory access used by the entry. The default performs a direct copy,
+// which is valid while guest memory is mapped into the host address space;
+// the host module should install the emulator's GuestMemory read/write (which
+// also handles reserved/uncommitted pages) before enabling the redirect.
+struct GuestMemoryOps {
+    void (*Read)(std::uint64_t address, std::span<std::byte> destination);
+    void (*Write)(std::uint64_t address, std::span<const std::byte> source);
+};
+
+GuestMemoryOps DefaultGuestMemoryOps();
+
+struct GuestAbiDependencies {
+    // Type table over the snapshot of the guest tables at 0xA2C51A0 /
+    // 0xA2C5760. Null means the redirect is not wired yet and the entry fails
+    // closed with DescriptorErrorUnavailable.
+    const DescriptorTypeTable* Types = nullptr;
+    DescriptorRangeCheck RangeCheck = NativeDescriptorRangeCheck;
+    GuestMemoryOps Memory = DefaultGuestMemoryOps();
+};
+
+// Returned by the guest-ABI entry when no type table is installed. It is an L4
+// sentinel, not a code the guest function returns; a real redirect always
+// installs the table.
+inline constexpr std::uint64_t DescriptorErrorUnavailable = 0x8A6C0001u;
+
+void InstallGuestAbiDependencies(const GuestAbiDependencies& dependencies);
+GuestAbiDependencies CurrentGuestAbiDependencies();
+
+}
+
+#endif

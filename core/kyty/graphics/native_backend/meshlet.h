@@ -136,6 +136,7 @@ enum class MeshletReject : uint8_t {
 	UnprovenCountSource,      // headers not host-proven (Amendment 3)
 	HeaderCapacityExceeded,   // 4*meshlet_count > header capacity / overflow
 	HeaderOutOfRange,         // a meshlet's header words exceed the span
+	MeshletCountExceeded,     // a meshlet's vertex/triangle count exceeds the host cap
 	VertexPayloadOutOfRange,  // vertex_offset + count*stride exceeds src capacity
 	IndexPayloadOutOfRange,   // triangle_offset + tris*corners exceeds src capacity
 	VertexIndexOutOfRange,    // an index >= its meshlet's vertex_count
@@ -233,6 +234,39 @@ struct MeshletTotals {
 // must have run the two validators above over a host mirror (or hold a
 // HostKnownLayout proof) for the same payload. Returns None iff proven.
 [[nodiscard]] MeshletReject ValidateMeshletDesc(const MeshletDesc& desc) noexcept;
+
+// MESH-VALIDATE: full-payload decode validation predicate over a host
+// mirror (no Vulkan). Mirrors the meshoptimizer meshlet decoder's
+// validate-while-walking discipline (meshoptimizer rev c7d40a18,
+// src/meshletcodec.cpp:324-376 decodeVertices/decodeTriangles pointer
+// checks, :981-1013 public entry pre-validation): every offset+count
+// arithmetic is overflow-free, every read is inside its declared span,
+// and the structure is proven before any decode writes. Fail-closed:
+// returns the first MeshletReject; None only when the whole payload is
+// safe to decode. On rejection *bad_meshlet / *bad_corner (if non-null)
+// locate the first offending item; on success *bad_meshlet is the
+// meshlet_count sentinel (as in ValidateMeshletHeaders).
+struct MeshletPayloadDesc {
+	const uint32_t* headers                   = nullptr; // meshlet_count*4 words
+	uint32_t        header_capacity_words     = 0;       // real span from headers
+	uint32_t        meshlet_count            = 0;
+	const uint32_t* src_vertices             = nullptr;
+	uint32_t        src_vertex_capacity_words = 0;
+	const uint32_t* src_indices              = nullptr;
+	uint32_t        src_index_capacity_words  = 0;
+	uint32_t        dst_vertex_capacity_words = 0;
+	uint32_t        dst_index_capacity_words  = 0;
+	uint32_t        vertex_stride_words       = 0;
+	uint32_t        corners                  = 3;
+	// Optional host policy caps, enforced per meshlet; 0 = uncapped.
+	uint32_t        max_vertices_per_meshlet  = 0;
+	uint32_t        max_triangles_per_meshlet = 0;
+};
+
+[[nodiscard]] MeshletReject ValidateMeshletPayload(const MeshletPayloadDesc& desc,
+                                                   MeshletTotals* totals_out = nullptr,
+                                                   uint32_t* bad_meshlet = nullptr,
+                                                   uint32_t* bad_corner = nullptr) noexcept;
 
 struct MeshletPipeline {
 	VkDescriptorSetLayout set_layout    = VK_NULL_HANDLE;

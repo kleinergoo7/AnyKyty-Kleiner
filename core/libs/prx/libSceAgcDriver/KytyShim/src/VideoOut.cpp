@@ -567,6 +567,34 @@ void VideoOutDriver::WaitFlipDone(const uint64_t*) {
     LibcTerminate_nid_no_patch(1);
 }
 
+VideoOutDriver::FlipWaitState VideoOutDriver::QueryFlipWait(const uint64_t*) { // CP-FLIP-WAIT
+    // This backend has no flip queue keyed by guest buffer labels; the guest
+    // flip wait is the RenderingWait packet. Unsupported keeps WaitFlipDone's
+    // existing terminal diagnostic unchanged.
+    return FlipWaitState::Unsupported;
+}
+
+uint64_t VideoOutDriver::CaptureRenderingWaitTicket(int handle, int index) { // CP-FLIP-WAIT
+    try {
+        const auto output = KytyShim::Entry::VideoOutput(static_cast<std::uint32_t>(handle));
+        if (output == nullptr || index < 0) return 0;
+        return output->CaptureRenderingWaitTicket(static_cast<std::uint32_t>(index));
+    } catch (...) {
+        // Predicate path: never let a shutdown/failure escape into the CP.
+        return 0;
+    }
+}
+
+bool VideoOutDriver::RenderingWaitComplete(int handle, int index, uint64_t ticket) { // CP-FLIP-WAIT
+    try {
+        const auto output = KytyShim::Entry::VideoOutput(static_cast<std::uint32_t>(handle));
+        if (output == nullptr || index < 0) return true;
+        return output->RenderingWaitComplete(static_cast<std::uint32_t>(index), ticket);
+    } catch (...) {
+        return true;
+    }
+}
+
 VideoOutDriver& VideoOutInit(uint32_t width, uint32_t height, Graphics::Presenter& presenter) {
     auto& state = KytyShim::Present::State();
     std::lock_guard lock(state.mutex);

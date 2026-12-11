@@ -1685,6 +1685,15 @@ static std::span<const std::pair<uint64_t, uint64_t>> ConsumerRangesOf(RenderCon
 // a live registry; window = Fb3cFreshnessWindowTicks) and, for fb3c only,
 // tick evidence is args/SRT-specific + GPU-only (uploads feed (d)
 // excluded; see the DispatchIndirectThreads snapshot).
+// FB3C-P9: for every other shader (and for classic DispatchIndirect) the
+// evidence is an ALL-RANGE requirement over the ranges the dispatch actually
+// reads (bound read sources + the args range), not the max over the set: ONE
+// fresh GPU range must not release a dispatch whose other consumed range is
+// unwritten (6809 e7a01e45 wedge). DMA reach-estimate windows, extended table
+// targets and write-only bound sources are excluded from the requirement
+// (Fb3cCollectRangeEvidence has the class rationale). The throttled
+// blocked/released lines carry the per-range audit (ranges_total/required/
+// with_tick/missing, min/max tick, first missing range + first K sample).
 static bool Fb3cFreshnessReleaseEnabled() { // FB3C-P1
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_FB3C_FRESHNESS_RELEASE"); // FB3C-P1
@@ -5108,12 +5117,37 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 				// on ok compares; mismatched BEFORE compared.
 				static std::atomic<uint64_t> argsgen_shadow_compared {0};
 				static std::atomic<uint64_t> argsgen_shadow_mismatched {0};
+				// ARGSGEN-ACT: split the ok-compare counter by whether the
+				// observed match was value-bearing (a nonzero output word) or
+				// zero-consistent. lo = halve ? C[4]>>1 : C[4] and hi = C[5]
+				// (write_hi only), so {0,0} is also what a wrong counter word,
+				// a 0/1 counter under halving, or an untouched zero output
+				// produces: it proves the native op executed and wrote the
+				// bound words, not that the copy/halve value path is wired.
+				// Only argsgen_shadow_strong opens the replace gate.
+				static std::atomic<uint64_t> argsgen_shadow_strong {0};
+				static std::atomic<uint64_t> argsgen_shadow_zero_consistent {0};
 				static std::atomic<uint64_t> argsgen_evidence_gate_logged {0};
+				// ARGSGEN-ACT: hoisted out of the sampled/replace block so the
+				// ident histogram can report the replaced count.
+				static std::atomic<uint64_t> replaced_ops {0};
+				static constexpr uint64_t    kArgsGenEvidenceStrongK = 1; // ARGSGEN-ACT
+				// ARGSGEN-WARMUP: sample the first K dispatches regardless of
+				// the every-64th stride. The stride alone samples only index 0
+				// (dispatch_index % 64 == 0), i.e. the first finalizer dispatch
+				// -- whose C[4]/C[5] counters are still zero-valued -- so a run
+				// that dispatches the finalizer a handful of times never
+				// compares a real counter value (ARGSGEN-ACT §4). K == the
+				// arena-ring depth below, so a fully backed-up warm-up burst
+				// (all K compares in flight) never suppresses a sample.
+				static constexpr uint64_t kArgsGenWarmupSamples = 4; // ARGSGEN-WARMUP
+				static constexpr uint32_t kArgsGenRingSlots     = 4; // ARGSGEN-WARMUP
 				const uint64_t dispatch_index    = argsgen_seen.fetch_add(1, std::memory_order_relaxed);
-				const bool     sampled_shadow    = shadow_enabled && (dispatch_index % 64 == 0);
+				const bool     sampled_shadow    = shadow_enabled &&
+				                               (dispatch_index < kArgsGenWarmupSamples || // ARGSGEN-WARMUP
+				                                dispatch_index % 64 == 0);
 				const bool     replace_candidate = replace_enabled && !sampled_shadow;
 				if (sampled_shadow || replace_candidate) {
-					static std::atomic<uint64_t> replaced_ops {0};
 					static std::atomic<uint64_t> replace_fallback[16] {};
 					static std::atomic<uint64_t> ident_logged {0};
 					static NativeBackend::ArgsGenPipeline argsgen_pipeline {};
@@ -5365,12 +5399,21 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 							return;
 						}
 						if (ident_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+							// ARGSGEN-ACT: hist fields appended (existing fields
+							// unchanged): sampled ok compares, their value-bearing /
+							// zero-consistent split, mismatches and replaced ops.
 							LOGF("[argsgen] ident counters=0x%016" PRIx64 " lo=0x%016" PRIx64
 							     " hi=0x%016" PRIx64 " flag=0x%016" PRIx64 " s6=0x%08" PRIx32
-							     " write_hi=%d tick=%llu\n",
+							     " write_hi=%d tick=%llu compared=%llu strong=%llu weak=%llu "
+							     "mismatched=%llu replaced=%llu\n",
 							     counters_base, lo_base, hi_base, flag_guest, s6, write_hi ? 1 : 0,
 							     static_cast<unsigned long long>(
-							         m_context.GetCommandScheduler().CurrentTick()));
+							         m_context.GetCommandScheduler().CurrentTick()),
+							     static_cast<unsigned long long>(argsgen_shadow_compared.load()), // ARGSGEN-ACT
+							     static_cast<unsigned long long>(argsgen_shadow_strong.load()),   // ARGSGEN-ACT
+							     static_cast<unsigned long long>(argsgen_shadow_zero_consistent.load()), // ARGSGEN-ACT
+							     static_cast<unsigned long long>(argsgen_shadow_mismatched.load()), // ARGSGEN-ACT
+							     static_cast<unsigned long long>(replaced_ops.load()));           // ARGSGEN-ACT
 						}
 						if (!ensure_pipeline()) {
 							note_fallback(NativeBackend::ArgsGenReject::InvalidArgument, "pipeline");
@@ -5467,26 +5510,78 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 						infos[1] = {flag_seg.buffer, flag_seg.host_offset, 4};
 						infos[4] = {counters_seg.buffer, counters_seg.host_offset, 4}; // draw dummy
 						if (sampled_shadow) {
-							static Buffer* argsgen_arena = nullptr;
-							if (argsgen_arena == nullptr) {
-								argsgen_arena = new Buffer(graphics, m_context.GetCommandScheduler(),
-								                           MemoryUsage::Download, 0,
-								                           AllFlags | vk::BufferUsageFlagBits::eStorageBuffer,
-								                           uint64_t {4096});
-								if (argsgen_arena->Handle() == nullptr) {
+							// ARGSGEN-WARMUP: arena RING (kArgsGenRingSlots), not
+							// one static arena. Each sample round-robins to a free
+							// slot; the compare lambda captures its slot and reads
+							// ONLY that slot, and the slot is released at the
+							// compare tail (after the host read), so a later
+							// shadow dispatch can never overwrite a sample before
+							// its deferred compare drains (the single-arena race
+							// this replaces). Lifecycle: alloc only when
+							// in_flight[slot] CAS 0->1 succeeds; release is a
+							// release-store of 0 at the compare tail; the alloc
+							// CAS is acq_rel, so the arena contents read by the
+							// old compare happen-before any reuse. No free slot ->
+							// skip the sample (counted), never reuse early.
+							// Depth: urgent compares drain between GpuOperations
+							// (graphicsRun.cpp ExecutionThread), so steady state
+							// is <=1 outstanding per op; N == the warm-up window
+							// (4) absorbs a fully backed-up warm-up burst.
+							static std::atomic<uint32_t> ring_in_flight[kArgsGenRingSlots] {}; // ARGSGEN-WARMUP
+							static std::atomic<uint32_t> ring_cursor {0};                     // ARGSGEN-WARMUP
+							static std::atomic<uint64_t> ring_suppressed {0};                 // ARGSGEN-WARMUP
+							static Buffer*              argsgen_arena[kArgsGenRingSlots] {}; // ARGSGEN-WARMUP
+							const auto release_slot = [](uint32_t ring_slot) { // ARGSGEN-WARMUP
+								ring_in_flight[ring_slot].store(0, std::memory_order_release); // ARGSGEN-WARMUP
+							}; // ARGSGEN-WARMUP
+							uint32_t       slot  = kArgsGenRingSlots; // ARGSGEN-WARMUP: sentinel = none free
+							const uint32_t start = ring_cursor.fetch_add(1, std::memory_order_relaxed); // ARGSGEN-WARMUP
+							for (uint32_t i = 0; i < kArgsGenRingSlots; ++i) { // ARGSGEN-WARMUP
+								const uint32_t candidate = (start + i) % kArgsGenRingSlots; // ARGSGEN-WARMUP
+								uint32_t       expected  = 0; // ARGSGEN-WARMUP
+								if (ring_in_flight[candidate].compare_exchange_strong( // ARGSGEN-WARMUP
+								        expected, 1, std::memory_order_acq_rel,
+								        std::memory_order_relaxed)) {
+									slot = candidate; // ARGSGEN-WARMUP
+									break;            // ARGSGEN-WARMUP
+								}
+							}
+							if (slot == kArgsGenRingSlots) { // ARGSGEN-WARMUP: all slots in flight
+								const uint64_t n_suppressed =
+								    ring_suppressed.fetch_add(1, std::memory_order_relaxed) + 1;
+								if (n_suppressed <= 8 || n_suppressed % 64 == 0) {
+									LOGF("[argsgen-shadow] ring-suppressed n=%llu tick=%llu\n",
+									     static_cast<unsigned long long>(n_suppressed),
+									     static_cast<unsigned long long>(
+									         m_context.GetCommandScheduler().CurrentTick()));
+								}
+								return; // ARGSGEN-WARMUP: skip sample, never reuse
+							}
+							Buffer*& arena = argsgen_arena[slot]; // ARGSGEN-WARMUP
+							if (arena == nullptr || static_cast<VkBuffer>(arena->Handle()) == VK_NULL_HANDLE) {
+								delete arena; // ARGSGEN-WARMUP: latched-failure retry (mirrors prefix arena)
+								arena = new Buffer(graphics, m_context.GetCommandScheduler(),
+								                   MemoryUsage::Download, 0,
+								                   AllFlags | vk::BufferUsageFlagBits::eStorageBuffer,
+								                   uint64_t {4096});
+								if (arena->Handle() == nullptr) {
 									note_fallback(NativeBackend::ArgsGenReject::NullBuffer, "arena");
+									delete arena;              // ARGSGEN-WARMUP-REVIEW MINOR: un-latch like prefix arena
+									arena = nullptr;           // ARGSGEN-WARMUP-REVIEW MINOR
+									release_slot(slot); // ARGSGEN-WARMUP
 									return;
 								}
 							}
-							desc.dispatch_lo_buffer          = static_cast<VkBuffer>(argsgen_arena->Handle());
+							const vk::Buffer arena_handle = arena->Handle(); // ARGSGEN-WARMUP
+							desc.dispatch_lo_buffer          = static_cast<VkBuffer>(arena_handle);
 							desc.dispatch_lo_offset_bytes    = 0;
 							desc.dispatch_lo_capacity_words  = 1;
-							infos[2] = {argsgen_arena->Handle(), 0, 4};
+							infos[2] = {arena_handle, 0, 4};
 							if (write_hi) {
-								desc.dispatch_hi_buffer         = static_cast<VkBuffer>(argsgen_arena->Handle());
+								desc.dispatch_hi_buffer         = static_cast<VkBuffer>(arena_handle);
 								desc.dispatch_hi_offset_bytes   = 0;
 								desc.dispatch_hi_capacity_words = 1;
-								infos[3] = {argsgen_arena->Handle(), 16, 4};
+								infos[3] = {arena_handle, 16, 4};
 							} else {
 								infos[3] = infos[4];
 							}
@@ -5495,18 +5590,20 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 							const auto validation = NativeBackend::ValidateArgsGenDescEx(desc); // ARGSGEN-WIRE
 							if (!validation.ok()) {
 								note_fallback_evidence(validation, "shadow-desc"); // ARGSGEN-WIRE
+								release_slot(slot); // ARGSGEN-WARMUP: nothing recorded/compared
 								return;
 							}
 							vk::DescriptorSet set = alloc_argsgen_set(infos);
 							if (set == nullptr) {
 								note_fallback(NativeBackend::ArgsGenReject::InvalidArgument, "descriptor-set");
+								release_slot(slot); // ARGSGEN-WARMUP
 								return;
 							}
-							vk_buffer.fillBuffer(argsgen_arena->Handle(), 0, 32, 0xdeadbeefu);
+							vk_buffer.fillBuffer(arena_handle, 0, 32, 0xdeadbeefu);
 							record_native(desc, set);
 							auto* const cache_ptr       = &cache;
 							auto* const scheduler_ptr   = &m_context.GetCommandScheduler(); // COMPARE-FIX2
-							Buffer* const arena_ptr     = argsgen_arena;
+							Buffer* const arena_ptr     = arena; // ARGSGEN-WARMUP: this slot only
 							const uint64_t tick         = m_context.GetCommandScheduler().CurrentTick();
 							const vk::Device device     = graphics.device;
 							const vk::DescriptorPool pool = argsgen_pool;
@@ -5514,7 +5611,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 							    // ARGSGEN-WIRE: counters_base/flag_guest added for the
 							    // mismatch-only stage test below (diagnostic only).
 							    [cache_ptr, scheduler_ptr, arena_ptr, lo_base, hi_base, counters_base, flag_guest, // COMPARE-FIX2: +scheduler_ptr
-							     write_hi, tick, device, pool, set]() mutable {
+							     write_hi, tick, device, pool, set, slot]() mutable { // ARGSGEN-WARMUP: +slot
 								    // GATE-FIX B2/M2: counters are the hoisted
 								    // site statics (argsgen_shadow_*).
 								    uint32_t guest_lo = 0, guest_hi = 0;
@@ -5529,6 +5626,34 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 								    std::memcpy(native.data(), arena_ptr->Mapped().data(), 32);
 								    const bool lo_match = native[0] == guest_lo;
 								    const bool hi_match = !write_hi || native[4] == guest_hi;
+								    // ARGSGEN-ACT: a match is value-bearing only when an
+								    // observed output word is nonzero. lo/hi are the
+								    // finalizer's OUT1[0]=halve?C[4]>>1:C[4] and
+								    // OUT2[0]=C[5]; {0,0} is also produced by zero counters,
+								    // C[4]==1 under halving, a wrong-but-zero counter word,
+								    // or an unwritten zero output -- it proves the native op
+								    // ran and wrote the bound words, not the value path.
+								    const bool value_bearing = guest_lo != 0 || (write_hi && guest_hi != 0); // ARGSGEN-ACT
+								    // ARGSGEN-ACT: for a zero-consistent match, snapshot the
+								    // counter inputs (read-only diagnostic, same helper
+								    // discipline as the mismatch stage test: allow_register
+								    // = false) so the log documents WHY the outputs are zero.
+								    uint32_t counter_lo = 0, counter_hi = 0; // ARGSGEN-ACT
+								    bool     counter_ok = false;            // ARGSGEN-ACT
+								    if (ok && !value_bearing) {              // ARGSGEN-ACT
+									    std::array<uint32_t, 6> counter_words {}; // ARGSGEN-ACT
+									    const uint64_t counter_bytes = write_hi ? 24u : 20u; // ARGSGEN-ACT
+									    counter_ok = CompareSyncDownload(*cache_ptr, *scheduler_ptr, counters_base, // ARGSGEN-ACT
+									                                     counter_bytes, tick, false);
+									    counter_ok = LibKernel::Memory::TryReadBacking(counters_base, // ARGSGEN-ACT
+									                                                  counter_words.data(),
+									                                                  counter_bytes) &&
+									                 counter_ok; // ARGSGEN-ACT
+									    if (counter_ok) { // ARGSGEN-ACT
+										    counter_lo = counter_words[4]; // ARGSGEN-ACT
+										    if (write_hi) counter_hi = counter_words[5]; // ARGSGEN-ACT
+									    } // ARGSGEN-ACT
+								    } // ARGSGEN-ACT
 								    // GATE-FIX B2/M2: count ONLY ok compares;
 								    // mismatched increments BEFORE compared.
 								    uint64_t n_compared =
@@ -5539,6 +5664,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 									    if (!lo_match || !hi_match) {
 										    n_mismatch = argsgen_shadow_mismatched.fetch_add(
 										        1, std::memory_order_acq_rel) + 1;
+									    } else if (value_bearing) { // ARGSGEN-ACT
+										    argsgen_shadow_strong.fetch_add(1, std::memory_order_acq_rel);
+									    } else { // ARGSGEN-ACT
+										    argsgen_shadow_zero_consistent.fetch_add(1, std::memory_order_acq_rel);
 									    }
 									    n_compared = argsgen_shadow_compared.fetch_add(
 									        1, std::memory_order_acq_rel) + 1;
@@ -5557,12 +5686,18 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 								    }
 								    if (ok && lo_match && hi_match) {
 									    if (n_compared <= 8) {
+										    // ARGSGEN-ACT: class + counter-input fields appended
+										    // (existing fields unchanged).
 										    LOGF("[argsgen-shadow] match lo=0x%08x hi=0x%08x write_hi=%d "
-										         "tick=%llu compared=%llu mismatched=%llu ok=%d\n",
+										         "tick=%llu compared=%llu mismatched=%llu ok=%d "
+										         "class=%s counter_lo=0x%08x counter_hi=0x%08x "
+										         "counter_ok=%d\n",
 										         guest_lo, guest_hi, write_hi ? 1 : 0,
 										         static_cast<unsigned long long>(tick),
 										         static_cast<unsigned long long>(n_compared),
-										         static_cast<unsigned long long>(n_mismatch), ok ? 1 : 0);
+										         static_cast<unsigned long long>(n_mismatch), ok ? 1 : 0,
+										         value_bearing ? "strong" : "zero-consistent", // ARGSGEN-ACT
+										         counter_lo, counter_hi, counter_ok ? 1 : 0);   // ARGSGEN-ACT
 									    }
 								    } else if (ok) { // GATE-FIX2 MINOR-5: !ok counted nothing above but DID log compare-failed (not silent); this branch is ok-only mismatch
 									    if (n_mismatch <= 64 || n_mismatch % 64 == 0) {
@@ -5626,16 +5761,28 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 									    const auto freed = device.freeDescriptorSets(pool, 1, &set);
 									    (void)freed;
 								    }
+								    // ARGSGEN-WARMUP: the slot's arena was read above
+								    // (memcpy into `native`); release last so the slot
+								    // can only be reused after this compare has drained.
+								    ring_in_flight[slot].store(0, std::memory_order_release); // ARGSGEN-WARMUP
 							    });
 							return;
 						}
 						// Replacement: native op into the REAL buffers.
 						// GATE-FIX B2: evidence threshold BEFORE recording
 						// (sampled dispatches above stay shadow+guest).
-						// Acquire loads, mismatched first (M2); require
-						// >=64 ok compares, 0 mismatches.
-						// GATE-FIX2 MAJOR-1: double-check -- mismatched is
-						// re-loaded after compared and must still be 0.
+						// ARGSGEN-ACT: the old threshold (>=64 ok compares) is
+						// unreachable for this finalizer: only every 64th
+						// dispatch is sampled and d812 runs a handful of times
+						// per run, so a run yields exactly ONE sampled compare
+						// (6801/6805/6806: ident once, compared=1). Require K=1
+						// STRONG (value-bearing, nonzero output) ok compare and
+						// 0 mismatches instead. A zero-consistent match does not
+						// count: it cannot distinguish the correct counter words
+						// from wrong-but-zero ones, nor exercise the halve/copy
+						// path, so it must not open a guest-suppressing replace.
+						// Acquire loads, mismatched first (M2); mismatched is
+						// re-loaded after the evidence loads and must still be 0.
 						// Residual race (honest): a deferred compare whose
 						// mismatched increment lands AFTER the final
 						// re-load is not seen by this decision; the window
@@ -5646,22 +5793,29 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 							    argsgen_shadow_mismatched.load(std::memory_order_acquire); // GATE-FIX B2/M2
 							const uint64_t evidence_compared =
 							    argsgen_shadow_compared.load(std::memory_order_acquire); // GATE-FIX B2/M2
+							const uint64_t evidence_strong = // ARGSGEN-ACT
+							    argsgen_shadow_strong.load(std::memory_order_acquire); // ARGSGEN-ACT
 							const uint64_t evidence_mismatched = // GATE-FIX2 MAJOR-1: re-load
 							    argsgen_shadow_mismatched.load(std::memory_order_acquire);
-							if (evidence_compared < 64 || evidence_mismatched_first != 0 || // GATE-FIX2
-							    evidence_mismatched != 0) {                                  // GATE-FIX2
+							if (evidence_strong < kArgsGenEvidenceStrongK || // ARGSGEN-ACT
+							    evidence_mismatched_first != 0 ||            // GATE-FIX2
+							    evidence_mismatched != 0) {                  // GATE-FIX2
 								note_fallback(NativeBackend::ArgsGenReject::InvalidArgument,
 								              "shadow-evidence-gate"); // GATE-FIX B2
 								const uint64_t n_logged = argsgen_evidence_gate_logged.fetch_add(
 								    1, std::memory_order_relaxed) + 1;
 								if (n_logged <= 8 || n_logged % 64 == 0) {
+									// ARGSGEN-ACT: strong/weak/K appended (existing fields kept).
 									LOGF("[argsgen-replace] evidence-gate compared=%llu mismatched=%llu "
-									     "tick=%llu n=%llu\n",
+									     "tick=%llu n=%llu strong=%llu weak=%llu K=%llu\n",
 									     static_cast<unsigned long long>(evidence_compared),
 									     static_cast<unsigned long long>(evidence_mismatched),
 									     static_cast<unsigned long long>(
 									         m_context.GetCommandScheduler().CurrentTick()),
-									     static_cast<unsigned long long>(n_logged));
+									     static_cast<unsigned long long>(n_logged),
+									     static_cast<unsigned long long>(evidence_strong), // ARGSGEN-ACT
+									     static_cast<unsigned long long>(argsgen_shadow_zero_consistent.load()), // ARGSGEN-ACT
+									     static_cast<unsigned long long>(kArgsGenEvidenceStrongK)); // ARGSGEN-ACT
 								}
 								return;
 							}
@@ -6038,6 +6192,124 @@ static IndirectThreadPass& ThreadPass(
 	return *pass;
 }
 
+// FB3C-P9: per-range evidence audit for the freshness gate. A dispatch may
+// release only when execution-proven GPU-write evidence covers every range it
+// actually READS, not just one range of the set (6809 e7a01e45: ONE fresh GPU
+// range released the classic-indirect dispatch while another consumed range
+// was still unwritten -> the dispatch wedged the ring -> device lost). The
+// range classes come from ConsumerRangesOf (renderCompute.cpp:1633):
+//   REQUIRED (1) bound buffer sources of BufferResources the shader reads
+//            (ShaderIR.h BufferResource::read, descriptor_index ->
+//            buffer_sources; ProducerRangesOf :1314 copies exactly these
+//            address/size pairs),
+//   REQUIRED (2) the guest args range (classic DispatchIndirect appends it at
+//            the snapshot; it is read for the grid dims),
+//   EXCLUDED - DMA reach-estimate windows (ConsumerRangesOf :1648 dma_windows
+//            loop): a megabyte-scale reach, not a bound extent; no proven
+//            feed can ever cover it, so requiring it would permanently block
+//            every DMA-using dispatch,
+//   EXCLUDED - AppendExtendedStageRanges entries (:1392: self-sized mapped
+//            heads, dma table / record-table targets, indirect write-table
+//            targets): real resources but not attributable to a read
+//            BufferResource here; indirect write-table targets are this
+//            dispatch's OUTPUTS, which by construction have no prior tick.
+//            They are reported as ranges_total - ranges_required so a
+//            residual wedge can be attributed to this class next run,
+//   EXCLUDED - bound sources the shader only WRITES: their first use cannot
+//            have a prior proven tick (this dispatch produces it), so
+//            requiring them would deadlock.
+// writer_tick = min over the required ranges, forced to 0 when any required
+// range has no tick (the all-range requirement). An empty required set falls
+// back to the pre-P9 max-over-ranges breadth so odd dispatches keep their old
+// behaviour. include_uploads preserves the caller's FB3C-P8 provenance
+// choice (GPU-only while armed).
+struct Fb3cRangeEvidence { // FB3C-P9
+	uint32_t total      = 0;
+	uint32_t required   = 0;
+	uint32_t with_tick  = 0;
+	uint32_t missing    = 0;
+	uint64_t min_tick   = 0; // min over required ranges WITH a tick
+	uint64_t max_tick   = 0; // max over required ranges WITH a tick
+	uint64_t writer_tick = 0; // min over required incl. missing (0 = blocked)
+	uint64_t first_missing_addr = 0;
+	uint64_t first_missing_size = 0;
+	std::array<std::pair<uint64_t, uint64_t>, 4> missing_sample {}; // FB3C-P9: first K, for the throttled line
+};
+
+static Fb3cRangeEvidence Fb3cCollectRangeEvidence( // FB3C-P9
+    BufferCache& cache, const ShaderRecompiler::IR::CompiledShaderInfo& program,
+    const PreparedBindings& bindings, std::span<const std::pair<uint64_t, uint64_t>> ranges,
+    bool include_uploads, uint64_t args_addr = 0, uint64_t args_size = 0) {
+	Fb3cRangeEvidence out; // FB3C-P9
+	out.total = static_cast<uint32_t>(ranges.size()); // FB3C-P9
+	std::vector<std::pair<uint64_t, uint64_t>> required; // FB3C-P9
+	const auto add_required = [&](uint64_t address, uint64_t size) { // FB3C-P9
+		if (size == 0) return; // FB3C-P9
+		const std::pair range {address, size}; // FB3C-P9
+		if (std::ranges::find(required, range) == required.end()) required.push_back(range); // FB3C-P9
+	}; // FB3C-P9
+	for (const auto& resource: program.info.buffers) { // FB3C-P9: class (1)
+		if (!resource.read || resource.descriptor_index == UINT32_MAX || // FB3C-P9
+		    resource.descriptor_index >= bindings.buffer_sources.size()) { // FB3C-P9
+			continue; // FB3C-P9
+		} // FB3C-P9
+		const auto& source = bindings.buffer_sources[resource.descriptor_index]; // FB3C-P9
+		add_required(source.address, source.size); // FB3C-P9
+	} // FB3C-P9
+	add_required(args_addr, args_size); // FB3C-P9: class (2), classic indirect only
+	out.required = static_cast<uint32_t>(required.size()); // FB3C-P9
+	if (out.required == 0) { // FB3C-P9: no attributable read range -> pre-P9 breadth
+		for (const auto& [address, size]: ranges) { // FB3C-P9
+			const auto tick = cache.LatestProvenGpuWriteTick(address, size, include_uploads); // FB3C-P9
+			if (tick == 0) continue; // FB3C-P9
+			++out.with_tick; // FB3C-P9
+			out.max_tick = std::max(out.max_tick, tick); // FB3C-P9
+			out.min_tick = out.min_tick == 0 ? tick : std::min(out.min_tick, tick); // FB3C-P9
+		} // FB3C-P9
+		out.writer_tick = out.max_tick; // FB3C-P9
+		return out; // FB3C-P9
+	} // FB3C-P9
+	uint64_t min_all = UINT64_MAX; // FB3C-P9
+	bool     have_tick = false; // FB3C-P9
+	for (const auto& [address, size]: required) { // FB3C-P9
+		const auto tick = cache.LatestProvenGpuWriteTick(address, size, include_uploads); // FB3C-P9
+		if (tick == 0) { // FB3C-P9: an unwritten required range blocks the whole dispatch
+			++out.missing; // FB3C-P9
+			if (out.missing == 1) { // FB3C-P9
+				out.first_missing_addr = address; // FB3C-P9
+				out.first_missing_size = size; // FB3C-P9
+			} // FB3C-P9
+			if (out.missing <= out.missing_sample.size()) { // FB3C-P9: first K
+				out.missing_sample[out.missing - 1] = std::pair<uint64_t, uint64_t> {address, size}; // FB3C-P9
+			} // FB3C-P9
+			continue; // FB3C-P9
+		} // FB3C-P9
+		++out.with_tick; // FB3C-P9
+		have_tick    = true; // FB3C-P9
+		min_all      = std::min(min_all, tick); // FB3C-P9
+		out.min_tick = out.min_tick == 0 ? tick : std::min(out.min_tick, tick); // FB3C-P9
+		out.max_tick = std::max(out.max_tick, tick); // FB3C-P9
+	} // FB3C-P9
+	out.writer_tick = (out.missing == 0 && have_tick) ? min_all : 0; // FB3C-P9: all-range min, 0 on any gap
+	return out; // FB3C-P9
+}
+
+// FB3C-P9: compact single-line rendering of the per-range audit for the
+// throttled blocked/released lines (next run must be attributable per range).
+static std::string Fb3cRangeEvidenceText(const Fb3cRangeEvidence& evidence) { // FB3C-P9
+	std::string missing; // FB3C-P9
+	for (uint32_t index = 0; index < evidence.missing && index < evidence.missing_sample.size(); ++index) { // FB3C-P9
+		if (!missing.empty()) missing += ','; // FB3C-P9
+		missing += fmt::format("0x{:016x}/{}", evidence.missing_sample[index].first, // FB3C-P9
+		                       evidence.missing_sample[index].second); // FB3C-P9
+	} // FB3C-P9
+	return fmt::format("ranges_total={} ranges_required={} ranges_with_tick={} ranges_missing={} " // FB3C-P9
+	                   "min_tick={} max_tick={} first_missing=0x{:016x}/{} missing_sample={}", // FB3C-P9
+	                   evidence.total, evidence.required, evidence.with_tick, evidence.missing, // FB3C-P9
+	                   evidence.min_tick, evidence.max_tick, evidence.first_missing_addr, // FB3C-P9
+	                   evidence.first_missing_size, missing); // FB3C-P9
+} // FB3C-P9
+
 void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t args_addr,
                                              uint32_t mode, bool async_compute) {
 	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0 ||
@@ -6206,12 +6478,17 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	// -> blocked (producer-unwritten) while armed, exactly as intended.
 	// Disarmed (env0 / latch stale and registry inactive at snapshot) ->
 	// legacy handling at the gate, evidence unused.
-	// Non-fb3c shaders keep the max-over-consumer-ranges breadth (their
-	// s4:s5 pair is not an SRT; no args/SRT decode is added), but FB3C-P8
-	// makes that query GPU-only (uploads excluded) while armed: under a
+	// Non-fb3c shaders have no SRT decode (their s4:s5 pair is not an SRT; no
+	// args/SRT decode is added), and FB3C-P8 makes their query GPU-only
+	// (uploads excluded) while armed: under a
 	// live registry a fresh upload cannot prove the GPU-visible data was
-	// executed (6808 e7a0 upload-stamp release). Disarmed keeps the
-	// pre-P8 uploads-included result (unused).
+	// executed (6808 e7a0 upload-stamp release). FB3C-P9 then replaces the
+	// max-over-ranges breadth with an ALL-RANGE requirement over the ranges
+	// the dispatch
+	// actually reads (bound read sources + args), so one fresh range can no
+	// longer release a dispatch whose other consumed range is unwritten
+	// (6809 e7a0 wedge). Disarmed keeps the pre-P8 uploads-included result
+	// (unused).
 	// Tradeoff: a CPU-only legit producer of the fb3c SRT range (or of a
 	// non-fb3c consumer range) false-blocks while armed; env0 (FB3C_P6
 	// escape) restores legacy.
@@ -6225,6 +6502,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	uint64_t       fb3c_evidence_addr = 0; // FB3C-P6: fb3c evidence range (logs); 0 for non-fb3c
 	uint64_t       fb3c_evidence_size = 0; // FB3C-P6
 	uint32_t       fb3c_evidence_source = 0; // FB3C-P6: 0 consumer-max (non-fb3c), 1 srt-segment; FB3C-P7: 3 unresolved-none (2 args-fallback REMOVED, M2 fail-closed)
+	Fb3cRangeEvidence fb3c_range_evidence {}; // FB3C-P9: per-range audit over the gate span (decision for non-fb3c, diagnostic for fb3c)
 	static std::atomic<int64_t> fb3c_last_live_tick {-1}; // FB3C-P6: armed latch; -1 = never sampled live (tick 0 stays distinguishable)
 	if (fb3c_freshness_armed) { // FB3C-P2
 		fb3c_registry_active = m_context.GetPipelineCache().HasLiveSkippedProducers(); // FB3C-P2
@@ -6237,6 +6515,15 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		const bool fb3c_latch_fresh = fb3c_latch >= 0 && fb3c_now_snapshot >= static_cast<uint64_t>(fb3c_latch) && // FB3C-P6
 		                              fb3c_now_snapshot - static_cast<uint64_t>(fb3c_latch) <= Fb3cFreshnessWindowTicks(); // FB3C-P6: same reuse window as tick evidence
 		fb3c_gate_armed_snapshot = fb3c_registry_active || fb3c_latch_fresh; // FB3C-P6
+		// FB3C-P9: per-range evidence over the gate span, computed once here
+		// (before the shader-specific branch). Required = bound sources the
+		// shader READS + args (indirect only); DMA reach windows, extended
+		// table targets and write-only bound sources are excluded -- see
+		// Fb3cCollectRangeEvidence. The fb3c args/SRT path below keeps its
+		// segment tick as writer_tick; this summary is only logged for it.
+		fb3c_range_evidence = Fb3cCollectRangeEvidence( // FB3C-P9
+		    m_context.GetBufferCache(), program, *descriptor_stage, fb3c_consumer_ranges_snapshot, // FB3C-P9
+		    !fb3c_gate_armed_snapshot); // FB3C-P9; FB3C-P8: GPU-only while armed
 		if (program.shader_hash == NativeBackend::kVisibilityGuestShaderHash) { // FB3C-P6: fb3c args/SRT-specific evidence
 			bool fb3c_evidence_resolved = false; // FB3C-P6
 			{ // FB3C-P6: s4:s5 candidate decode -- same sources/order as VIS ident (resources masked/raw, then cs sgprs), segment-only
@@ -6313,18 +6600,19 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 				fb3c_writer_tick = m_context.GetBufferCache().LatestProvenGpuWriteTick( // FB3C-P6: GPU-only (excl. upload feed (d); FB3C-P7 separate upload domain)
 				    fb3c_evidence_addr, fb3c_evidence_size, false); // FB3C-P6
 			} // FB3C-P6
-		} else { // FB3C-P6: non-fb3c keeps max-over-consumer-ranges breadth (no args/SRT decode)
+		} else { // FB3C-P6: non-fb3c -- P9 all-range requirement over read sources (no args/SRT decode)
 			// FB3C-P8: while the gate is armed (registry live now or the
 			// armed latch is fresh) a fresh UPLOAD stamp cannot prove the
 			// GPU-visible args/buffers were executed -- 6808 e7a01e45
 			// released on an age-0 upload stamp. Query the GPU-only domain
 			// (include_uploads=false) over the same ranges; disarmed keeps
 			// the pre-P8 uploads-included result (unused by the gate).
-			const bool fb3c_uploads_allowed = !fb3c_gate_armed_snapshot; // FB3C-P8
-			for (const auto& [address, size]: fb3c_consumer_ranges_snapshot) { // FB3C-P2: gate span itself; FB3C-P3 (MINOR-1): over the copy
-				fb3c_writer_tick = std::max(fb3c_writer_tick, // FB3C-P2
-				                            m_context.GetBufferCache().LatestProvenGpuWriteTick(address, size, fb3c_uploads_allowed)); // FB3C-P2; FB3C-P8 GPU-only when armed
-			} // FB3C-P2
+			// FB3C-P9: replace the max-over-ranges breadth with the
+			// all-range requirement over the ranges this dispatch actually
+			// reads (Fb3cCollectRangeEvidence; computed just above). ONE
+			// fresh range must no longer release the whole dispatch while
+			// another consumed range is unwritten (6809 e7a01e45 wedge).
+			fb3c_writer_tick = fb3c_range_evidence.writer_tick; // FB3C-P9: min over required, 0 on any gap
 		} // FB3C-P6
 	} // FB3C-P2
 	if (m_context.GetPipelineCache().SkippedProducerIntersects(consumer_ranges)) {
@@ -6669,7 +6957,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 				if (n <= 16) { // FB3C-P1
 					LOGF("[fb3c-freshness] blocked shader=0x%016llx tick=%llu writer_tick=%llu window=%llu " // FB3C-P1; FB3C-P6: writer_tick=evidence-range tick
 					     "reason=producer-unwritten (no execution-proven gpu-write evidence for this allocation) " // FB3C-P2
-					     "latch_tick=%llu ev_addr=0x%016llx ev_size=%llu ev_src=%u\n", // FB3C-P6: appended latch/evidence fields; FB3C-P7: ev_src 0 consumer-max / 1 srt-segment / 3 unresolved-none
+					     "latch_tick=%llu ev_addr=0x%016llx ev_size=%llu ev_src=%u %s\n", // FB3C-P6: appended latch/evidence fields; FB3C-P7: ev_src 0 consumer-max / 1 srt-segment / 3 unresolved-none; FB3C-P9: per-range audit
 					     static_cast<unsigned long long>(program.shader_hash), // FB3C-P1
 					     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()), // FB3C-P1
 					     static_cast<unsigned long long>(fb3c_writer_tick), // FB3C-P1
@@ -6677,7 +6965,8 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 					     static_cast<unsigned long long>(fb3c_last_live_tick_snapshot), // FB3C-P6
 					     static_cast<unsigned long long>(fb3c_evidence_addr), // FB3C-P6
 					     static_cast<unsigned long long>(fb3c_evidence_size), // FB3C-P6
-					     fb3c_evidence_source); // FB3C-P6
+					     fb3c_evidence_source, // FB3C-P6
+					     Fb3cRangeEvidenceText(fb3c_range_evidence).c_str()); // FB3C-P9
 				} // FB3C-P1
 			} // FB3C-P1
 			LOGF("GPU: skipped indirect-threads dispatch shader 0x%016llx (dependency-blocked: "
@@ -6701,7 +6990,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 				if (n <= 16) { // FB3C-P1
 					LOGF("[fb3c-freshness] released-evidence shader=0x%016llx tick=%llu writer_tick=%llu " // FB3C-P1; FB3C-P6: writer_tick=evidence-range tick
 					     "confirmed=%d (positive proven writer evidence under live skipped-producer registry) " // FB3C-P2
-					     "latch_tick=%llu ev_addr=0x%016llx ev_size=%llu ev_src=%u\n", // FB3C-P6: appended latch/evidence fields; FB3C-P7: ev_src 0 consumer-max / 1 srt-segment / 3 unresolved-none
+					     "latch_tick=%llu ev_addr=0x%016llx ev_size=%llu ev_src=%u %s\n", // FB3C-P6: appended latch/evidence fields; FB3C-P7: ev_src 0 consumer-max / 1 srt-segment / 3 unresolved-none; FB3C-P9: per-range audit
 					     static_cast<unsigned long long>(program.shader_hash), // FB3C-P1
 					     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()), // FB3C-P1
 					     static_cast<unsigned long long>(fb3c_writer_tick), // FB3C-P1
@@ -6709,7 +6998,8 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 					     static_cast<unsigned long long>(fb3c_last_live_tick_snapshot), // FB3C-P6
 					     static_cast<unsigned long long>(fb3c_evidence_addr), // FB3C-P6
 					     static_cast<unsigned long long>(fb3c_evidence_size), // FB3C-P6
-					     fb3c_evidence_source); // FB3C-P6
+					     fb3c_evidence_source, // FB3C-P6
+					     Fb3cRangeEvidenceText(fb3c_range_evidence).c_str()); // FB3C-P9
 				} // FB3C-P1
 			} // FB3C-P1
 			if (DeferredReplayEnabled() && DeferredReplayBudget() > 0 && !m_retained_dispatches.empty()) {
@@ -7161,9 +7451,21 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 						VisSeg         srt_seg {};
 						VisSeg         srt_off56_seg {}; // VIS-IDENT2: resolved segment of A+off56 (accepted candidate only)
 						VisSeg         srt_off72_seg {}; // VIS-IDENT2: resolved segment of A+off72 (accepted candidate only)
+						bool           srt_vblh = false; // VIS-IDENT4: accepted candidate was a VBLH segment directory (SRT base)
 						const uint64_t kMask48 = UINT64_C(0x0000ffffffffffff);
 						const uint64_t kVisSrtTailSpan = 176; // VIS-FIX3 (§10.4: merged tail A+152..175 => offsets >=176)
 						const uint64_t kVisCount88Max  = 65536; // VIS-FIX3 (§10.4: *(A+88) NumRecords in [1,65536])
+						// VIS-IDENT4 (VIS-MAGIC-ARBITRATE, high confidence, SASS/IR-proven):
+						// the PS5_VBLH segment directory IS the SRT base. Header =
+						// slots 0-3 at the 64 B descriptor stride = 0x100 bytes; the
+						// guest tail output region starts at index 4 (byte 0x100) and
+						// per-lane staging indices v13 are bounded by *(A+88). Header
+						// words (M1-DIAG dumps): +0 'PS5_', +4 0x4c485642 (shared with
+						// the ray-tracing PS5 headers), +8 0x3cd39e36 = VBLH id, +12 0.
+						const uint64_t kVisVblhSlotBytes   = 64;    // VIS-IDENT4: descriptor s48 stride (guest 0x400000)
+						const uint64_t kVisVblhHeaderBytes = 4 * kVisVblhSlotBytes; // VIS-IDENT4: header slots 0-3 = 0x100
+						const uint32_t kVisVblhMagic0      = 0x5f525350u; // VIS-IDENT4: 'PS5_'
+						const uint32_t kVisVblhId         = 0x3cd39e36u; // VIS-IDENT4: id at +8 (dword2)
 						// VIS-IDENT2: guest offsets index the SAME allocation A, past the
 						// host-declared SRT descriptor extent. Cap 64MiB >> max legit span
 						// (65536*64=4MiB) + ticket/index regions; with the containing-source
@@ -7179,6 +7481,11 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 						// (same VkBuffer AND host_offset == seg.host_offset+off), and the
 						// 'PS5_' magic is rejected outright; inside-segment behavior and the
 						// 64MiB cap are unchanged.
+						// VIS-IDENT4 SUPERSEDES the last two points for the VBLH header
+						// class ONLY: the PS5_VBLH segment directory is the SRT base, so it
+						// is accepted on header+relation evidence with any-segment
+						// resolution (read safety), not same-VkBuffer continuity. A 'PS5_'
+						// object with any other id keeps the VIS-IDENT3 reject.
 						const uint64_t kVisOffMax = uint64_t {64} << 20u; // VIS-IDENT2/VIS-IDENT3
 						{
 							std::array<uint64_t, 4> candidates {};
@@ -7212,7 +7519,8 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 							        uint64_t seg_remain, uint32_t src_idx, uint64_t off56, uint64_t off72,
 							        uint64_t count88, uint64_t span64, uint64_t q96, uint32_t w116,
 							        uint32_t w128, uint32_t off56_seg_idx, uint64_t off56_seg_remain, // VIS-IDENT2
-							        uint32_t off72_seg_idx, uint64_t off72_seg_remain) {              // VIS-IDENT2
+							        uint32_t off72_seg_idx, uint64_t off72_seg_remain,               // VIS-IDENT2
+							        const char* klass) {                                             // VIS-IDENT4
 								if (vis_srt_candidates_logged.fetch_add(1, std::memory_order_relaxed) >= 16) return;
 								// VIS-IDENT2: span64-relative deltas (off-span), clamped for garbage offs.
 								const int64_t d56_span = off56 >= span64
@@ -7221,13 +7529,20 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 								const int64_t d72_span = off72 >= span64
 								    ? static_cast<int64_t>(std::min<uint64_t>(off72 - span64, UINT64_C(0x7fffffffffffffff)))
 								    : -static_cast<int64_t>(std::min<uint64_t>(span64 - off72, UINT64_C(0x7fffffffffffffff)));
+								// VIS-IDENT4: ticket-table span relation off72-off56 == count88*4 (logged,
+								// not gated -- the VIS-IDENT4 acceptance set is the header/relations set).
+								const int64_t  d_ticket     = off72 >= off56
+								    ? static_cast<int64_t>(std::min<uint64_t>(off72 - off56, UINT64_C(0x7fffffffffffffff)))
+								    : -static_cast<int64_t>(std::min<uint64_t>(off56 - off72, UINT64_C(0x7fffffffffffffff)));
+								const uint64_t d_ticket_exp = count88 <= (UINT64_MAX / 4) ? count88 * 4 : UINT64_MAX;
 								LOGF("[visibility] srt-candidate src=s4s5 idx=%u addr=0x%016" PRIx64
 								     " accepted=%d pass=%d reject=%s seg_remain=%llu src_idx=%u"
 								     " off56=0x%016" PRIx64 " off72=0x%016" PRIx64 " count88=0x%016" PRIx64
 								     " span64=%llu q56=0x%016" PRIx64 "/0x%016" PRIx64 " q72=0x%016" PRIx64
 								     "/0x%016" PRIx64 " q88=0x%016" PRIx64 "/0x%016" PRIx64 " q96=0x%016" PRIx64
 								     "/0x%016" PRIx64 " w116=0x%08" PRIx32 " w128=0x%08" PRIx32 " tick=%llu"
-								     " off56_seg=%u/%llu off72_seg=%u/%llu d56_span=%lld d72_span=%lld\n", // VIS-IDENT2 appended
+								     " off56_seg=%u/%llu off72_seg=%u/%llu d56_span=%lld d72_span=%lld"
+								     " class=%s d_ticket=%lld d_ticket_exp=%llu\n", // VIS-IDENT2 appended + VIS-IDENT4
 								     idx, addr, accepted ? 1 : 0, pass ? 1 : 0, reject,
 								     static_cast<unsigned long long>(seg_remain), src_idx, off56, off72, count88,
 								     static_cast<unsigned long long>(span64), off56, off56 & kMask48, off72,
@@ -7235,7 +7550,9 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 								     static_cast<unsigned long long>(vis_scheduler.CurrentTick()),
 								     off56_seg_idx, static_cast<unsigned long long>(off56_seg_remain), // VIS-IDENT2
 								     off72_seg_idx, static_cast<unsigned long long>(off72_seg_remain), // VIS-IDENT2
-								     static_cast<long long>(d56_span), static_cast<long long>(d72_span)); // VIS-IDENT2
+								     static_cast<long long>(d56_span), static_cast<long long>(d72_span), // VIS-IDENT2
+								     klass, static_cast<long long>(d_ticket),                           // VIS-IDENT4
+								     static_cast<unsigned long long>(d_ticket_exp));                   // VIS-IDENT4
 							};
 							for (uint32_t i = 0; i < candidate_count; ++i) { // VIS-FIX3: first passing candidate wins; all distinct forms examined/logged
 								bool duplicate = false; // VIS-REWORK retained
@@ -7243,7 +7560,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 									if (candidates[j] == candidates[i]) duplicate = true;
 								}
 								if (duplicate) { // VIS-FIX3: logged (was silent continue); no read needed
-									vis_log_srt_candidate(i, candidates[i], false, false, "duplicate", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); // VIS-IDENT2: +4 zero args
+									vis_log_srt_candidate(i, candidates[i], false, false, "duplicate", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "unknown"); // VIS-IDENT2: +4 zero args (+VIS-IDENT4 class)
 									continue;
 								}
 								const VisSeg seg = vis_find_segment(candidates[i], 4); // VIS-FIX3: any-segment probe (acceptance needs >=176 remaining below)
@@ -7252,7 +7569,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 									break; // VIS-FIX2 MINOR-2 retained: logging-only reads over budget skipped
 								}
 								if (!seg.ok) {
-									vis_log_srt_candidate(i, candidates[i], false, false, "no-segment", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); // VIS-IDENT2: +4 zero args
+									vis_log_srt_candidate(i, candidates[i], false, false, "no-segment", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "unknown"); // VIS-IDENT2: +4 zero args (+VIS-IDENT4 class)
 									continue;
 								}
 								// VIS-FIX3: acceptance-required head read (unconditional while no
@@ -7262,22 +7579,30 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 								(void)vis_cache.DownloadMemorySync(candidates[i], head_bytes);
 								std::vector<uint8_t> head(static_cast<size_t>(head_bytes));
 								if (!LibKernel::Memory::TryReadBacking(candidates[i], head.data(), static_cast<size_t>(head_bytes))) {
-									vis_log_srt_candidate(i, candidates[i], false, false, "unreadable", seg.remaining, seg.source_index, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); // VIS-IDENT2: +4 zero args
+									vis_log_srt_candidate(i, candidates[i], false, false, "unreadable", seg.remaining, seg.source_index, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "unknown"); // VIS-IDENT2: +4 zero args (+VIS-IDENT4 class)
 									continue;
 								}
-								// VIS-IDENT3: shader-magic belt, extracted FIRST (right after the
-								// head-readable check above; head is min(seg.remaining,136) and
-								// seg.ok guarantees >=4B, still size-guarded). It is consumed as
-								// the FIRST reject-chain term below so a 'PS5_' shader descriptor
-								// (6798 false candidate, EVIDENCE-6798 §6f) rejects cheaply ahead
-								// of all offset/size checks. Resolutions are still computed before
-								// the chain purely so off*_seg/d*_span log for shader-magic too
-								// (host-side scan only, no GPU read). No observed/predicted
-								// real-SRT head word equals 'PS5_' (§10 pins small counts at
-								// w14/w18/w22/w29/w32, not w0 -- residual risk accepted).
-								uint32_t       head_dword0 = 0; // VIS-IDENT3
-								if (head.size() >= 4) std::memcpy(&head_dword0, head.data(), sizeof(head_dword0)); // VIS-IDENT3
-								const bool shader_magic = head_dword0 == 0x5f525350u; // VIS-IDENT3: 'PS5_'
+								// VIS-IDENT4 (VIS-MAGIC-ARBITRATE): classify the PS5 header
+								// BEFORE the reject chain. A VBLH segment directory (the
+								// SRT base) is dword0='PS5_' and dword2=id 0x3cd39e36
+								// (dword1 0x4c485642 is shared with the ray-tracing PS5
+								// headers, so the id at +8 -- not dword1 -- is the class
+								// discriminator; M1-DIAG: 5f525350 4c485642 3cd39e36
+								// 00000000). VIS-IDENT3's blanket 'PS5_' reject was wrong
+								// for this class: it rejected the real SRT. 'PS5_' with any
+								// OTHER id stays a foreign PS5 object (e.g. RT BLAS/header)
+								// and keeps the VIS-IDENT3 shader-magic reject below.
+								// Resolutions are computed before the chain so off*_seg/
+								// d*_span log for every class (host-side scan only).
+								uint32_t       head_dword0 = 0; // VIS-IDENT4
+								uint32_t       head_dword1 = 0; // VIS-IDENT4 (logged only)
+								uint32_t       head_dword2 = 0; // VIS-IDENT4: id word
+								if (head.size() >= 4) std::memcpy(&head_dword0, head.data(), sizeof(head_dword0));
+								if (head.size() >= 8) std::memcpy(&head_dword1, head.data() + 4, sizeof(head_dword1));
+								if (head.size() >= 12) std::memcpy(&head_dword2, head.data() + 8, sizeof(head_dword2));
+								const bool ps5_magic   = head_dword0 == kVisVblhMagic0;         // VIS-IDENT4: 'PS5_'
+								const bool vblh_header = ps5_magic && head_dword2 == kVisVblhId; // VIS-IDENT4: VBLH class
+								(void)head_dword1; // VIS-IDENT4: diagnostics only (constant across PS5 header classes)
 								const uint64_t off56 = vis_get_qword(head, 56); // VIS-FIX3: BYTE OFFSET (§10.2 s8=A+off56)
 								const uint64_t off72 = vis_get_qword(head, 72); // VIS-FIX3: BYTE OFFSET (§10.2 s12=A+off72)
 								const uint64_t count88 = vis_get_qword(head, 88); // VIS-FIX3: s48 NumRecords (§10.2)
@@ -7303,8 +7628,39 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 									off72_seg = vis_find_segment(candidates[i] + off72, 8); // VIS-IDENT2
 								}
 								const char* reject = nullptr;
-								if (shader_magic) { // VIS-IDENT3: 'PS5_' shader descriptor, checked first (see extraction comment)
-									reject = "shader-magic"; // VIS-IDENT3
+								const char* klass  = vblh_header ? "vblh" : (ps5_magic ? "ps5-other" : "generic"); // VIS-IDENT4
+								if (vblh_header) { // VIS-IDENT4: header class + SRT relations (VIS-MAGIC-ARBITRATE)
+									// Accepted on header evidence: the VBLH directory IS the SRT
+									// base. Relations (SASS/IR-proven, cross-checked in run logs:
+									// count88*64 == seg.remaining, off72-off56 == count88*4,
+									// w116 == count88). Offsets resolve to SOME segment (read
+									// safety) -- NOT the same VkBuffer as A: the header and the
+									// 64B slot array are separate descriptors over one guest
+									// allocation (M1-DIAG buf[0] stride 256 / buf[1] stride 64),
+									// so a same-VkBuffer continuity requirement is wrong here.
+									if (seg.remaining < kVisVblhHeaderBytes) {
+										reject = "vblh-header-too-small"; // slots 0-3 must be mapped
+									} else if (count88 == 0) {
+										reject = "guest-size-zero";
+									} else if (count88 > kVisCount88Max) {
+										reject = "guest-size-implausible";
+									} else if (count88 * kVisVblhSlotBytes > seg.remaining) { // exact == observed; <= keeps subrange SRTs
+										reject = "vblh-span-exceeds-segment";
+									} else if (cw116 != count88) { // ticket NumRecords (s10) == s48 NumRecords
+										reject = "vblh-w116-mismatch";
+									} else if (off56 >= off72) { // d4 packed ticket table precedes d1 index list
+										reject = "vblh-offset-order";
+									} else if ((off56 & 3u) != 0 || off56 < kVisSrtTailSpan || off56 > kVisOffMax) {
+										reject = "offset56-implausible";
+									} else if (!off56_seg.ok) {
+										reject = "offset56-unresolved"; // read-safety: A+off56 mapped
+									} else if ((off72 & 3u) != 0 || off72 < kVisSrtTailSpan || off72 > kVisOffMax) {
+										reject = "offset72-implausible";
+									} else if (!off72_seg.ok) {
+										reject = "offset72-unresolved"; // read-safety: A+off72 mapped
+									}
+								} else if (ps5_magic) { // VIS-IDENT3 retained for NON-VBLH PS5 objects (unproven identity)
+									reject = "shader-magic";
 								} else if (seg.remaining < kVisSrtTailSpan) {
 									reject = "too-small";
 								} else if (count88 == 0) {
@@ -7346,12 +7702,17 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 								// retained (header+tail occupy A+0..175, §10.4); span64 stays a
 								// logged cross-check only (d*_span appended), NOT a hard gate --
 								// byte-step scaling model unproven (§10.2 caveat).
+								// VIS-IDENT4: for the VBLH class the foreign-continuity terms above
+								// are intentionally absent (resolution to any mapped segment is the
+								// read-safety bound); they remain in force for every non-VBLH
+								// candidate, whose identity is still unproven.
 								const bool accepted_here = (reject == nullptr && srt_guest == 0); // VIS-FIX3 first-wins retained
 								if (accepted_here) {
 									srt_guest = candidates[i];
 									srt_seg = seg;
 									srt_off56_seg = off56_seg; // VIS-IDENT2: persist for dumps/snap_c
 									srt_off72_seg = off72_seg; // VIS-IDENT2: persist for dumps
+									srt_vblh = vblh_header;    // VIS-IDENT4: probe base/count semantics below
 								}
 								vis_log_srt_candidate(i, candidates[i], accepted_here, reject == nullptr,
 								                       reject != nullptr ? reject : (accepted_here ? "none" : "not-first"),
@@ -7359,7 +7720,8 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 								                       off56_seg.ok ? off56_seg.source_index : 0, // VIS-IDENT2
 								                       off56_seg.ok ? off56_seg.remaining : 0,    // VIS-IDENT2
 								                       off72_seg.ok ? off72_seg.source_index : 0, // VIS-IDENT2
-								                       off72_seg.ok ? off72_seg.remaining : 0);   // VIS-IDENT2
+								                       off72_seg.ok ? off72_seg.remaining : 0,    // VIS-IDENT2
+								                       klass);                                   // VIS-IDENT4
 							} // VIS-FIX3 end s4:s5 candidate loop
 							// VIS-FIX3: scored buffer_sources scan DEMOTED to log-only side-by-side
 							// control (§10.4.2): computes exactly the old winner (+2 q72 plausible-
@@ -7453,12 +7815,20 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 						{
 							uint32_t w128 = 0;
 							if (srt_bytes >= 132) std::memcpy(&w128, srt_head.data() + 128, sizeof(w128));
+							// VIS-IDENT4: class + SRT relation fields on the ident line.
+							uint32_t w116 = 0;
+							if (srt_bytes >= 120) std::memcpy(&w116, srt_head.data() + 116, sizeof(w116));
+							const int64_t ident_d_ticket = static_cast<int64_t>(vis_off72) - static_cast<int64_t>(vis_off56); // VIS-IDENT4
+							const uint64_t ident_d_ticket_exp = vis_count88 <= (UINT64_MAX / 4) ? vis_count88 * 4 : UINT64_MAX; // VIS-IDENT4
+							const uint64_t ident_idx_end = vis_off72 + w128; // VIS-IDENT4: q2 relation LHS (q2 source offset not defined in available evidence)
+							const int      ident_span_exact = vis_span64 != 0 && vis_span64 == srt_seg.remaining ? 1 : 0; // VIS-IDENT4: count88*64 == seg.remaining
 							if (vis_ident_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
 								LOGF("[visibility] ident srt=0x%016" PRIx64 " remain=%llu q56=0x%016" PRIx64
 								     "/0x%016" PRIx64 " q72=0x%016" PRIx64 "/0x%016" PRIx64
 								     " q88=0x%016" PRIx64 "/0x%016" PRIx64 " q96=0x%016" PRIx64
 								     "/0x%016" PRIx64 " w128=0x%08" PRIx32 " alt_d88zero=%d tick=%llu off56=%llu off72=%llu count88=%llu span64=%llu off56_in_span64=%d off72_in_span64=%d"
-								     " off56_seg=%u/%llu off72_seg=%u/%llu d56_span=%lld d72_span=%lld\n", // VIS-IDENT2 appended
+								     " off56_seg=%u/%llu off72_seg=%u/%llu d56_span=%lld d72_span=%lld"
+								     " class=%s w116=0x%08" PRIx32 " d_ticket=%lld d_ticket_exp=%llu idx_end=%llu span_exact=%d\n", // VIS-IDENT2 appended + VIS-IDENT4
 								     srt_guest, static_cast<unsigned long long>(srt_seg.remaining), q56_raw,
 								     q56_raw & kMask48, q72_raw, q72_masked, q88_raw, q88_raw & kMask48, q96_raw,
 								     q96_raw & kMask48, w128, (q88_raw & kMask48) == 0 ? 1 : 0,
@@ -7474,7 +7844,136 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 								     static_cast<long long>(static_cast<int64_t>(vis_off56) - // VIS-IDENT2: off-span (off<=64MiB cap at acceptance, span<=4MiB: fits int64)
 								                      static_cast<int64_t>(vis_span64)),
 								     static_cast<long long>(static_cast<int64_t>(vis_off72) - // VIS-IDENT2
-								                      static_cast<int64_t>(vis_span64)));
+								                      static_cast<int64_t>(vis_span64)),
+								     // VIS-IDENT4 appended args.
+								     srt_vblh ? "vblh" : "generic", w116,
+								     static_cast<long long>(ident_d_ticket),
+								     static_cast<unsigned long long>(ident_d_ticket_exp),
+								     static_cast<unsigned long long>(ident_idx_end), ident_span_exact);
+							}
+						}
+						// CONTENT-CHECK1 (O1/O2, LOG-ONLY): after the VBLH accept and the
+						// ident line, (O1) classify the immutable header against the E119
+						// contract and (O2) sample per-slot proven-write ticks. This block
+						// NEVER alters the ident/plan/gate outcome: no return, no accept/
+						// reject, no assignment to srt_*/vis_*; it only reads the already
+						// downloaded host words and queries the BufferCache proven-tick
+						// domain. E119 (findings/E119/REPORT.md): e119 is a pure copy
+						// SRC+0x100 -> A+0x100; the header [A,A+0x100) is immutable and no
+						// generation word exists, so content-equality is a completeness
+						// signal only, never write attribution.
+						//
+						// Why log-only first (CONTENT §7 promotion criteria): promote to a
+						// gate only once (a) >=64 armed release candidates pass on
+						// non-wedge runs, (b) every wedge allocation is a non-pass or a
+						// documented miss, and (c) a post-dispatch re-dump confirms the
+						// sampled slots are the slots actually read. O2 samples uniformly
+						// over 4..count-1, NOT the v13-indexed read set, so (c) is not yet
+						// established: misattribution (sampled != read) is the known risk
+						// and v13-targeted sampling is the future upgrade. Until then the
+						// verdict is observational only and never gates.
+						if (srt_vblh) { // CONTENT-CHECK1: VBLH class only (header contract is E119's)
+							// Append-style counter: same throttle discipline as the ident/
+							// probe lines (<=16). The whole block including O2 is throttled,
+							// bounding the cost at 16 proven-tick lock queries per logged
+							// dispatch (each LatestProvenGpuWriteTick takes the readback
+							// mutex once; 64 B per slot).
+							static std::atomic<uint64_t> vis_content_logged {0}; // CONTENT-CHECK1
+							if (vis_content_logged.fetch_add(1, std::memory_order_relaxed) < 16) { // CONTENT-CHECK1
+								// --- O1: immutable-header invariants (E119 contract) ---
+								uint32_t h_magic = 0, h_id = 0, h_q2 = 0, h_w116 = 0, h_w128 = 0; // CONTENT-CHECK1
+								if (srt_bytes >= 4) std::memcpy(&h_magic, srt_head.data(), sizeof(h_magic)); // +0 'PS5_'
+								if (srt_bytes >= 12) std::memcpy(&h_id, srt_head.data() + 8, sizeof(h_id)); // +8 VBLH id
+								if (srt_bytes >= 20) std::memcpy(&h_q2, srt_head.data() + 16, sizeof(h_q2)); // +0x10 q2: the ONLY A word e119 reads
+								if (srt_bytes >= 120) std::memcpy(&h_w116, srt_head.data() + 116, sizeof(h_w116)); // s10 ticket NumRecords
+								if (srt_bytes >= 132) std::memcpy(&h_w128, srt_head.data() + 128, sizeof(h_w128)); // +128 d1 size lo32
+								const bool h_magic_ok = h_magic == kVisVblhMagic0; // CONTENT-CHECK1
+								const bool h_id_ok    = h_id == kVisVblhId;        // CONTENT-CHECK1
+								// e119 derives n = q2-0x100, so q2 >= header size is required.
+								const bool h_q2_min = h_q2 >= static_cast<uint32_t>(kVisVblhHeaderBytes); // CONTENT-CHECK1
+								// q2 relation LHS: index region end = off72 + w128 (run-6798:
+								// 0x2d48c == 0x2c0f4 + 0x1398). Overflow-guarded.
+								const uint64_t h_idx_end = vis_off72 <= UINT64_MAX - h_w128
+								    ? vis_off72 + h_w128 : UINT64_MAX; // CONTENT-CHECK1
+								const bool h_q2_rel = static_cast<uint64_t>(h_q2) == h_idx_end; // CONTENT-CHECK1
+								const bool h_count_ok = vis_count88 >= 1 && vis_count88 <= kVisCount88Max; // CONTENT-CHECK1
+								const bool h_w116_eq = h_w116 == vis_count88; // ticket NumRecords == slot NumRecords
+								const bool h_off_order = vis_off56 < vis_off72; // packed ticket table precedes index list
+								// d_ticket/d_ticket_exp recorded (ticket-table span relation).
+								const int64_t h_d_ticket = vis_off72 >= vis_off56 // CONTENT-CHECK1
+								    ? static_cast<int64_t>(std::min<uint64_t>(vis_off72 - vis_off56, UINT64_C(0x7fffffffffffffff)))
+								    : -static_cast<int64_t>(std::min<uint64_t>(vis_off56 - vis_off72, UINT64_C(0x7fffffffffffffff)));
+								const uint64_t h_d_ticket_exp = vis_count88 <= (UINT64_MAX / 4) // CONTENT-CHECK1
+								    ? vis_count88 * 4 : UINT64_MAX;
+								const bool h_ticket_ok = h_d_ticket >= 0 &&
+								    static_cast<uint64_t>(h_d_ticket) == h_d_ticket_exp; // CONTENT-CHECK1
+								const bool h_span_exact = vis_span64 != 0 && vis_span64 == srt_seg.remaining; // count88*64 == seg
+								const bool h_ok = h_magic_ok && h_id_ok && h_q2_min && h_q2_rel && h_count_ok &&
+								    h_w116_eq && h_off_order && h_ticket_ok && h_span_exact; // CONTENT-CHECK1
+								// --- O2: per-slot proven-tick coverage ---
+								// Valid record slots are 4..count88-1 (slots 0-3 are the header).
+								// Sample min(16, span) slots, rotating the start by the current
+								// tick so successive logged dispatches cover different slots.
+								// Query the GPU-only proven domain (include_uploads=false): an
+								// upload stamp is not execution evidence for the e119 copy. If
+								// e119 ran, its success tail stamps the A range it wrote; if e119
+								// was skipped, no stamp appears -- O2 is a completeness signal for
+								// "e119 ran for this allocation recently".
+								// Bounds: a slot is sampled only if e119 could have written it --
+								// slot < count88 (segment-bound header relation) AND (slot+1)*64
+								// <= q2 (e119 copies [A+0x100, A+q2) dword-granular; a slot past
+								// q2 is legitimately unstamped even when e119 ran, so sampling it
+								// would be a false miss). q2/64 == floor(q2/64).
+								const uint64_t c_now      = vis_scheduler.CurrentTick(); // CONTENT-CHECK1
+								const uint64_t c_window   = Fb3cFreshnessWindowTicks();  // CONTENT-CHECK1
+								const uint64_t c_upper    = std::min<uint64_t>(vis_count88, static_cast<uint64_t>(h_q2) / kVisVblhSlotBytes); // CONTENT-CHECK1
+								const uint64_t c_slot_span = c_upper > 4 ? c_upper - 4 : 0; // CONTENT-CHECK1
+								const uint32_t c_sampled  = static_cast<uint32_t>(std::min<uint64_t>(c_slot_span, 16)); // CONTENT-CHECK1
+								uint32_t c_tracked = 0, c_fresh = 0; // CONTENT-CHECK1
+								int64_t  c_first_untracked = -1;     // CONTENT-CHECK1
+								if (c_sampled != 0) { // CONTENT-CHECK1
+									const uint64_t c_rotate = c_now % c_slot_span; // tick rotation
+									for (uint32_t k = 0; k < c_sampled; ++k) { // CONTENT-CHECK1: <=16 lock queries
+										const uint64_t slot = 4 + ((c_rotate + k) % c_slot_span); // CONTENT-CHECK1
+										const uint64_t addr = srt_guest + slot * kVisVblhSlotBytes; // CONTENT-CHECK1
+										const uint64_t t = vis_cache.LatestProvenGpuWriteTick(addr, kVisVblhSlotBytes, false); // CONTENT-CHECK1: GPU-only proven domain
+										if (t != 0) { // CONTENT-CHECK1
+											++c_tracked;
+											if (c_now >= t && c_now - t <= c_window) ++c_fresh; // fresh within window (underflow-guarded)
+										} else if (c_first_untracked < 0) { // CONTENT-CHECK1
+											c_first_untracked = static_cast<int64_t>(slot);
+										}
+									}
+								}
+								// --- Combined log-only verdict (precedence, NEVER gates) ---
+								// header-bad: an immutable-header invariant failed.
+								// slots-missing: header ok but a sampled slot is untracked or stale.
+								// slots-fresh: header ok and every sampled slot tracked+fresh.
+								// header-ok: header ok, no record slots to sample (count88 <= 4).
+								const char* content_verdict = "header-ok"; // CONTENT-CHECK1
+								if (!h_ok) {
+									content_verdict = "header-bad";
+								} else if (c_sampled != 0 && (c_tracked != c_sampled || c_fresh != c_sampled)) {
+									content_verdict = "slots-missing";
+								} else if (c_sampled != 0) {
+									content_verdict = "slots-fresh";
+								}
+								LOGF("[visibility] content-check srt=0x%016" PRIx64 " header_class=vblh header_ok=%d"
+								     " magic_ok=%d id_ok=%d q2=0x%08" PRIx32 " q2_min=%d q2_rel=%d idx_end=%llu"
+								     " count88=%llu count_ok=%d w116=0x%08" PRIx32 " w116_eq=%d w128=0x%08" PRIx32
+								     " off_order=%d d_ticket=%lld d_ticket_exp=%llu ticket_ok=%d span_exact=%d"
+								     " slots_sampled=%u slots_tracked=%u slots_fresh=%u first_untracked_slot=%lld"
+								     " window=%llu verdict=%s tick=%llu\n", // CONTENT-CHECK1
+								     srt_guest, h_ok ? 1 : 0, h_magic_ok ? 1 : 0, h_id_ok ? 1 : 0, h_q2,
+								     h_q2_min ? 1 : 0, h_q2_rel ? 1 : 0, static_cast<unsigned long long>(h_idx_end),
+								     static_cast<unsigned long long>(vis_count88), h_count_ok ? 1 : 0, h_w116,
+								     h_w116_eq ? 1 : 0, h_w128, h_off_order ? 1 : 0,
+								     static_cast<long long>(h_d_ticket),
+								     static_cast<unsigned long long>(h_d_ticket_exp), h_ticket_ok ? 1 : 0,
+								     h_span_exact ? 1 : 0, c_sampled, c_tracked, c_fresh,
+								     static_cast<long long>(c_first_untracked),
+								     static_cast<unsigned long long>(c_window), content_verdict,
+								     static_cast<unsigned long long>(c_now));
 							}
 						}
 						// VIS-FIX3: q72 diagnostic via RELATIVE addressing -- index region at
@@ -7613,6 +8112,14 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 						constexpr uint32_t kVisLayoutBestCount = 4; // VIS-FIX3
 						constexpr std::array<uint32_t, 5> layout_strides {12, 10, 12, 16, 30}; // VIS-REWORK spec order + VIS-FIX3 idx4 control
 						constexpr std::array<uint32_t, 5> layout_bases {0, 0, 4, 0, 0};       // VIS-REWORK word base offsets
+						// VIS-IDENT4: the VBLH header occupies slots 0-3 (0x100 B), so record
+						// probing/scanning starts at slot 4. The existing candidate tuples are
+						// kept verbatim, shifted by this base (minimal change, scoring
+						// preserved), and the scanned slot count is bounded by count88
+						// (valid record slots are 4..count88-1).
+						const uint32_t vblh_slot_base_words = srt_vblh ? static_cast<uint32_t>(kVisVblhHeaderBytes / sizeof(uint32_t)) : 0; // VIS-IDENT4
+						const uint32_t vblh_slot_count = srt_vblh && vis_count88 > 4
+						    ? static_cast<uint32_t>(std::min<uint64_t>(vis_count88 - 4, UINT32_MAX)) : 0; // VIS-IDENT4
 						struct VisLayoutResult {                                            // VIS-REWORK
 							NativeBackend::VisibilitySlotProbe probe;
 							uint32_t                           sentinel_permille = 0;
@@ -7628,12 +8135,18 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 							return value;
 						};
 						for (uint32_t idx = 0; idx < layout_strides.size(); ++idx) {
-							const uint32_t  base_words  = layout_bases[idx]; // VIS-FIX3: all 5 incl idx4 control
+							// VIS-IDENT4: VBLH record base = slot 4 (0x100) + the unchanged
+							// per-candidate word base.
+							const uint32_t  base_words  = layout_bases[idx] + vblh_slot_base_words; // VIS-FIX3: all 5 incl idx4 control
 							const uint32_t* slice       = nullptr;
 							uint32_t        slice_words = 0;
 							if (base_words < srt_words.size()) {
 								slice       = srt_words.data() + base_words;
 								slice_words = static_cast<uint32_t>(srt_words.size() - base_words);
+							}
+							if (srt_vblh) { // VIS-IDENT4: bound the scan by count88 slots
+								slice_words = static_cast<uint32_t>(std::min<uint64_t>(
+								    slice_words, uint64_t {vblh_slot_count} * layout_strides[idx]));
 							}
 							NativeBackend::VisibilitySlotLayout layout {};
 							layout.stride_words         = layout_strides[idx];
@@ -7680,7 +8193,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 										"class=%s terminated=%d terminator_slot=%lld count=%u live=%u sentinel_pop=%u "
 										"sentinel_permille=%u scanned=%u probe_bytes=%llu first_sentinel=0x%08x "
 										"any_live_nan=%d finite_slots=%u ordered_slots=%u tick=%llu ordered_plaus=%u ptr_in_record=%u\n",
-										idx, layout_bases[idx], layout_strides[idx],
+										idx, layout_bases[idx] + vblh_slot_base_words, layout_strides[idx], // VIS-IDENT4: effective base
 										NativeBackend::VisibilitySlotLayoutClassName(lp.classification), lp.terminated ? 1 : 0,
 										static_cast<long long>(lp.terminator_slot), lp.candidate_count, lp.live_popcount,
 										lp.sentinel_popcount, result.sentinel_permille, lp.slots_scanned,
@@ -7705,9 +8218,11 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 							}
 						}
 						const uint32_t best_stride = layout_strides[best_idx]; // VIS-REWORK
-						const uint32_t best_base   = layout_bases[best_idx];   // VIS-REWORK
+						const uint32_t best_base   = layout_bases[best_idx] + vblh_slot_base_words; // VIS-REWORK (+VIS-IDENT4 record base)
 						const NativeBackend::VisibilitySlotProbe probe = layout_results[best_idx].probe; // VIS-REWORK: best layout feeds shadow desc below
-						const uint32_t* const best_slice = srt_words.data() + best_base; // VIS-REWORK (probe_bytes>=48 above => size>=12 > base<=4; candidate_count==0 makes it unused-safe)
+						// VIS-IDENT4: base can exceed the slice for a minimal VBLH span; the
+						// probe then scanned 0 words (candidate_count 0), so no deref happens.
+						const uint32_t* const best_slice = best_base < srt_words.size() ? srt_words.data() + best_base : nullptr; // VIS-REWORK
 						{ // VIS-REWORK/VIS-WIRE: winning-layout probe line (probe_bytes + slots_scanned included).
 							static std::atomic<uint32_t> vis_probe_logged {0};
 							if (vis_probe_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
@@ -7772,7 +8287,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 						std::vector<uint32_t> mask_words;
 						cand_words.reserve(static_cast<size_t>(count) * NativeBackend::kVisibilityRecordWords);
 						mask_words.reserve(count);
-						for (uint32_t slot = 0; slot < probe.candidate_count; ++slot) { // VIS-REWORK: bounded by best probe over its slice
+						for (uint32_t slot = 0; best_slice != nullptr && slot < probe.candidate_count; ++slot) { // VIS-REWORK: bounded by best probe over its slice (VIS-IDENT4 null guard)
 							const size_t    base     = static_cast<size_t>(slot) * best_stride;
 							const uint32_t  word0    = best_slice[base];
 							const uint32_t* rec      = &best_slice[base + 4];
@@ -8603,8 +9118,10 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		// FB3C-P8: while the gate is armed the query is GPU-only
 		// (include_uploads=false): under a live registry a fresh UPLOAD stamp
 		// cannot prove the GPU-visible args/buffers were executed (6808
-		// e7a01e45 released on an age-0 upload stamp). Max-over-ranges
-		// breadth is kept; no args-specific SRT decode is added here.
+		// e7a01e45 released on an age-0 upload stamp). FB3C-P9 replaces the
+		// max-over-ranges breadth with the all-range requirement over the
+		// ranges this dispatch reads (Fb3cCollectRangeEvidence); no
+		// args-specific SRT decode is added here.
 		// FB3C-P5 cpu_args: sampling is skipped when cpu_args (see gate):
 		// cpu_args args are host-read mirror words already freshness-checked
 		// at entry (no pending guest ops / GPU-dirty / GPU-modified over the
@@ -8620,6 +9137,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		bool           fb3c_registry_active = false; // FB3C-P5
 		bool           fb3c_gate_armed_snapshot = false; // FB3C-P8: env && (registry now || latch fresh); consumed at the gate
 		bool           fb3c_evidence_uploads_allowed = true; // FB3C-P8: query provenance (released log marker)
+		Fb3cRangeEvidence fb3c_range_evidence {}; // FB3C-P9: per-range audit over the gate span (all-range requirement)
 		// FB3C-P8: armed latch, same semantics as the FB3C-P6 threads
 		// latch (registry live within the freshness window arms the gate
 		// even when this snapshot samples it empty). Kept per-function:
@@ -8640,14 +9158,21 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			fb3c_gate_armed_snapshot = fb3c_registry_active || fb3c_latch_fresh; // FB3C-P8
 			// FB3C-P8: while armed, a fresh UPLOAD stamp cannot prove the
 			// GPU-visible args/buffers were executed (6808 e7a0 released on
-			// an age-0 upload stamp). Keep max-over-ranges breadth (no
-			// args-specific SRT decode here, unlike the fb3c threads path);
-			// disarmed keeps the pre-P8 uploads-included result (unused).
+			// an age-0 upload stamp). FB3C-P9 then requires all read ranges,
+			// not the max breadth (no args-specific SRT decode here, unlike
+			// the fb3c threads path); disarmed keeps the pre-P8
+			// uploads-included result (unused).
 			fb3c_evidence_uploads_allowed = !fb3c_gate_armed_snapshot; // FB3C-P8
-			for (const auto& [address, size]: fb3c_consumer_ranges_snapshot) { // FB3C-P5
-				fb3c_writer_tick = std::max(fb3c_writer_tick, // FB3C-P5
-				                            m_context.GetBufferCache().LatestProvenGpuWriteTick(address, size, fb3c_evidence_uploads_allowed)); // FB3C-P5; FB3C-P8 GPU-only when armed
-			} // FB3C-P5
+			// FB3C-P9: all-range requirement over the ranges this dispatch
+			// actually reads (bound read sources + the args range appended
+			// above) -- ONE fresh range must not release the dispatch while
+			// another consumed range is unwritten (6809 e7a01e45 wedge).
+			// DMA reach windows / extended table targets / write-only bound
+			// sources are excluded, see Fb3cCollectRangeEvidence.
+			fb3c_range_evidence = Fb3cCollectRangeEvidence( // FB3C-P9
+			    m_context.GetBufferCache(), program, *descriptor_stage, fb3c_consumer_ranges_snapshot, // FB3C-P9
+			    fb3c_evidence_uploads_allowed, args_addr, sizeof(vk::DispatchIndirectCommand)); // FB3C-P9
+			fb3c_writer_tick = fb3c_range_evidence.writer_tick; // FB3C-P9: min over required, 0 on any gap
 		} // FB3C-P5
 		if (m_context.GetPipelineCache().SkippedProducerIntersects(consumer_ranges)) {
 			// DEFER3-FIX2 (MAJOR-2b): own-key invalidation immediately before
@@ -8891,11 +9416,12 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 				const auto                   n = fb3c_blocked_logged.fetch_add(1, std::memory_order_relaxed) + 1; // FB3C-P5
 				if (n <= 16) { // FB3C-P5
 					LOGF("[fb3c-freshness] blocked-indirect shader=0x%016llx tick=%llu writer_tick=%llu window=%llu " // FB3C-P5
-					     "reason=producer-unwritten (no execution-proven gpu-write evidence for this allocation)\n", // FB3C-P5
+					     "reason=producer-unwritten (no execution-proven gpu-write evidence for this allocation) %s\n", // FB3C-P5; FB3C-P9: per-range audit
 					     static_cast<unsigned long long>(program.shader_hash), // FB3C-P5
 					     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()), // FB3C-P5
 					     static_cast<unsigned long long>(fb3c_writer_tick), // FB3C-P5
-					     static_cast<unsigned long long>(Fb3cFreshnessWindowTicks())); // FB3C-P5
+					     static_cast<unsigned long long>(Fb3cFreshnessWindowTicks()), // FB3C-P5
+					     Fb3cRangeEvidenceText(fb3c_range_evidence).c_str()); // FB3C-P9
 				} // FB3C-P5
 			} // FB3C-P5
 			LOGF("GPU: skipped indirect dispatch shader 0x%016llx (dependency-blocked: producer "
@@ -8917,12 +9443,13 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 				const auto                   n = fb3c_released_logged.fetch_add(1, std::memory_order_relaxed) + 1; // FB3C-P5
 				if (n <= 16) { // FB3C-P5
 					LOGF("[fb3c-freshness] released-evidence-indirect shader=0x%016llx tick=%llu writer_tick=%llu " // FB3C-P5
-					     "confirmed=%d uploads_allowed=%d (positive proven writer evidence under live skipped-producer registry)\n", // FB3C-P5; FB3C-P8: query provenance marker
+					     "confirmed=%d uploads_allowed=%d (positive proven writer evidence under live skipped-producer registry) %s\n", // FB3C-P5; FB3C-P8: query provenance marker; FB3C-P9: per-range audit
 					     static_cast<unsigned long long>(program.shader_hash), // FB3C-P5
 					     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()), // FB3C-P5
 					     static_cast<unsigned long long>(fb3c_writer_tick), // FB3C-P5
 					     fb3c_confirmed_evidence ? 1 : 0, // FB3C-P5
-					     fb3c_evidence_uploads_allowed ? 1 : 0); // FB3C-P8
+					     fb3c_evidence_uploads_allowed ? 1 : 0, // FB3C-P8
+					     Fb3cRangeEvidenceText(fb3c_range_evidence).c_str()); // FB3C-P9
 				} // FB3C-P5
 			} // FB3C-P5
 			if (rt_pass == 0 && DeferredReplayEnabled() && DeferredReplayBudget() > 0 &&

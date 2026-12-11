@@ -2835,6 +2835,14 @@ void GuestGpu::NotifyLabelProgress() {
 	m_work_available.Signal();
 }
 
+void GuestGpu::NotifyVideoOutProgress() { // CP-FLIP-WAIT
+	// Reuse the LABEL-PARK wake: ThreadRun treats it as a reason to re-run
+	// UnparkReadyLocked, whose flip predicate is the actual gate.
+	Common::LockGuard lock(m_queue_mutex);
+	m_label_progress = true;
+	m_work_available.Signal();
+}
+
 void GuestGpu::WaitForIdle() {
 	(void)WaitForIdleUntil(std::chrono::steady_clock::time_point::max());
 }
@@ -2892,6 +2900,25 @@ bool GuestGpu::WaitForIdleUntil(std::chrono::steady_clock::time_point deadline) 
 bool GuestGpu::ParkResumeReady(const Submission& submission, bool allow_noprobe_recheck) const {
 	if (submission.type != SubmissionType::Commands) return true;
 	const auto& execution = submission.execution;
+	// CP-FLIP-WAIT: a WAIT_FLIP_DONE park resumes only when the flip it waits
+	// on is gone from the video-out queue AND the flip operation emitted before
+	// it has executed (otherwise a not-yet-reserved request looks "done").
+	if (execution.m_flip_wait_label != nullptr) {
+		if (m_executed.Load() < execution.m_flip_wait_after) return false;
+		auto state = m_renderer.GetVideoOut().QueryFlipWait(execution.m_flip_wait_label);
+		return state != decltype(state)::Pending;
+	}
+	// CP-FLIP-WAIT: RenderingWait park. Before the fence is captured only the
+	// flip-execution gate applies (re-entry captures it); afterwards the
+	// buffer-reuse completion is the predicate.
+	if (execution.m_rendering_wait) {
+		if (m_executed.Load() < execution.m_rendering_wait_after) return false;
+		if (execution.m_rendering_wait_ticket == 0) return true;
+		return m_renderer.GetVideoOut().RenderingWaitComplete(
+		    static_cast<int>(execution.m_rendering_wait_handle),
+		    static_cast<int>(execution.m_rendering_wait_index),
+		    execution.m_rendering_wait_ticket);
+	}
 	if (const auto& probe = execution.m_wait_probe) {
 		if (probe->execution_sequence != 0 &&
 		    m_executed.Load() >= probe->execution_sequence) {
@@ -2931,6 +2958,13 @@ bool GuestGpu::UnparkReadyLocked(bool allow_noprobe_recheck) {
 			continue;
 		}
 		if (!ParkResumeReady(front, allow_noprobe_recheck)) continue;
+		if (front.execution.m_flip_wait_label != nullptr ||
+		    front.execution.m_rendering_wait) { // CP-FLIP-WAIT
+			m_flip_park_resume_count++;
+			m_flip_park_max_us = std::max(m_flip_park_max_us,
+			    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+			        now - front.parked_since).count()));
+		}
 		if (m_parked_now != 0) m_parked_now--;
 		m_park_resume_count++;
 		m_park_max_us = std::max(m_park_max_us,
@@ -3154,6 +3188,30 @@ void GuestGpu::ThreadRun(void* data) {
 					     static_cast<unsigned long long>(gpu->m_parked_now),
 					     static_cast<unsigned long long>(gpu->m_park_resume_count),
 					     static_cast<unsigned long long>(gpu->m_park_max_us));
+				}
+				const bool rendering_wait = submission.execution.m_rendering_wait;
+				if (submission.execution.m_flip_wait_label != nullptr || rendering_wait) { // CP-FLIP-WAIT
+					gpu->m_flip_park_count++;
+					if (gpu->m_flip_park_count <= 3 ||
+					    now - gpu->m_last_flip_park_log >= std::chrono::seconds {5}) {
+						gpu->m_last_flip_park_log = now;
+						LOGF("[kyty-flip-park] event=park queue=%u reason=%s parked_total=%llu "
+						     "resumed_total=%llu max_us=%llu after_seq=%llu label=0x%llx "
+						     "handle=%u index=%u ticket=%llu result=parked\n",
+						     submission.queue_id, rendering_wait ? "rendering" : "flip",
+						     static_cast<unsigned long long>(gpu->m_flip_park_count),
+						     static_cast<unsigned long long>(gpu->m_flip_park_resume_count),
+						     static_cast<unsigned long long>(gpu->m_flip_park_max_us),
+						     static_cast<unsigned long long>(rendering_wait
+						         ? submission.execution.m_rendering_wait_after
+						         : submission.execution.m_flip_wait_after),
+						     static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(
+						         submission.execution.m_flip_wait_label)),
+						     submission.execution.m_rendering_wait_handle,
+						     submission.execution.m_rendering_wait_index,
+						     static_cast<unsigned long long>(
+						         submission.execution.m_rendering_wait_ticket));
+					}
 				}
 			}
 			gpu->m_queues[submission.queue_id].push_front(std::move(submission));
@@ -4745,12 +4803,130 @@ void CommandProcessor::ExecuteDrawAuto(const GpuOperation& operation, DrawAutoAr
 }
 
 void CommandProcessor::WaitFlipDone(const uint64_t* label) {
-	EmitCallback([this, label] {
-		KYTY_FRAME_STAGE(Flip);
-		GetScheduler().Flush();
-		KYTY_FRAME_STAGE(WaitFlip);
-		m_renderer.GetVideoOut().WaitFlipDone(label);
-	}, {}, GuestMemoryEffects::Unknown, GpuCopyBarrier::None);
+	// CP-FLIP-WAIT: the legacy path emitted a callback that flushed the
+	// scheduler and then blocked the execute thread inside FlipQueue::Wait.
+	// That stalls every queue (one global operation stream). Park this queue
+	// front instead, exactly like LABEL-PARK: re-enter this packet on wake and
+	// let ParkResumeReady decide when the flip predicate passes.
+	const auto legacy_wait = [this, label] {
+		EmitCallback([this, label] {
+			KYTY_FRAME_STAGE(Flip);
+			GetScheduler().Flush();
+			KYTY_FRAME_STAGE(WaitFlip);
+			m_renderer.GetVideoOut().WaitFlipDone(label);
+		}, {}, GuestMemoryEffects::Unknown, GpuCopyBarrier::None);
+	};
+	if (m_pipeline == nullptr) {
+		// Non-pipelined: there is no separate CP to keep walking other queues.
+		legacy_wait();
+		return;
+	}
+	auto&      execution = *g_current_execution;
+	using FlipWaitState = VideoOut::VideoOutDriver::FlipWaitState;
+	auto state           = m_renderer.GetVideoOut().QueryFlipWait(label);
+	if (state == FlipWaitState::Unsupported) {
+		// No flip queue for this label on this backend: keep the old
+		// blocking/terminal behavior instead of fabricating completion.
+		// CP-FLIP-FIX: drop any park state captured on an earlier re-entry so
+		// a stale label cannot gate an unrelated later park on this execution.
+		execution.m_flip_wait_label   = nullptr;
+		execution.m_flip_wait_after   = 0;
+		execution.m_flip_flush_queued = false;
+		legacy_wait();
+		return;
+	}
+	// CP-FLIP-FIX: capture the flip sequence once per wait. Re-capturing on
+	// every unpark would adopt a newer cross-queue flip and gate this wait on
+	// an operation it never waited for (starvation/deadlock if that flip is
+	// itself behind this parked queue). m_flip_wait_label is cleared on
+	// completion/fallback, so identity distinguishes a re-entry from a new wait.
+	if (execution.m_flip_wait_label != label) {
+		execution.m_flip_wait_label = label;
+		execution.m_flip_wait_after = m_pipeline->m_last_flip_sequence;
+	}
+	const bool executed = m_pipeline->m_executed.Load() >= execution.m_flip_wait_after;
+	if (executed && state == FlipWaitState::Done) {
+		// Preserve the old callback's pre-wait scheduler flush exactly once.
+		if (!execution.m_flip_flush_queued) {
+			BufferFlush();
+		}
+		execution.m_flip_wait_label   = nullptr;
+		execution.m_flip_wait_after   = 0;
+		execution.m_flip_flush_queued = false;
+		return;
+	}
+	if (!execution.m_flip_flush_queued) {
+		// Keep the pre-wait scheduler flush, but run it as an operation: the
+		// execute thread performs it while this queue is parked (the old
+		// callback flushed and then blocked in place).
+		execution.m_flip_flush_queued = true;
+		BufferFlush();
+	}
+	KYTY_FRAME_STAGE(WaitFlip);
+	SuspendPm4();
+}
+
+bool CommandProcessor::WaitRendering(uint32_t handle, uint32_t index) { // CP-FLIP-WAIT
+	if (m_pipeline == nullptr) return false;
+	// CP-FLIP-FIX: never re-park once the GPU is stopping. The CP retry loop
+	// unblocks and re-processes parked fronts while m_stopping, so a wait gate
+	// that can no longer advance (flip never executes) would spin forever and
+	// hang Shutdown. The video-out predicate also reports shutdown, but the
+	// execution gate below is checked first.
+	if (m_pipeline->IsStopping()) return true;
+	// The old host command carried a copy drain and a scheduler flush before
+	// blocking; keep both, but as an operation the execute thread runs while
+	// this queue is parked.
+	const auto queue_flush = [this] {
+		EmitCallback([this] { GetScheduler().Flush(); }, {}, GuestMemoryEffects::Unknown,
+		             GpuCopyBarrier::Drain);
+	};
+	auto& execution = *g_current_execution;
+	if (!execution.m_rendering_wait) {
+		execution.m_rendering_wait        = true;
+		execution.m_rendering_wait_handle = handle;
+		execution.m_rendering_wait_index  = index;
+		execution.m_rendering_wait_ticket = 0;
+		execution.m_rendering_wait_after  = m_pipeline->m_last_flip_sequence;
+	}
+	// The flip request (and its buffer-reuse reservation) only exists once the
+	// flip operation emitted before this wait has executed; capturing earlier
+	// would fence the wrong ticket.
+	if (m_pipeline->m_executed.Load() < execution.m_rendering_wait_after) {
+		if (!execution.m_rendering_flush_queued) {
+			execution.m_rendering_flush_queued = true;
+			queue_flush();
+		}
+		SuspendPm4();
+		return true;
+	}
+	if (execution.m_rendering_wait_ticket == 0) {
+		const uint64_t ticket = m_renderer.GetVideoOut().CaptureRenderingWaitTicket(
+		    static_cast<int>(handle), static_cast<int>(index));
+		if (ticket == 0) {
+			execution.m_rendering_wait = false;
+			execution.m_rendering_flush_queued = false;
+			return false;
+		}
+		execution.m_rendering_wait_ticket = ticket;
+	}
+	if (m_renderer.GetVideoOut().RenderingWaitComplete(static_cast<int>(handle),
+	                                                   static_cast<int>(index),
+	                                                   execution.m_rendering_wait_ticket)) {
+		// Preserve the old host command's scheduler flush exactly once.
+		if (!execution.m_rendering_flush_queued) queue_flush();
+		execution.m_rendering_wait         = false;
+		execution.m_rendering_wait_ticket  = 0;
+		execution.m_rendering_flush_queued = false;
+		return true;
+	}
+	KYTY_FRAME_STAGE(WaitFlip);
+	if (!execution.m_rendering_flush_queued) {
+		execution.m_rendering_flush_queued = true;
+		queue_flush();
+	}
+	SuspendPm4();
+	return true;
 }
 
 void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector, void* address,
@@ -5268,7 +5444,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 		LOGF("CommandProcessor::Flip()\n");
 	}
 
-	EmitCallback([this, handle, index, flip_mode, flip_arg] {
+	const uint64_t flip_sequence = EmitCallback([this, handle, index, flip_mode, flip_arg] {
 		KYTY_FRAME_STAGE(Flip);
 		auto& command = CurrentBuffer();
 		m_renderer.GetOcclusionQueries().OnFrame();
@@ -5290,6 +5466,9 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 		NoteAbFlip();
 #endif
 	}, {}, GuestMemoryEffects::Unknown, GpuCopyBarrier::None);
+	// CP-FLIP-WAIT: remember this flip's operation sequence so a following
+	// WAIT_FLIP_DONE does not mistake "not reserved yet" for "done".
+	if (m_pipeline != nullptr) m_pipeline->m_last_flip_sequence = flip_sequence;
 }
 
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
@@ -5297,7 +5476,7 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 		EXIT("invalid graphics-thread CPU flip preparation\n");
 	}
 	m_renderer.CollectHotPageWrites();
-	EmitCallback([this, request_id] {
+	const uint64_t flip_sequence = EmitCallback([this, request_id] {
 		KYTY_FRAME_STAGE(Flip);
 		struct ProcessorScope {
 			explicit ProcessorScope(CommandProcessor& processor) {
@@ -5324,6 +5503,7 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 		NoteAbFlip();
 #endif
 	}, {}, GuestMemoryEffects::Unknown, GpuCopyBarrier::None);
+	if (m_pipeline != nullptr) m_pipeline->m_last_flip_sequence = flip_sequence; // CP-FLIP-WAIT
 }
 
 bool GuestGpu::IsGpuThread() noexcept {

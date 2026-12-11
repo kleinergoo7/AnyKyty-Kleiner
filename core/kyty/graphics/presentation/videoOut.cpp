@@ -217,9 +217,14 @@ public:
 	void WaitForSubmitSlot(VideoOutConfig& cfg);
 	bool Flip();
 	void Wait(VideoOutConfig& cfg, int index);
+	// CP-FLIP-WAIT: non-blocking query of the Wait predicate.
+	[[nodiscard]] bool Pending(VideoOutConfig& cfg, int index);
 
 private:
 	enum class RequestState { Reserved, Ready, Presenting };
+
+	// CP-FLIP-WAIT: Wait's predicate; m_mutex must be held.
+	[[nodiscard]] bool HasRequestLocked(VideoOutConfig& cfg, int index) const;
 
 	struct Request {
 		uint64_t                    id;
@@ -1044,6 +1049,9 @@ void FlipQueue::Complete(uint64_t request_id) {
 	m_cancelled_requests.erase(cancelled);
 	m_done_cond_var.SignalAll();
 	m_mutex.Unlock();
+	// CP-FLIP-WAIT: the request is no longer pending (or was cancelled);
+	// wake parked CP fronts. Never called while holding m_mutex.
+	m_presenter.Renderer().GetGpu().NotifyVideoOutProgress();
 	if (frame != nullptr) {
 		m_presenter.Discard(*frame);
 	}
@@ -1068,15 +1076,20 @@ void FlipQueue::Wait(VideoOutConfig& cfg, int index) {
 	const Common::FrameProfile::TimedCount waited(Common::FrameProfile::Counter::GuestFlipWaitUs);
 	KYTY_FRAME_STAGE(WaitFlip);
 	Common::LockGuard lock(m_mutex);
-
-	auto has_request = [this, &cfg, index] {
-		auto matches = [&cfg, index](const auto& r) { return r.cfg == &cfg && r.index == index; };
-		return std::any_of(m_requests.begin(), m_requests.end(), matches) ||
-		       std::any_of(m_cpu_requests.begin(), m_cpu_requests.end(), matches);
-	};
-	while (has_request()) {
+	while (HasRequestLocked(cfg, index)) {
 		m_done_cond_var.Wait(&m_mutex);
 	}
+}
+
+bool FlipQueue::HasRequestLocked(VideoOutConfig& cfg, int index) const {
+	auto matches = [&cfg, index](const auto& r) { return r.cfg == &cfg && r.index == index; };
+	return std::any_of(m_requests.begin(), m_requests.end(), matches) ||
+	       std::any_of(m_cpu_requests.begin(), m_cpu_requests.end(), matches);
+}
+
+bool FlipQueue::Pending(VideoOutConfig& cfg, int index) { // CP-FLIP-WAIT
+	Common::LockGuard lock(m_mutex);
+	return HasRequestLocked(cfg, index);
 }
 
 bool FlipQueue::Flip() {
@@ -1175,6 +1188,17 @@ bool FlipQueue::Flip() {
 	for (size_t i = count; i != 0; i--) {
 		requests[i - 1].cfg->mutex.Unlock();
 	}
+	// CP-FLIP-WAIT: requests just left the flip queue; wake parked CP fronts.
+	// Called with no flip-queue or buffer mutex held (lock order: CP takes the
+	// flip mutex under m_queue_mutex, never the reverse).
+	// CP-FLIP-FIX known non-ANYPS5 risk (documented, not fixed): this present
+	// thread is joined only in VideoOutShutdown, which EntryGpu::Shutdown calls
+	// after ShutdownGpu() has already reset the GPU. A notify racing that reset
+	// would hit GetGpu()'s null check. The park loop also polls
+	// (ExternalLabelPollUs), so this wake is an optimization; closing the race
+	// would mean reordering the EntryGpu shutdown sequence, outside this
+	// workstream's files. This file is compiled out in the ANYPS5 build.
+	m_presenter.Renderer().GetGpu().NotifyVideoOutProgress();
 	if (due) {
 		Graphics::RenderDocOnGuestFlip(m_presenter.Renderer());
 		if (Config::GraphicsDebugDumpEnabled() &&
@@ -1546,6 +1570,27 @@ void VideoOutDriver::WaitFlipDone(const uint64_t* label) {
 	EXIT_IF(ctx == nullptr);
 
 	m_impl->GetFlipQueue().Wait(*ctx, static_cast<int>(label - ctx->labels.data()));
+}
+
+VideoOutDriver::FlipWaitState VideoOutDriver::QueryFlipWait(const uint64_t* label) { // CP-FLIP-WAIT
+	auto* ctx = m_impl->GetByLabel(label);
+	if (ctx == nullptr) {
+		// Keep WaitFlipDone's existing diagnostic for an unknown label.
+		return FlipWaitState::Unsupported;
+	}
+	return m_impl->GetFlipQueue().Pending(*ctx, static_cast<int>(label - ctx->labels.data()))
+	           ? FlipWaitState::Pending
+	           : FlipWaitState::Done;
+}
+
+uint64_t VideoOutDriver::CaptureRenderingWaitTicket(int handle, int) { // CP-FLIP-WAIT
+	return m_impl->Get(handle) != nullptr ? 1 : 0;
+}
+
+bool VideoOutDriver::RenderingWaitComplete(int handle, int index, uint64_t) { // CP-FLIP-WAIT
+	auto* ctx = m_impl->Get(handle);
+	if (ctx == nullptr) return true;
+	return !m_impl->GetFlipQueue().Pending(*ctx, index);
 }
 
 uint64_t* VideoOutGetBufferLabels(int handle, int* bus) {

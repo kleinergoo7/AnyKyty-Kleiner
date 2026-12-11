@@ -13,7 +13,11 @@
 //   Hillis-Steele inclusive scan in registers via subgroupShuffleUp at
 //   offsets 1,2,4,8,16,32 (6 stages), exclusive = inclusive - original,
 //   block sum = subgroupShuffle(inclusive, 63), store exclusive+carry,
-//   carry += block sum (uniform register), barrier before LDS reuse.
+//   carry += block sum (uniform register). SCAN-OPT: no trailing barrier --
+//   every LDS access is the invocation's own snapshot slot (write, read
+//   back, next chunk's write), i.e. same-invocation ordered, so there is no
+//   cross-invocation LDS reuse to fence; the leading barrier is the
+//   aliasing fence (all chunk loads before any store, in==out).
 //   Depth is O(ceil(count/64) * (one parallel load + 6 shuffles)) instead
 //   of the guest O(count * dependent VMEM round-trip). A multi-workgroup
 //   upsweep/scan/downsweep would need ceil(count/64)*4B of global scratch
@@ -30,6 +34,18 @@
 // extensions compiled into prefixScan.comp. Anything else: pipeline
 // creation / recording fails and the caller falls back to the guest
 // shader. No wave32 emulation is attempted (GFX8 has no native wave32).
+//
+// SCAN-OPT (host-model subgroup plumbing; GPUPrefixSums comparison, MIT
+// rev 98d93a4e): the GPU pipeline contract above stays exactly 64 -- the
+// embedded SPIR-V hard-codes local_size_x=64 and the shipping target is
+// wave64 -- but the offline host models below are parameterized for every
+// power-of-two subgroup size in [kPrefixScanMinSubgroupSize,
+// kPrefixScanMaxSubgroupSize] = [4, 64], using the reference's laneLog
+// formulation (laneLog = countbits(subgroupSize-1) = the Hillis-Steele
+// stage count / wave-spine stride; ScanCommon.hlsl:190-191). That makes
+// the MODEL portable to wave32/16/8/4 hosts and lets the differential
+// tests exercise multi-wave chunk geometry; it does not relax the
+// pipeline gate.
 //
 // Aliasing contract: input and output may be the same buffer at the same
 // element offset (the guest in-place case, safe because each chunk is
@@ -230,6 +246,10 @@ inline constexpr uint32_t kPrefixScanWorkgroupSize         = 64;
 inline constexpr uint32_t kPrefixScanLdsBytes              = 64 * sizeof(uint32_t);
 inline constexpr uint32_t kPrefixScanPushConstantSize      = 16;
 inline constexpr uint32_t kPrefixScanRequiredSubgroupSize  = 64;
+// SCAN-OPT: host-model subgroup range (the GPU pipeline still requires
+// kPrefixScanRequiredSubgroupSize; see the subgroup contract note above).
+inline constexpr uint32_t kPrefixScanMinSubgroupSize        = 4;
+inline constexpr uint32_t kPrefixScanMaxSubgroupSize        = 64;
 // L3-SCAN3 preamble geometry.
 inline constexpr uint32_t kPrefixScanAStructBytes          = 256;
 inline constexpr uint32_t kPrefixScanPreambleRowBaseOffsetBytes = 64; // idxen index=4 * 16B (DWORDX4 transfer size); L3-SCAN5
@@ -252,6 +272,31 @@ inline constexpr uint32_t kPrefixScanPreambleStatusScanEnableMismatch = 16u;
 
 [[nodiscard]] constexpr uint32_t PrefixScanChunkCount(uint32_t count) noexcept {
 	return count == 0 ? 0 : (count - 1) / kPrefixScanWorkgroupSize + 1;
+}
+
+// SCAN-OPT: host-model subgroup plumbing. A subgroup size is usable by the
+// models iff it is a power of two in [4, 64] (the range the GPUPrefixSums
+// laneLog formulation covers; the GPU pipeline gate is separate and fixed).
+[[nodiscard]] constexpr bool PrefixScanIsValidSubgroupSize(uint32_t subgroup_size) noexcept {
+	return subgroup_size >= kPrefixScanMinSubgroupSize && subgroup_size <= kPrefixScanMaxSubgroupSize &&
+	       (subgroup_size & (subgroup_size - 1)) == 0;
+}
+
+// SCAN-OPT: GPUPrefixSums' laneLog = countbits(subgroupSize - 1); for a
+// power of two this is log2(subgroupSize), i.e. the Hillis-Steele stage
+// count and the wave-granular spine stride. Precondition:
+// PrefixScanIsValidSubgroupSize(subgroupSize) (0 would underflow).
+[[nodiscard]] constexpr uint32_t PrefixScanLaneLog(uint32_t subgroup_size) noexcept {
+	uint32_t lane_log = 0;
+	for (uint32_t v = subgroup_size - 1; v != 0; v >>= 1) ++lane_log;
+	return lane_log;
+}
+
+// SCAN-OPT: chunk count for an arbitrary subgroup size (0 for count==0 or
+// subgroup_size==0). PrefixScanChunkCount is the fixed-wave64 form.
+[[nodiscard]] constexpr uint32_t PrefixScanChunkCountForSubgroup(uint32_t count,
+                                                                 uint32_t subgroup_size) noexcept {
+	return count == 0 || subgroup_size == 0 ? 0 : (count - 1) / subgroup_size + 1;
 }
 
 enum class PrefixScanCountSource : uint8_t {
@@ -866,6 +911,26 @@ void RecordPrefixScanShadowSnapshot(const PrefixScanShadowSnapshot& snapshot);
 // block sum, running carry), including exact in-place aliasing.
 void PrefixScanHostReference(const uint32_t* input, uint32_t* output, uint32_t count) noexcept;
 void PrefixScanHostChunkedModel(const uint32_t* input, uint32_t* output, uint32_t count) noexcept;
+
+// SCAN-OPT: the same chunked model for an arbitrary power-of-two subgroup
+// size in [4, 64] (PrefixScanLaneLog Hillis-Steele stages, lane
+// subgroup_size-1 block sum, running carry). No-op for a null span or an
+// invalid subgroup size. The 3-argument form above is exactly this with
+// subgroup_size == kPrefixScanWorkgroupSize (64).
+void PrefixScanHostChunkedModel(const uint32_t* input, uint32_t* output, uint32_t count,
+                                uint32_t subgroup_size) noexcept;
+
+// SCAN-OPT: vectorized wave-scan host model (GPUPrefixSums
+// ScanCommon.hlsl:69-101 shape, host-only -- no GPU shader uses it yet).
+// Each lane owns elements_per_lane CONSECUTIVE elements of a chunk
+// (chunk = subgroup_size * elements_per_lane): it serially scans them, the
+// wave-level scan prefixes the per-lane totals (the host loop is the exact
+// WavePrefixSum semantics: exclusive sum of lower lanes), and the running
+// chunk carry is added. The whole chunk is snapshotted before any store, so
+// exact in-place aliasing behaves like the scalar model. No-op for null
+// spans, an invalid subgroup size, or elements_per_lane == 0.
+void PrefixScanHostVectorizedChunkedModel(const uint32_t* input, uint32_t* output, uint32_t count,
+                                          uint32_t subgroup_size, uint32_t elements_per_lane) noexcept;
 
 // Pure host-side expected-output helper for offline differential
 // tests (no Vulkan calls): computes the expected post-scan B_scan

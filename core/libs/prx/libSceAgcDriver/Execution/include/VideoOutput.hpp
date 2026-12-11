@@ -58,6 +58,12 @@ public:
     virtual std::shared_ptr<IRenderingWait> CaptureRenderingWait(std::uint32_t index) {
         throw std::runtime_error("VideoOut: rendering waits are unsupported by this output");
     }
+    // CP-FLIP-WAIT: non-blocking form of CaptureRenderingWait. The ticket is a
+    // buffer-reuse fence; 0 means this output cannot expose one and the caller
+    // must fall back to the blocking IRenderingWait. Complete() is queried from
+    // the CP park predicate and must never block.
+    virtual std::uint64_t CaptureRenderingWaitTicket(std::uint32_t) { return 0; }
+    virtual bool RenderingWaitComplete(std::uint32_t, std::uint64_t) { return true; }
     virtual void Fail(std::exception_ptr error) noexcept = 0;
 };
 

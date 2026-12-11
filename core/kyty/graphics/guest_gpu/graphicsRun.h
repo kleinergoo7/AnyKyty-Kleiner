@@ -65,6 +65,10 @@ public:
 	[[nodiscard]] uint64_t NextSequence() const noexcept { return m_emitted + 1; }
 	[[nodiscard]] uint64_t ProgressEpoch() const noexcept { return m_progress_epoch.load(std::memory_order_acquire); }
 	void                   NoteProgress() noexcept { m_progress_epoch.fetch_add(1, std::memory_order_release); }
+	// CP-FLIP-WAIT: wake the CP's parked-front scan when a video-out flip
+	// completes. Callable from any thread, but never while holding the flip
+	// queue mutex (the CP takes that mutex under m_queue_mutex while parked).
+	void                   NotifyVideoOutProgress();
 	[[nodiscard]] uint64_t LabelCompareSubmits() const noexcept {
 		return m_label_compare_submits.load(std::memory_order_acquire);
 	}
@@ -170,6 +174,11 @@ private:
 	uint64_t                                       m_park_resume_count = 0;
 	uint64_t                                       m_parked_now        = 0;
 	uint64_t                                       m_park_max_us       = 0;
+	// CP-FLIP-WAIT: flip-specific park metrics (same CP-thread-only rule).
+	uint64_t                                       m_flip_park_count        = 0;
+	uint64_t                                       m_flip_park_resume_count = 0;
+	uint64_t                                       m_flip_park_max_us       = 0;
+	std::chrono::steady_clock::time_point          m_last_flip_park_log {};
 	std::chrono::steady_clock::time_point          m_last_park_log {};
 	bool                                           ParkResumeReady(const Submission& submission, bool allow_noprobe_recheck) const; // LABEL-PARK
 	bool                                           UnparkReadyLocked(bool allow_noprobe_recheck); // LABEL-PARK: m_queue_mutex held
@@ -249,6 +258,10 @@ private:
 	Common::ProgressCounter         m_executed;
 	std::atomic_uint64_t             m_notify_execution {UINT64_MAX};
 	uint64_t                        m_emitted = 0;
+	// CP-FLIP-WAIT: Emit sequence of the most recent flip callback. Shared by
+	// all command processors (a wait may be on another queue than its flip);
+	// only the CP thread writes/reads it.
+	uint64_t                        m_last_flip_sequence = 0;
 	uint64_t                        m_untracked_guest_write = 0;
 	static constexpr size_t PendingWriteCapacity = 16384;
 	std::unique_ptr<GuestWrite[]> m_pending_writes;

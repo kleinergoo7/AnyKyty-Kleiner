@@ -209,6 +209,26 @@ public:
         return std::make_shared<RenderingWait>(cfg, index, cfg->bufferReuse[index].Capture());
     }
 
+    // CP-FLIP-WAIT: same fence CaptureRenderingWait captures, exposed as a
+    // non-blocking ticket for the command processor's park machinery.
+    std::uint64_t CaptureRenderingWaitTicket(std::uint32_t index) override {
+        std::lock_guard lock(cfg->mutex);
+        checkConfig(*cfg);
+        require(index < VIDEO_OUT_BUFFER_NUM_MAX && cfg->buffers[index].Occupied(), "wait buffer is not registered");
+        return cfg->bufferReuse[index].Capture();
+    }
+
+    bool RenderingWaitComplete(std::uint32_t index, std::uint64_t ticket) override {
+        std::lock_guard lock(cfg->mutex);
+        // CP-FLIP-FIX: mirror RenderingWait::Wait's shutdown wake. If the
+        // buffer-reuse reservation never completes during shutdown, reporting
+        // "not complete" would make the CP re-park this packet forever and hang
+        // Shutdown (the unbudgeted ShutdownGpu path does not drain first).
+        if (cfg->failure || cfg->Closed() || cfg->shutdownToken.stop_requested()) return true;
+        if (index >= VIDEO_OUT_BUFFER_NUM_MAX) return true;
+        return cfg->bufferReuse[index].IsComplete(ticket);
+    }
+
     void WaitForFlipRoom() override {
         std::unique_lock queueLock(queue->mutex);
         const bool room = queue->changed.WaitUntil(queueLock, TimedWait::DeadlineNanos(FLIP_ROOM_WAIT_MICROS), [&] {

@@ -72,6 +72,9 @@ uint32_t CpOpAnyPs5RenderingWait(CommandProcessor& cp, uint32_t cmd_id, const ui
              num_dw - dw, cmd_id, dw, AgcDriver::RenderingWaitPacketHeader, AgcDriver::RenderingWaitPacketWords);
     }
     if (target->mode != 0) EXIT("AnyPS5 rendering wait packet at 0x%05" PRIx32 ": mode %" PRIu32 " is not implemented\n", num_dw - dw, target->mode);
+    // CP-FLIP-WAIT: park this queue on the buffer-reuse fence when the backend
+    // can expose it; only fall back to the blocking host command otherwise.
+    if (cp.WaitRendering(target->handle, target->index)) return AgcDriver::RenderingWaitPacketWords - 1u;
     cp.EmitHostCommand([wait = *target] { KytyShim::Entry::WaitForRendering(wait); });
     return AgcDriver::RenderingWaitPacketWords - 1u;
 }

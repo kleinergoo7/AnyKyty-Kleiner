@@ -102,6 +102,68 @@ static bool Untouched(const std::vector<uint32_t>& v) {
 	return true;
 }
 
+// MESH-VALIDATE: guard-region check for partial-write models (the GPU
+// mirror may write inside its declared caps on invalid input, never past).
+static bool UntouchedFrom(const std::vector<uint32_t>& v, size_t from) {
+	for (size_t i = from; i < v.size(); ++i) if (v[i] != kSentinel) return false;
+	return true;
+}
+
+// MESH-VALIDATE: payload ends actually referenced by the headers.
+static void PayloadEnds(const Built& b, uint32_t& vend, uint32_t& iend) {
+	vend = 0;
+	iend = 0;
+	for (uint32_t m = 0; m < b.meshlets; ++m) {
+		const uint32_t* h = b.headers.data() + size_t(m) * 4;
+		const uint64_t  v = uint64_t {h[2]} + uint64_t {h[0]} * b.stride;
+		const uint64_t  i = uint64_t {h[3]} + uint64_t {h[1]} * b.corners;
+		if (v > vend) vend = static_cast<uint32_t>(v);
+		if (i > iend) iend = static_cast<uint32_t>(i);
+	}
+}
+
+// MESH-VALIDATE: independent expected decode (plain loops, no module code),
+// same payload semantics as the header comment: copy vertex blocks in meshlet
+// order, rebase every index by the cumulative destination vertex base.
+static void ExpectedDecode(const Built& b, std::vector<uint32_t>& dv, std::vector<uint32_t>& di) {
+	uint64_t vbase = 0, vpos = 0, ipos = 0;
+	for (uint32_t m = 0; m < b.meshlets; ++m) {
+		const uint32_t* h  = b.headers.data() + size_t(m) * 4;
+		const uint64_t  vc = h[0], tc = h[1], vo = h[2], to = h[3];
+		for (uint64_t w = 0; w < vc * b.stride; ++w) dv[vpos + w] = b.src_v[vo + w];
+		for (uint64_t c = 0; c < tc * b.corners; ++c) di[ipos + c] = static_cast<uint32_t>(vbase + b.src_i[to + c]);
+		vpos += vc * b.stride;
+		ipos += tc * b.corners;
+		vbase += vc;
+	}
+}
+
+static MeshletHostInputs InputsCaps(const Built& b, std::vector<uint32_t>& dv, std::vector<uint32_t>& di,
+                                   uint32_t dst_v_cap, uint32_t dst_i_cap, uint32_t src_v_cap,
+                                   uint32_t src_i_cap) {
+	MeshletHostInputs in = Inputs(b, dv, di, dst_v_cap, dst_i_cap);
+	in.src_vertex_words   = src_v_cap;
+	in.src_index_words    = src_i_cap;
+	return in;
+}
+
+static MeshletPayloadDesc PayloadDesc(const Built& b, uint32_t header_cap, uint32_t src_v_cap,
+                                      uint32_t src_i_cap, uint32_t dst_v_cap, uint32_t dst_i_cap) {
+	MeshletPayloadDesc pd;
+	pd.headers                      = b.headers.empty() ? nullptr : b.headers.data();
+	pd.header_capacity_words        = header_cap;
+	pd.meshlet_count               = b.meshlets;
+	pd.src_vertices                = b.src_v.empty() ? nullptr : b.src_v.data();
+	pd.src_vertex_capacity_words    = src_v_cap;
+	pd.src_indices                 = b.src_i.empty() ? nullptr : b.src_i.data();
+	pd.src_index_capacity_words     = src_i_cap;
+	pd.dst_vertex_capacity_words    = dst_v_cap;
+	pd.dst_index_capacity_words     = dst_i_cap;
+	pd.vertex_stride_words          = b.stride;
+	pd.corners                     = b.corners;
+	return pd;
+}
+
 // --- fake dispatch for RecordMeshletDecode -----------------------------------
 static int g_barrier = 0, g_bind_pipe = 0, g_bind_sets = 0, g_push = 0, g_dispatch = 0;
 static uint32_t g_push_words[16] = {};
@@ -356,6 +418,301 @@ int main() {
 			ResetFake();
 			Check(!RecordMeshletDecode(cmd, disp, bad, set, ValidDesc()) && RecordedCalls() == 0, "pipeline subgroup 32 refused");
 		}
+	}
+
+	// ---------- MESH-VALIDATE: payload predicate roundtrip fuzz ----------
+	// Fixed seed, 300 cases: random vertex/index payloads, counts spanning
+	// 0 / 1 / 128 (the captured meshlet caps), exact and spare capacities,
+	// corners 1..4, stride 1..8. Property: the predicate accepts exactly the
+	// safe payloads and both decoders reproduce an independent expected decode.
+	// Reference for the decode-validation shape: meshoptimizer rev c7d40a18
+	// tools/codecfuzz.cpp:143-183 (fuzz decode + roundtrip) and
+	// src/meshletcodec.cpp:981-1013.
+	{
+		std::mt19937 rng(0x5EED5EEDu);
+		int pass = 0, fail = 0;
+		for (int iter = 0; iter < 300; ++iter) {
+			const uint32_t meshlets = rng() % 9;
+			const uint32_t stride   = 1 + rng() % 8;
+			const uint32_t corners  = 1 + rng() % 4;
+			const uint32_t mode     = static_cast<uint32_t>(iter) % 9;
+			const uint32_t max_vc   = mode == 0 ? 0 : (mode == 1 ? 1 : 128);
+			const uint32_t max_tc   = mode == 2 ? 0 : (mode == 3 ? 1 : 128);
+			Built b = BuildValid(rng, meshlets, stride, corners, max_vc, max_tc, true);
+			uint32_t vend = 0, iend = 0;
+			PayloadEnds(b, vend, iend);
+			const bool     exact  = (iter % 3) == 0;
+			const uint32_t sv_cap = exact ? vend : vend + 7;
+			const uint32_t si_cap = exact ? iend : iend + 7;
+			b.src_v.resize(std::max<size_t>(b.src_v.size(), sv_cap), 0x33333333u);
+			b.src_i.resize(std::max<size_t>(b.src_i.size(), si_cap), 0x44444444u);
+			MeshletPayloadDesc pd =
+			    PayloadDesc(b, meshlets * 4 + (exact ? 0 : 2), sv_cap, si_cap, b.dst_v_words, b.dst_i_words);
+			pd.max_vertices_per_meshlet  = max_vc;
+			pd.max_triangles_per_meshlet = max_tc;
+			MeshletTotals tot{};
+			uint32_t      badm = 999, badc = 999;
+			const bool    ok_pred = ValidateMeshletPayload(pd, &tot, &badm, &badc) == MeshletReject::None;
+			// Non-null storage even for an all-empty payload.
+			const uint32_t store_v = std::max<uint32_t>(b.dst_v_words, 1);
+			const uint32_t store_i = std::max<uint32_t>(b.dst_i_words, 1);
+			std::vector<uint32_t> dv_exp(store_v, kSentinel), di_exp(store_i, kSentinel);
+			std::vector<uint32_t> dv_ref = dv_exp, di_ref = di_exp, dv_mod = dv_exp, di_mod = di_exp;
+			if (ok_pred) ExpectedDecode(b, dv_exp, di_exp);
+			const bool ok_ref = MeshletSerialReference(
+			    InputsCaps(b, dv_ref, di_ref, b.dst_v_words, b.dst_i_words, sv_cap, si_cap));
+			const bool ok_mod =
+			    MeshletHostModel(InputsCaps(b, dv_mod, di_mod, b.dst_v_words, b.dst_i_words, sv_cap, si_cap));
+			const bool ok = ok_pred && ok_ref && ok_mod && dv_ref == dv_exp && di_ref == di_exp &&
+			                dv_mod == dv_exp && di_mod == di_exp && tot.dst_vertex_words == b.dst_v_words &&
+			                tot.dst_index_words == b.dst_i_words;
+			if (ok) ++pass;
+			else {
+				++fail;
+				std::fprintf(stderr,
+				             "FAIL roundtrip iter=%d meshlets=%u stride=%u corners=%u pred=%d ref=%d mod=%d\n",
+				             iter, meshlets, stride, corners, ok_pred, ok_ref, ok_mod);
+			}
+			g_checks += 1;
+		}
+		std::printf("MESH-VALIDATE roundtrip fuzz: %d PASS, %d FAIL\n", pass, fail);
+		g_failures += fail;
+	}
+
+	// ---------- MESH-VALIDATE: adversarial valid corners ----------
+	{
+		// Maximal local reference (index == vc-1), every count exactly at cap:
+		// header span 4*n, source spans at their ends, dst at totals, per-meshlet
+		// caps equal to the counts.
+		Built b;
+		b.meshlets = 1;
+		b.stride   = 3;
+		b.corners  = 3;
+		b.headers  = {4, 2, 0, 0};
+		b.src_v.resize(4 * 3);
+		for (uint32_t w = 0; w < b.src_v.size(); ++w) b.src_v[w] = 0xA000u + w;
+		b.src_i       = {0, 1, 3, 3, 2, 1}; // 3 == vc-1
+		b.dst_v_words = 12;
+		b.dst_i_words = 6;
+		MeshletPayloadDesc pd = PayloadDesc(b, 4, 12, 6, 12, 6);
+		pd.max_vertices_per_meshlet  = 4;
+		pd.max_triangles_per_meshlet = 2;
+		Check(ValidateMeshletPayload(pd) == MeshletReject::None, "max index and count == cap accepted");
+		std::vector<uint32_t> dv(12, kSentinel), di(6, kSentinel), dv_exp(12, kSentinel), di_exp(6, kSentinel);
+		ExpectedDecode(b, dv_exp, di_exp);
+		Check(MeshletSerialReference(Inputs(b, dv, di, 12, 6)) && dv == dv_exp && di == di_exp,
+		      "max index decode matches expected");
+	}
+	{
+		// Overlapping source ranges: two meshlets reuse the same vertex and
+		// index words (allowed; role overlap is a RecordMeshletDecode concern).
+		Built b;
+		b.meshlets    = 2;
+		b.stride      = 2;
+		b.corners     = 3;
+		b.headers     = {2, 1, 0, 0, 2, 1, 0, 0};
+		b.src_v       = {10, 11, 12, 13};
+		b.src_i       = {0, 1, 0};
+		b.dst_v_words = 8;
+		b.dst_i_words = 6;
+		Check(ValidateMeshletPayload(PayloadDesc(b, 8, 4, 3, 8, 6)) == MeshletReject::None,
+		      "overlapping source ranges accepted");
+		std::vector<uint32_t> dv(8, kSentinel), di(6, kSentinel), dv_exp(8, kSentinel), di_exp(6, kSentinel);
+		ExpectedDecode(b, dv_exp, di_exp);
+		Check(MeshletSerialReference(Inputs(b, dv, di, 8, 6)) && dv == dv_exp && di == di_exp,
+		      "overlapping source ranges decode matches expected");
+		Check(di[0] == 0 && di[3] == 2 && di[5] == 2, "overlap rebase bases 0 then 2");
+	}
+
+	// ---------- MESH-VALIDATE: malformed payload rejected ----------
+	// Truncated payload, bad offsets, count > cap, out-of-range refs and
+	// offset+count overflow must all fail closed with the documented reject.
+	{
+		Built base;
+		base.meshlets    = 3;
+		base.stride      = 2;
+		base.corners     = 3;
+		base.headers     = {3, 2, 0, 0, 1, 1, 6, 6, 2, 0, 8, 9};
+		base.src_v.resize(12);
+		for (uint32_t w = 0; w < base.src_v.size(); ++w) base.src_v[w] = 0xB000u + w;
+		base.src_i       = {0, 1, 2, 0, 2, 1, 0, 0, 0};
+		base.dst_v_words = 12;
+		base.dst_i_words = 9;
+		uint32_t vend = 0, iend = 0;
+		PayloadEnds(base, vend, iend); // 12, 9
+		auto expect = [](MeshletPayloadDesc pd, MeshletReject want, const char* what) {
+			uint32_t      bm  = 999, bc = 999;
+			MeshletReject got = ValidateMeshletPayload(pd, nullptr, &bm, &bc);
+			Check(got == want, what);
+		};
+		Check(ValidateMeshletPayload(PayloadDesc(base, 12, vend, iend, 12, 9)) == MeshletReject::None,
+		      "base payload valid");
+		expect(PayloadDesc(base, 11, vend, iend, 12, 9), MeshletReject::HeaderCapacityExceeded,
+		       "header span truncated");
+		expect(PayloadDesc(base, 12, vend - 1, iend, 12, 9), MeshletReject::VertexPayloadOutOfRange,
+		       "vertex span truncated");
+		expect(PayloadDesc(base, 12, vend, iend - 1, 12, 9), MeshletReject::IndexPayloadOutOfRange,
+		       "index span truncated");
+		expect(PayloadDesc(base, 12, vend, iend, 11, 9), MeshletReject::DstVertexCapacityExceeded,
+		       "dst vertex cap by 1");
+		expect(PayloadDesc(base, 12, vend, iend, 12, 8), MeshletReject::DstIndexCapacityExceeded,
+		       "dst index cap by 1");
+		{
+			MeshletPayloadDesc pd = PayloadDesc(base, 12, vend, iend, 12, 9);
+			pd.headers = nullptr;
+			expect(pd, MeshletReject::InvalidArgument, "null headers");
+		}
+		{
+			MeshletPayloadDesc pd = PayloadDesc(base, 12, vend, iend, 12, 9);
+			pd.src_vertices = nullptr;
+			expect(pd, MeshletReject::InvalidArgument, "null src vertices");
+		}
+		{
+			MeshletPayloadDesc pd = PayloadDesc(base, 12, vend, iend, 12, 9);
+			pd.src_indices = nullptr;
+			expect(pd, MeshletReject::InvalidArgument, "null src indices");
+		}
+		{
+			MeshletPayloadDesc pd = PayloadDesc(base, 12, vend, iend, 12, 9);
+			pd.vertex_stride_words = 0;
+			expect(pd, MeshletReject::InvalidStride, "stride 0");
+		}
+		{
+			MeshletPayloadDesc pd = PayloadDesc(base, 12, vend, iend, 12, 9);
+			pd.corners = 0;
+			expect(pd, MeshletReject::InvalidCorners, "corners 0");
+		}
+		{
+			MeshletPayloadDesc pd = PayloadDesc(base, 12, vend, iend, 12, 9);
+			pd.corners = 5;
+			expect(pd, MeshletReject::InvalidCorners, "corners 5");
+		}
+		{
+			MeshletPayloadDesc pd = PayloadDesc(base, 12, vend, iend, 12, 9);
+			pd.max_vertices_per_meshlet = 2;
+			expect(pd, MeshletReject::MeshletCountExceeded, "vertex count > host cap");
+		}
+		{
+			MeshletPayloadDesc pd = PayloadDesc(base, 12, vend, iend, 12, 9);
+			pd.max_triangles_per_meshlet = 1;
+			expect(pd, MeshletReject::MeshletCountExceeded, "triangle count > host cap");
+		}
+		{
+			Built bad  = base;
+			bad.headers[2] = vend; // m0 vertex offset at span end
+			expect(PayloadDesc(bad, 12, vend, iend, 12, 9), MeshletReject::VertexPayloadOutOfRange,
+			       "vertex offset at span end");
+		}
+		{
+			Built bad      = base;
+			bad.headers[3] = iend;
+			expect(PayloadDesc(bad, 12, vend, iend, 12, 9), MeshletReject::IndexPayloadOutOfRange,
+			       "triangle offset at span end");
+		}
+		{
+			Built bad  = base;
+			bad.src_i[0] = base.headers[0]; // index == vertex_count
+			uint32_t bm = 999, bc = 999;
+			Check(ValidateMeshletPayload(PayloadDesc(bad, 12, vend, iend, 12, 9), nullptr, &bm, &bc) ==
+			          MeshletReject::VertexIndexOutOfRange && bm == 0 && bc == 0,
+			      "index == vertex_count rejected with location");
+		}
+		{
+			Built bad    = base;
+			bad.src_i[6] = 0xffffffffu;
+			uint32_t bm = 999, bc = 999;
+			Check(ValidateMeshletPayload(PayloadDesc(bad, 12, vend, iend, 12, 9), nullptr, &bm, &bc) ==
+			          MeshletReject::VertexIndexOutOfRange && bm == 1 && bc == 0,
+			      "index UINT32_MAX rejected with location");
+		}
+		{
+			Built bad      = base;
+			bad.headers[2] = 0xffffffffu; // offset == capacity, count > 0
+			expect(PayloadDesc(bad, 12, 0xffffffffu, iend, 12, 9), MeshletReject::VertexPayloadOutOfRange,
+			       "offset+count overflow (offset == cap)");
+		}
+		{
+			Built bad      = base;
+			bad.headers[2] = 0xfffffffeu; // u64 sum exceeds u32 capacity
+			expect(PayloadDesc(bad, 12, 0xffffffffu, iend, 12, 9), MeshletReject::VertexPayloadOutOfRange,
+			       "offset+count overflow (u64 sum exceeds cap)");
+		}
+		{
+			MeshletPayloadDesc pd = PayloadDesc(base, 0xffffffffu, vend, iend, 12, 9);
+			pd.meshlet_count      = 0x40000000u; // 4*count == 2^32: must not wrap
+			expect(pd, MeshletReject::HeaderCapacityExceeded, "header count overflow rejected before dereference");
+		}
+		{
+			MeshletPayloadDesc pd = PayloadDesc(base, 0, 0, 0, 0, 0);
+			pd.meshlet_count = 0;
+			pd.headers       = nullptr;
+			pd.src_vertices  = nullptr;
+			pd.src_indices   = nullptr;
+			Check(ValidateMeshletPayload(pd) == MeshletReject::None, "zero meshlets no-op accepted");
+		}
+	}
+
+	// ---------- MESH-VALIDATE: randomized malformed fuzz ----------
+	// Fixed seed, 400 cases: mutate one header word / span / index of a valid
+	// payload. Properties: the predicate is exactly as strict as the serial
+	// reference (accept agreement), an accepted payload decodes to the
+	// independent expected result on both models, and every rejection leaves
+	// the reference's destination untouched while both models' guard regions
+	// stay intact (no OOB write).
+	{
+		std::mt19937 rng(0xBADF00Du);
+		int pass = 0, fail = 0;
+		for (int iter = 0; iter < 400; ++iter) {
+			Built b = BuildValid(rng, 1 + rng() % 6, 1 + rng() % 8, 1 + rng() % 4, 60, 40, true);
+			uint32_t vend = 0, iend = 0;
+			PayloadEnds(b, vend, iend);
+			uint32_t       sv_cap = vend + rng() % 3;
+			uint32_t       si_cap = iend + rng() % 3;
+			const uint32_t hcap   = b.meshlets * 4;
+			const uint32_t m      = rng() % b.meshlets;
+			switch (rng() % 6) {
+				case 0: b.headers[m * 4 + 0] = rng() % 200; break;
+				case 1: b.headers[m * 4 + 1] = rng() % 120; break;
+				case 2: b.headers[m * 4 + 2] = rng() % (vend + 8); break;
+				case 3: b.headers[m * 4 + 3] = rng() % (iend + 8); break;
+				case 4: sv_cap = rng() % (vend + 1); break;
+				default:
+					if (!b.src_i.empty()) b.src_i[rng() % b.src_i.size()] = rng();
+					break;
+			}
+			// Every capacity passed in is backed by a real buffer span.
+			b.src_v.resize(std::max<size_t>(b.src_v.size(), sv_cap), 0x55555555u);
+			b.src_i.resize(std::max<size_t>(b.src_i.size(), si_cap), 0x66666666u);
+			MeshletPayloadDesc pd      = PayloadDesc(b, hcap, sv_cap, si_cap, b.dst_v_words, b.dst_i_words);
+			uint32_t           bm = 0, bc = 0;
+			const bool pred_ok = ValidateMeshletPayload(pd, nullptr, &bm, &bc) == MeshletReject::None;
+			const uint32_t store_v = std::max<uint32_t>(b.dst_v_words, 1);
+			const uint32_t store_i = std::max<uint32_t>(b.dst_i_words, 1);
+			std::vector<uint32_t> dv(store_v + 8, kSentinel), di(store_i + 8, kSentinel);
+			std::vector<uint32_t> dv2 = dv, di2 = di;
+			const bool ref_ok = MeshletSerialReference(
+			    InputsCaps(b, dv, di, b.dst_v_words, b.dst_i_words, sv_cap, si_cap));
+			const bool mod_ok =
+			    MeshletHostModel(InputsCaps(b, dv2, di2, b.dst_v_words, b.dst_i_words, sv_cap, si_cap));
+			bool ok = pred_ok == ref_ok;
+			if (pred_ok) {
+				std::vector<uint32_t> dv_exp(store_v + 8, kSentinel), di_exp(store_i + 8, kSentinel);
+				ExpectedDecode(b, dv_exp, di_exp);
+				ok = ok && ref_ok && mod_ok && dv == dv_exp && di == di_exp && dv2 == dv_exp && di2 == di_exp;
+			} else {
+				ok = ok && !ref_ok && Untouched(dv) && Untouched(di) &&
+				     UntouchedFrom(dv2, b.dst_v_words) && UntouchedFrom(di2, b.dst_i_words);
+			}
+			if (ok) ++pass;
+			else {
+				++fail;
+				std::fprintf(stderr, "FAIL malformed fuzz iter=%d pred=%d ref=%d mod=%d\n", iter, pred_ok, ref_ok,
+				             mod_ok);
+			}
+			g_checks += 1;
+		}
+		std::printf("MESH-VALIDATE malformed fuzz: %d PASS, %d FAIL\n", pass, fail);
+		g_failures += fail;
 	}
 
 	std::printf("meshlet host test: %s (%d checks, %d failures)\n", g_failures == 0 ? "PASS" : "FAIL", g_checks, g_failures);

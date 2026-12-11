@@ -36,6 +36,14 @@ void main() {
 		uint block_sum = subgroupShuffle(v, 63u);
 		if (idx < pc.count) outb.out_values[pc.out_offset_elems + idx] = (v - orig) + carry;
 		carry += block_sum;
-		barrier();
+		// SCAN-OPT: no trailing barrier. Every LDS access in this loop is to
+		// this invocation's own s_chunk[lane] slot (write at the top, read
+		// back immediately), and the next iteration only writes that same
+		// slot again, so there is no cross-invocation LDS dependency to
+		// order. The leading barrier stays: it is the aliasing fence that
+		// keeps every lane's chunk loads before any lane's stores (in==out).
+		// NOTE: the embedded SPIR-V in backend/prefixScanShaders.h must be
+		// regenerated from this source before the change takes effect, and
+		// only a GPU shadow-compare run can validate it (host tests cannot).
 	}
 }

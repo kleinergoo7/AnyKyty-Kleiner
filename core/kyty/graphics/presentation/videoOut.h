@@ -37,6 +37,15 @@ public:
 	void CompleteFlip(uint64_t request_id);
 	void WaitForSubmitSlot(int handle);
 	void WaitFlipDone(const uint64_t* label);
+	// CP-FLIP-WAIT: non-blocking form of WaitFlipDone. Done/Pending use the
+	// same predicate Wait blocks on; Unsupported means this backend has no
+	// flip queue for the label and the caller must keep the blocking path.
+	enum class FlipWaitState { Unsupported, Pending, Done };
+	[[nodiscard]] FlipWaitState QueryFlipWait(const uint64_t* label);
+	// CP-FLIP-WAIT: non-blocking video-out rendering wait (the packet AnyPS5's
+	// libSceAgc emits). Ticket 0 = unsupported, caller keeps the blocking path.
+	uint64_t CaptureRenderingWaitTicket(int handle, int index);
+	bool     RenderingWaitComplete(int handle, int index, uint64_t ticket);
 
 	[[nodiscard]] Impl& State() noexcept;
 

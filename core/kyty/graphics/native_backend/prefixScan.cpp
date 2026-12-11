@@ -6,6 +6,7 @@
 #include <array>
 #include <cstring>
 #include <utility>
+#include <vector>
 
 namespace Libs::Graphics::NativeBackend {
 namespace {
@@ -1202,28 +1203,109 @@ void PrefixScanHostReference(const uint32_t* input, uint32_t* output, uint32_t c
 	}
 }
 
+// SCAN-SPINE: host mirror of backend/shaders/prefixScan.comp (one 64-wide
+// wave: LDS chunk snapshot, Hillis-Steele inclusive scan, lane-63 block sum,
+// running carry). The carry loop is the same "per-chunk local scan +
+// exclusive carry add + carry += block reduction" pattern as GPUPrefixSums
+// ReduceThenScan.hlsl:78-100 (MIT, rev 98d93a4e), which is correct for any
+// count and any tail remainder because the partial chunk is zero-filled
+// (snapshot past count = 0) instead of branched. The chunk width is the
+// single named Wave64 assumption, kPrefixScanWorkgroupSize (== the
+// pipeline's required subgroup size, kPrefixScanRequiredSubgroupSize);
+// there is no literal 64 in the carry arithmetic.
 void PrefixScanHostChunkedModel(const uint32_t* input, uint32_t* output, uint32_t count) noexcept {
+	// SCAN-OPT: the fixed-wave64 form is the parameterized model at 64.
+	PrefixScanHostChunkedModel(input, output, count, kPrefixScanWorkgroupSize);
+}
+
+// SCAN-OPT: subgroup-size-parameterized chunked model. The Hillis-Steele
+// stage count is laneLog = countbits(subgroup_size - 1) (GPUPrefixSums
+// ScanCommon.hlsl:190-191 formulation), so the SAME carry arithmetic is
+// correct for wave sizes 4/8/16/32/64: each chunk is a full wave, the block
+// sum is the inclusive value at lane subgroup_size-1, and the tail chunk is
+// zero-filled past count (no branch). The 64-wide form is the GPU shader's
+// geometry; smaller sizes are host-model portability only (the embedded
+// prefixScan.comp is local_size_x=64 and its pipeline gate stays 64).
+void PrefixScanHostChunkedModel(const uint32_t* input, uint32_t* output, uint32_t count,
+                                uint32_t subgroup_size) noexcept {
 	if (input == nullptr || output == nullptr) return;
-	uint32_t carry = 0;
-	for (uint32_t base = 0; base < count; base += kPrefixScanWorkgroupSize) {
-		std::array<uint32_t, kPrefixScanWorkgroupSize> snapshot{};
-		for (uint32_t lane = 0; lane < kPrefixScanWorkgroupSize; ++lane) {
+	if (!PrefixScanIsValidSubgroupSize(subgroup_size)) return;
+	const uint32_t lane_log = PrefixScanLaneLog(subgroup_size);
+	uint32_t       carry    = 0;
+	for (uint32_t base = 0; base < count; base += subgroup_size) {
+		std::array<uint32_t, kPrefixScanMaxSubgroupSize> snapshot{};
+		for (uint32_t lane = 0; lane < subgroup_size; ++lane) {
 			const uint32_t idx = base + lane;
 			snapshot[lane]     = idx < count ? input[idx] : 0;
 		}
-		std::array<uint32_t, kPrefixScanWorkgroupSize> inclusive = snapshot;
-		for (uint32_t off = 1; off < kPrefixScanWorkgroupSize; off <<= 1) {
-			const std::array<uint32_t, kPrefixScanWorkgroupSize> prev = inclusive;
-			for (uint32_t lane = off; lane < kPrefixScanWorkgroupSize; ++lane) {
+		std::array<uint32_t, kPrefixScanMaxSubgroupSize> inclusive = snapshot;
+		// off = 1, 2, 4, ..., 1 << (laneLog - 1): exactly laneLog stages.
+		for (uint32_t stage = 0; stage < lane_log; ++stage) {
+			const uint32_t off = 1u << stage;
+			const std::array<uint32_t, kPrefixScanMaxSubgroupSize> prev = inclusive;
+			for (uint32_t lane = off; lane < subgroup_size; ++lane) {
 				inclusive[lane] = prev[lane] + prev[lane - off];
 			}
 		}
-		const uint32_t block_sum = inclusive[kPrefixScanWorkgroupSize - 1];
-		for (uint32_t lane = 0; lane < kPrefixScanWorkgroupSize; ++lane) {
+		const uint32_t block_sum = inclusive[subgroup_size - 1];
+		for (uint32_t lane = 0; lane < subgroup_size; ++lane) {
 			const uint32_t idx = base + lane;
 			if (idx < count) output[idx] = (inclusive[lane] - snapshot[lane]) + carry;
 		}
 		carry += block_sum;
+	}
+}
+
+// SCAN-OPT: vectorized wave-scan host model (host-only; no GPU shader uses
+// it yet -- the embedded prefixScan.comp stays the scalar Hillis-Steele
+// form until a GPU shadow-compare round can validate a vectorized SPIR-V).
+// Mirrors GPUPrefixSums ScanCommon.hlsl:69-101 on the host: per lane, a
+// serial scan over its elements_per_lane consecutive elements (the .x
+// inclusive chain with .yzw kept exclusive), one wave-level prefix over the
+// per-lane totals (a host loop is exactly WavePrefixSum's exclusive
+// lower-lane sum), then the lane prefix plus the running chunk carry. The
+// chunk is snapshotted before any store so exact in-place aliasing is safe.
+void PrefixScanHostVectorizedChunkedModel(const uint32_t* input, uint32_t* output, uint32_t count,
+                                          uint32_t subgroup_size, uint32_t elements_per_lane) noexcept {
+	if (input == nullptr || output == nullptr) return;
+	if (!PrefixScanIsValidSubgroupSize(subgroup_size) || elements_per_lane == 0) return;
+	const uint32_t chunk_elems = subgroup_size * elements_per_lane;
+	uint32_t       carry       = 0;
+	std::vector<uint32_t> chunk(chunk_elems);
+	std::vector<uint32_t> within_lane_exclusive(chunk_elems);
+	std::vector<uint32_t> lane_totals(subgroup_size);
+	std::vector<uint32_t> lane_prefix(subgroup_size);
+	for (uint32_t base = 0; base < count; base += chunk_elems) {
+		for (uint32_t i = 0; i < chunk_elems; ++i) {
+			const uint32_t idx = base + i;
+			chunk[i]           = idx < count ? input[idx] : 0;
+		}
+		// Per-lane serial scan (the 4-element .x/.y/.z/.w chain generalized).
+		for (uint32_t lane = 0; lane < subgroup_size; ++lane) {
+			uint32_t running = 0;
+			for (uint32_t j = 0; j < elements_per_lane; ++j) {
+				const uint32_t k     = lane * elements_per_lane + j;
+				within_lane_exclusive[k] = running;
+				running += chunk[k];
+			}
+			lane_totals[lane] = running;
+		}
+		// Wave-level scan of the lane totals: exclusive prefix (WavePrefixSum).
+		uint32_t wave_running = 0;
+		for (uint32_t lane = 0; lane < subgroup_size; ++lane) {
+			lane_prefix[lane] = wave_running;
+			wave_running += lane_totals[lane];
+		}
+		for (uint32_t lane = 0; lane < subgroup_size; ++lane) {
+			for (uint32_t j = 0; j < elements_per_lane; ++j) {
+				const uint32_t k   = lane * elements_per_lane + j;
+				const uint32_t idx = base + k;
+				if (idx < count) {
+					output[idx] = carry + lane_prefix[lane] + within_lane_exclusive[k];
+				}
+			}
+		}
+		carry += wave_running;
 	}
 }
 

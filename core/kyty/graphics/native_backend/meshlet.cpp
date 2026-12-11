@@ -232,6 +232,59 @@ MeshletReject ValidateMeshletDesc(const MeshletDesc& desc) noexcept {
 	return MeshletReject::None;
 }
 
+// MESH-VALIDATE: full-payload predicate. Order is deliberate and matches
+// the reject enum documentation: geometry args, then argument nullity,
+// then header span, then per-meshlet payload/destination bounds, then
+// optional host count caps, then primitive-index range. Every check is
+// fail-closed and no check can wrap (u64/division forms only).
+MeshletReject ValidateMeshletPayload(const MeshletPayloadDesc& desc, MeshletTotals* totals_out,
+                                     uint32_t* bad_meshlet, uint32_t* bad_corner) noexcept {
+	MeshletTotals totals{};
+	auto fail = [&](MeshletReject reject, uint32_t m, uint32_t c) noexcept {
+		if (totals_out != nullptr) *totals_out = totals;
+		if (bad_meshlet != nullptr) *bad_meshlet = m;
+		if (bad_corner != nullptr) *bad_corner = c;
+		return reject;
+	};
+	if (desc.vertex_stride_words == 0) return fail(MeshletReject::InvalidStride, 0, 0);
+	if (desc.corners == 0 || desc.corners > 4) return fail(MeshletReject::InvalidCorners, 0, 0);
+	if (desc.meshlet_count == 0) return fail(MeshletReject::None, 0, 0);
+	// The decode reads all three spans; null is never "empty" here.
+	if (desc.headers == nullptr || desc.src_vertices == nullptr || desc.src_indices == nullptr) {
+		return fail(MeshletReject::InvalidArgument, 0, 0);
+	}
+	// Header span: 4 words per meshlet, checked in 64-bit so a huge count
+	// cannot wrap u32 (and is rejected before any header dereference).
+	if (uint64_t {desc.meshlet_count} * kMeshletHeaderWords > desc.header_capacity_words) {
+		return fail(MeshletReject::HeaderCapacityExceeded, 0, 0);
+	}
+	uint32_t    bad    = 0;
+	MeshletReject reject = ValidateMeshletHeaders(
+	    desc.headers, desc.meshlet_count, desc.vertex_stride_words, desc.corners,
+	    desc.src_vertex_capacity_words, desc.src_index_capacity_words,
+	    desc.dst_vertex_capacity_words, desc.dst_index_capacity_words, &totals, &bad);
+	if (reject != MeshletReject::None) return fail(reject, bad, 0);
+	// Optional host policy caps (0 = uncapped), per meshlet.
+	if (desc.max_vertices_per_meshlet != 0 || desc.max_triangles_per_meshlet != 0) {
+		for (uint32_t m = 0; m < desc.meshlet_count; ++m) {
+			const uint32_t* h  = desc.headers + uint64_t {m} * kMeshletHeaderWords;
+			const uint32_t  vc = h[kMeshletHeaderVertexCount];
+			const uint32_t  tc = h[kMeshletHeaderTriangleCount];
+			if ((desc.max_vertices_per_meshlet != 0 && vc > desc.max_vertices_per_meshlet) ||
+			    (desc.max_triangles_per_meshlet != 0 && tc > desc.max_triangles_per_meshlet)) {
+				return fail(MeshletReject::MeshletCountExceeded, m, 0);
+			}
+		}
+	}
+	// Primitive indices must reference a valid local vertex, and every read
+	// must be inside the index span (same bound the decode uses).
+	uint32_t bm = 0, bc = 0;
+	reject = ValidateMeshletIndices(desc.headers, desc.meshlet_count, desc.corners, desc.src_indices,
+	                                desc.src_index_capacity_words, &bm, &bc);
+	if (reject != MeshletReject::None) return fail(reject, bm, bc);
+	return fail(MeshletReject::None, desc.meshlet_count, 0); // sentinel: none bad
+}
+
 MeshletPipelineResult CreateMeshletPipeline(VkDevice device, const VulkanDispatch& dispatch,
                                             uint32_t subgroup_size, VkPipelineCache pipeline_cache) {
 	if (device == VK_NULL_HANDLE) {
@@ -425,6 +478,7 @@ const char* MeshletRejectName(MeshletReject reject) noexcept {
 		case MeshletReject::UnprovenCountSource: return "unproven-count-source";
 		case MeshletReject::HeaderCapacityExceeded: return "header-capacity-exceeded";
 		case MeshletReject::HeaderOutOfRange: return "header-out-of-range";
+		case MeshletReject::MeshletCountExceeded: return "meshlet-count-exceeded";
 		case MeshletReject::VertexPayloadOutOfRange: return "vertex-payload-out-of-range";
 		case MeshletReject::IndexPayloadOutOfRange: return "index-payload-out-of-range";
 		case MeshletReject::VertexIndexOutOfRange: return "vertex-index-out-of-range";
