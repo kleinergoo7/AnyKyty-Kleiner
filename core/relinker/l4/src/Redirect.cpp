@@ -128,13 +128,14 @@ RedirectPlan PlanRedirects(
     const std::vector<RedirectRequest>& requests,
     const std::vector<ImportSlot>& imports,
     const std::vector<FunctionRange>& functions,
-    const std::set<std::string>& availableLibraries) {
+    const std::set<std::string>& availableLibraries,
+    const NewImportSlot& newImport) {
     RedirectPlan plan{};
     std::set<std::size_t> usedImports;
     for (const auto& request : requests) {
         const RedirectEntry& entry = *request.Entry;
         const auto function = std::find_if(functions.begin(), functions.end(), [&](const FunctionRange& range) { return range.Address == entry.GuestVa; });
-        if (function == functions.end()) {
+        if (function == functions.end() || !function->RangeKnown) {
             plan.Diagnostics.push_back(std::string("L4 ") + std::string(entry.Name) + ": target VA 0x" + [&] {
                 std::ostringstream text;
                 text << std::hex << entry.GuestVa;
@@ -163,10 +164,39 @@ RedirectPlan PlanRedirects(
         }
         const std::string wantedImport = !request.ImportNid.empty() ? request.ImportNid : std::string{};
         if (wantedImport.empty()) {
-            plan.Diagnostics.push_back(std::string("L4 ") + std::string(entry.Name) + ": no import NID supplied; select it with " + std::string(entry.Name) + "@<nid>");
+            // L4-DIAG: append a brand-new JUMP_SLOT import instead of
+            // repurposing an existing one. The pipeline supplies a GOT slot it
+            // has validated as unreferenced; without one this is a refusal.
+            if (!newImport.Available) {
+                plan.Diagnostics.push_back(std::string("L4 ") + std::string(entry.Name)
+                    + ": no import NID supplied and no free GOT slot for a new import"
+                    + (newImport.Diagnostic.empty() ? std::string{} : ": " + newImport.Diagnostic));
+                continue;
+            }
+            std::vector<std::uint8_t> bytes;
+            try {
+                bytes = EncodeGotJump(entry.GuestVa, newImport.GotAddress);
+            } catch (const std::exception& error) {
+                plan.Diagnostics.push_back(std::string("L4 ") + std::string(entry.Name) + ": " + error.what());
+                continue;
+            }
+            const auto importIndex = imports.size();
+            if (!usedImports.insert(importIndex).second) {
+                plan.Diagnostics.push_back(std::string("L4 ") + std::string(entry.Name) + ": new import slot is already used by another redirect");
+                continue;
+            }
+            plan.Renames.push_back({importIndex, {}, std::string(entry.NativeSymbol), nativeLibrary, true});
+            std::ostringstream description;
+            description << "L4 " << entry.Name << ": 0x" << std::hex << entry.GuestVa
+                        << " -> NEW GOT 0x" << newImport.GotAddress << " (" << entry.NativeSymbol << ")";
+            plan.Patches.push_back({entry.GuestVa, newImport.GotAddress, std::move(bytes), description.str(), importIndex});
             continue;
         }
-        const auto import = std::find_if(imports.begin(), imports.end(), [&](const ImportSlot& slot) { return slot.Nid == wantedImport; });
+        // Guest import names carry a "#module#library" qualifier in .dynsym;
+        // the NID itself is the part before the first '#'.
+        const auto baseNid = [](const std::string& nid) { return nid.substr(0, nid.find('#')); };
+        const std::string wantedBase = baseNid(wantedImport);
+        const auto import = std::find_if(imports.begin(), imports.end(), [&](const ImportSlot& slot) { return baseNid(slot.Nid) == wantedBase; });
         if (import == imports.end()) {
             plan.Diagnostics.push_back(std::string("L4 ") + std::string(entry.Name) + ": import " + wantedImport + " not found");
             continue;
@@ -174,7 +204,7 @@ RedirectPlan PlanRedirects(
         // A NID can own more than one GOT slot. Repurposing one while another
         // is still referenced would split callers between the old and the new
         // provider, so refuse unless every slot with this NID is unused.
-        if (std::any_of(imports.begin(), imports.end(), [&](const ImportSlot& slot) { return slot.Nid == wantedImport && !slot.Unused; })) {
+        if (std::any_of(imports.begin(), imports.end(), [&](const ImportSlot& slot) { return baseNid(slot.Nid) == wantedBase && !slot.Unused; })) {
             plan.Diagnostics.push_back(std::string("L4 ") + std::string(entry.Name) + ": import " + wantedImport + " is still referenced; refusing to repurpose it");
             continue;
         }

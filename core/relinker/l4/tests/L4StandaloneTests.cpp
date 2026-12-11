@@ -158,6 +158,21 @@ void TestPlanning() {
 
     Check(L4::PlanRedirects(L4::SelectRedirects("descriptor_packer"), imports, functions, libraries).Patches.empty(), "missing import NID is refused");
 
+    // L4-DIAG: the append strategy adds a new import at a validated GOT slot.
+    const L4::NewImportSlot freeSlot{true, 0x0A3EB700u, {}};
+    const auto appended = L4::PlanRedirects(L4::SelectRedirects("descriptor_packer"), imports, functions, libraries, freeSlot);
+    Check(appended.Renames.size() == 1 && appended.Renames.front().AppendsImport, "append strategy renames a new import");
+    Check(appended.Patches.size() == 1 && appended.Patches.front().TargetVa == 0x0A3EB700u, "append strategy targets the new GOT slot");
+    Check(appended.Patches.front().ImportIndex == imports.size(), "append import index is the sentinel");
+    Check(appended.Patches.front().Bytes == L4::EncodeGotJump(0x175FE50u, 0x0A3EB700u), "append patch bytes");
+    const L4::NewImportSlot noFreeSlot{false, 0, "no linker fill"};
+    const auto noAppend = L4::PlanRedirects(L4::SelectRedirects("descriptor_packer"), imports, functions, libraries, noFreeSlot);
+    Check(noAppend.Patches.empty() && !noAppend.Diagnostics.empty(), "append without a free slot is refused");
+
+    // L4-DIAG: RangeKnown separates "no range" from a genuinely empty range.
+    const std::vector<L4::FunctionRange> unknownRange{{0x175FE50u, 0u, {}, {}, false, {}}};
+    Check(L4::PlanRedirects(L4::SelectRedirects("descriptor_packer@synthetic_unused_nid"), imports, unknownRange, libraries).Patches.empty(), "unknown range is refused");
+
     Check(L4::PlanRedirects(L4::SelectRedirects("descriptor_packer@synthetic_unused_nid"), imports, {}, libraries).Patches.empty(), "missing function is refused");
 
     Check(L4::PlanRedirects(L4::SelectRedirects(""), imports, functions, libraries).Patches.empty(), "disabled selection plans nothing");

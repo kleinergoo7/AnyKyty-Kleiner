@@ -7035,7 +7035,9 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	// UNRELATED consumer range / CPU-upload template; both now excluded.
 	// FB3C-P7 M2 truth table (fb3c, latch/registry-armed): segment resolves
 	// (>=176B segment, mirrored VIS tail span) -> GPU-only tick over the
-	// segment remainder (ev_src=1), released iff writer_tick fresh; NO
+	// segment remainder (ev_src=1), released iff writer_tick fresh AND --
+	// FB3C-P10 -- the P9 all-range evidence is fresh (ranges_missing==0 and
+	// min_tick within the same window); NO
 	// candidate resolves -> ev_src=3 (unresolved-none), writer_tick stays
 	// 0, NO args_addr fallback evidence (an args-range stamp must not
 	// release: the args range is obtain/upload-adjacent, not SRT proof)
@@ -7051,8 +7053,10 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	// the dispatch
 	// actually reads (bound read sources + args), so one fresh range can no
 	// longer release a dispatch whose other consumed range is unwritten
-	// (6809 e7a0 wedge). Disarmed keeps the pre-P8 uploads-included result
-	// (unused).
+	// (6809 e7a0 wedge). FB3C-P10 extends the same all-range conjunct to the
+	// fb3c arm: 6819 had the SRT tick fresh while 3 of 5 required ranges were
+	// missing and the dispatch wedged. Disarmed keeps the pre-P8
+	// uploads-included result (unused).
 	// Tradeoff: a CPU-only legit producer of the fb3c SRT range (or of a
 	// non-fb3c consumer range) false-blocks while armed; env0 (FB3C_P6
 	// escape) restores legacy.
@@ -7084,7 +7088,9 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		// shader READS + args (indirect only); DMA reach windows, extended
 		// table targets and write-only bound sources are excluded -- see
 		// Fb3cCollectRangeEvidence. The fb3c args/SRT path below keeps its
-		// segment tick as writer_tick; this summary is only logged for it.
+		// segment tick as writer_tick; FB3C-P10 also requires this summary
+		// (missing==0 AND min_tick fresh) for fb3c, so it is no longer
+		// diagnostic-only there -- the SRT range remains ev_addr.
 		fb3c_range_evidence = Fb3cCollectRangeEvidence( // FB3C-P9
 		    m_context.GetBufferCache(), program, *descriptor_stage, fb3c_consumer_ranges_snapshot, // FB3C-P9
 		    !fb3c_gate_armed_snapshot); // FB3C-P9; FB3C-P8: GPU-only while armed
@@ -7383,6 +7389,24 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 				const auto fb3c_now = m_context.GetCommandScheduler().CurrentTick(); // FB3C-P1
 				fb3c_tick_evidence = fb3c_writer_tick != 0 && fb3c_writer_tick <= fb3c_now && // FB3C-P1
 				                     fb3c_now - fb3c_writer_tick <= Fb3cFreshnessWindowTicks(); // FB3C-P1
+				// FB3C-P10: the fb3c-specific arm above (SRT-segment remainder
+				// tick, FB3C-P6/P7) is NOT sufficient alone. Run 6819 released
+				// fb3ca6c7 at tick 34415 with the SRT tick fresh (writer_tick=
+				// 34414) while 3 of 5 required read ranges had NO tick
+				// (ranges_missing=3), and the dispatch wedged the ring
+				// (pair16785). P9 deliberately kept the all-range computation
+				// diagnostic-only for fb3c ("decision unchanged"); P10 makes it
+				// part of the decision: require missing==0 AND min_tick fresh
+				// within the same window. The SRT range stays the primary
+				// evidence address (ev_addr/ev_size/ev_src) for attribution.
+				if (program.shader_hash == NativeBackend::kVisibilityGuestShaderHash) { // FB3C-P10
+					const bool fb3c_all_ranges_fresh = fb3c_range_evidence.missing == 0 && // FB3C-P10
+					    (fb3c_range_evidence.required == 0 || // FB3C-P10-REVIEW MINOR: no required ranges = vacuously fresh (SRT tick still governs)
+					     (fb3c_range_evidence.min_tick != 0 && // FB3C-P10
+					      fb3c_range_evidence.min_tick <= fb3c_now && // FB3C-P10
+					      fb3c_now - fb3c_range_evidence.min_tick <= Fb3cFreshnessWindowTicks())); // FB3C-P10
+					fb3c_tick_evidence = fb3c_tick_evidence && fb3c_all_ranges_fresh; // FB3C-P10
+				} // FB3C-P10
 				fb3c_freshness_blocked = !fb3c_tick_evidence; // FB3C-P2
 			} else { // FB3C-P2: confirmed arm -- dep-blocked but all other keys confirmed
 				// Keys source mirrors the capture site below / the replay

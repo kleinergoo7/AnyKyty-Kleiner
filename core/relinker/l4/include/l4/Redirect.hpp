@@ -54,6 +54,12 @@ struct FunctionRange {
     std::uint64_t Size;
     std::vector<std::uint8_t> EntryBytes;
     std::vector<std::uint8_t> ExpectedPrefix;
+    // L4-DIAG: false when the pipeline could not derive any range for Address.
+    // Size==0 alone cannot distinguish "no range" from "empty function".
+    bool RangeKnown = true;
+    // L4-DIAG: where Size came from ("eh_frame", "dynsym",
+    // "eh_frame-containing", "eh_frame-containing+contract", "contract").
+    std::string RangeSource{};
 };
 
 struct SymbolRename {
@@ -64,6 +70,17 @@ struct SymbolRename {
     // appears in the executable's DT_NEEDED list (normalized match). Empty
     // when the redirect entry names no native library.
     std::string NativeLibrary;
+    // L4-DIAG: true when the rename describes a brand-new JUMP_SLOT import
+    // appended to .rela.plt instead of an existing ImportSlot. ImportIndex is
+    // then imports.size() (a sentinel, not an index into the import list).
+    bool AppendsImport = false;
+};
+
+// L4-DIAG: a GOT slot the pipeline validated for a newly appended JUMP_SLOT.
+struct NewImportSlot {
+    bool Available = false;
+    std::uint64_t GotAddress = 0;
+    std::string Diagnostic;
 };
 
 struct EntryPatch {
@@ -94,7 +111,8 @@ RedirectPlan PlanRedirects(
     const std::vector<RedirectRequest>& requests,
     const std::vector<ImportSlot>& imports,
     const std::vector<FunctionRange>& functions,
-    const std::set<std::string>& availableLibraries);
+    const std::set<std::string>& availableLibraries,
+    const NewImportSlot& newImport = {});
 
 constexpr std::size_t GotJumpSize = 6;
 constexpr std::size_t RelativeJumpSize = 5;

@@ -240,9 +240,10 @@ the system compiler (no emulator build was run).
 ### 3.2 Selection and planning
 
 `KYTY_L4_REDIRECT` accepts `off`/`0`/unset (no redirects), `all`, or a
-comma/space separated list of table names. `name@<nid>` additionally names
-the existing import slot to repurpose. Unknown names throw
-(`std::invalid_argument`), never silently succeed.
+comma/space separated list of table names. A bare `name` appends a new
+`JUMP_SLOT` import for the native symbol (L4-DIAG, the default strategy);
+`name@<nid>` instead names an existing import slot to repurpose. Unknown
+names throw (`std::invalid_argument`), never silently succeed.
 
 `PlanRedirects(requests, imports, functions, availableLibraries)` is pure
 and returns:
@@ -261,9 +262,13 @@ import slot, every slot with the import NID is not unused, the import NID is
 missing, the native library is not in the needed set (matched by module stem,
 case-insensitively), the entry-byte fingerprint does not match, the same
 import was already used by another redirect, or the rel32 displacement is out
-of range. Every refusal is a diagnostic and leaves the image unchanged (fail
-closed). `ImportSlot::Unused` is supplied by the pipeline from the surviving
-reference list, never hard-coded.
+of range. For the appended-import strategy it also refuses when the pipeline
+cannot validate a free GOT slot (not in a writable `PT_LOAD`, targeted by a
+relocation, not linker fill). Every refusal is a diagnostic and leaves the
+image unchanged (fail closed). `ImportSlot::Unused` is supplied by the
+pipeline from the surviving reference list, never hard-coded.
+`FunctionRange::RangeKnown` (L4-DIAG) separates "no range derived" from a
+genuinely zero-sized function.
 
 The fingerprint fields (`FunctionRange::EntryBytes` vs `ExpectedPrefix`) are
 the version-aware gate required by §22: an entry is only applied when the
@@ -410,6 +415,66 @@ Without a type table the entry fails closed with `DescriptorErrorUnavailable`
    `[kyty-l4] dependencies installed …` once. The relinker hook also logs
    `L4 redirect: applied=…/… L4 counters: …` when the env gate selects it.
 
+### 3.6 L4-DIAG: the first real-title run and the import selection fix
+
+The first direct run on the real guest executable
+(`/mnt/hdd/anykyty-test/phase8-20261208/integration/relinker-l4-direct.log`,
+`KYTY_L4_REDIRECT=descriptor_packer`, rc=0) produced no L4 lines because the
+executed `/home/reng/arch-work/anykyty-runs/2026-12-06-gta6/opt/relinker`
+was built before the L4 sources landed: `strings`/`nm` find neither
+`KYTY_L4_REDIRECT` nor any `L4::` symbol in it (mtime 2026-12-09;
+`core/relinker/l4` was committed 2026-12-11). The hook was not in that
+binary, so no planner condition was evaluated.
+
+With a relinker built from this tree the real executable gives:
+
+* **Function range:** there is no exact `.eh_frame` FDE start and no
+  `STT_FUNC` dynsym export at `0x175FE50`. The address lies inside the merged
+  FDE `0x175AB60..0x1761030`. The old code reported `target is 0 bytes` and
+  refused. L4-DIAG falls back to the containing FDE, narrowed by the contract
+  size (424): `L4 range descriptor_packer: VA 0x175fe50 size=424
+  source=eh_frame-containing+contract`.
+* **Import selection:** the executable imports six symbols from
+  `libSceAgcDriver.prx` (PLT GOT `0xA3EB480`, `0xA3EB488`, `0xA3EB500`,
+  `0xA3EB508`, `0xA3EB510`, `0xA3EB518`). At filter level 0/1 every PLT slot
+  survives, so no slot is `Unused` and a repurpose is refused:
+  `L4 descriptor_packer: import X-Nm5KLREeg is still referenced; refusing to
+  repurpose it`. Strict level 2 also keeps all 736 references
+  (`Strict filtering total: 736 -> 736`) and then aborts in PLT compaction
+  (`FAIL: Strict filter: canonical PLT thunk was not found (offset
+  0xa3eb3f0)`), so this title has no unused import to take.
+* **Chosen strategy (c): append.** The pipeline validates the 8-byte linker
+  fill immediately after the last PLT GOT slot (`0xA3EB700`): it is inside an
+  original writable `PT_LOAD`, targeted by no `RELA`/`JMPREL`/`RELR`
+  relocation, and holds `ff ff ff ff ff ff ff ff`. A new `JUMP_SLOT` at
+  `.rela.plt` index 730 with dynsym name `4wEPd7vQqB0` is appended; no
+  existing import is renamed and all existing PLT indices are unchanged. The
+  slot search fails closed with a diagnostic when any condition does not
+  hold, so a title with a different GOT layout is refused rather than
+  guessed.
+
+Result with the final binary (`--winelib` so guest VAs are not shifted by the
+Linux fixed base):
+
+```
+L4 range descriptor_packer: VA 0x175fe50 size=424 source=eh_frame-containing+contract
+L4 new import slot: 0xa3eb700
+L4 appended import: 4wEPd7vQqB0 (libSceAgcDriver.prx) GOT 0xa3eb700 rela 0xabf14c8
+L4 redirect: applied=1/1 L4 counters: ... statically_redirected_calls=1 ... guest_memory_dependencies_removed=1
+```
+
+`0x175FE50` now starts with `ff 25 aa b8 c8 08` (`jmp [rip+0x08c8b8aa]` =
+GOT `0xA3EB700`) and `nm -D` lists `U 4wEPd7vQqB0`. In the default fixed-base
+output the whole image is rebased by `+0x400000`, so the same patch is at
+`0x1B5FE50` and targets GOT `0xA7EB700`; checking `0x175FE50` there shows the
+untouched prologue and is not a valid check of the fixed-base output.
+
+Reversibility: with `KYTY_L4_REDIRECT` unset the same binary and inputs
+produce SHA-256
+`a5881357be8690c22891574fc2b254fa6c7723cdeb7c434549b4f3d248ef1eba`,
+byte-identical (`cmp`) to the `app.elf.pre-l4` backup and to the earlier
+`app.elf.new`/`app.elf.l4test` outputs. The L4 run differs.
+
 ---
 
 ## 4. Dry-run evidence
@@ -455,12 +520,15 @@ repeated for L4-RUNTIME (output unchanged).
 ## 5. Validation plan (for the build that follows)
 
 1. **Static**: relink with `KYTY_L4_REDIRECT` unset and with
-   `descriptor_packer@<nid>`; diff the produced ELF. Expect exactly one
-   `.dynsym` name change (the repurposed import becomes `4wEPd7vQqB0`), one
-   `R_X86_64_JUMP_SLOT` symbol name change and one 6-byte text patch at
-   `0x175FE50` (`ff 25 <rel32>`). `--dry-run` must show the same plan, and the
-   `L4 redirect: applied=1/1` line must appear. `nm -D` on the patched
-   `libSceAgcDriver.prx` must show `4wEPd7vQqB0`.
+   `descriptor_packer` (append) or `descriptor_packer@<nid>` (repurpose);
+   diff the produced ELF. For the append strategy expect one new `.dynsym`
+   entry `4wEPd7vQqB0`, one new `R_X86_64_JUMP_SLOT` at the validated GOT slot
+   and one 6-byte text patch at `0x175FE50` (`ff 25 <rel32>`); for the
+   repurpose strategy expect the existing import's name to change instead.
+   `--dry-run` must show the same plan, and the `L4 redirect: applied=1/1`
+   line must appear. `nm -D` on the patched `libSceAgcDriver.prx` must show
+   `4wEPd7vQqB0`. Remember the Linux fixed base shifts VAs by `+0x400000`
+   unless `--winelib` is used.
 2. **GDB, original VA**: the Linux executable is fixed at `0x400000` by
    default, so `0x175FE50` is the runtime VA. Concrete plan (run by main, not
    this workstream):
@@ -562,11 +630,18 @@ conservative count of one per redirect.
   that NID to be unused; the pipeline supplies `Unused` from the surviving
   reference list after the unused-NID filter. With filtering disabled nothing
   is unused, so L4 refuses instead of guessing.
+* **Appended GOT slot**: the new `JUMP_SLOT` uses the 8-byte linker fill right
+  after the last PLT GOT slot. The pipeline proves it is writable, is not
+  targeted by any `RELA`/`JMPREL`/`RELR` relocation and holds uniform
+  `0x00`/`0xff` fill before using it, and refuses otherwise. The residual risk
+  is that a future title's linker fill is meaningful data rather than
+  padding; the fill and no-relocation checks are the guard, not a proof.
 * **Lazy binding**: the entry jumps straight to the GOT slot, bypassing the
   PLT stub. With eager binding (the relinker default, `DT_FLAGS=DF_BIND_NOW`)
   the loader has already filled the slot. With `--lazy-binding` the slot can
   still point into the PLT resolver at first call, and if PLT compaction
-  removed that stub it is `int3`. Use eager binding with L4 until the hook can
+  removed that stub it is `int3`; an appended slot has no PLT stub at all, so
+  it stays at its fill value. Use eager binding with L4 until the hook can
   see the binding mode.
 * **Recompiled vs native shading boundary**: the redirect is at the function
   entry. Inlined copies of the function in the guest have no call site and

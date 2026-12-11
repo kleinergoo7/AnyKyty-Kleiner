@@ -701,6 +701,16 @@ RelinkResult RelinkerPipeline::Relink() {
                     return std::pair{address, exported->second};
                 return std::nullopt;
             };
+            // L4-DIAG: 0x175FE50 has no exact FDE start and no dynsym export;
+            // it lies inside a merged .eh_frame FDE. A containing FDE is still
+            // a safe upper bound for the 6-byte entry patch, and the recorded
+            // contract size only narrows that bound, never widens it.
+            const auto containingFunctionRange = [&](const std::uint64_t address) -> std::optional<std::pair<std::uint64_t, std::uint64_t>> {
+                for (const auto& function : unwindFunctions)
+                    if (function.Begin < address && address < function.End)
+                        return std::pair{function.Begin, function.End - address};
+                return std::nullopt;
+            };
             const auto entryBytes = [&](const std::uint64_t address, const std::uint64_t size) {
                 std::vector<std::uint8_t> bytes;
                 for (const auto& [segment, segmentVAddr, segmentFileOffset] : executableSegments) {
@@ -716,18 +726,97 @@ RelinkResult RelinkerPipeline::Relink() {
 
             std::vector<L4::FunctionRange> l4Functions;
             for (const auto& request : l4Requests) {
-                L4::FunctionRange function{request.Entry->GuestVa, 0, {}, {}};
+                L4::FunctionRange function{request.Entry->GuestVa, 0, {}, {}, false, {}};
                 if (const auto range = functionRange(request.Entry->GuestVa)) {
                     function.Size = range->second;
                     function.EntryBytes = entryBytes(range->first, range->second);
+                    function.RangeKnown = true;
+                    function.RangeSource = "eh_frame/dynsym";
+                } else if (const auto range = containingFunctionRange(request.Entry->GuestVa)) {
+                    std::uint64_t size = range->second;
+                    function.RangeSource = "eh_frame-containing";
+                    if (request.Entry->GuestSize != 0 && request.Entry->GuestSize < size) {
+                        size = request.Entry->GuestSize;
+                        function.RangeSource = "eh_frame-containing+contract";
+                    }
+                    function.Size = size;
+                    function.EntryBytes = entryBytes(request.Entry->GuestVa, size);
+                    function.RangeKnown = true;
+                } else if (request.Entry->GuestSize != 0 && !entryBytes(request.Entry->GuestVa, 1).empty()) {
+                    // Last resort: the redirect table's contract snapshot. The
+                    // address is executable and the entry is a trusted table
+                    // entry; the size still only gates the 6-byte patch.
+                    function.Size = request.Entry->GuestSize;
+                    function.EntryBytes = entryBytes(request.Entry->GuestVa, request.Entry->GuestSize);
+                    function.RangeKnown = true;
+                    function.RangeSource = "contract";
                 }
                 function.ExpectedPrefix.assign(request.Entry->ExpectedPrefix.begin(), request.Entry->ExpectedPrefix.end());
+                {
+                    std::ostringstream message;
+                    message << "L4 range " << request.Entry->Name << ": VA " << hex(request.Entry->GuestVa)
+                            << " size=" << function.Size << " source=" << (function.RangeKnown ? function.RangeSource : std::string("none")) << "\n";
+                    progress.Message(message.str());
+                }
                 l4Functions.push_back(std::move(function));
+            }
+
+            // L4-DIAG: GOT slot for a newly appended JUMP_SLOT import. At
+            // filter level 0/1 every PLT slot stays referenced, so repurposing
+            // an import is not available; a new slot is. It must be the
+            // 8-byte linker fill right after the last PLT GOT slot, inside an
+            // original writable PT_LOAD, and targeted by no RELA/JMPREL/RELR
+            // relocation. Anything else is a refusal, never a guess.
+            L4::NewImportSlot newImport;
+            {
+                std::uint64_t highest = 0;
+                for (const auto& ref : originalNidRefs)
+                    if (ref.RelocationTypeValue == R_X86_64_JUMP_SLOT && ref.RelocationAddress > highest)
+                        highest = ref.RelocationAddress;
+                if (highest == 0) {
+                    newImport.Diagnostic = "no existing JUMP_SLOT import anchors the GOT end";
+                } else {
+                    const std::uint64_t candidate = (highest + 8 + 7) & ~std::uint64_t{7};
+                    const auto writable = std::find_if(programHeaders.begin(), programHeaders.end(), [&](const ProgramHeader& header) {
+                        return header.Type == PT_LOAD && (header.Flags & PF_W) != 0
+                            && candidate >= header.MappedAddress && candidate - header.MappedAddress < header.MemorySize
+                            && 8 <= header.MemorySize - (candidate - header.MappedAddress);
+                    });
+                    if (writable == programHeaders.end()) {
+                        newImport.Diagnostic = "candidate " + hex(candidate) + " is not in a writable PT_LOAD";
+                    } else {
+                        const auto targeted = [&](const FileByteOffset table, const ByteCount size) {
+                            for (ByteCount off = 0; size >= relaEntSize && off <= size - relaEntSize; off += relaEntSize) {
+                                if (table > raw.size() || off > raw.size() - table || 8 > raw.size() - table - off) return false;
+                                std::uint64_t offset = 0;
+                                std::memcpy(&offset, raw.data() + table + off, sizeof(offset));
+                                if (offset == candidate) return true;
+                            }
+                            return false;
+                        };
+                        if (targeted(dynRelaOffset, dynRelaSize) || targeted(dynJmpRelOffset, dynJmpRelSize) || relrRelocations.contains(candidate)) {
+                            newImport.Diagnostic = "candidate " + hex(candidate) + " is targeted by a relocation";
+                        } else {
+                            const auto fileOffset = elfReader->TranslateVirtualAddress(candidate);
+                            const bool inFile = fileOffset <= raw.size() && 8 <= raw.size() - fileOffset;
+                            const bool fill = inFile && [&] {
+                                const auto begin = raw.begin() + static_cast<std::ptrdiff_t>(fileOffset);
+                                return std::all_of(begin, begin + 8, [](const std::uint8_t byte) { return byte == 0x00; })
+                                    || std::all_of(begin, begin + 8, [](const std::uint8_t byte) { return byte == 0xff; });
+                            }();
+                            if (!inFile) newImport.Diagnostic = "candidate " + hex(candidate) + " has no file bytes";
+                            else if (!fill) newImport.Diagnostic = "candidate " + hex(candidate) + " does not hold linker fill (0x00/0xff)";
+                            else { newImport.Available = true; newImport.GotAddress = candidate; }
+                        }
+                    }
+                }
+                progress.Message("L4 new import slot: " + (newImport.Available ? hex(newImport.GotAddress) : std::string("unavailable"))
+                                  + (newImport.Diagnostic.empty() ? std::string{} : " (" + newImport.Diagnostic + ")") + "\n");
             }
 
             std::set<std::string> l4Libraries(neededLibraries.begin(), neededLibraries.end());
             for (const auto& module : importModules) l4Libraries.insert(module.second);
-            auto l4Plan = L4::PlanRedirects(l4Requests, l4Imports, l4Functions, l4Libraries);
+            auto l4Plan = L4::PlanRedirects(l4Requests, l4Imports, l4Functions, l4Libraries, newImport);
             for (const auto& diagnostic : l4Plan.Diagnostics) progress.Message(diagnostic + "\n");
 
             const auto overlaps = [](const FileByteOffset left, const std::size_t leftSize, const FileByteOffset right, const std::size_t rightSize) {
@@ -771,6 +860,36 @@ RelinkResult RelinkerPipeline::Relink() {
                 // FindSymbol fallback would accept the plain name, the host
                 // loader would not. Both sides use the same Nid::ComputeNid.
                 const std::string nativeNid = Nid::ComputeNid(std::string(rename->NewSymbol), "");
+
+                if (rename->AppendsImport) {
+                    if (pltCount == std::numeric_limits<std::uint32_t>::max()) {
+                        progress.Message("L4 PLT slot count overflow; new import not applied\n");
+                        continue;
+                    }
+                    NidReference appended{};
+                    appended.Nid = nativeNid;
+                    appended.Library = rename->NativeLibrary;
+                    appended.RelocationTypeValue = R_X86_64_JUMP_SLOT;
+                    appended.RelocationTableOffset = dynJmpRelOffset + static_cast<FileByteOffset>(pltCount) * relaEntSize;
+                    appended.RelocationAddress = patch.TargetVa;
+                    appended.Function = true;
+                    appended.SymbolType = STT_FUNC;
+                    ++pltCount;
+                    {
+                        std::ostringstream message;
+                        message << "L4 appended import: " << nativeNid << " ("
+                                << (rename->NativeLibrary.empty() ? std::string("?") : rename->NativeLibrary)
+                                << ") GOT " << hex(appended.RelocationAddress)
+                                << " rela " << hex(appended.RelocationTableOffset) << "\n";
+                        progress.Message(message.str());
+                    }
+                    nidRefs.push_back(appended);
+                    dynamicRefs.push_back(std::move(appended));
+                    l4Patches.push_back({fileOffset, patch.Bytes});
+                    ++applied;
+                    continue;
+                }
+
                 const std::uint64_t gotAddress = l4Imports[rename->ImportIndex].GotAddress;
                 const auto targets = [&](const std::vector<NidReference>& references) {
                     return std::any_of(references.begin(), references.end(), [&](const NidReference& ref) { return ref.RelocationAddress == gotAddress; });
