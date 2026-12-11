@@ -14,11 +14,26 @@
 #include <new>
 #include <type_traits>
 #include <utility>
+#include <variant> // RECORDER-UNIFY
 #include <vector>
 
 namespace Libs::Graphics {
 
 class CommandChunkQueue;
+
+// PIN-DESIGN: refcounted pins for descriptor sets bound into a command
+// stream. Mirrors PinStreamPipeline below/internally: a global registry
+// guarded by its own leaf mutex in commandRecorder.cpp, because
+// CommandRecorder holds only a CommandStream*/VkCommandBuffer (no
+// GraphicContext/DescriptorHeap access; including renderContext.h here
+// would cycle) and pins are taken on the RECORD thread but released on
+// the REPLAY thread while DescriptorHeap reclaim paths (record thread)
+// must query them. DescriptorHeap::PinDescriptorSet/UnpinDescriptorSet/
+// DescriptorSetPinned (descriptorHeap.h) are heap-side aliases onto this
+// same registry, so recorder and heap always see one refcount per set.
+void PinStreamDescriptorSet(vk::DescriptorSet set);
+void UnpinStreamDescriptorSet(vk::DescriptorSet set);
+[[nodiscard]] bool StreamDescriptorSetPinned(vk::DescriptorSet set);
 
 class CommandStream {
 public:
@@ -33,7 +48,20 @@ public:
 		size_t     arrays   = 0;
 	};
 
-	enum class RecordKind : uint32_t { Command, Submit, TrimPool, BindPipeline };
+	// RECORDER-REBIND: Track* kinds are tracking-only entries appended after
+	// the opaque Command that performs the bind/push. Replay updates
+	// ReplayBindState from them (never executes, never acquires a buffer),
+	// so a later segment/chunk acquires + rebinds the last-bound state.
+	enum class RecordKind : uint32_t {
+		Command,
+		Submit,
+		TrimPool,
+		BindPipeline,
+		TrackBindDescriptorSets, // RECORDER-REBIND
+		TrackPushConstants, // RECORDER-REBIND
+		TrackPushDescriptorSet, // RECORDER-REBIND
+		TrackPushDescriptorSetWithTemplate // RECORDER-REBIND
+	};
 
 	struct Entry {
 		using Fn = void (*)(vk::CommandBuffer command, const void* payload);
@@ -58,6 +86,49 @@ public:
 		vk::PipelineBindPoint bind_point {};
 	};
 
+	// RECORDER-REBIND payloads. Pointer fields name chunk-array copies made
+	// by the recording call (sets/offsets/values/writes/data); the recording
+	// methods Reserve enough slack that the opaque record and this track
+	// entry land in the SAME chunk as those copies, so the pointers are
+	// valid when Replay processes the track entry (the chunk is recycled
+	// only after its Replay returns). Replay copies the pointee into
+	// ReplayBindState-owned storage, so nothing dangles across chunks.
+	// For the update+bind variants (single set, already updated by the
+	// preamble opaque command) `sets` is nullptr and `single_set` carries
+	// the handle by value; rebind then re-emits the bind only (set contents
+	// persist in the VkDescriptorSet object).
+	struct BindDescriptorSetsRecord { // RECORDER-REBIND
+		const vk::DescriptorSet*  sets            = nullptr;
+		const uint32_t*           dynamic_offsets = nullptr;
+		vk::DescriptorSet         single_set {};
+		vk::PipelineLayout        layout {};
+		uint32_t                  first_set    = 0;
+		uint32_t                  set_count    = 0;
+		uint32_t                  dynamic_count = 0;
+		vk::PipelineBindPoint     bind_point {};
+	};
+	struct PushConstantsRecord { // RECORDER-REBIND
+		const std::byte*        values = nullptr;
+		vk::PipelineLayout      layout {};
+		uint32_t                offset = 0;
+		uint32_t                size   = 0;
+		vk::ShaderStageFlags    stages {};
+	};
+	struct PushDescriptorSetRecord { // RECORDER-REBIND
+		const vk::WriteDescriptorSet* writes = nullptr;
+		vk::PipelineLayout            layout {};
+		uint32_t                      set         = 0;
+		uint32_t                      write_count = 0;
+		vk::PipelineBindPoint         bind_point {};
+	};
+	struct PushDescriptorSetWithTemplateRecord { // RECORDER-REBIND
+		const std::byte*              data = nullptr;
+		vk::DescriptorUpdateTemplate  update_template {};
+		vk::PipelineLayout            layout {};
+		uint32_t                      set  = 0;
+		size_t                        size = 0;
+	};
+
 	// Bind/pin state that must survive across chunk replays (one submission
 	// can span several chunks): the last pipeline bound per bind point, for
 	// re-emission on a fresh buffer, and every handle pinned by a bind in
@@ -68,8 +139,102 @@ public:
 			vk::PipelineBindPoint bind_point {};
 			vk::Pipeline          pipeline {};
 		};
+		// RECORDER-UNIFY (RECORDER-REBIND-REVIEW section 3 MAJOR): binds,
+		// push-descriptor writes and push-template writes used to live in
+		// three separate lists that were never cross-pruned, and rebind
+		// re-emitted whole categories (binds before pushes), so the
+		// chronology push(A) -> bind(B) on one slot replayed as bind(B)
+		// then push(A) and A wrongly won. All three are now ONE ordered
+		// variant list (descriptor_state below), appended in recorded
+		// order and cross-pruned on insert (see append_descriptor_state
+		// in Replay): an entry fully covering an existing entry's slot
+		// range [first_set, first_set+SlotCount()) at the same bind point
+		// erases it, partial overlaps are retained in order, and rebind
+		// emits in list order, so the last writer wins per slot exactly
+		// as recorded. The list is capped in total (oldest evicted) so a
+		// session-long replay thread cannot grow it without bound;
+		// eviction only degrades the rebind for evicted entries.
+		struct Bind { // RECORDER-UNIFY (was BoundDescriptorSets)
+			vk::PipelineBindPoint    bind_point {};
+			vk::PipelineLayout       layout {};
+			uint32_t                 first_set = 0;
+			// PIN-DESIGN: `sets` doubles as the pin-handle list: one pin
+			// per element was taken at stream-record time (refcounted, so
+			// duplicates within/across entries count repeatedly) and is
+			// released exactly when this entry leaves descriptor_state
+			// (cross-prune, FIFO evict, or ~ReplayBindState below).
+			std::vector<vk::DescriptorSet> sets; // PIN-DESIGN: pin handles (see above)
+			std::vector<uint32_t>          dynamic_offsets;
+			[[nodiscard]] uint32_t SlotCount() const noexcept { // RECORDER-UNIFY
+				return static_cast<uint32_t>(sets.size());
+			}
+		};
+		// RECORDER-REBIND: push constants are per-pipeline-layout state, so
+		// entries are keyed by (layout, stages, offset, size); a repeat of
+		// the same key replaces values and moves to the end, other keys
+		// (different layout/offset) are retained and re-emitted in order.
+		struct BoundPushConstants { // RECORDER-REBIND
+			vk::PipelineLayout     layout {};
+			vk::ShaderStageFlags   stages {};
+			uint32_t               offset = 0;
+			uint32_t               size   = 0;
+			std::vector<std::byte> values;
+		};
+		// RECORDER-UNIFY: deep-copied push-descriptor writes (the writes'
+		// info pointers are repointed at this entry's own vectors). Covers
+		// exactly one slot (set), kept as first_set like Bind.
+		struct PushWrites { // RECORDER-UNIFY (was BoundPushDescriptorSet)
+			vk::PipelineBindPoint                 bind_point {};
+			vk::PipelineLayout                    layout {};
+			uint32_t                              first_set = 0;
+			std::vector<vk::WriteDescriptorSet>       writes;
+			std::vector<vk::DescriptorBufferInfo>     buffer_infos;
+			std::vector<vk::DescriptorImageInfo>      image_infos;
+			std::vector<vk::BufferView>               texel_views;
+			[[nodiscard]] uint32_t SlotCount() const noexcept { return 1; } // RECORDER-UNIFY
+		};
+		// RECORDER-UNIFY: push with template, one slot. bind_point is
+		// pruning bookkeeping only: vkCmdPushDescriptorSetWithTemplateKHR
+		// takes no bind point (the template handle encodes it at create)
+		// and neither the record payload nor the recorder API carries one,
+		// so Replay tracks the in-repo sole creator's hardcoded
+		// eGraphics (pipeline/descriptors.cpp createinfo). Emission goes
+		// through the template handle unchanged.
+		struct PushTemplate { // RECORDER-UNIFY (was BoundPushDescriptorSetWithTemplate)
+			vk::PipelineBindPoint             bind_point {vk::PipelineBindPoint::eGraphics}; // RECORDER-UNIFY: see above
+			vk::DescriptorUpdateTemplate      update_template {};
+			vk::PipelineLayout                layout {};
+			uint32_t                          first_set = 0;
+			std::vector<std::byte>            data;
+			[[nodiscard]] uint32_t SlotCount() const noexcept { return 1; } // RECORDER-UNIFY
+		};
+		// RECORDER-UNIFY: the ONE ordered descriptor-state list.
+		using DescriptorStateEntry = std::variant<Bind, PushWrites, PushTemplate>;
+		static constexpr size_t MaxTrackedDescriptorState = 128; // RECORDER-UNIFY: total across all three categories (was 128+64+64)
+		static constexpr size_t MaxTrackedPushConstants   = 128; // RECORDER-REBIND
+		// PIN-DESIGN: releases the pins of entries still live at state
+		// destruction (local state at end of a bind_state-less Replay, or
+		// the scheduler's session-long state at RecordingThread exit).
+		// Entries pruned/evicted during life unpin at removal (see
+		// append_descriptor_state), so each entry unpins exactly once.
+		// ReplayBindState is only ever used by pointer/reference (never
+		// copied/moved), so no double-release path exists.
+		ReplayBindState() = default;                                 // PIN-REVIEW MINOR-4: explicit (deleted copy/move below suppress implicit default)
+		ReplayBindState(const ReplayBindState&) = delete;            // PIN-REVIEW MINOR-4: dtor unpin exactly-once
+		ReplayBindState& operator=(const ReplayBindState&) = delete; // PIN-REVIEW MINOR-4
+		ReplayBindState(ReplayBindState&&) = delete;                 // PIN-REVIEW MINOR-4
+		ReplayBindState& operator=(ReplayBindState&&) = delete;      // PIN-REVIEW MINOR-4
+		~ReplayBindState() { // PIN-DESIGN
+			for (const auto& entry: descriptor_state) {
+				if (const auto* bind = std::get_if<Bind>(&entry)) {
+					for (const auto set: bind->sets) UnpinStreamDescriptorSet(set); // PIN-DESIGN
+				}
+			}
+		}
 		std::vector<Bound>        bound;
 		std::vector<vk::Pipeline> segment_pins;
+		std::vector<DescriptorStateEntry> descriptor_state; // RECORDER-UNIFY
+		std::vector<BoundPushConstants>   push_constants; // RECORDER-REBIND: unchanged, independent of descriptor binds (no cross-pruning)
 	};
 
 	static constexpr size_t ChunkCapacity = 64u * 1024u;
@@ -173,11 +338,83 @@ public:
 		auto&            state = bind_state != nullptr ? *bind_state : local_state;
 		size_t            offset = 0;
 		vk::CommandBuffer current {};
-		const auto        rebind = [&state](vk::CommandBuffer buffer) {
+		// RECORDER-UNIFY: restore order is pipelines, then the unified
+		// descriptor_state in LIST (recorded) order, then push constants
+		// (independent Vulkan state, keyed by layout; unchanged). Category
+		// order no longer matters for a slot: list order plus cross-pruning
+		// on insert makes the last recorded writer win per slot.
+		const auto        rebind = [&state](vk::CommandBuffer buffer) { // RECORDER-UNIFY
 			for (const auto& bound : state.bound) {
 				buffer.bindPipeline(bound.bind_point, bound.pipeline);
 			}
-		};
+			for (const auto& entry : state.descriptor_state) { // RECORDER-UNIFY
+				std::visit(
+				    [&buffer](const auto& bound) {
+					    if constexpr (std::is_same_v<std::decay_t<decltype(bound)>,
+					                                 ReplayBindState::Bind>) {
+						    buffer.bindDescriptorSets(bound.bind_point, bound.layout, bound.first_set,
+						                              static_cast<uint32_t>(bound.sets.size()), bound.sets.data(),
+						                              static_cast<uint32_t>(bound.dynamic_offsets.size()),
+						                              bound.dynamic_offsets.empty()
+						                                  ? nullptr
+						                                  : bound.dynamic_offsets.data());
+					    } else if constexpr (std::is_same_v<std::decay_t<decltype(bound)>,
+					                                        ReplayBindState::PushWrites>) {
+						    buffer.pushDescriptorSetKHR(bound.bind_point, bound.layout, bound.first_set,
+						                                static_cast<uint32_t>(bound.writes.size()),
+						                                bound.writes.data());
+					    } else {
+						    buffer.pushDescriptorSetWithTemplateKHR(bound.update_template, bound.layout,
+						                                            bound.first_set, bound.data.data());
+					    }
+				    },
+				    entry);
+			}
+			for (const auto& bound : state.push_constants) { // RECORDER-REBIND
+				buffer.pushConstants(bound.layout, bound.stages, bound.offset, bound.size,
+				                     bound.values.data());
+			}
+		}; // RECORDER-UNIFY
+		// RECORDER-UNIFY: single insertion point for all three categories.
+		// Cross-prunes any existing entry (any category) whose slot range
+		// is fully inside [first, first+count) at the same bind point;
+		// partial overlaps are retained in order (the new entry emits
+		// after them, so it wins the overlapped slots). FIFO-evicts the
+		// oldest entry while over the unified total cap.
+		const auto append_descriptor_state = [&state](vk::PipelineBindPoint bind_point,
+		                                              uint32_t first_set, uint32_t slot_count,
+		                                              typename ReplayBindState::DescriptorStateEntry entry) { // RECORDER-UNIFY
+			auto&              descriptors = state.descriptor_state;
+			const uint32_t     last        = first_set + slot_count;
+			// PIN-DESIGN: manual erase loop (was remove_if) so each pruned
+			// Bind entry unpins its sets before its storage is destroyed.
+			// PushWrites/PushTemplate carry no set handle and unpin nothing.
+			for (auto it = descriptors.begin(); it != descriptors.end();) { // PIN-DESIGN
+				bool covered = false; // PIN-DESIGN
+				std::visit(
+				    [&covered, bind_point, first_set, last](const auto& bound) {
+					    covered = bound.bind_point == bind_point && bound.first_set >= first_set &&
+					              bound.first_set + bound.SlotCount() <= last;
+				    },
+				    *it); // PIN-DESIGN
+				if (!covered) { // PIN-DESIGN
+					++it; // PIN-DESIGN
+					continue; // PIN-DESIGN
+				} // PIN-DESIGN
+				if (const auto* bind = std::get_if<typename ReplayBindState::Bind>(&*it)) { // PIN-DESIGN
+					for (const auto set: bind->sets) UnpinStreamDescriptorSet(set); // PIN-DESIGN: pruned entry releases its record-time pins
+				} // PIN-DESIGN
+				it = descriptors.erase(it); // PIN-DESIGN
+			} // PIN-DESIGN
+			descriptors.push_back(std::move(entry));
+			while (descriptors.size() > ReplayBindState::MaxTrackedDescriptorState) {
+				if (const auto* bind = std::get_if<typename ReplayBindState::Bind>( // PIN-DESIGN
+				        &descriptors.front())) { // PIN-DESIGN
+					for (const auto set: bind->sets) UnpinStreamDescriptorSet(set); // PIN-DESIGN: evicted entry releases its pins
+				} // PIN-DESIGN
+				descriptors.erase(descriptors.begin()); // RECORDER-UNIFY: evict oldest
+			}
+		}; // RECORDER-UNIFY
 		while (offset < chunk.used) {
 			const auto* record = reinterpret_cast<const Entry*>(chunk.data + offset);
 			if (record->kind == RecordKind::BindPipeline) {
@@ -198,6 +435,111 @@ public:
 					}
 					state.segment_pins.push_back(bind->pipeline);
 				}
+			} else if (record->kind == RecordKind::TrackBindDescriptorSets) { // RECORDER-REBIND: tracking only; the preceding opaque command already executed the bind on the current buffer
+				const auto* bind = static_cast<const BindDescriptorSetsRecord*>(record->Payload());
+				if (bind->set_count != 0) {
+					EXIT_IF(bind->set_count > 256); // RECORDER-REBIND: generous cap; in-repo callers bind 1 set
+					typename ReplayBindState::Bind entry; // RECORDER-UNIFY (was BoundDescriptorSets)
+					entry.bind_point = bind->bind_point;
+					entry.layout     = bind->layout;
+					entry.first_set  = bind->first_set;
+					if (bind->sets != nullptr) {
+						entry.sets.assign(bind->sets, bind->sets + bind->set_count);
+					} else {
+						entry.sets.push_back(bind->single_set); // RECORDER-REBIND: updateAndBind/updateWithTemplateAndBind single set, no dynamic offsets
+					}
+					if (bind->dynamic_offsets != nullptr && bind->dynamic_count != 0) {
+						entry.dynamic_offsets.assign(bind->dynamic_offsets,
+						                             bind->dynamic_offsets + bind->dynamic_count);
+					}
+					const uint32_t slot_count = entry.SlotCount(); // RECORDER-UNIFY
+					append_descriptor_state(entry.bind_point, entry.first_set, slot_count, std::move(entry)); // RECORDER-UNIFY: cross-prunes fully covered binds/pushes/templates
+				}
+			} else if (record->kind == RecordKind::TrackPushConstants) { // RECORDER-REBIND
+				const auto* push = static_cast<const PushConstantsRecord*>(record->Payload());
+				if (push->size != 0) {
+					EXIT_IF(push->size > 4096); // RECORDER-REBIND: PushData is 128B; cap is generous
+					auto& pushes = state.push_constants;
+					if (auto found = std::find_if(pushes.begin(), pushes.end(), [push](const auto& bound) {
+					        return bound.layout == push->layout && bound.stages == push->stages &&
+					               bound.offset == push->offset && bound.size == push->size;
+				        });
+					    found != pushes.end()) {
+						pushes.erase(found); // RECORDER-REBIND: same key re-push replaces, moves to end below
+					}
+					typename ReplayBindState::BoundPushConstants entry;
+					entry.layout = push->layout;
+					entry.stages = push->stages;
+					entry.offset = push->offset;
+					entry.size   = push->size;
+					entry.values.assign(push->values, push->values + push->size);
+					pushes.push_back(std::move(entry));
+					if (pushes.size() > ReplayBindState::MaxTrackedPushConstants) {
+						pushes.erase(pushes.begin()); // RECORDER-REBIND: evict oldest
+					}
+				}
+			} else if (record->kind == RecordKind::TrackPushDescriptorSet) { // RECORDER-REBIND
+				const auto* desc = static_cast<const PushDescriptorSetRecord*>(record->Payload());
+				if (desc->write_count != 0) {
+					EXIT_IF(desc->write_count > 4096); // RECORDER-REBIND
+					typename ReplayBindState::PushWrites entry; // RECORDER-UNIFY (was BoundPushDescriptorSet)
+					entry.bind_point = desc->bind_point;
+					entry.layout     = desc->layout;
+					entry.first_set  = desc->set; // RECORDER-UNIFY
+					entry.writes.assign(desc->writes, desc->writes + desc->write_count);
+					for (const auto& write : entry.writes) {
+						if (write.pBufferInfo != nullptr) {
+							entry.buffer_infos.insert(entry.buffer_infos.end(), write.pBufferInfo,
+							                          write.pBufferInfo + write.descriptorCount);
+						}
+						if (write.pImageInfo != nullptr) {
+							entry.image_infos.insert(entry.image_infos.end(), write.pImageInfo,
+							                         write.pImageInfo + write.descriptorCount);
+						}
+						if (write.pTexelBufferView != nullptr) {
+							entry.texel_views.insert(entry.texel_views.end(), write.pTexelBufferView,
+							                         write.pTexelBufferView + write.descriptorCount);
+						}
+					}
+					size_t buffer_offset = 0; // RECORDER-REBIND: repoint at owned copies (offsets, not pointers, while filling above)
+					size_t image_offset  = 0;
+					size_t texel_offset  = 0;
+					for (auto& write : entry.writes) {
+						if (write.pBufferInfo != nullptr) {
+							write.pBufferInfo = write.descriptorCount != 0
+							                        ? entry.buffer_infos.data() + buffer_offset
+							                        : nullptr;
+							buffer_offset += write.descriptorCount;
+						}
+						if (write.pImageInfo != nullptr) {
+							write.pImageInfo = write.descriptorCount != 0
+							                       ? entry.image_infos.data() + image_offset
+							                       : nullptr;
+							image_offset += write.descriptorCount;
+						}
+						if (write.pTexelBufferView != nullptr) {
+							write.pTexelBufferView = write.descriptorCount != 0
+							                             ? entry.texel_views.data() + texel_offset
+							                             : nullptr;
+							texel_offset += write.descriptorCount;
+						}
+					}
+					// RECORDER-UNIFY: the old same-(bind_point,layout,set) replace is subsumed by cross-pruning (same slot fully covered, layout ignored).
+					append_descriptor_state(entry.bind_point, entry.first_set, entry.SlotCount(), std::move(entry)); // RECORDER-UNIFY
+				}
+			} else if (record->kind == RecordKind::TrackPushDescriptorSetWithTemplate) { // RECORDER-REBIND
+				const auto* tmpl = static_cast<const PushDescriptorSetWithTemplateRecord*>(record->Payload());
+				if (tmpl->size != 0) {
+					EXIT_IF(tmpl->size > 32768); // RECORDER-REBIND
+					typename ReplayBindState::PushTemplate entry; // RECORDER-UNIFY (was BoundPushDescriptorSetWithTemplate)
+					// RECORDER-UNIFY: bind_point stays at the eGraphics default (record/API carry none; template encodes it) -- pruning bookkeeping only.
+					entry.update_template = tmpl->update_template;
+					entry.layout          = tmpl->layout;
+					entry.first_set       = tmpl->set; // RECORDER-UNIFY
+					entry.data.assign(tmpl->data, tmpl->data + tmpl->size);
+					// RECORDER-UNIFY: old same-(template,layout,set) replace subsumed by cross-pruning at the tracked bind point.
+					append_descriptor_state(entry.bind_point, entry.first_set, entry.SlotCount(), std::move(entry));
+				}
 			} else if (record->kind == RecordKind::Command) {
 				if (current == nullptr) {
 					current = acquire();
@@ -215,6 +557,20 @@ public:
 	static constexpr size_t RoundUp(size_t size) {
 		return (size + Alignment - 1) & ~(Alignment - 1);
 	}
+
+	// RECORDER-UNIFY MINOR(b): slop proof for the recording sites in
+	// commandRecorder.cpp. Each tracked call Reserves
+	// RoundUp(copied_bytes) + 512 and then writes, into the same chunk,
+	// one opaque RecordUnchecked (compile-time asserted <= 128 there)
+	// plus one Track* RecordSpecial entry. Asserting each track entry
+	// (Entry + payload, rounded) <= 512 - 128 = 384 makes opaque+track
+	// <= 512 by construction, so the track entry and its chunk-array
+	// copies provably stay in the chunk Reserve sized (no NextChunk
+	// split between copies and the track entry that points at them).
+	static_assert(((sizeof(Entry) + sizeof(BindDescriptorSetsRecord) + 15) & ~size_t{15}) <= 512 - 128); // RECORDER-UNIFY MINOR(b)
+	static_assert(((sizeof(Entry) + sizeof(PushConstantsRecord) + 15) & ~size_t{15}) <= 512 - 128); // RECORDER-UNIFY MINOR(b)
+	static_assert(((sizeof(Entry) + sizeof(PushDescriptorSetRecord) + 15) & ~size_t{15}) <= 512 - 128); // RECORDER-UNIFY MINOR(b)
+	static_assert(((sizeof(Entry) + sizeof(PushDescriptorSetWithTemplateRecord) + 15) & ~size_t{15}) <= 512 - 128); // RECORDER-UNIFY MINOR(b)
 
 private:
 	void* Allocate(size_t bytes) {

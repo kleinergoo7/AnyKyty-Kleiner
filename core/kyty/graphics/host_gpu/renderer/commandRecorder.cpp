@@ -97,6 +97,14 @@ thread_local uint64_t t_recorded_barriers = 0;
 std::mutex                          t_pin_mutex;
 std::unordered_map<VkPipeline, uint32_t> t_pinned_pipelines;
 
+// PIN-DESIGN: refcounts of descriptor sets bound into stream segments
+// whose ReplayBindState::Bind entry is still live. Separate leaf mutex
+// (same discipline as t_pin_mutex: map op only, never held across any
+// other lock/Vulkan call), so record-thread Pin/heap-query and
+// replay-thread Unpin cannot deadlock against each other or the heap.
+std::mutex                              t_descriptor_pin_mutex; // PIN-DESIGN
+std::unordered_map<VkDescriptorSet, uint32_t> t_pinned_descriptor_sets; // PIN-DESIGN
+
 } // namespace
 
 void PinStreamPipeline(vk::Pipeline pipeline) {
@@ -118,6 +126,30 @@ bool StreamPipelinePinned(vk::Pipeline pipeline) {
 	if (pipeline == nullptr) return false;
 	std::scoped_lock lock(t_pin_mutex);
 	return t_pinned_pipelines.contains(static_cast<VkPipeline>(pipeline));
+}
+
+// PIN-DESIGN: thread-safe (record thread pins/queries, replay thread
+// unpins at prune/evict/destruction). Null is a no-op both ways, so a
+// null single_set (updateAndBind of a failed alloc) stays symmetric.
+void PinStreamDescriptorSet(vk::DescriptorSet set) { // PIN-DESIGN
+	if (set == nullptr) return; // PIN-DESIGN
+	std::scoped_lock lock(t_descriptor_pin_mutex); // PIN-DESIGN
+	++t_pinned_descriptor_sets[static_cast<VkDescriptorSet>(set)]; // PIN-DESIGN
+}
+
+void UnpinStreamDescriptorSet(vk::DescriptorSet set) { // PIN-DESIGN
+	if (set == nullptr) return; // PIN-DESIGN
+	std::scoped_lock lock(t_descriptor_pin_mutex); // PIN-DESIGN
+	if (auto found = t_pinned_descriptor_sets.find(static_cast<VkDescriptorSet>(set));
+	    found != t_pinned_descriptor_sets.end() && --found->second == 0) {
+		t_pinned_descriptor_sets.erase(found); // PIN-DESIGN
+	}
+}
+
+bool StreamDescriptorSetPinned(vk::DescriptorSet set) { // PIN-DESIGN
+	if (set == nullptr) return false; // PIN-DESIGN
+	std::scoped_lock lock(t_descriptor_pin_mutex); // PIN-DESIGN
+	return t_pinned_descriptor_sets.contains(static_cast<VkDescriptorSet>(set)); // PIN-DESIGN
 }
 
 uint64_t CommandRecorder::RecordedBarriers() noexcept {
@@ -194,21 +226,38 @@ void CommandRecorder::bindDescriptorSets(vk::PipelineBindPoint bind_point,
 	if (m_stream == nullptr) {
 		m_direct.bindDescriptorSets(bind_point, layout, first_set, set_count, sets, dynamic_count,
 		                            dynamic_offsets);
-		return;
+		return; // PIN-DESIGN: direct mode takes no pins (rebind inert)
 	}
+	// PIN-DESIGN: pin-before-record (mirrors bindPipeline): one pin per
+	// set, released when the tracked Bind entry is pruned/evicted at
+	// replay. Recorder is no-throw here (-fno-exceptions; alloc failure
+	// is process-fatal), so no pin-leak window opens between pin and
+	// the track entry below.
+	if (sets != nullptr) { // PIN-DESIGN
+		for (uint32_t i = 0; i < set_count; ++i) PinStreamDescriptorSet(sets[i]); // PIN-DESIGN
+	} // PIN-DESIGN
 	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::DescriptorSet) * set_count) +
-	                  CommandStream::RoundUp(sizeof(uint32_t) * dynamic_count) + 128);
+	                  CommandStream::RoundUp(sizeof(uint32_t) * dynamic_count) + 512); // RECORDER-REBIND: slop covers opaque record + track entry in the same chunk as the copies below
 	const auto* sets_copy    = m_stream->CopyUnchecked(sets, set_count);
 	const auto* offsets_copy = m_stream->CopyUnchecked(dynamic_offsets, dynamic_count);
 	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		c.bindDescriptorSets(bind_point, layout, first_set, set_count, sets_copy, dynamic_count,
 		                     offsets_copy);
 	});
+	auto* tracked             = m_stream->RecordSpecial<CommandStream::BindDescriptorSetsRecord>( // RECORDER-REBIND
+	    CommandStream::RecordKind::TrackBindDescriptorSets); // RECORDER-REBIND
+	tracked->bind_point       = bind_point; // RECORDER-REBIND
+	tracked->layout           = layout; // RECORDER-REBIND
+	tracked->first_set        = first_set; // RECORDER-REBIND
+	tracked->set_count        = set_count; // RECORDER-REBIND
+	tracked->dynamic_count    = dynamic_count; // RECORDER-REBIND
+	tracked->sets             = sets_copy; // RECORDER-REBIND
+	tracked->dynamic_offsets  = offsets_copy; // RECORDER-REBIND
 }
 
 static const vk::WriteDescriptorSet* CopyDescriptorWrites(CommandStream& stream, uint32_t write_count,
                                                           const vk::WriteDescriptorSet* writes) {
-	size_t bytes = CommandStream::RoundUp(sizeof(vk::WriteDescriptorSet) * write_count) + 128;
+	size_t bytes = CommandStream::RoundUp(sizeof(vk::WriteDescriptorSet) * write_count) + 512; // RECORDER-REBIND: slop covers the opaque record + track entry in the same chunk as the copies below
 	for (uint32_t i = 0; i < write_count; i++) {
 		const auto& write = writes[i];
 		EXIT_IF(write.pNext != nullptr);
@@ -247,13 +296,21 @@ void CommandRecorder::updateAndBindDescriptorSet(vk::Device device, vk::Pipeline
 	if (m_stream == nullptr) {
 		device.updateDescriptorSets(write_count, writes, 0, nullptr);
 		m_direct.bindDescriptorSets(bind_point, layout, first_set, 1, &set, 0, nullptr);
-		return;
+		return; // PIN-DESIGN: direct mode takes no pins (rebind inert)
 	}
+	PinStreamDescriptorSet(set); // PIN-DESIGN: pin-before-record; released at prune/evict of the tracked Bind entry
 	const auto* writes_copy = CopyDescriptorWrites(*m_stream, write_count, writes);
 	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		device.updateDescriptorSets(write_count, writes_copy, 0, nullptr);
 		c.bindDescriptorSets(bind_point, layout, first_set, 1, &set, 0, nullptr);
 	});
+	auto* tracked            = m_stream->RecordSpecial<CommandStream::BindDescriptorSetsRecord>( // RECORDER-REBIND
+	    CommandStream::RecordKind::TrackBindDescriptorSets); // RECORDER-REBIND
+	tracked->bind_point      = bind_point; // RECORDER-REBIND
+	tracked->layout          = layout; // RECORDER-REBIND
+	tracked->first_set       = first_set; // RECORDER-REBIND
+	tracked->set_count       = 1; // RECORDER-REBIND
+	tracked->single_set      = set; // RECORDER-REBIND: by value; rebind re-emits the bind only (update already applied to the set by the opaque command above)
 }
 
 void CommandRecorder::updateWithTemplateAndBindDescriptorSet(vk::Device device,
@@ -264,14 +321,22 @@ void CommandRecorder::updateWithTemplateAndBindDescriptorSet(vk::Device device,
 	if (m_stream == nullptr) {
 		device.updateDescriptorSetWithTemplate(set, update_template, data);
 		m_direct.bindDescriptorSets(bind_point, layout, first_set, 1, &set, 0, nullptr);
-		return;
+		return; // PIN-DESIGN: direct mode takes no pins (rebind inert)
 	}
-	m_stream->Reserve(CommandStream::RoundUp(size) + 128);
+	PinStreamDescriptorSet(set); // PIN-DESIGN: pin-before-record; released at prune/evict of the tracked Bind entry
+	m_stream->Reserve(CommandStream::RoundUp(size) + 512); // RECORDER-UNIFY MINOR(a): was 128; slop must cover opaque record (<=128) + track entry (<=384, static_asserted in header) in the same chunk as data_copy
 	const void* data_copy = m_stream->CopyUnchecked(static_cast<const std::byte*>(data), size);
 	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		device.updateDescriptorSetWithTemplate(set, update_template, data_copy);
 		c.bindDescriptorSets(bind_point, layout, first_set, 1, &set, 0, nullptr);
 	});
+	auto* tracked            = m_stream->RecordSpecial<CommandStream::BindDescriptorSetsRecord>( // RECORDER-REBIND
+	    CommandStream::RecordKind::TrackBindDescriptorSets); // RECORDER-REBIND
+	tracked->bind_point      = bind_point; // RECORDER-REBIND
+	tracked->layout          = layout; // RECORDER-REBIND
+	tracked->first_set       = first_set; // RECORDER-REBIND
+	tracked->set_count       = 1; // RECORDER-REBIND
+	tracked->single_set      = set; // RECORDER-REBIND: by value; rebind re-emits the bind only (template update already applied to the set above)
 }
 
 void CommandRecorder::pushDescriptorSetKHR(vk::PipelineBindPoint bind_point,
@@ -282,10 +347,20 @@ void CommandRecorder::pushDescriptorSetKHR(vk::PipelineBindPoint bind_point,
 		m_direct.pushDescriptorSetKHR(bind_point, layout, set, write_count, writes);
 		return;
 	}
+	// PIN-DESIGN: NO pin here -- push writes carry no live VkDescriptorSet
+	// (writes[].dstSet is meaningless for push), so there is no handle a
+	// later rebind could emit; the tracked PushWrites entry owns copies.
 	const auto* writes_copy = CopyDescriptorWrites(*m_stream, write_count, writes);
 	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		c.pushDescriptorSetKHR(bind_point, layout, set, write_count, writes_copy);
 	});
+	auto* tracked         = m_stream->RecordSpecial<CommandStream::PushDescriptorSetRecord>( // RECORDER-REBIND
+	    CommandStream::RecordKind::TrackPushDescriptorSet); // RECORDER-REBIND
+	tracked->bind_point   = bind_point; // RECORDER-REBIND
+	tracked->layout       = layout; // RECORDER-REBIND
+	tracked->set          = set; // RECORDER-REBIND
+	tracked->write_count  = write_count; // RECORDER-REBIND
+	tracked->writes       = writes_copy; // RECORDER-REBIND: same chunk (CopyDescriptorWrites slop); Replay deep-copies
 }
 
 void CommandRecorder::pushDescriptorSetWithTemplateKHR(vk::DescriptorUpdateTemplate update_template,
@@ -295,11 +370,21 @@ void CommandRecorder::pushDescriptorSetWithTemplateKHR(vk::DescriptorUpdateTempl
 		m_direct.pushDescriptorSetWithTemplateKHR(update_template, layout, set, data);
 		return;
 	}
-	m_stream->Reserve(CommandStream::RoundUp(size) + 128);
+	// PIN-DESIGN: NO pin here -- push-with-template writes into the
+	// command buffer's implicit set; no VkDescriptorSet handle exists
+	// for a later rebind to emit (the tracked entry owns the data copy).
+	m_stream->Reserve(CommandStream::RoundUp(size) + 512); // RECORDER-REBIND: slop covers opaque record + track entry in the same chunk as data_copy
 	const void* data_copy = m_stream->CopyUnchecked(static_cast<const std::byte*>(data), size);
 	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		c.pushDescriptorSetWithTemplateKHR(update_template, layout, set, data_copy);
 	});
+	auto* tracked             = m_stream->RecordSpecial<CommandStream::PushDescriptorSetWithTemplateRecord>( // RECORDER-REBIND
+	    CommandStream::RecordKind::TrackPushDescriptorSetWithTemplate); // RECORDER-REBIND
+	tracked->update_template  = update_template; // RECORDER-REBIND
+	tracked->layout           = layout; // RECORDER-REBIND
+	tracked->set              = set; // RECORDER-REBIND
+	tracked->size             = size; // RECORDER-REBIND
+	tracked->data             = static_cast<const std::byte*>(data_copy); // RECORDER-REBIND
 }
 
 void CommandRecorder::pushConstants(vk::PipelineLayout layout, vk::ShaderStageFlags stages,
@@ -308,11 +393,18 @@ void CommandRecorder::pushConstants(vk::PipelineLayout layout, vk::ShaderStageFl
 		m_direct.pushConstants(layout, stages, offset, size, values);
 		return;
 	}
-	m_stream->Reserve(CommandStream::RoundUp(size) + 128);
+	m_stream->Reserve(CommandStream::RoundUp(size) + 512); // RECORDER-REBIND: slop covers opaque record + track entry in the same chunk as values_copy
 	const auto* values_copy = m_stream->CopyUnchecked(static_cast<const std::byte*>(values), size);
 	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		c.pushConstants(layout, stages, offset, size, values_copy);
 	});
+	auto* tracked         = m_stream->RecordSpecial<CommandStream::PushConstantsRecord>( // RECORDER-REBIND
+	    CommandStream::RecordKind::TrackPushConstants); // RECORDER-REBIND
+	tracked->layout       = layout; // RECORDER-REBIND
+	tracked->stages       = stages; // RECORDER-REBIND
+	tracked->offset       = offset; // RECORDER-REBIND
+	tracked->size         = size; // RECORDER-REBIND
+	tracked->values       = values_copy; // RECORDER-REBIND: same chunk; Replay copies the bytes
 }
 
 void CommandRecorder::beginRendering(const vk::RenderingInfo& rendering) const {

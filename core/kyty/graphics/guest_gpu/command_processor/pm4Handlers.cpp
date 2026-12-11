@@ -1513,6 +1513,18 @@ static uint32_t CpOpWaitRegMemSized(CommandProcessor& cp, uint32_t cmd_id, const
 
 	constexpr auto address_align_mask = (sizeof(T) == sizeof(uint32_t) ? 0x3u : 0x7u);
 	auto  ctrl = buffer[0];
+	// CP-WAITFIX (decode audit, no layout change): buffer[1]=addr lo,
+	// buffer[2]=addr hi as the 18-bit hardware field (bits [17:0]); the guest
+	// builder emits hi as a full dword (Command/Memory.cpp WriteWait:
+	// wait[3] = addr>>32, addr checked <2^48 so hi <2^16) and PatchAddress
+	// writes (hi & 0x3ffff) preserving only template bits [31:18]
+	// (Patch/WaitRegMem.cpp). &0x3ffff therefore cannot truncate a legit hi
+	// (0x10 passes through) and strips any patched-in template junk above
+	// bit 17 -- keep it. RELEASE_MEM decodes hi unmasked (full dword,
+	// CpOpReleaseMem above) and MEM_SEMAPHORE masks identically; all share
+	// the lo-then-hi dword layout. The 6803 fault hi=1 vs slot hi=0x10 was
+	// in the packet itself, not this mask; SampleWait now refuses to deref
+	// the resulting unmapped VA instead of crashing (graphicsRun.cpp).
 	auto* addr = reinterpret_cast<const T*>((buffer[1] & ~address_align_mask) |
 	                                        (static_cast<uint64_t>(buffer[2] & 0x3ffffu) << 32u));
 	auto  ref  = CpOpWaitRegMemReadValue<T>(buffer + 3u);

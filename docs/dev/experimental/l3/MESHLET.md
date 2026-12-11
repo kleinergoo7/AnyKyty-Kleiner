@@ -325,7 +325,7 @@ Buckets (exactly one per draw, precedence order):
 | Bucket | Condition | Module called? |
 |---|---|---|
 | `guest-mesh-task` (2) | `mesh_task` | No — indirect task records are draw args, not meshlet headers |
-| `guest-mesh-as-compute` (0) | `mesh_as_compute` (Polaris fallback) | No — §3 audit: full transform/cull program, records manufactured by the recompiled body |
+| `guest-mesh-as-compute` (0) | `mesh_as_compute` (Polaris fallback) | Probe only (MESH-ACT): structural test + `ValidateMeshletDesc` run for honest log verdicts (`candidate=1 module_reject=unproven-count-source`); bucket stays 0 — §3 audit: full transform/cull program, records manufactured by the recompiled body, no native payload format |
 | `no-structural-candidate` (3) | native non-task mesh failing the metadata candidate test below | No |
 | `module-reject` (32+`MeshletReject`) | candidate passed; `ValidateMeshletDesc` verdict, bucketed per `MeshletRejectName` | Yes — validate only, never record |
 | `module-accepted-shadow` (50) | candidate passed and module returned `None` | Yes — still shadow; guest dispatch runs unchanged |
@@ -403,7 +403,10 @@ KYTY_MESHLET_SHADOW=1 <run> 2>&1 | grep meshlet-shadow
 ```
 
 Expected on Polaris/GFX8 (no HW mesh): every line `route=mesh-as-compute
-bucket=guest-mesh-as-compute candidate=0 module_reject=none`, or
+bucket=guest-mesh-as-compute` with `candidate=1 module_reject=unproven-count-source`
+for structurally-passing draws (MESH-ACT probe; filter census on
+`bucket`/`route`, not `candidate`), `candidate=0 module_reject=none` for
+structurally-failing draws, or
 `route=mesh-task bucket=guest-mesh-task` for task draws reaching the hook
 (note: task draws on the fallback route are then skipped by the existing
 `!mesh_task` readiness gate — classification precedes that skip and does

@@ -3692,7 +3692,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			// (native mesh without >=3 distinct aligned bound buffers),
 			// 32+reject=module verdict per MeshletReject, 50=module
 			// accepted a candidate (still shadow: guest dispatch below
-			// runs unchanged). Index 1 intentionally unused.
+			// runs unchanged). Index 1 intentionally unused. MESH-ACT:
+			// bucket 0 now also carries the probe verdict in the log line
+			// (candidate/module_reject fields); its counter is unchanged.
 			static std::atomic<uint64_t> meshlet_shadow_total {0};
 			static std::atomic<uint64_t> meshlet_shadow_buckets[64] {};
 			static const PreparedBindings meshlet_shadow_empty_stage {};
@@ -3706,17 +3708,28 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			uint32_t      bucket        = 0;
 			if (mesh_task) {
 				bucket = 2;
-			} else if (mesh_as_compute) {
-				bucket = 0;
 			} else {
-				// Native (non-task) mesh only: a candidate needs, from
-				// metadata alone, >=3 distinct 4-aligned bound buffers of
-				// >=16 B with host handles present and subgroup 64. Role
-				// assignment / probe constants below exist solely to let
-				// ValidateMeshletDesc reach its provenance check
-				// (count_source=Unknown must reject before any
-				// capacity/overlap semantics); they assert NOTHING about
-				// guest buffer contents or the native payload format.
+				// MESH-ACT: a candidate needs, from metadata alone, >=3
+				// distinct 4-aligned bound buffers of >=16 B with host
+				// handles present and subgroup 64. Role assignment / probe
+				// constants below exist solely to let ValidateMeshletDesc
+				// reach its provenance check (count_source=Unknown must
+				// reject before any capacity/overlap semantics); they
+				// assert NOTHING about guest buffer contents or the native
+				// payload format. MESH-ACT wiring change: the structural
+				// probe now also runs on the mesh-as-compute route (bucket
+				// stays 0). Previously that route short-circuited with
+				// candidate=0/module_reject=none -- a vacuous default, since
+				// on Polaris mesh_as_compute is the only mesh route that
+				// occurs and the probe was unreachable. Now candidate=1 on
+				// this route means only "the structural probe reached the
+				// module"; the expected verdict is
+				// module_reject=unproven-count-source (provenance gate in
+				// ValidateMeshletDesc, checked after the stride/corners/
+				// subgroup probe constants pass), never acceptance. No
+				// decode is recorded or compared: guest shaders are full
+				// transform/cull programs (MESHLET.md SS3/SS8.4), so format
+				// match remains unproven and this is not activation.
 				const bool have_handles = mesh_stage->buffers.size() >= 3 &&
 				                          mesh_stage->buffers[0].buffer != nullptr &&
 				                          mesh_stage->buffers[1].buffer != nullptr &&
@@ -3734,9 +3747,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				                              (mesh_sources[1].size & 3u) == 0 &&
 				                              (mesh_sources[2].size & 3u) == 0;
 				candidate = have_handles && distinct_aligned && mesh.host_subgroup_size == 64u;
-				if (!candidate) {
-					bucket = 3;
-				} else {
+				if (candidate) {
 					MeshletDesc desc {};
 					desc.header_buffer           = static_cast<VkBuffer>(mesh_stage->buffers[0].buffer);
 					desc.header_capacity_words   = static_cast<uint32_t>(mesh_sources[0].size / sizeof(uint32_t));
@@ -3756,9 +3767,15 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 					desc.count_source            = MeshletCountSource::Unknown;
 					desc.subgroup_size           = 64;
 					module_reject                = ValidateMeshletDesc(desc);
-					bucket                       = module_reject == MeshletReject::None
-					                                   ? 50u
-					                                   : 32u + static_cast<uint32_t>(module_reject);
+				}
+				if (mesh_as_compute) {
+					bucket = 0;
+				} else if (!candidate) {
+					bucket = 3;
+				} else {
+					bucket = module_reject == MeshletReject::None
+					             ? 50u
+					             : 32u + static_cast<uint32_t>(module_reject);
 				}
 			}
 			const uint64_t bucket_n = meshlet_shadow_buckets[bucket].fetch_add(1, std::memory_order_relaxed) + 1;

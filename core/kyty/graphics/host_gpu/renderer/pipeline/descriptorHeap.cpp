@@ -6,6 +6,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h" // PIN-DESIGN: PinStreamDescriptorSet registry
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeapSlots.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -125,6 +126,55 @@ uint64_t DescriptorHeap::LayoutSignature(vk::DescriptorSetLayout layout) {
 	return found != g_layout_signatures.end() ? found->second : 0u;
 }
 
+// PIN-DESIGN: heap-side aliases onto the recorder's global pin registry
+// (single refcount per set shared with PinStreamDescriptorSet callers;
+// the registry mutex is a leaf -- see commandRecorder.cpp -- so these
+// are safe from both the record thread (pin/query) and any future
+// replay-thread caller, and never nest inside another heap lock).
+void DescriptorHeap::PinDescriptorSet(vk::DescriptorSet set) { // PIN-DESIGN
+	PinStreamDescriptorSet(set); // PIN-DESIGN
+}
+
+void DescriptorHeap::UnpinDescriptorSet(vk::DescriptorSet set) { // PIN-DESIGN
+	UnpinStreamDescriptorSet(set); // PIN-DESIGN
+}
+
+bool DescriptorHeap::DescriptorSetPinned(vk::DescriptorSet set) const { // PIN-DESIGN
+	return StreamDescriptorSetPinned(set); // PIN-DESIGN
+}
+
+void DescriptorHeap::TrackPoolSet(vk::DescriptorPool pool, vk::DescriptorSet set) { // PIN-DESIGN
+	if (pool == nullptr || set == nullptr) return; // PIN-DESIGN
+	m_pool_sets[pool].push_back(set); // PIN-DESIGN
+}
+
+void DescriptorHeap::ForgetPoolSets(vk::DescriptorPool pool) { // PIN-DESIGN
+	m_pool_sets.erase(pool); // PIN-DESIGN
+}
+
+bool DescriptorHeap::PoolHasPinnedSets(vk::DescriptorPool pool) { // PIN-DESIGN
+	const auto found = m_pool_sets.find(pool); // PIN-DESIGN
+	if (found == m_pool_sets.end()) return false; // PIN-DESIGN
+	return std::ranges::any_of(found->second, [](vk::DescriptorSet set) { // PIN-DESIGN
+		return StreamDescriptorSetPinned(set); // PIN-DESIGN: leaf query, lock released before any reset/destroy below
+	}); // PIN-DESIGN
+}
+
+void DescriptorHeap::FlushDeferredPersistentReleases() { // PIN-DESIGN
+	if (m_deferred_persistent_releases.empty()) return; // PIN-DESIGN
+	for (auto it = m_deferred_persistent_releases.begin(); it != m_deferred_persistent_releases.end();) { // PIN-DESIGN
+		if (DescriptorSetPinned(*it)) { // PIN-DESIGN: still emitted by a future rebind; keep pool alive
+			++it; // PIN-DESIGN
+			continue; // PIN-DESIGN
+		} // PIN-DESIGN
+		if (const auto found = m_persistent_pools.find(*it); found != m_persistent_pools.end()) { // PIN-DESIGN
+			MemoryTelemetry::Destroy(m_graphics.device, found->second); // PIN-DESIGN
+			m_persistent_pools.erase(found); // PIN-DESIGN
+		} // PIN-DESIGN
+		it = m_deferred_persistent_releases.erase(it); // PIN-DESIGN
+	} // PIN-DESIGN
+}
+
 DescriptorHeap::DescriptorHeap(GraphicContext& graphics, MasterSemaphore& master_semaphore)
     : m_graphics(graphics), m_master_semaphore(master_semaphore) {
 	CreateDescriptorPoolOrExit(DescriptorPoolSizes);
@@ -220,9 +270,15 @@ vk::Result DescriptorHeap::NextRuntimeTablePool(uint32_t descriptors) {
 	if (!m_table_pending.empty() && !m_master_semaphore.IsFree(m_table_pending.front().second)) {
 		m_master_semaphore.Refresh();
 	}
-	while (!m_table_pending.empty() && m_master_semaphore.IsFree(m_table_pending.front().second)) {
+	// PIN-DESIGN: a free-by-tick pool with a pinned set is neither reset
+	// nor destroyed (its sets may be re-emitted by a later rebind); it
+	// stays pending for a later call. FIFO front only -- pins are bounded
+	// (tracked entries capped), so the front unpins and the queue drains.
+	while (!m_table_pending.empty() && m_master_semaphore.IsFree(m_table_pending.front().second) &&
+	       !PoolHasPinnedSets(m_table_pending.front().first.pool)) { // PIN-DESIGN
 		const auto pool = m_table_pending.front().first;
 		m_table_pending.pop_front();
+		ForgetPoolSets(pool.pool); // PIN-DESIGN: unpinned here, handles die with reset/destroy below
 		if (m_table_spare.size() < SpareTablePools) {
 			EXIT_IF(m_graphics.device.resetDescriptorPool(pool.pool, {}) != vk::Result::eSuccess);
 			m_table_spare.push_back(pool);
@@ -285,6 +341,7 @@ vk::DescriptorSet DescriptorHeap::CommitRuntimeTable(uint32_t descriptors, bool 
 	}
 	m_table_free -= descriptors;
 	--m_table_free_sets;
+	TrackPoolSet(m_table_pool.pool, set); // PIN-DESIGN: table-pool reset/destroy guards consult this
 	return set;
 }
 
@@ -338,6 +395,8 @@ DescriptorHeap::~DescriptorHeap() {
 	m_graphics.runtime_table_limit  = 0;
 	ShaderRecompiler::IR::SetRuntimeImageTableLimit(0);
 	MemoryTelemetry::Destroy(m_graphics.device, m_current_pool.pool);
+	// PIN-DESIGN: teardown only -- deferred persistent pools are still in
+	// m_persistent_pools and die here; pin guards above are runtime paths.
 	for (const auto& [set, pool]: m_persistent_pools) {
 		MemoryTelemetry::Destroy(m_graphics.device, pool);
 	}
@@ -390,6 +449,7 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 	auto reusable = m_pending_pools.end();
 	for (auto it = m_pending_pools.begin(); it != m_pending_pools.end(); ++it) {
 		if (!DescriptorHeapPolicy::Reusable(true, it->second, ticks)) break;
+		if (PoolHasPinnedSets(it->first.pool)) continue; // PIN-DESIGN: pinned pool is not reusable; keep scanning (tick order still breaks above). No reusable pool -> new-pool/one-shot path below grows instead of blocking.
 		if (Holds(it->first.sizes, needs)) {
 			reusable = it;
 			break;
@@ -399,6 +459,7 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 	if (reusable != m_pending_pools.end()) {
 		auto pool = std::move(reusable->first);
 		m_pending_pools.erase(reusable);
+		ForgetPoolSets(pool.pool); // PIN-DESIGN: unpinned (checked above), handles die at reset
 		EXIT_IF(m_graphics.device.resetDescriptorPool(pool.pool, {}) != vk::Result::eSuccess);
 		UsePool(std::move(pool), DescriptorHeapCount);
 	} else {
@@ -497,16 +558,24 @@ vk::DescriptorSet DescriptorHeap::CommitPersistent(vk::DescriptorSetLayout layou
 	return set;
 }
 
-void DescriptorHeap::ReleasePersistent(vk::DescriptorSet set) {
-	if (set) {
-		const auto pool = m_persistent_pools.find(set);
-		EXIT_IF(pool == m_persistent_pools.end());
-		MemoryTelemetry::Destroy(m_graphics.device, pool->second);
-		m_persistent_pools.erase(pool);
-	}
+void DescriptorHeap::ReleasePersistent(vk::DescriptorSet set) { // PIN-DESIGN: deferred while pinned
+	if (!set) return; // PIN-DESIGN
+	FlushDeferredPersistentReleases(); // PIN-DESIGN: retry earlier deferrals (pins may have dropped)
+	if (DescriptorSetPinned(set)) { // PIN-DESIGN: a tracked rebind may still emit this set
+		if (std::ranges::find(m_deferred_persistent_releases, set) == m_deferred_persistent_releases.end()) {
+			m_deferred_persistent_releases.push_back(set); // PIN-DESIGN: queue once; pool+set stay alive in m_persistent_pools
+		} // PIN-DESIGN
+		return; // PIN-DESIGN: caller may drop its ring/slot reference; the deferred queue now owns the release
+	} // PIN-DESIGN
+	const auto pool = m_persistent_pools.find(set);
+	if (pool == m_persistent_pools.end()) return; // PIN-REVIEW MINOR-1: already flushed by a deferred release above (double-call safe)
+	EXIT_IF(pool == m_persistent_pools.end());
+	MemoryTelemetry::Destroy(m_graphics.device, pool->second);
+	m_persistent_pools.erase(pool);
 }
 
 void DescriptorHeap::TrimCompletedPools() {
+	FlushDeferredPersistentReleases(); // PIN-DESIGN: per-frame GC retry point for deferred releases
 	++m_trims;
 	if (m_pending_pools.size() <= SparePools && m_one_shot_pools.empty()) {
 		return;
@@ -514,8 +583,11 @@ void DescriptorHeap::TrimCompletedPools() {
 	m_master_semaphore.Refresh();
 	(void)ReclaimCompletedOneShotPools();
 	while (m_pending_pools.size() > SparePools && m_master_semaphore.IsFree(m_pending_pools[SparePools].second) &&
-	       m_trims - m_pending_pools.front().first.retired_trim > SpareIdleTrims) {
-		MemoryTelemetry::Destroy(m_graphics.device, m_pending_pools.front().first.pool);
+	       m_trims - m_pending_pools.front().first.retired_trim > SpareIdleTrims &&
+	       !PoolHasPinnedSets(m_pending_pools.front().first.pool)) { // PIN-DESIGN: pinned front pool is retained (spare target deferred, bounded by pin lifetime)
+		const auto pool = m_pending_pools.front().first.pool; // PIN-DESIGN
+		MemoryTelemetry::Destroy(m_graphics.device, pool);
+		ForgetPoolSets(pool); // PIN-DESIGN
 		m_pending_pools.pop_front();
 	}
 }
@@ -552,9 +624,11 @@ void DescriptorHeap::RetireCurrentPool() {
 
 size_t DescriptorHeap::ReclaimCompletedOneShotPools() {
 	size_t reclaimed = 0;
-	while (!m_one_shot_pools.empty() && m_master_semaphore.IsFree(m_one_shot_pools.front().second)) {
+	while (!m_one_shot_pools.empty() && m_master_semaphore.IsFree(m_one_shot_pools.front().second) &&
+	       !PoolHasPinnedSets(m_one_shot_pools.front().first.pool)) { // PIN-DESIGN: pinned one-shot pool retained until unpin
 		const auto& pool = m_one_shot_pools.front().first;
 		MemoryTelemetry::Destroy(m_graphics.device, pool.pool);
+		ForgetPoolSets(pool.pool); // PIN-DESIGN
 		m_one_shot_sampled_images -= pool.sampled_images;
 		m_one_shot_pools.pop_front();
 		++reclaimed;
@@ -578,21 +652,36 @@ uint64_t DescriptorHeap::PendingOneShotSampledImagesUnderPressure() {
 }
 
 size_t DescriptorHeap::ReclaimCompletedPools() {
+	FlushDeferredPersistentReleases(); // PIN-DESIGN: pressure-path retry point for deferred releases
 	m_master_semaphore.Refresh();
 	size_t reclaimed = ReclaimCompletedOneShotPools();
-	while (!m_pending_pools.empty() && m_master_semaphore.IsFree(m_pending_pools.front().second)) {
-		MemoryTelemetry::Destroy(m_graphics.device, m_pending_pools.front().first.pool);
+	while (!m_pending_pools.empty() && m_master_semaphore.IsFree(m_pending_pools.front().second) &&
+	       !PoolHasPinnedSets(m_pending_pools.front().first.pool)) { // PIN-DESIGN: pinned pool retained; callers grow/one-shot instead (see Commit)
+		const auto pool = m_pending_pools.front().first.pool; // PIN-DESIGN
+		MemoryTelemetry::Destroy(m_graphics.device, pool);
+		ForgetPoolSets(pool); // PIN-DESIGN
 		m_pending_pools.pop_front();
 		++reclaimed;
 	}
-	while (!m_table_pending.empty() && m_master_semaphore.IsFree(m_table_pending.front().second)) {
-		MemoryTelemetry::Destroy(m_graphics.device, m_table_pending.front().first.pool);
+	while (!m_table_pending.empty() && m_master_semaphore.IsFree(m_table_pending.front().second) &&
+	       !PoolHasPinnedSets(m_table_pending.front().first.pool)) { // PIN-DESIGN: pinned table pool retained
+		const auto pool = m_table_pending.front().first.pool; // PIN-DESIGN
+		MemoryTelemetry::Destroy(m_graphics.device, pool);
+		ForgetPoolSets(pool); // PIN-DESIGN
 		m_table_pending.pop_front();
 		++reclaimed;
 	}
-	for (const auto& pool: m_table_spare) MemoryTelemetry::Destroy(m_graphics.device, pool.pool);
-	reclaimed += m_table_spare.size();
-	m_table_spare.clear();
+	for (auto it = m_table_spare.begin(); it != m_table_spare.end();) { // PIN-DESIGN: spare pools were reset unpinned, but re-check before destroy
+		if (PoolHasPinnedSets(it->pool)) { // PIN-DESIGN
+			++it; // PIN-DESIGN
+			continue; // PIN-DESIGN
+		} // PIN-DESIGN
+		const auto pool = it->pool; // PIN-DESIGN
+		MemoryTelemetry::Destroy(m_graphics.device, pool);
+		ForgetPoolSets(pool); // PIN-DESIGN
+		it = m_table_spare.erase(it);
+		++reclaimed;
+	}
 	return reclaimed;
 }
 
@@ -684,6 +773,7 @@ bool DescriptorHeap::Allocate(vk::DescriptorSetLayout layout, Batch& batch) {
 	for (const auto& needed: needs) {
 		FindSize(m_free, needed.type)->descriptorCount -= needed.descriptorCount * count;
 	}
+	for (uint32_t i = 0; i < count; ++i) TrackPoolSet(m_current_pool.pool, batch.sets[i]); // PIN-DESIGN: whole batch belongs to the current pool (pressure-fallback sets above returned early, tracked as one-shot)
 	batch.size = count;
 	return true;
 }
@@ -753,6 +843,7 @@ DescriptorHeap::OneShotAllocation DescriptorHeap::TryAllocateOneShot(
 	const auto sampled_images = sampled != sizes.end() ? sampled->descriptorCount : 0;
 	m_one_shot_pools.emplace_back(OneShotPool {pool, sampled_images}, m_master_semaphore.CurrentTick());
 	m_one_shot_sampled_images += sampled_images;
+	TrackPoolSet(pool, set); // PIN-DESIGN: one-shot reclaim guards consult this
 	return {set, result, nullptr};
 }
 

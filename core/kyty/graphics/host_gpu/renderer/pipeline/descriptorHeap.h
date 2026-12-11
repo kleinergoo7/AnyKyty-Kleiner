@@ -28,6 +28,15 @@ public:
 	[[nodiscard]] uint64_t          RuntimeTablePoolGeneration() const { return m_table_generation; }
 	[[nodiscard]] uint64_t          LayoutDescriptors(vk::DescriptorSetLayout layout);
 	void ReleasePersistent(vk::DescriptorSet set);
+	// PIN-DESIGN: heap-side pin API onto the commandRecorder registry
+	// (PinStreamDescriptorSet etc. -- one shared refcount per set; the
+	// recorder cannot reach this instance, see commandRecorder.h).
+	// Thread-safe: taken on the record thread, released on the replay
+	// thread. While a set is pinned, no pool holding it is reset/
+	// destroyed and ReleasePersistent defers the destroy (see .cpp).
+	void PinDescriptorSet(vk::DescriptorSet set); // PIN-DESIGN
+	void UnpinDescriptorSet(vk::DescriptorSet set); // PIN-DESIGN
+	[[nodiscard]] bool DescriptorSetPinned(vk::DescriptorSet set) const; // PIN-DESIGN
 	void TrimCompletedPools();
 	[[nodiscard]] uint64_t PendingOneShotSampledImagesUnderPressure();
 
@@ -87,6 +96,14 @@ private:
 	[[nodiscard]] size_t ReclaimOneShotUnderPressure();
 	void CreateRuntimeTableLayout();
 	[[nodiscard]] vk::Result NextRuntimeTablePool(uint32_t descriptors);
+	// PIN-DESIGN: pool->sets ownership for non-persistent pools (transient
+	// batch, one-shot, runtime-table), recorded at allocation so reclaim
+	// paths can defer reset/destroy of a pool with any pinned set.
+	// Persistent sets need no entry here (m_persistent_pools is the map).
+	void TrackPoolSet(vk::DescriptorPool pool, vk::DescriptorSet set); // PIN-DESIGN
+	void ForgetPoolSets(vk::DescriptorPool pool); // PIN-DESIGN: at reset/destroy only
+	[[nodiscard]] bool PoolHasPinnedSets(vk::DescriptorPool pool); // PIN-DESIGN
+	void FlushDeferredPersistentReleases(); // PIN-DESIGN: destroy deferred releases whose pins dropped
 
 	struct TablePool {
 		vk::DescriptorPool pool        = nullptr;
@@ -104,6 +121,14 @@ private:
 	bool                                               m_one_shot_pressure = false;
 	uint64_t                                           m_trims = 0;
 	std::unordered_map<vk::DescriptorSet, vk::DescriptorPool> m_persistent_pools;
+	// PIN-DESIGN: sets allocated from each non-persistent pool above;
+	// entries removed only when the pool is reset/destroyed (guarded to
+	// have no pinned sets then, so no stale handle can alias a later pin).
+	std::unordered_map<vk::DescriptorPool, std::vector<vk::DescriptorSet>> m_pool_sets; // PIN-DESIGN
+	// PIN-DESIGN: persistent sets whose ReleasePersistent arrived while
+	// pinned; the pool stays in m_persistent_pools (alive, contents
+	// intact for a later rebind) until FlushDeferredPersistentReleases.
+	std::vector<vk::DescriptorSet> m_deferred_persistent_releases; // PIN-DESIGN
 	std::unordered_map<vk::DescriptorSetLayout, Batch> m_sets;
 	std::unordered_map<vk::DescriptorSetLayout, std::vector<vk::DescriptorPoolSize>> m_layout_sizes;
 	TablePool                                          m_table_pool;

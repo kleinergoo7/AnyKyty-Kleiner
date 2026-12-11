@@ -2110,7 +2110,9 @@ struct BuilderTraceWalk {
         const std::uint64_t key = ((address >> 2u) * 0x9e3779b97f4a7c15ull) ^ dwords;
         if (!visited.insert(key).second) return {};
         const std::uint64_t bytes = static_cast<std::uint64_t>(dwords) * sizeof(std::uint32_t);
-        if (!Libs::LibKernel::Memory::IsFullyMapped(address, static_cast<std::size_t>(bytes))) return {};
+        // SHIM-WALK: IsFullyMapped proves a guest mapping, not host readability (6803 ACCERR class)
+        if (!Libs::LibKernel::Memory::IsFullyMapped(address, static_cast<std::size_t>(bytes)) ||
+            Libs::LibKernel::Memory::MayFaultOnGpuRead(address, bytes)) return {};
         return {reinterpret_cast<const std::uint32_t*>(address), dwords};
     }
 
@@ -2336,7 +2338,9 @@ struct BuilderTraceWalk {
                             const std::uint32_t needed = interleaved ? count * 2u : count;
                             if (address == 0 || needed > budget ||
                                 !Libs::LibKernel::Memory::IsFullyMapped(
-                                    address, static_cast<std::size_t>(needed) * sizeof(std::uint32_t))) {
+                                    address, static_cast<std::size_t>(needed) * sizeof(std::uint32_t)) ||
+                                Libs::LibKernel::Memory::MayFaultOnGpuRead(  // SHIM-WALK: see ResolveIndirect
+                                    address, static_cast<std::uint64_t>(needed) * sizeof(std::uint32_t))) {
                                 stopped = true;  // TOKEN-FIX6
                             } else {
                                 budget -= needed;
@@ -2518,6 +2522,14 @@ namespace {
 //     such templates exist and observed-ring repeats are the only
 //     expected hit signal this phase. The recorder's MatchNodes scan is
 //     retained (per-segment cost, expected miss) for that future case.
+//     RG-ACT: the walk above already captures everything pinning needs
+//     per step (guest_shader_addr/guest_shader2_addr from the tracked
+//     PGM writes, dims/counts, queue) -- no walk change. The recorder
+//     itself now registers a bounded pinned catalog entry on a
+//     sequence's first exact observed repeat and reports later exact
+//     repeats as pinned-catalog hits (reason=pinned-catalog-hit,
+//     catalog= counter). Still record+log only: this seam's submit
+//     always proceeds unchanged, suppressed stays 0.
 //   * guest_pc: compute packets resolve via CaptureBuilderOrigin (exact
 //     address+count+words), draws via CaptureDrawOrigin; 0 = no match.
 //   * flags are PM4-derived synthetic bits defined below (the breadcrumb
@@ -2607,7 +2619,9 @@ struct RenderGraphWalk {
         const std::uint64_t key = ((address >> 2u) * 0x9e3779b97f4a7c15ull) ^ dwords;
         if (!visited.insert(key).second) return {};
         const std::uint64_t bytes = static_cast<std::uint64_t>(dwords) * sizeof(std::uint32_t);
-        if (!Libs::LibKernel::Memory::IsFullyMapped(address, static_cast<std::size_t>(bytes))) return {};
+        // SHIM-WALK: IsFullyMapped proves a guest mapping, not host readability (6803 ACCERR class)
+        if (!Libs::LibKernel::Memory::IsFullyMapped(address, static_cast<std::size_t>(bytes)) ||
+            Libs::LibKernel::Memory::MayFaultOnGpuRead(address, bytes)) return {};
         return {reinterpret_cast<const std::uint32_t*>(address), dwords};
     }
 

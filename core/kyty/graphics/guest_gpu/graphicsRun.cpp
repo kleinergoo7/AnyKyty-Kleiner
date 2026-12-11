@@ -156,6 +156,24 @@ static void CopyFromGuest(void* destination, const volatile void* source, size_t
 	}
 }
 
+// CP-GUARD2: always-on count of direct guest-VA dereferences refused by the
+// residual CP-WAITFIX-family guards below (range not Valid / not fully mapped /
+// may-fault-on-GPU-read). Kept distinct from g_label_samplewait_unreadable
+// (SampleWait only); folded into the LogLabelSummary execseq summary line.
+// Throttled LOGF (first 16) gives the site/address without a log storm on
+// poll/suspend retries.
+std::atomic<uint64_t> g_guest_deref_unreadable {0};
+
+static void NoteGuestDerefUnreadable(const char* site, uint64_t address, uint64_t size) {
+	const auto total = g_guest_deref_unreadable.fetch_add(1, std::memory_order_relaxed) + 1;
+	static std::atomic<uint64_t> logged {0};
+	if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+		LOGF("CP-GUARD2: %s unreadable guest range addr=0x%016" PRIx64 " size=%" PRIu64
+		     " total=%" PRIu64 " (not dereferenced)\n",
+		     site, address, size, total);
+	}
+}
+
 namespace {
 constexpr size_t SubmitScanEnds = static_cast<size_t>(SubmitScanEnd::Error) + 1;
 }
@@ -684,6 +702,18 @@ void GuestGpu::ReadDecisionMemory(const volatile void* address, void* value, siz
 		ExecuteSync([this, begin, size] { SettlePendingLabels(m_renderer.GetCommandScheduler(), begin, size); });
 	}
 #endif
+	// CP-GUARD2: the known-covering pending-write path above reads host-owned
+	// bytes and stays safe; this direct guest-VA copy was unguarded. The only
+	// caller (SetPredication op1, pm4Handlers decodes the address unchecked)
+	// zero-initializes its 256-byte results, so a refused read zero-fills
+	// here: ready_bit absent at db0 -- wait_op==0 suspends in the caller,
+	// wait_op!=0 proceeds with m_predicate_skip=false. Never deref.
+	if (!GuestRange {begin, size}.Valid() || !LibKernel::Memory::IsFullyMapped(begin, size) ||
+	    LibKernel::Memory::MayFaultOnGpuRead(begin, size)) {
+		NoteGuestDerefUnreadable("GuestGpu::ReadDecisionMemory", begin, size);
+		std::memset(value, 0, size);
+		return;
+	}
 	CopyFromGuest(value, address, size);
 }
 
@@ -1265,12 +1295,21 @@ void CommandProcessor::EmitHostCommand(Common::UniqueFunction<void>&& command, s
 void CommandProcessor::ReadDecisionMemory(const volatile void* address, void* value,
                                           size_t size) {
 	if (m_pipeline != nullptr) {
-		m_pipeline->ReadDecisionMemory(address, value, size);
+		m_pipeline->ReadDecisionMemory(address, value, size); // CP-GUARD2: guarded in GuestGpu::
 		return;
 	}
 #if defined(ANYPS5_KYTY)
 	SettlePendingLabels(GetScheduler(), reinterpret_cast<uint64_t>(address), size);
 #endif
+	// CP-GUARD2: non-pipelined settle path -- same guard/failure semantics as
+	// GuestGpu::ReadDecisionMemory (zero-fill, never deref an unmapped VA).
+	const auto begin = reinterpret_cast<uint64_t>(address);
+	if (!GuestRange {begin, size}.Valid() || !LibKernel::Memory::IsFullyMapped(begin, size) ||
+	    LibKernel::Memory::MayFaultOnGpuRead(begin, size)) {
+		NoteGuestDerefUnreadable("CommandProcessor::ReadDecisionMemory", begin, size);
+		std::memset(value, 0, size);
+		return;
+	}
 	CopyFromGuest(value, address, size);
 }
 
@@ -1665,6 +1704,7 @@ enum class LabelTraceKind : uint32_t {
 	ExecSeqChecked        = 11, // value_ok
 	ExecSeqCheckedLegacy  = 12, // unchecked_legacy (verify off)
 	ExecSeqCheckedUnread  = 13, // unreadable_fallthrough (LABEL-FIX2 MAJOR-1)
+	SampleWaitUnread      = 14, // sample_unreadable (CP-WAITFIX)
 };
 
 uint32_t LabelTraceKindId(std::string_view event, std::string_view source) {
@@ -1679,6 +1719,7 @@ uint32_t LabelTraceKindId(std::string_view event, std::string_view source) {
 	if (event == "wait_pass" && source == "writer_known") return static_cast<uint32_t>(LabelTraceKind::WaitPassWriter);
 	if (event == "execseq_blocked" && source == "exec-seq") return static_cast<uint32_t>(LabelTraceKind::ExecSeqBlocked);
 	if (event == "execseq_checked" && source == "exec-seq") return static_cast<uint32_t>(LabelTraceKind::ExecSeqChecked);
+	if (event == "sample_unreadable" && source == "sample-wait") return static_cast<uint32_t>(LabelTraceKind::SampleWaitUnread); // CP-WAITFIX
 	return static_cast<uint32_t>(LabelTraceKind::Unknown);
 }
 
@@ -1720,6 +1761,10 @@ std::atomic<uint64_t>                        g_label_execseq_blocked {0};
 // distinct from g_label_execseq_blocked (which counts readable predicate
 // failures actually blocked); reported by LogLabelSummary.
 std::atomic<uint64_t>                        g_label_execseq_unreadable {0};
+// CP-WAITFIX: always-on count of SampleWait direct-VA fallback reads refused
+// (range not fully mapped / may-fault); the probe degrades to Failed+retry
+// instead of dereferencing an unmapped guest VA (6803 host SIGSEGV).
+std::atomic<uint64_t>                        g_label_samplewait_unreadable {0};
 std::mutex                                   g_label_execseq_blocked_mutex;
 std::unordered_map<uint64_t, SlowLabelWaitThrottle> g_label_execseq_blocked_waits;
 
@@ -2026,7 +2071,36 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 	probe->compare_valid = false;
 	uint64_t value = 0;
 	const void* source = cached && !image ? LibKernel::Memory::FindBackingPointer(address, bytes) : nullptr;
-	CopyFromGuest(&value, source ? source : reinterpret_cast<const void*>(address), bytes);
+	// CP-WAITFIX: the backing pointer (host mirror) is safe by construction --
+	// FindBackingPointer returns non-null only for one contiguous backed run.
+	// The direct guest-VA fallback was unguarded: a WAIT_REG_MEM packet whose
+	// decoded hi word named an unmapped hole (6803: fault VA 0x0104278ba0 vs
+	// the mapped slot 0x1004278ba0) SIGSEGV'd the host here. Dereference the
+	// guest VA directly only when the range is valid, fully mapped, and not
+	// may-fault-on-GPU-read (mirrors the :2104/:2219 guarded shapes); otherwise
+	// degrade to Failed+host_retry below, never deref. !wait keeps Failed
+	// semantics (decision proceeds as not-passed), unchanged.
+	if (source == nullptr && valid && LibKernel::Memory::IsFullyMapped(address, bytes) &&
+	    !LibKernel::Memory::MayFaultOnGpuRead(address, bytes)) {
+		source = reinterpret_cast<const void*>(address);
+	}
+	if (source == nullptr) { // CP-WAITFIX: unreadable -- stay pending, do not deref.
+#if defined(ANYPS5_KYTY)
+		g_label_samplewait_unreadable.fetch_add(1, std::memory_order_relaxed);
+		TraceLabelEvent("sample_unreadable", "sample-wait", address, reference, 0, false,
+		                m_pipeline != nullptr ? m_pipeline->m_current_queue : 0, probe->dependency_tick, 0, 0,
+		                "unreadable_failed"); // CP-WAITFIX: throttled by LabelTraceMayEmit
+		probe->slow_wait_observed_valid = false; // no value was sampled; never claim 0
+#endif
+		if (wait) {
+			probe->host_retry = std::chrono::steady_clock::now() +
+			                    std::chrono::microseconds(ExternalLabelPollUs);
+		}
+		probe->result.store(Result::Failed, std::memory_order_release);
+		if (notifier != nullptr) notifier->NotifyLabelProgress();
+		return;
+	}
+	CopyFromGuest(&value, source, bytes);
 #if defined(ANYPS5_KYTY)
 	probe->slow_wait_observed       = value;
 	probe->slow_wait_observed_valid = true;
@@ -2075,7 +2149,8 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 		// !MayFaultOnGpuRead). It is NOT the same read SampleWait performs:
 		// SampleWait takes the backing pointer only when the range is
 		// cached and not GPU-image-modified and otherwise copies directly
-		// from the guest VA (reinterpret_cast<const void*>(address)), and
+		// from the guest VA, now gated CP-WAITFIX on Valid+IsFullyMapped+
+		// !MayFaultOnGpuRead (unreadable => Failed+retry, never deref), and
 		// the arming read further below additionally requires no pending
 		// writer, no pending guest operations, and a not-GPU-modified
 		// region. Those omitted guards are exactly why a failed/absent
@@ -2338,6 +2413,34 @@ template void CommandProcessor::WaitRegMem<uint64_t>(uint32_t, const uint64_t*, 
                                                      uint32_t);
 
 void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) {
+	// CP-GUARD2: both the signal RMW (*counter = ...) and the wait
+	// read/decrement below dereferenced the decoded guest VA directly
+	// (pm4Handlers masks hi &0x3ffff; a corrupted hi names a hole, the 6803
+	// family). No backing-pointer substitution: this path never had one and
+	// the counter is CPU-visible storage, so switching the authoritative
+	// copy would be a bigger semantic change than refusing the deref.
+	// Unreadable => SuspendPm4 on BOTH sides (packet unexecuted, cursor
+	// unadvanced): wait mirrors the counter==0 suspend (LABEL-PARK no-probe
+	// recheck polls it); signal suspend-retry preserves eventual delivery
+	// if the range materializes instead of silently dropping the signal.
+	// LogSlowMemSemaphoreWait is skipped here -- it hardcodes
+	// observed=0/observed_valid=1, which an unreadable counter cannot claim.
+	const auto counter_address = reinterpret_cast<uint64_t>(counter);
+	if (!GuestRange {counter_address, sizeof(*counter)}.Valid() ||
+	    !LibKernel::Memory::IsFullyMapped(counter_address, sizeof(*counter)) ||
+	    LibKernel::Memory::MayFaultOnGpuRead(counter_address, sizeof(*counter))) {
+		NoteGuestDerefUnreadable(signal ? "MemSemaphore:signal" : "MemSemaphore:wait", counter_address,
+		                         sizeof(*counter));
+		if (!signal && g_gpu_state != nullptr) {
+#if defined(ANYPS5_KYTY)
+			g_gpu_state->NoteBlockedWait(counter_address, sizeof(*counter), 0, ~uint64_t {0}, 6);
+#else
+			g_gpu_state->NoteBlockedWait(counter_address, sizeof(*counter));
+#endif
+		}
+		SuspendPm4();
+		return;
+	}
 	if (signal) {
 #if defined(ANYPS5_KYTY)
 		ClearMemSemaphoreWait();
@@ -3404,6 +3507,17 @@ const uint32_t* CommandProcessor::StageIndirectRegisters(uint32_t opcode, const 
 	if (read && std::equal(read->packet.begin(), read->packet.end(), packet)) {
 		return m_pipeline->m_executed.Load() >= read->sequence ? staged_packet(read->words.data()) : nullptr;
 	}
+	// CP-GUARD2: not fully mapped => suspend via the existing register-read
+	// gate (nullptr -> SuspendPm4; LABEL-PARK no-probe recheck re-enters and
+	// rechecks). Checked here on the CP thread, before both the direct-packet
+	// return below (whose handler would deref the VA) and callback emission,
+	// so a transient mapping can still appear on a later poll. MayFault is
+	// deliberately NOT checked here: a GPU-modified range is legitimately
+	// staged via the callback's ReadMemory path below.
+	if (!LibKernel::Memory::IsFullyMapped(address, bytes)) {
+		NoteGuestDerefUnreadable("StageIndirectRegisters:not-mapped", address, bytes);
+		return nullptr;
+	}
 	const auto ordered = m_pipeline->OrderedSequence(address, address + bytes);
 	auto& buffers = m_renderer.GetBufferCache();
 	if (m_pipeline->m_executed.Load() >= ordered && !GetScheduler().HasPendingGuestOperations(address, bytes)) {
@@ -3429,7 +3543,19 @@ const uint32_t* CommandProcessor::StageIndirectRegisters(uint32_t opcode, const 
 			if (!m_renderer.GetTextureCache().IsRegionGpuModified(address, bytes) && buffers.IsRegionGpuModified(address, bytes)) {
 				buffers.ReadMemory(address, bytes);
 			}
-			CopyFromGuest(read->words.data(), reinterpret_cast<const volatile void*>(address), bytes);
+			// CP-GUARD2: re-evaluated after the ReadMemory attempt (which
+			// clears the GPU-dirty state in the legit case). This callback
+			// runs on the execution thread with the sequence already
+			// emitted, so it cannot SuspendPm4: a still-unreadable range
+			// zero-fills the staging words and the existing gate releases
+			// them -- degraded register values, never a faulting deref.
+			if (GuestRange {address, bytes}.Valid() && LibKernel::Memory::IsFullyMapped(address, bytes) &&
+			    !LibKernel::Memory::MayFaultOnGpuRead(address, bytes)) {
+				CopyFromGuest(read->words.data(), reinterpret_cast<const volatile void*>(address), bytes);
+			} else {
+				NoteGuestDerefUnreadable("StageIndirectRegisters:callback", address, bytes);
+				std::memset(read->words.data(), 0, bytes);
+			}
 		}
 	});
 	return nullptr;
@@ -4793,10 +4919,16 @@ void CommandProcessor::LogLabelSummary() {
 	const auto log_execseq_summary = [&] {
 		const auto blocked_total    = g_label_execseq_blocked.load(std::memory_order_relaxed);
 		const auto unreadable_total = g_label_execseq_unreadable.load(std::memory_order_relaxed);
-		if (blocked_total + unreadable_total != 0) {
+		const auto samplewait_unreadable_total =
+		    g_label_samplewait_unreadable.load(std::memory_order_relaxed); // CP-WAITFIX
+		const auto guest_deref_unreadable_total =
+		    g_guest_deref_unreadable.load(std::memory_order_relaxed); // CP-GUARD2
+		if (blocked_total + unreadable_total + samplewait_unreadable_total + guest_deref_unreadable_total != 0) {
 			::Log::WriteToConsoleAndLog(fmt::format(
-			    "[kyty-label] execseq summary blocked_total={} unreadable_total={}\n", blocked_total,
-			    unreadable_total));
+			    "[kyty-label] execseq summary blocked_total={} unreadable_total={} "
+			    "samplewait_unreadable_total={} guest_deref_unreadable_total={}\n",
+			    blocked_total, unreadable_total, samplewait_unreadable_total,
+			    guest_deref_unreadable_total)); // CP-WAITFIX + CP-GUARD2
 		}
 	};
 	if (gpu_ordered + drains == 0) {

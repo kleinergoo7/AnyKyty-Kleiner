@@ -415,7 +415,26 @@ void NotifyRenderGraphTickBegin(uint64_t tick, uint64_t flip_serial) noexcept;
 // are the only expected hit signal there. MatchNodes is nevertheless
 // retained in RecordSubmit (per-segment catalog-scan cost, expected miss
 // for host-hash templates; see RecordSubmit) so guest-pinned templates
-// need no rewiring. NOTHING is suppressed
+// need no rewiring.
+// RG-ACT (pinning from observed repeats): the recorder now closes that
+// gap itself. On the FIRST exact observed-ring repeat of a sequence
+// (observed_count reaching 2) it registers a recorder-owned pinned
+// catalog template keyed by (fingerprint, guest-addr-seq hash) storing
+// the full StepKey list (guest_shader_addr + guest_shader2_addr per
+// step, dims, queue, counts). TemplateFingerprint already mixes every
+// StepKey field including both guest addrs and queue, so the pin key
+// adds an explicit addr-seq hash over the same fields and every pinned
+// hit re-verifies exact StepKey equality -- a fingerprint collision or
+// a guest-addr change can never hit. Later submits of that exact
+// sequence report PinnedCatalogHit (distinct log reason/counter, also
+// folded into catalog_matched) instead of ObservedRepeat. The pinned
+// catalog is recorder-owned rather than RenderGraph::templates_
+// because PassTemplateStep cannot express guest2/queue/counts and the
+// graph catalog has no eviction; the recorder catalog is bounded
+// (kMaxPinnedTemplates, FIFO evict-oldest). Truncated (>kMaxStoredSteps)
+// sequences are never pinned. Still log-only: no replay, no excision,
+// TryReplaySegment is never invoked from RecordSubmit, suppressed=0.
+// NOTHING is suppressed
 // or replayed in this phase: the guest submit always proceeds unchanged
 // and the suppressed counter stays 0. See RENDER_GRAPH.md §7 for the
 // replay execution contract a later phase must satisfy before any
@@ -453,18 +472,34 @@ struct ObservedTemplate {
 	bool                  steps_truncated = false;
 };
 
+// RG-ACT: one exact pinned-catalog entry (full StepKey sequence).
+struct PinnedTemplate {
+	uint64_t             fingerprint = 0;    // == TemplateFingerprint(steps)
+	uint64_t             addr_seq_hash = 0;  // FNV-1a over step count + guest/guest2 addrs
+	uint64_t             pinned_id = 0;      // 1-based RG-ACT assignment order, never reused
+	uint64_t             observed_id = 0;    // ring id at pin time
+	uint64_t             hit_count = 0;      // PinnedCatalogHit submits after pinning
+	uint64_t             pinned_submit_serial = 0;
+	uint64_t             pinned_tick = 0;
+	std::vector<StepKey> steps;              // exact pin sequence (never truncated)
+};
+
 struct RenderGraphProductionCounters {
 	uint64_t submitted = 0;          // RecordSubmit calls (enabled)
 	uint64_t recorded_segments = 0;  // non-empty segments classified
 	uint64_t recorded_ops = 0;       // ops handed to the recorder
-	uint64_t matched = 0;            // observed-ring repeat OR catalog hit
+	uint64_t matched = 0;            // observed-ring repeat OR catalog/pinned hit
 	uint64_t mismatched = 0;         // neither (incl. first sight)
-	uint64_t catalog_matched = 0;    // subset of matched: catalog structural hit
+	uint64_t catalog_matched = 0;    // subset of matched: registered-catalog hit
+	                                 // OR RG-ACT pinned-catalog hit (see pinned_matched)
 	uint64_t new_templates = 0;      // first sights inserted into the ring
 	uint64_t dropped = 0;            // lock contention / oversized segment / fingerprint
 	                                 // collision / export failure (see RecordSubmit)
 	uint64_t overflow_ops = 0;       // ops past the per-segment cap (walk-local mirror)
 	uint64_t suppressed = 0;         // ALWAYS 0 in this phase (record+log only)
+	uint64_t pinned_templates = 0;   // RG-ACT: pinned-catalog registrations (monotonic)
+	uint64_t pinned_matched = 0;     // RG-ACT: subset of catalog_matched from pinned hits
+	uint64_t pinned_evicted = 0;     // RG-ACT: FIFO evictions from the bounded pinned catalog
 };
 [[nodiscard]] std::string FormatRenderGraphProductionCounters(const RenderGraphProductionCounters& c);
 
@@ -480,6 +515,8 @@ enum class RecordOutcome : uint8_t {
 	CatalogHit,      // registered PassTemplate matched structurally (logged only)
 	Contended,       // try_lock failed: dropped, counted, guest thread unblocked
 	TooLarge,        // segment over the op cap: dropped, counted
+	PinnedCatalogHit, // RG-ACT: exact sequence in the recorder pinned catalog
+	                   // (registered on its first observed repeat; logged only)
 };
 [[nodiscard]] inline const char* ToString(RecordOutcome outcome) noexcept {
 	switch (outcome) {
@@ -490,6 +527,7 @@ enum class RecordOutcome : uint8_t {
 		case RecordOutcome::CatalogHit: return "catalog-hit";
 		case RecordOutcome::Contended: return "contended";
 		case RecordOutcome::TooLarge: return "too-large";
+		case RecordOutcome::PinnedCatalogHit: return "pinned-catalog-hit";
 	}
 	return "unknown";
 }
@@ -498,7 +536,9 @@ struct RecordResult {
 	RecordOutcome outcome = RecordOutcome::Disabled;
 	uint64_t      fingerprint = 0;
 	uint64_t      observed_id = 0;       // ring id when classified (0 when n/a)
-	uint64_t      catalog_template_id = 0;
+	uint64_t      catalog_template_id = 0; // registered (RenderGraph) catalog id, 0 = none
+	uint64_t      pinned_template_id = 0;  // RG-ACT: pinned-catalog id on PinnedCatalogHit
+	                                       // and on the pinning ObservedRepeat, else 0
 	size_t        step_count = 0;
 };
 
@@ -557,15 +597,42 @@ public:
 	// Bounded copy of one ring entry for tests/diagnostics (noexcept-ish;
 	// empty when unknown).
 	[[nodiscard]] std::optional<ObservedTemplate> LookupObserved(uint64_t fingerprint) const;
+	// RG-ACT pinned catalog: live entry count (<= kMaxPinnedTemplates) and a
+	// bounded copy of one pinned entry by fingerprint (linear scan of the
+	// <=64 slots; diagnostics/tests only).
+	[[nodiscard]] size_t pinned_template_count() const;
+	[[nodiscard]] std::optional<PinnedTemplate> LookupPinned(uint64_t fingerprint) const;
 
 	static constexpr size_t kMaxOpsPerSegment = 1024;
 	static constexpr size_t kMaxTemplates = 2048;
 	static constexpr size_t kMaxStoredSteps = 256;
+	// RG-ACT bounds: pinned catalog capacity (FIFO evict-oldest) and the
+	// observed_count at which a repeated sequence is pinned (2 = on its
+	// first exact repeat, the existing observed-hit threshold).
+	static constexpr size_t   kMaxPinnedTemplates = 64;
+	static constexpr uint64_t kPinMinObservedCount = 2;
 
 private:
 	struct RingSlot {
 		ObservedTemplate entry;
 		bool             occupied = false;
+	};
+	// RG-ACT pin key: full fingerprint (already mixes guest addrs) plus an
+	// explicit guest-addr-sequence hash. Lookup always re-verifies the
+	// stored StepKey sequence with exact equality.
+	struct PinKey {
+		uint64_t fingerprint = 0;
+		uint64_t addr_seq_hash = 0;
+		bool operator==(const PinKey&) const noexcept = default;
+	};
+	struct PinKeyHash {
+		size_t operator()(const PinKey& key) const noexcept {
+			return static_cast<size_t>(key.fingerprint ^ (key.addr_seq_hash * 0x9e3779b97f4a7c15ull));
+		}
+	};
+	struct PinnedSlot {
+		PinnedTemplate entry;
+		bool           occupied = false;
 	};
 	RenderGraph* graph_;
 	RenderGraphReplayFn replay_fn_ = nullptr;
@@ -576,6 +643,11 @@ private:
 	std::unordered_map<uint64_t, size_t>            by_fingerprint_;
 	size_t                                          ring_next_slot_ = 0; // FIFO eviction cursor
 	uint64_t                                        next_observed_id_ = 1;
+	// RG-ACT pinned catalog (bounded FIFO, evict-oldest; see header note).
+	std::array<PinnedSlot, kMaxPinnedTemplates>     pinned_{};
+	std::unordered_map<PinKey, size_t, PinKeyHash>  pinned_by_key_;
+	size_t                                          pinned_next_slot_ = 0; // FIFO cursor
+	uint64_t                                        next_pinned_id_ = 1;
 	std::FILE*                                      export_file_ = nullptr;
 	bool                                            export_init_done_ = false;
 	std::string                                   export_path_;
@@ -583,6 +655,7 @@ private:
 		std::atomic<uint64_t> submitted{0}, recorded_segments{0}, recorded_ops{0};
 		std::atomic<uint64_t> matched{0}, mismatched{0}, catalog_matched{0};
 		std::atomic<uint64_t> new_templates{0}, dropped{0}, overflow_ops{0}, suppressed{0};
+		std::atomic<uint64_t> pinned_templates{0}, pinned_matched{0}, pinned_evicted{0}; // RG-ACT
 	} counters_;
 };
 

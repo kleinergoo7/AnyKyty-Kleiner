@@ -19,6 +19,7 @@
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h" // PIN-DESIGN: StreamDescriptorSetPinned ring-reuse guards
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/execHelpers.h"
@@ -3890,7 +3891,10 @@ vk::DescriptorSet RenderExecutor::CommitRuntimeTables(PreparedBindings& prepared
 	for (int pass = 0; pass < 2 && chosen == nullptr; ++pass) {
 		if (pass == 1) semaphore.Refresh();
 		for (auto& entry: state.ring) {
-			if (semaphore.IsFree(entry.tick) && (chosen == nullptr || entry.version > chosen->version)) chosen = &entry;
+			// PIN-DESIGN: skip pinned entries -- the chosen set is patched/rewritten below, which would corrupt contents a tracked rebind may still emit. No candidate -> transient CommitRuntimeTable path below.
+			if (semaphore.IsFree(entry.tick) && !StreamDescriptorSetPinned(entry.set) && // PIN-DESIGN
+			    (chosen == nullptr || entry.version > chosen->version))
+				chosen = &entry; // PIN-DESIGN
 		}
 	}
 	if (chosen == nullptr && state.ring.size() < MaxRuntimeRingSets) {
@@ -5406,7 +5410,9 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 				if (pass == 0) {
 					++placement_count;
 				}
-				if (semaphore.IsFree(entry.tick) && (best == nullptr || entry.version > best->version)) {
+				// PIN-DESIGN: skip pinned entries -- a matched ring set is reused in place and patched by the caller, which would corrupt contents a tracked rebind may still emit.
+				if (semaphore.IsFree(entry.tick) && !StreamDescriptorSetPinned(entry.set) && // PIN-DESIGN
+				    (best == nullptr || entry.version > best->version)) {
 					best = &entry;
 				}
 			}
@@ -5498,6 +5504,7 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 		if (!semaphore.IsFree(entry.tick)) {
 			continue;
 		}
+		if (StreamDescriptorSetPinned(entry.set)) continue; // PIN-DESIGN: victim slots are reused in place (same-signature path rewrites contents); pinned sets are never victims. No victim -> TransientFallback below.
 		uint32_t peers = 0;
 		for (const auto& peer: state.ring) {
 			if (peer.signature == entry.signature && peer.placement == entry.placement) {

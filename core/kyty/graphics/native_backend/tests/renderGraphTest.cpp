@@ -429,7 +429,7 @@ int main() {
 		// Overflow ops param folds into counters.
 		{
 			const RecordResult r = rec.RecordSubmit(one, 10, 105, 7);
-			Check(r.outcome == RecordOutcome::ObservedRepeat && rec.Snapshot().overflow_ops == 7,
+			Check(r.outcome == RecordOutcome::PinnedCatalogHit && r.pinned_template_id == 1 && rec.Snapshot().overflow_ops == 7 && rec.Snapshot().pinned_matched == 1 && rec.Snapshot().catalog_matched == 1 && rec.pinned_template_count() == 1, // RG-ACT
 			      "recorder overflow_ops folded");
 		}
 		// Catalog hit path: graph with the single-draw catalog template.

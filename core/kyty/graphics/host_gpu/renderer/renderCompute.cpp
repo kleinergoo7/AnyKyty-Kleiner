@@ -4571,8 +4571,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		}
 		bool prefixscan_replaced = false;
 		NativeBackend::PrefixScanShadowSnapshot prefix_snapshot {}; // PREFIX-FIX2: filled on ShadowRecorded; recorded after the guest dispatch below
+		uint64_t prefix_pre_try_tick = 0; // PREFIX-FIX5-REVIEW MINOR: segment-split detector (0 = Try block not entered)
 		if (program.shader_hash == NativeBackend::kPrefixScanGuestShaderHash && rt_pass == 0 &&
 		    !op_ts_suspect && NativeBackend::PrefixScanIntegrationEnabled()) {
+			prefix_pre_try_tick = m_context.GetCommandScheduler().CurrentTick(); // PREFIX-FIX5-REVIEW MINOR
 			std::vector<NativeBackend::PrefixScanSiteSegment> scan_segments;
 			scan_segments.reserve(descriptor_stage->buffer_sources.size());
 			for (uint32_t i = 0; i < descriptor_stage->buffer_sources.size(); ++i) {
@@ -4605,6 +4607,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			scan_input.shadow_snapshot = &prefix_snapshot; // PREFIX-FIX2
 			prefixscan_replaced = NativeBackend::TryPrefixScanAtDispatchSite(scan_input) ==
 			                        NativeBackend::PrefixScanSiteOutcome::Replaced;
+		}
+		// PREFIX-FIX5: re-emit the guest binds before the dispatch below when the sampled-shadow arm filled the snapshot. Root cause (runs 6802/6803: snapshot==ident 39/39, native correct, FIX4 falsified): CommitBindings above (record lambda, :3989) binds guest descriptor sets/push in segment T; Try's ident DownloadMemorySync (renderCompute.cpp:2883, bufferCache.cpp main-queue path :992-1050 when the A producer is same-segment, needed>=CurrentTick at :4509) records its mirror copy and Wait(T) submits segment T mid-op. Deferred replay rebinds ONLY pipelines across that boundary (commandRecorder.h ReplayBindState/rebind :66-73,:176-180; RecordKind has no descriptor-bind special, :36) -- the guest dispatch recorded at :5325 in T+1 therefore ran descriptor-less (writes dropped to the null buffer), while the native arena op (own sets recorded in T+1) and the snapshot copies (explicit VkBuffer handles in T+1) executed correctly, so the snapshot read the ident pre-state. Re-committing here lands the binds in the dispatch's own segment. Sampled arm only (snapshot.valid); thin sites bind after Try in CommitThinDispatch and need no rebind. Compare tick needs no change: it is captured after the download (:3315), i.e. already the T+1 segment containing guest+copies. Residual: post-download Guest fallbacks (replace candidates failing later gates) have no snapshot gate and keep the bind loss -- needs a split signal out of Try to fix generally.
+		if (prefix_snapshot.valid || // PREFIX-FIX5
+		    (prefix_pre_try_tick != 0 && m_context.GetCommandScheduler().CurrentTick() != prefix_pre_try_tick)) { // PREFIX-FIX5-REVIEW MINOR: any Try-induced split (incl. post-download Guest fallbacks) rebinds
+			CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline, std::span {&descriptor_stage, 1u}); // PREFIX-FIX5: guest sets/push re-emitted in the dispatch segment
+			buffer.Handle().bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline); // PREFIX-FIX5-REVIEW MAJOR: fresh Handle() (vk_buffer stale in direct mode after split)
 		}
 		// KIND2-WIRE: kind=2 ack. TOKEN-FIX-6792 relabel: semantics are
 		// "RecordRaw issued (native op enqueued); deferred replay execution

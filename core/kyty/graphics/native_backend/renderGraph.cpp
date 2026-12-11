@@ -727,11 +727,33 @@ uint64_t TemplateFingerprint(std::span<const StepKey> steps) noexcept {
 	return h;
 }
 
+// RG-ACT: FNV-1a 64 over the step count and each step's guest_shader_addr /
+// guest_shader2_addr sequence. TemplateFingerprint already mixes these
+// fields; this explicit addr-seq hash is the second half of the pin key so
+// a pinned hit is keyed on the guest-binding sequence itself, and the
+// stored steps are still re-verified with exact StepKey equality.
+static uint64_t GuestAddrSeqHash(std::span<const StepKey> steps) noexcept {
+	uint64_t h = 1469598103934665603ull;
+	auto mix = [&h](uint64_t v) noexcept {
+		for (int i = 0; i < 8; ++i) {
+			h ^= (v >> (i * 8)) & 0xffull;
+			h *= 1099511628211ull;
+		}
+	};
+	mix(static_cast<uint64_t>(steps.size()));
+	for (const StepKey& step : steps) {
+		mix(step.guest_shader_addr);
+		mix(step.guest_shader2_addr);
+	}
+	return h;
+}
+
 std::string FormatRenderGraphProductionCounters(const RenderGraphProductionCounters& c) {
-	char buf[640];
+	char buf[768];
 	std::snprintf(buf, sizeof(buf),
 	              "[render-graph] submitted=%llu recorded_seg=%llu recorded_ops=%llu matched=%llu "
-	              "mismatched=%llu catalog=%llu new=%llu dropped=%llu overflow_ops=%llu suppressed=%llu",
+	              "mismatched=%llu catalog=%llu new=%llu dropped=%llu overflow_ops=%llu suppressed=%llu "
+	              "pinned=%llu pinned_matched=%llu pinned_evicted=%llu",
 	              static_cast<unsigned long long>(c.submitted),
 	              static_cast<unsigned long long>(c.recorded_segments),
 	              static_cast<unsigned long long>(c.recorded_ops),
@@ -741,7 +763,10 @@ std::string FormatRenderGraphProductionCounters(const RenderGraphProductionCount
 	              static_cast<unsigned long long>(c.new_templates),
 	              static_cast<unsigned long long>(c.dropped),
 	              static_cast<unsigned long long>(c.overflow_ops),
-	              static_cast<unsigned long long>(c.suppressed));
+	              static_cast<unsigned long long>(c.suppressed),
+	              static_cast<unsigned long long>(c.pinned_templates),
+	              static_cast<unsigned long long>(c.pinned_matched),
+	              static_cast<unsigned long long>(c.pinned_evicted));
 	return buf;
 }
 
@@ -840,16 +865,47 @@ RecordResult RenderGraphRecorder::RecordSubmit(std::span<const PassNodeDesc> ops
 			}
 		}
 	}
+	uint64_t ring_observed_count = 0; // RG-ACT: count after any repeat bump
+	bool     ring_truncated = false;  // RG-ACT: stored ring steps truncated?
 	if (observed_repeat) {
 		RingSlot& slot = ring_[by_fingerprint_[fingerprint]];
 		slot.entry.observed_count++;
 		slot.entry.last_submit_serial = submit_serial;
 		slot.entry.last_tick = tick;
+		ring_observed_count = slot.entry.observed_count;
+		ring_truncated = slot.entry.steps_truncated;
+	}
+
+	// RG-ACT pinned-catalog probe (before the registered-catalog scan: an
+	// exact pinned hit is seam-native and cheaper, and skipping MatchNodes
+	// on a pinned hit keeps the graph templates_matched counter meaning
+	// "registered catalog" only). Key = fingerprint + guest-addr-seq hash;
+	// hit additionally requires exact stored StepKey equality (pinned
+	// entries are never truncated, so no prefix-only acceptance here).
+	const PinKey pin_key{fingerprint, GuestAddrSeqHash(keys)};
+	bool pinned_hit = false;
+	if (const auto pit = pinned_by_key_.find(pin_key); pit != pinned_by_key_.end()) {
+		PinnedSlot& pslot = pinned_[pit->second];
+		if (pslot.occupied && pslot.entry.fingerprint == fingerprint &&
+		    pslot.entry.steps.size() == keys.size()) {
+			bool equal = true;
+			for (size_t i = 0; i < keys.size(); ++i) {
+				if (!(pslot.entry.steps[i] == keys[i])) {
+					equal = false;
+					break;
+				}
+			}
+			if (equal) {
+				pinned_hit = true;
+				pslot.entry.hit_count++;
+				result.pinned_template_id = pslot.entry.pinned_id;
+			}
+		}
 	}
 
 	uint64_t catalog_template_id = 0;
 	bool catalog_hit = false;
-	if (graph_ != nullptr) {
+	if (graph_ != nullptr && !pinned_hit) {
 		std::vector<PassNode> nodes;
 		nodes.reserve(ops.size());
 		for (const PassNodeDesc& desc : ops) {
@@ -863,7 +919,14 @@ RecordResult RenderGraphRecorder::RecordSubmit(std::span<const PassNodeDesc> ops
 	result.catalog_template_id = catalog_template_id;
 
 	RecordOutcome outcome;
-	if (catalog_hit) {
+	if (pinned_hit) {
+		// RG-ACT: subsequent exact submit of a pinned sequence. Distinct
+		// outcome/counter from ObservedRepeat; also folded into
+		// catalog_matched so the periodic summary's catalog= rises.
+		outcome = RecordOutcome::PinnedCatalogHit;
+		counters_.catalog_matched++;
+		counters_.pinned_matched++;
+	} else if (catalog_hit) {
 		outcome = RecordOutcome::CatalogHit;
 		counters_.catalog_matched++;
 	} else if (observed_repeat) {
@@ -871,12 +934,52 @@ RecordResult RenderGraphRecorder::RecordSubmit(std::span<const PassNodeDesc> ops
 	} else {
 		outcome = RecordOutcome::NewObserved;
 	}
-	if (catalog_hit || observed_repeat) {
+	if (pinned_hit || catalog_hit || observed_repeat) {
 		counters_.matched++;
 	} else {
 		counters_.mismatched++;
 	}
 	result.outcome = outcome;
+
+	// RG-ACT pinning from observed repeats: this submit is the first exact
+	// repeat (observed_count reached kPinMinObservedCount) of a sequence
+	// that is neither already pinned nor matched by the registered
+	// catalog. Register it in the bounded pinned catalog (FIFO
+	// evict-oldest) keyed by (fingerprint, guest-addr-seq hash), storing
+	// the full current StepKey list (exact step list -- guest addrs, dims,
+	// queue, counts -- because exact equality with the ring entry was
+	// just verified). Truncated/long sequences are never pinned: a
+	// prefix-only pin would not prove the tail. The pinning submit itself
+	// keeps outcome ObservedRepeat; only SUBSEQUENT submits report
+	// PinnedCatalogHit. Log-only: nothing is replayed or suppressed.
+	bool just_pinned = false;
+	if (observed_repeat && !pinned_hit && !catalog_hit && !ring_truncated &&
+	    ring_observed_count >= kPinMinObservedCount &&
+	    pinned_by_key_.find(pin_key) == pinned_by_key_.end()) {
+		PinnedSlot& pslot = pinned_[pinned_next_slot_];
+		if (pslot.occupied) {
+			const PinKey evict_key{pslot.entry.fingerprint, pslot.entry.addr_seq_hash};
+			const auto evicted = pinned_by_key_.find(evict_key);
+			if (evicted != pinned_by_key_.end() && evicted->second == pinned_next_slot_) {
+				pinned_by_key_.erase(evicted);
+			}
+			counters_.pinned_evicted++;
+		}
+		pslot.entry.fingerprint = fingerprint;
+		pslot.entry.addr_seq_hash = pin_key.addr_seq_hash;
+		pslot.entry.pinned_id = next_pinned_id_++;
+		pslot.entry.observed_id = result.observed_id;
+		pslot.entry.hit_count = 0;
+		pslot.entry.pinned_submit_serial = submit_serial;
+		pslot.entry.pinned_tick = tick;
+		pslot.entry.steps = keys;
+		pslot.occupied = true;
+		pinned_by_key_[pin_key] = pinned_next_slot_;
+		pinned_next_slot_ = (pinned_next_slot_ + 1) % kMaxPinnedTemplates;
+		result.pinned_template_id = pslot.entry.pinned_id;
+		counters_.pinned_templates++;
+		just_pinned = true;
+	}
 
 	if (fingerprint_collision) {
 		// Same fingerprint, different sequence: keep the original entry,
@@ -953,21 +1056,45 @@ RecordResult RenderGraphRecorder::RecordSubmit(std::span<const PassNodeDesc> ops
 		}
 	}
 
+	// RG-ACT pin registration line (throttled like hit lines; the pinning
+	// submit's own hit line below also carries pinned=<id>).
+	if (just_pinned) {
+		static std::atomic<uint64_t> pin_lines{0}; // (function-static: process-wide throttle)
+		const uint64_t pin_line = pin_lines.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (pin_line <= 64 || (pin_line % 256) == 0) {
+			std::fprintf(stderr,
+			             "[render-graph] pinned-catalog pinned=%llu observed=%llu "
+			             "fingerprint=0x%016llx steps=%llu submit=%llu tick=%llu\n",
+			             static_cast<unsigned long long>(result.pinned_template_id),
+			             static_cast<unsigned long long>(result.observed_id),
+			             static_cast<unsigned long long>(fingerprint),
+			             static_cast<unsigned long long>(keys.size()),
+			             static_cast<unsigned long long>(submit_serial),
+			             static_cast<unsigned long long>(tick));
+			std::fflush(stderr);
+		}
+	}
+
 	// Throttled candidate logging (stderr). Lock order: recorder mutex held.
-	if (outcome == RecordOutcome::CatalogHit || outcome == RecordOutcome::ObservedRepeat) {
+	if (outcome == RecordOutcome::CatalogHit || outcome == RecordOutcome::ObservedRepeat ||
+	    outcome == RecordOutcome::PinnedCatalogHit) {
 		static std::atomic<uint64_t> hit_lines{0}; // (function-static: process-wide throttle)
 		const uint64_t hit = hit_lines.fetch_add(1, std::memory_order_relaxed) + 1;
 		if (hit <= 64 || (hit % 256) == 0) {
 			std::fprintf(stderr,
 			             "[render-graph] template-hit candidate observed=%llu catalog=%llu "
-			             "fingerprint=0x%016llx steps=%llu submit=%llu tick=%llu reason=%s\n",
+			             "fingerprint=0x%016llx steps=%llu submit=%llu tick=%llu reason=%s pinned=%llu\n",
 			             static_cast<unsigned long long>(result.observed_id),
 			             static_cast<unsigned long long>(catalog_template_id),
 			             static_cast<unsigned long long>(fingerprint),
 			             static_cast<unsigned long long>(keys.size()),
 			             static_cast<unsigned long long>(submit_serial),
 			             static_cast<unsigned long long>(tick),
-			             outcome == RecordOutcome::CatalogHit ? "catalog-match" : "observed-repeat");
+			             outcome == RecordOutcome::CatalogHit
+			                 ? "catalog-match"
+			                 : (outcome == RecordOutcome::PinnedCatalogHit ? "pinned-catalog-hit"
+			                                                                : "observed-repeat"),
+			             static_cast<unsigned long long>(result.pinned_template_id));
 			std::fflush(stderr);
 		}
 	}
@@ -992,6 +1119,9 @@ RenderGraphProductionCounters RenderGraphRecorder::Snapshot() const noexcept {
 	out.dropped = counters_.dropped.load(std::memory_order_relaxed);
 	out.overflow_ops = counters_.overflow_ops.load(std::memory_order_relaxed);
 	out.suppressed = counters_.suppressed.load(std::memory_order_relaxed);
+	out.pinned_templates = counters_.pinned_templates.load(std::memory_order_relaxed);
+	out.pinned_matched = counters_.pinned_matched.load(std::memory_order_relaxed);
+	out.pinned_evicted = counters_.pinned_evicted.load(std::memory_order_relaxed);
 	return out;
 }
 
@@ -1007,6 +1137,20 @@ std::optional<ObservedTemplate> RenderGraphRecorder::LookupObserved(uint64_t fin
 	const RingSlot& slot = ring_[found->second];
 	if (!slot.occupied) return std::nullopt;
 	return slot.entry;
+}
+
+// RG-ACT pinned catalog introspection (bounded: <=kMaxPinnedTemplates).
+size_t RenderGraphRecorder::pinned_template_count() const {
+	std::lock_guard<std::mutex> lock(mutex_);
+	return pinned_by_key_.size();
+}
+
+std::optional<PinnedTemplate> RenderGraphRecorder::LookupPinned(uint64_t fingerprint) const {
+	std::lock_guard<std::mutex> lock(mutex_);
+	for (const PinnedSlot& slot : pinned_) {
+		if (slot.occupied && slot.entry.fingerprint == fingerprint) return slot.entry;
+	}
+	return std::nullopt;
 }
 
 } // namespace Libs::Graphics::NativeBackend
