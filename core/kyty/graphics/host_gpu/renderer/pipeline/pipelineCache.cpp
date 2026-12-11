@@ -1870,7 +1870,13 @@ const ShaderModule* PipelineCache::RestoreLinkedModule(const ProgramKey& key, Pr
 	prepared.plan = program.resource_plan.get();
 	prepared.held_plan = program.resource_plan;
 	prepared.linked_prepared = true;
-	return &program.modules.emplace_back(std::move(prepared));
+	auto& added = program.modules.emplace_back(std::move(prepared));
+	{
+		LockPrograms();     // MANIFEST-COMPUTE-REC2: m_program_lock is not held at this site
+		NoteModulesChanged();
+		UnlockPrograms();
+	}
+	return &added;
 }
 #endif
 
@@ -1892,6 +1898,11 @@ const ShaderModule* PipelineCache::CompileModule(Program& program, const Program
 	auto& module = program.modules.emplace_back(std::move(*built));
 	module.plan = program.resource_plan.get();
 	module.held_plan = program.resource_plan;
+	{
+		LockPrograms();     // MANIFEST-COMPUTE-REC2: m_program_lock is not held at this site
+		NoteModulesChanged();
+		UnlockPrograms();
+	}
 	AddedModule(key, program, module, spirv, plain_spirv, options, code, push_data_cursor);
 	return &module;
 }
@@ -2806,6 +2817,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		auto& added = entry->second.modules.emplace_back(std::move(*built_mod));
 		added.plan  = entry->second.resource_plan.get();
 		added.held_plan = entry->second.resource_plan;
+		NoteModulesChanged(); // MANIFEST-COMPUTE-REC2: module added to an existing program
 		CountAddedModule(lookup_key, entry->second, added);
 		const Program*      added_program = &entry->second;
 		const ShaderModule* added_module  = &added;
@@ -4297,6 +4309,8 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	                         has_calls ? std::span<const uint32_t>(call_snapshot->function_code)
 	                                   : std::span<const uint32_t> {})) {
 		module = modules.end() - 1;
+		// MANIFEST-COMPUTE-REC2: a shared variant was appended to an existing program.
+		NoteModulesChanged();
 	}
 	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 		const auto* exact = module != modules.end() ? &*module : nullptr;
@@ -4582,6 +4596,8 @@ void PipelineCache::RunCompileJob(CompileJob& job, InputInfo& input_info) {
 #if defined(ANYPS5_KYTY)
 	NoteSubmitAheadDone(job.key, finished);
 #endif
+	// MANIFEST-COMPUTE-REC2: this block may have inserted a program or a module.
+	NoteModulesChanged();
 	m_in_flight.Complete(job.key, module.has_value());
 	UnlockPrograms();
 	if (added_module != nullptr) {
@@ -4837,6 +4853,8 @@ const ShaderModule* PipelineCache::ChainModule(const ShaderParams& params, Input
 			if (module == program->modules.end() && materialized &&
 			    program->ShareModule(specialization, resources, push_data_cursor, false, {})) {
 				module = program->modules.end() - 1;
+				// MANIFEST-COMPUTE-REC2: a shared variant was appended to an existing program.
+				NoteModulesChanged();
 			}
 			if (module != program->modules.end() && module->info.info.uses_image_heap) {
 				UnlockPrograms();
@@ -6140,6 +6158,10 @@ void PipelineCache::DrainAbandonedForegroundCompiles() {
 				NoteUse(ready, stages);
 			}
 #endif
+			// MANIFEST-COMPUTE-REC2: this is an install site outside
+			// GetComputePipeline; record it so a harvested pipeline is not lost
+			// from the seed. The recipe is rebuilt from the owning key.
+			if (abandoned.compute_stage != nullptr) RecordComputePipeline(*abandoned.compute_stage, nullptr);
 			PipelineCacheLog("[kyty-sync-budget] harvested abandoned compute pipeline module={} shader=0x{:016x}",
 			                 abandoned.compute_module,
 			                 abandoned.compute_stage != nullptr ? abandoned.compute_stage->info.shader_hash : uint64_t {0});
@@ -6755,6 +6777,7 @@ PipelineCache::TableProgram PipelineCache::GetTableProgram(
 	auto& variant            = variants.emplace_back();
 	variant.specialization   = specialization;
 	variant.push_data_cursor = push_data_cursor;
+	NoteModulesChanged(); // MANIFEST-COMPUTE-REC2: new table variant
 	auto job                 = std::make_unique<CompileJob>();
 	job->key                 = key;
 	job->params              = params;
@@ -6806,6 +6829,7 @@ void PipelineCache::RunTableJob(CompileJob& job, InputInfo& input_info) {
 	job.table->refusal = job.table->module ? std::string {} : std::move(refusal);
 	job.table->done    = true;
 	job.table->waiting->store(true, std::memory_order_release);
+	NoteModulesChanged(); // MANIFEST-COMPUTE-REC2: table variant module changed
 	UnlockPrograms();
 }
 
@@ -8263,6 +8287,12 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 	const auto& module = *input_info.stage.module;
 
 	const ShaderModule* const stages[] = {&module};
+	// MANIFEST-COMPUTE-REC: every successful compute pipeline return below
+	// records the module it was created from. The manifest has no P line for
+	// compute, so the M line is what the saver must flush for the seed to
+	// learn the pipeline; RecordComputePipeline dedupes against modules this
+	// session already recorded.
+	const auto record_compute = [&] { RecordComputePipeline(module, &input_info); };
 	if (auto found = m_compute_pipelines.find(module.id); found != m_compute_pipelines.end()) {
 		if (found->second.pipeline_layout == nullptr || found->second.pipeline == nullptr) {
 			// Poisoned empty entry (default-inserted before a deferred/failed
@@ -8365,6 +8395,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 				// by module here too (B1: no erase/release at install).
 				(void)MarkProducerReadyByModule(module.id);
 				NoteUse(ready, stages);
+				record_compute();
 				return &ready;
 			}
 			if (sync_deadline && std::chrono::steady_clock::now() >= *sync_deadline) {
@@ -8376,6 +8407,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 					if (!found->second.use_noted) {
 						NoteUse(found->second, stages);
 					}
+					record_compute();
 					return &found->second;
 				}
 				NoteSyncBudgetExceeded(module.info.shader_hash,
@@ -8496,6 +8528,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 					if (!found->second.use_noted) {
 						NoteUse(found->second, stages);
 					}
+					record_compute();
 					return &found->second;
 				}
 				NoteSyncBudgetExceeded(module.info.shader_hash,
@@ -8542,6 +8575,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 			NoteInstalledComputeReady(module.id, pipeline);
 			NoteUse(pipeline, stages);
 			complete_manifest(false);
+			record_compute();
 			return &pipeline;
 		}
 	}
@@ -8562,6 +8596,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 				NoteInstalledComputeReady(module.id, pipeline);
 				NoteUse(pipeline, stages);
 				complete_manifest(false);
+				record_compute();
 				return &pipeline;
 			}
 		}
@@ -8729,6 +8764,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 	NoteCreatedPipeline(started);
 	NoteUse(pipeline, stages);
 	complete_manifest(pipeline.pipeline != nullptr);
+	record_compute();
 
 	return &pipeline;
 }

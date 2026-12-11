@@ -1,17 +1,22 @@
-# L4-BOOT / L4-BOOT2 — relink-time redirection of one small engine function
+# L4-BOOT / L4-BOOT2 / L4-RUNTIME — relink-time redirection of one small engine function
 
 **Status:** experimental prototype, design + standalone-tested code, wired
-into the relinker behind the env gate. No emulator build, no GPU run, no game
-run in this workstream.
-**Branch:** `experimental/engine-native-backend` (HEAD `2d0da91ada`)
+into the relinker behind the env gate, and runtime-wired into
+`libSceAgcDriver` (export, dependency install, observability). No emulator
+build, no GPU run, no game run in this workstream; the build and the game run
+belong to the main session.
+**Branch:** `experimental/engine-native-backend` (HEAD `e0d79378d3` at the
+time L4-RUNTIME was written)
 **Markers:** `// L4-BOOT` for the original prototype, `// L4-BOOT2` for the
 review fixes (real pipeline data, atomic apply, guest-ABI entry, packer and
-overlap fixes).
+overlap fixes), `// L4-RUNTIME` for the host-module wiring.
 **Env gate:** `KYTY_L4_REDIRECT`, default unset = fully OFF.
 
 L4-BOOT2 changes `core/relinker/relinker/src/pipeline/RelinkerPipeline.cpp`
-(the hook region) and `core/relinker/CMakeLists.txt`; everything else here is
-under `core/relinker/l4/`.
+(the hook region) and `core/relinker/CMakeLists.txt`; L4-RUNTIME additionally
+changes `core/libs/prx/libSceAgcDriver/CMakeLists.txt` and adds
+`core/libs/prx/libSceAgcDriver/KytyShim/src/L4Runtime.cpp`. Everything else
+here is under `core/relinker/l4/`.
 
 This document records the relinker map, the chosen function and its
 contract, the prototype, the dry-run evidence, the validation plan, the
@@ -27,7 +32,8 @@ There are two binding layers. L4 has to know both, because one is the
 mechanism for library imports and the other is the mechanism for engine
 functions inside the executable.
 
-Line numbers are for HEAD `2d0da91ada`. The L4-BOOT2 hook in §3.3 sits
+Line numbers are for the L4-BOOT2 review base (`2d0da91ada`); later
+workstreams shift them. The L4-BOOT2 hook in §3.3 sits
 between the unused-NID/PLT-compaction block and `BuildDynamicSection`
 (originally `RelinkerPipeline.cpp:639-686`), so later line numbers in that
 one file are shifted.
@@ -157,7 +163,25 @@ entry at `0xA2C5760` gives `derived = entry[3] << (entry[0] & 31)`. Otherwise
 `0x8A6C000A` null base when flag bit 1 is clear; `0x8A6C002E` stride checks;
 otherwise the (int) result of the callee at `0x1764420`.
 
-**Side effects:** validates, calls `0x1764420(size-1, (int)field2)`, and on
+**The callee `0x1764420` (L4-RUNTIME correction):** it is not a guest-address
+mapping probe. Its disassembly (private findings
+`RE5/work/helper_callee_1764420.txt`) is a type/field2 consistency check over
+the *same* type-index table at `0xA2C51A0`:
+
+* `type > 0xB6` -> `0x8A6C001B`;
+* `raw = table[type]`; `raw > 0x3C` -> `0x8A6C001C`;
+* with `bit = 1 << raw`, each 3-bit group of `field2` (bits 0..2, 3..5, 6..8,
+  9..11) whose value is 5/6/7 selects a mask
+  (`0x079403BF800F7FE8`, `0x0400033F800F77C0`, `0x000238800E5700`);
+  if `bit` is absent from a selected mask -> `0x8A6C0011`;
+* otherwise 0, after storing `(type, field2)` into the caller-local struct
+  at `RDI`.
+
+The packer calls it as `0x1764420(&local, type, field2)` (`RDI` local, `RSI`
+type, `RDX` field2; `0x175FF41..0x175FF53`) and discards the local. The native
+range check therefore takes `(type table, type, field2)`, not a range size.
+
+**Side effects:** validates, calls `0x1764420`, and on
 success writes 16 bytes at `RDI`:
 
 ```
@@ -202,9 +226,10 @@ relinker hook region and its CMake file.
 | `src/Redirect.cpp` | selection, x86-64 patch encoding, planner, atomic counters |
 | `include/l4/NativeDescriptorPacker.hpp` | native contract types for `0x175FE50` |
 | `src/NativeDescriptorPacker.cpp` | native implementation of the packing contract + noop callback |
-| `include/l4/GuestAbi.hpp` | guest-ABI entry declaration, installed dependencies, sentinel |
+| `include/l4/GuestAbi.hpp` | guest-ABI entry declaration, installed dependencies, observer, sentinel |
 | `src/GuestAbi.cpp` | `extern "C"` guest-ABI entry reading the overlapped descriptor |
 | `tests/L4StandaloneTests.cpp` | standalone asserts and the dry-run printer |
+| `KytyShim/src/L4Runtime.cpp` (L4-RUNTIME) | shim-side install: type-table snapshot via guest memory, guest-memory adapters, throttled `[kyty-l4]` log |
 
 `core/relinker/relinker/src/pipeline/RelinkerPipeline.cpp` owns the hook
 region and `core/relinker/CMakeLists.txt` registers the L4 sources and the
@@ -287,7 +312,8 @@ The region:
   `GamePatch::CheckOverlaps` over `result.Patches` (`Conversion.cpp:131`);
 * applies the rename and the patch together or neither. A refused patch does
   not rename. On success it updates both `nidRefs` and `dynamicRefs`
-  (`Nid = NewSymbol`, `Library =` the canonical needed-library spelling);
+  (`Nid = Nid::ComputeNid(NewSymbol)` so the name matches the host module's
+  patched export exactly, `Library =` the canonical needed-library spelling);
 * when the filter removed the repurposed slot, re-adds it at the end of the
   `.rela.plt` table (and increments the slot count) so the loader still fills
   the GOT slot the entry jump targets;
@@ -300,7 +326,8 @@ trampolines and game patches.
 ### 3.4 Native implementation
 
 `NativeDescriptorPacker` mirrors §2.1 with the type table and range check as
-explicit dependencies:
+explicit dependencies (the range check receives the same type table so it can
+mirror `0x1764420`):
 
 ```cpp
 std::uint64_t NativeDescriptorPacker(
@@ -311,11 +338,12 @@ std::uint64_t NativeDescriptorPacker(
 ```
 
 `RawDescriptorTypeTable` reproduces the decompiled table arithmetic over
-injected bytes. `NativeDescriptorRangeCheck` is the native stand-in for the
-guest mapping check at `0x1764420`: native host pointers do not need a guest
-VA mapping probe, so it accepts. That is a deliberate semantic difference
-and the main correctness risk (§7). `NativeDefaultNoopCallback` ignores its
-argument and counts one native execution.
+injected bytes. `NativeDescriptorRangeCheck` reproduces `0x1764420` exactly
+(type bound, raw bound, the four field2 class masks) over the installed type
+table; it returns `0x8A6C001B`/`0x8A6C001C`/`0x8A6C0011` for the same inputs
+and has no side effect because the guest's local write is discarded by the
+packer. `NativeDefaultNoopCallback` ignores its argument and counts one
+native execution.
 
 ### 3.5 Guest-ABI entry and runtime wiring
 
@@ -332,26 +360,55 @@ only on success. A Windows x64 host build would need a register trampoline
 (RCX/RDX -> RDI/RSI) because its C ABI differs from the guest's.
 
 Dependencies are installed with
-`InstallGuestAbiDependencies({typeTable, rangeCheck, memoryOps})`. Without a
-type table the entry fails closed with `DescriptorErrorUnavailable`
+`InstallGuestAbiDependencies({typeTable, rangeCheck, memoryOps, observer})`.
+Without a type table the entry fails closed with `DescriptorErrorUnavailable`
 (`0x8A6C0001`, an L4 sentinel the guest function never returns).
 
-Wiring step (outside L4 ownership, therefore **not applied here**):
+#### L4-RUNTIME wiring (applied)
 
-1. Add `core/relinker/l4/src/GuestAbi.cpp`,
-   `core/relinker/l4/src/NativeDescriptorPacker.cpp` and
-   `core/relinker/l4/src/Redirect.cpp` (the entry calls the packer and the
-   counters) to the `libSceAgcDriver` sources, and
-   `core/relinker/l4/include` to its include directories, in
-   `core/libs/prx/libSceAgcDriver/CMakeLists.txt`.
-2. At shim initialization, install the type table (a `RawDescriptorTypeTable`
-   over the snapshotted bytes of `0xA2C51A0`/`0xA2C5760` from the private DB),
-   a range check backed by `GuestMemory::Accessible`, and adapters for
-   `GuestMemory::Read`/`Write` (`Write` has a third default argument, so it
-   needs a two-argument wrapper).
-3. No explicit export alias is needed: the plain `extern "C"` export is
+1. **Build registration.** `core/libs/prx/libSceAgcDriver/CMakeLists.txt`
+   adds `GuestAbi.cpp`, `NativeDescriptorPacker.cpp` and `Redirect.cpp` to
+   `libSceAgcDriver` (non-`ANYPS5_KYTY_DLL` builds) and
+   `core/relinker/l4/include` to its include directories.
+   `KytyShim/src/L4Runtime.cpp` is picked up by the existing
+   `KytyShim/src/*.cpp` glob.
+2. **Dependencies.** `L4Runtime.cpp` snapshots `0xB7` qwords at `0xA2C51A0`
+   and `0x40*10` bytes at `0xA2C5760` through
+   `Libs::LibKernel::Memory::TryReadBacking` (the PRX's own guest-backing
+   read, not a private-DB copy), builds a `RawDescriptorTypeTable` over the
+   snapshot, installs `NativeDescriptorRangeCheck`, and installs
+   `TryReadBacking`/`TryWriteBacking` adapters for the descriptor reads and
+   the 16-byte output write. A failed read throws; the entry turns it into a
+   fail-closed error and retries on the next call.
+3. **When.** Installation is lazy on the first redirected call: the entry
+   calls a weak, hidden `KytyL4EnsureDependencies` hook (defined by
+   `L4Runtime.cpp`, absent in the standalone tests) when no table is
+   installed. At that point the guest is running, so the table is mapped;
+   module-load time would be an ordering guess.
+4. **Export.** No explicit alias is needed: the plain `extern "C"` export is
    NID-patched to `SHA1("KytyL4DescriptorPacker" + suffix)`, and the renamed
    import computes the same NID (`Nid::ComputeNid` ignores the library name).
+   Proven from code: every PRX export goes through
+   `nid_patcher` (`core/libs/CMakeLists.txt:259-264`); defined non-local
+   `.dynsym` entries become exports (`ElfNidPatcher.cpp:489-503`) and are
+   renamed by `ResolveNids` (`NidResolver.cpp:46-87`, `ComputeNid` at `:85`);
+   the loader tries the
+   raw name, then `NID(name)`, then the `#guest` variants
+   (`DynamicLoader.cpp:210-221`); the relinker writes
+   `ref.Nid = Nid::ComputeNid(NewSymbol)` (`RelinkerPipeline.cpp:766-800`)
+   into the import's `.dynsym` name. The NID (not the plain C name) is
+   required because the Linux loader resolves the executable's `DT_NEEDED`
+   imports by exact name, and the patched PRX exports the NID; the guest
+   `FindSymbol` path then finds it as the raw name.
+   For `KytyL4DescriptorPacker` the computed NID is `4wEPd7vQqB0`
+   (`Nid::ComputeNid`, verified against the real implementation), so the
+   patched PRX exports `4wEPd7vQqB0` and the import is renamed to it.
+5. **Observability.** `L4Runtime.cpp` installs a `DescriptorObserver` that
+   prints a throttled stderr line (first four calls, then every 256th):
+   `[kyty-l4] native descriptor packer executed n=… type=… field2=… stride=…
+   size=… flags=… out=… result=… native_counter=…`. The install itself logs
+   `[kyty-l4] dependencies installed …` once. The relinker hook also logs
+   `L4 redirect: applied=…/… L4 counters: …` when the env gate selects it.
 
 ---
 
@@ -388,8 +445,10 @@ library, normalized library, missing NID, missing function, tiny/exactly-6-byte
 function, matching/mismatching fingerprint, `NeedsImportSlot=false`,
 duplicate import, multiple requests, disabled selection), descriptor packer
 success and every error branch, flag-bit packing, the `flags&2 && base==0`
-range length, range-check propagation, raw type-table lookup, the guest-ABI
-entry output bytes and fail-closed sentinel, and counter snapshots/format.
+alignment skip, the range-check `(type, field2)` arguments and the four
+class-mask groups, raw type-table lookup, the guest-ABI entry output bytes and
+fail-closed sentinel, and counter snapshots/format. The same compile/run was
+repeated for L4-RUNTIME (output unchanged).
 
 ---
 
@@ -397,14 +456,49 @@ entry output bytes and fail-closed sentinel, and counter snapshots/format.
 
 1. **Static**: relink with `KYTY_L4_REDIRECT` unset and with
    `descriptor_packer@<nid>`; diff the produced ELF. Expect exactly one
-   `.dynsym` name change, one `R_X86_64_JUMP_SLOT` symbol name change and one
-   6-byte text patch. `--dry-run` must show the same plan.
+   `.dynsym` name change (the repurposed import becomes `4wEPd7vQqB0`), one
+   `R_X86_64_JUMP_SLOT` symbol name change and one 6-byte text patch at
+   `0x175FE50` (`ff 25 <rel32>`). `--dry-run` must show the same plan, and the
+   `L4 redirect: applied=1/1` line must appear. `nm -D` on the patched
+   `libSceAgcDriver.prx` must show `4wEPd7vQqB0`.
 2. **GDB, original VA**: the Linux executable is fixed at `0x400000` by
-   default, so `0x175FE50` is the runtime VA. `break *0x175FE50`, continue,
-   then `stepi` must land in the GOT jump (`jmp *0x…(%rip)`) and the next
-   `stepi` in `KytyL4DescriptorPacker`. Confirm `$rdi` is the output pointer
-   and `$rsi` the descriptor pointer at entry, and that `$rax` on return
-   equals the guest result.
+   default, so `0x175FE50` is the runtime VA. Concrete plan (run by main, not
+   this workstream):
+
+   ```
+   set pagination off
+   set breakpoint pending on
+   break *0x175FE50
+   commands
+     silent
+     printf "L4 guest entry rdi=%p rsi=%p\n", $rdi, $rsi
+     set $out = $rdi
+     set $desc = $rsi
+     x/2i $pc
+     stepi                     # now in jmp *GOT(%rip)
+     x/i $pc
+     set $slotaddr = ($pc + 6) + *(int*)($pc + 2)
+     printf "GOT slot=%p -> %p\n", $slotaddr, *(void**)$slotaddr
+     info symbol *(void**)$slotaddr
+     stepi                     # now in KytyL4DescriptorPacker
+     info symbol $pc
+     printf "native entry rdi=%p rsi=%p (must equal guest)\n", $rdi, $rsi
+     continue
+   end
+   continue
+   ```
+
+   Expected: the first hit is `0x175FE50`, the next instruction is
+   `jmp qword ptr [rip+disp32]`, the GOT slot resolves to the native entry
+   (GDB prints `KytyL4DescriptorPacker` from the pre-patch symtab or
+   `4wEPd7vQqB0` from the patched dynsym), and `$rdi`/`$rsi` at the native
+   entry equal the guest values (output and descriptor). After `finish` (or a breakpoint on
+   the return) `$rax` must equal the guest result; for a successful pack the
+   16 bytes at `$out` must match the guest packer's output.
+   A breakpoint on the native symbol (`break KytyL4DescriptorPacker` after
+   the PRX is loaded) must fire the same number of times as the
+   `[kyty-l4] native descriptor packer executed n=…` lines and
+   `native_counter=…` in them.
 3. **Native counter**: `NativeDescriptorPacker` increments
    `native_engine_functions_executed`; a GDB breakpoint on the native symbol
    plus the counter must both fire the same number of times.
@@ -434,7 +528,7 @@ at the entry, so every caller is covered without per-call-site patches.
 | native engine functions executed | incremented at each native implementation entry | `NoteNativeEngineFunctionExecuted`, `SnapshotCounts` |
 | statically redirected calls | entry points actually patched (not planned) | pipeline `applied` count -> `AddStaticallyRedirectedCalls` |
 | PM4 packets eliminated | 0 — the descriptor packer emits no PM4; deeper L4 passes will count here | `Pm4PacketsEliminated` (kept 0, never fabricated) |
-| guest memory dependencies removed | one per applied redirect (guest VA mapping validation and guest canary reads no longer needed) | `AddGuestMemoryDependenciesRemoved(applied)` |
+| guest memory dependencies removed | one per applied redirect (the guest range-check helper and guest canary reads are no longer executed) | `AddGuestMemoryDependenciesRemoved(applied)` |
 
 Counters are atomics and are reported through `FormatCounts`, so an A/B run
 can print them per process. They are unit counts, not byte counts; the
@@ -445,25 +539,35 @@ conservative count of one per redirect.
 
 ## 7. Risks
 
-* **ABI**: SysV register mapping is proven from the decompile, but the native
-  entry must preserve the guest's callee-saved set and stack alignment. The
-  guest-ABI entry now exists in `GuestAbi.cpp` (RDI/RSI, overlapped struct at
-  `+0x0C/+0x14/+0x24`), but it is not yet compiled into a host module or
-  dependency-installed (§3.5). A Windows x64 host build needs a register
-  trampoline because its C ABI passes arguments in RCX/RDX.
-* **Range-check semantics**: the guest calls `0x1764420(size-1, field2)` to
-  validate a guest address range. The native default accepts because host
-  pointers are already valid. If the callee has side effects beyond
-  validation, the native path diverges. This is the main open contract gap.
-* **Type table**: `RawDescriptorTypeTable` needs the real table bytes from
-  the guest image (VA `0xA2C51A0`, `0xA2C5760`, `0xA2C5763`). They are not in
-  the repo; production must snapshot them from the private dump, and a
-  missing table must fail loudly, never default to a made-up success.
+* **ABI**: SysV register mapping is proven from the disassembly, but the
+  native entry must preserve the guest's callee-saved set and stack alignment.
+  The entry is in `GuestAbi.cpp` (RDI/RSI, overlapped struct at
+  `+0x0C/+0x14/+0x24`) and L4-RUNTIME compiles it into `libSceAgcDriver`. A
+  Windows x64 host build needs a register trampoline because its C ABI
+  passes arguments in RCX/RDX; the `ANYPS5_KYTY_DLL` build does not include
+  the L4 sources.
+* **Range-check semantics**: `NativeDescriptorRangeCheck` mirrors
+  `0x1764420` from its disassembly (type/raw bounds and the four field2
+  class masks). Remaining risk: the mask constants and group shifts are
+  transcribed by hand; the differential run (§5.4) is the oracle. The guest
+  also writes `(type, field2)` to a caller-local struct, which the packer
+  discards, so skipping that write is not observable.
+* **Type table**: the snapshot is read from live guest memory at the first
+  redirected call. It assumes the game does not rewrite `0xA2C51A0` /
+  `0xA2C5760` afterwards; a missing or unreadable table fails closed (never a
+  made-up success) and is retried on the next call. A table changed after the
+  snapshot would make the native lookup and range check stale together.
 * **Import repurposing**: renaming a GOT slot changes every caller of that
   import, not just the target function. The planner requires every slot with
   that NID to be unused; the pipeline supplies `Unused` from the surviving
   reference list after the unused-NID filter. With filtering disabled nothing
   is unused, so L4 refuses instead of guessing.
+* **Lazy binding**: the entry jumps straight to the GOT slot, bypassing the
+  PLT stub. With eager binding (the relinker default, `DT_FLAGS=DF_BIND_NOW`)
+  the loader has already filled the slot. With `--lazy-binding` the slot can
+  still point into the PLT resolver at first call, and if PLT compaction
+  removed that stub it is `int3`. Use eager binding with L4 until the hook can
+  see the binding mode.
 * **Recompiled vs native shading boundary**: the redirect is at the function
   entry. Inlined copies of the function in the guest have no call site and
   are not redirected; function-pointer identity comparisons would change.
@@ -482,10 +586,13 @@ conservative count of one per redirect.
 
 ## 8. Next steps
 
-1. Apply the §3.5 wiring in `libSceAgcDriver` (compile `GuestAbi.cpp`,
-   install the type table/range check/guest-memory adapters).
-2. Snapshot the real type table and record it in the private DB; add the
-   entry-byte fingerprint.
-3. Run the GDB and differential checks from §5.
+1. Main builds `libSceAgcDriver` and the relinker (no build was run in
+   L4-RUNTIME); confirm `KytyL4DescriptorPacker` is exported as its NID in the
+   patched PRX (`readelf -Ws`/`nm -D`) and that the relink with and without
+   `KYTY_L4_REDIRECT` is byte-identical when unset.
+2. Run the GDB and differential checks from §5 in the real game, watching for
+   `[kyty-l4] dependencies installed` and `[kyty-l4] native descriptor packer
+   executed`.
+3. Add the entry-byte fingerprint from the private DB build identity.
 4. Only then add a second target, and only after its contract has the same
    level of proof.

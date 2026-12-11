@@ -1045,6 +1045,7 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 		}
 		m_program_cache.clear();
 		m_table_programs.clear();
+		InvalidateModuleIndex(); // MANIFEST-COMPUTE-REC2: the module index follows the caches
 		m_graphics_pipelines.clear();
 		m_native_graphics_pipelines.clear();
 		m_tess_layouts.clear();
@@ -1159,6 +1160,7 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 	if (stream_read_failed) {
 		m_program_cache.clear();
 		m_table_programs.clear();
+		InvalidateModuleIndex(); // MANIFEST-COMPUTE-REC2: the module index follows the caches
 		m_graphics_pipelines.clear();
 		m_native_graphics_pipelines.clear();
 		m_tess_layouts.clear();
@@ -1281,6 +1283,9 @@ bool PipelineCache::ReadRecord(std::span<const uint8_t> frame_bytes, uint64_t of
 }
 
 bool PipelineCache::AddRecord(StoreRecord& record) {
+	// MANIFEST-COMPUTE-REC2: any record below may insert/erase programs, add
+	// modules or create table variants; one bump covers the whole batch.
+	NoteModulesChanged();
 	switch (record.type) {
 		case StoreRecordKind::Module: {
 			if (record.incompatible) return true;

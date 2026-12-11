@@ -12,6 +12,10 @@ inline constexpr std::uint64_t DescriptorErrorType = 0x8A6C0010u;
 inline constexpr std::uint64_t DescriptorErrorAlignment = 0x8A6C0002u;
 inline constexpr std::uint64_t DescriptorErrorNullBase = 0x8A6C000Au;
 inline constexpr std::uint64_t DescriptorErrorStride = 0x8A6C002Eu;
+// Return codes of the guest helper at 0x1764420 (read from its disassembly).
+inline constexpr std::uint64_t DescriptorErrorRangeType = 0x8A6C001Bu;
+inline constexpr std::uint64_t DescriptorErrorRangeRaw = 0x8A6C001Cu;
+inline constexpr std::uint64_t DescriptorErrorRangeMask = 0x8A6C0011u;
 
 struct DescriptorFields {
     std::uint64_t Base;
@@ -21,7 +25,9 @@ struct DescriptorFields {
     std::uint64_t Size;
     std::uint64_t Field4;
     std::uint8_t Flags;
-    std::uint16_t Type;
+    // The guest reads a full dword at +0x0C (`mov ebx, dword ptr [rsi+0xc]`),
+    // so the field is 32-bit even though values above 0x4D are rejected.
+    std::uint32_t Type;
 };
 
 struct PackedDescriptor {
@@ -49,9 +55,14 @@ private:
     std::span<const std::uint8_t> entries_;
 };
 
-using DescriptorRangeCheck = std::uint64_t (*)(std::uint64_t lastByte, std::int32_t field2);
+// Mirrors the guest helper at 0x1764420 (called from the packer as
+// `check(&local, type, field2)`; the local write is discarded by the packer).
+// It validates the descriptor type against the field2 class masks using the
+// guest's own type-index table at 0xA2C51A0, so the table must be the same
+// one the packer's type lookup uses.
+using DescriptorRangeCheck = std::uint64_t (*)(const DescriptorTypeTable& types, std::uint32_t type, std::int32_t field2);
 
-std::uint64_t NativeDescriptorRangeCheck(std::uint64_t lastByte, std::int32_t field2);
+std::uint64_t NativeDescriptorRangeCheck(const DescriptorTypeTable& types, std::uint32_t type, std::int32_t field2);
 
 std::uint64_t NativeDescriptorPacker(
     const DescriptorFields& descriptor,

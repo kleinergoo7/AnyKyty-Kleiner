@@ -202,12 +202,42 @@ void CheckDonorSignaturesAndRejections() {
 		const auto       bytes = SaveManifest(manifest);
 		PipelineManifest loaded;
 		Check(LoadManifest(bytes, loaded) && loaded.modules.size() == 1u, "manifest round-trip succeeds");
+		// MANIFEST-COMPUTE-REC: a compute pipeline is represented by its module
+		// (M line) only; P lines are graphics pipelines and the reader rejects a
+		// compute stage there. The program hash must survive without back code.
+		Check(loaded.pipelines.empty(), "a compute recipe is recorded as a module, not a pipeline line");
 		if (loaded.modules.size() == 1u) {
 			const auto* loaded_input = std::get_if<ShaderComputeInputInfo>(&loaded.modules[0].input);
 			Check(loaded_input != nullptr && !loaded_input->dispatch_thread_dimensions &&
 			          !loaded_input->dispatch_indirect_threads && loaded.modules[0].push_data_cursor == 0u,
 			      "a recorded dispatch mode and its push data cursor leave the loaded recipe");
+			Check(loaded.modules[0].ProgramHash() == 0x2222u,
+			      "a compute recipe without back code keeps its program hash across the round-trip");
 		}
+
+		// MANIFEST-COMPUTE-REC2: non-vacuous P-line check. A compute module
+		// referenced by a graphics pipeline line must be dropped by the reader
+		// with an unlinked note; the previous assertion only saw a manifest that
+		// had no P line to begin with.
+		PipelineManifest with_compute_pipeline;
+		ManifestModule   compute_entry {};
+		compute_entry.stage           = ShaderType::Compute;
+		compute_entry.code_hash       = 0x4444u;
+		compute_entry.user_data_count = 8u;
+		compute_entry.input           = base_input;
+		with_compute_pipeline.modules.push_back(std::move(compute_entry));
+		ManifestPipeline bad_pipeline;
+		bad_pipeline.stages[0] = 0u; // the compute module above
+		with_compute_pipeline.pipelines.push_back(bad_pipeline);
+		const auto bad_bytes = SaveManifest(with_compute_pipeline);
+		PipelineManifest          bad_loaded;
+		std::vector<std::string>  unlinked;
+		uint32_t                  skipped = 0;
+		Check(LoadManifest(bad_bytes, bad_loaded, &skipped, &unlinked), "a manifest with a compute P line loads");
+		Check(bad_loaded.pipelines.empty(), "a P line linking a compute stage is dropped");
+		Check(skipped == 1u, "the dropped compute P line is counted as skipped");
+		Check(unlinked.size() == 1u && unlinked[0].find("stages") != std::string::npos,
+		      "the dropped compute P line is reported as unlinked");
 	}
 }
 

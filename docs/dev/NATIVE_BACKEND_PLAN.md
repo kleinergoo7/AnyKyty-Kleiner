@@ -1557,3 +1557,21 @@ Reuse only where the license is compatible with this project's
 GPL-2.0 family, and only after audit. No redundant frameworks and no
 second renderer: every adopted technique integrates into the existing
 native_backend / relinker architecture.
+
+### 22.1 A1/A2 milestones (priority shift, 2026-12-11)
+A1: resolve the prefix-scan comparison artifact by controlled,
+synchronized differential validation -- capture real A/B_pre/B_scan
+inputs and native outputs synchronously (KYTY_PREFIXSCAN_CAPTURE),
+replay them through an INDEPENDENT reference implementation, and
+classify each captured record (native-correct / ordering-artifact /
+native-wrong). The unreliable in-game shadow path is not the sole
+evidence source.
+A2: activate the existing native prefix-scan in actual game execution
+and demonstrate replaced guest dispatches with measurable counters
+(native_dispatch / PM4-elimination delta, [prefixscan-replace]
+replaced>0). Guardrails stay: prestatus per-shape gate, count/geometry
+validation, per-tick suppression, env-gated and reversible.
+Sampling note: default shadow sampling is every 64th dispatch, so
+evidence accumulates ~1 sample/run; validation runs may use an
+env-controlled sampling stride (default 64 unchanged) to reach the
+evidence threshold within one or two runs.

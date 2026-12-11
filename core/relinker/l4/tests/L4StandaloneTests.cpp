@@ -47,10 +47,23 @@ std::uint32_t ReadLe32(const std::vector<std::uint8_t>& bytes) {
            (static_cast<std::uint32_t>(bytes[3]) << 24);
 }
 
-std::uint64_t gRangeLastByte = 0;
+std::uint32_t gRangeType = 0;
+std::int32_t gRangeField2 = 0;
+std::uint64_t gObservedOutput = 0;
+std::uint64_t gObservedDescriptor = 0;
+std::uint64_t gObservedResult = 0;
+bool gObserved = false;
 
-std::uint64_t RecordingRange(const std::uint64_t lastByte, std::int32_t) {
-    gRangeLastByte = lastByte;
+void RecordingObserver(const std::uint64_t output, const std::uint64_t descriptor, const std::uint64_t result) {
+    gObserved = true;
+    gObservedOutput = output;
+    gObservedDescriptor = descriptor;
+    gObservedResult = result;
+}
+
+std::uint64_t RecordingRange(const L4::DescriptorTypeTable&, const std::uint32_t type, const std::int32_t field2) {
+    gRangeType = type;
+    gRangeField2 = field2;
     return 0;
 }
 
@@ -192,17 +205,18 @@ void TestDescriptorPacker() {
     CheckThrows([&] { raw.Lookup(0x100); }, "raw table type outside index");
 
     const FixtureTable types;
-    L4::DescriptorFields descriptor{0x8000u, 0x11223344u, 0x55u, 4u, 0x10u, 1u, 0u, 1u};
+    // field2 = 0 selects no field2 class mask, isolating the packing checks.
+    L4::DescriptorFields descriptor{0x8000u, 0x11223344u, 0x0u, 4u, 0x10u, 1u, 0u, 1u};
     L4::PackedDescriptor packed{};
     Check(L4::NativeDescriptorPacker(descriptor, packed, types, L4::NativeDescriptorRangeCheck) == L4::DescriptorOk, "packer success");
     Check(packed.Word0 == 0x00008000u, "packed word0");
     Check(packed.Word1 == 0x00040000u, "packed word1");
     Check(packed.Word2 == 0x11223344u, "packed word2");
-    Check(packed.Word3 == 0x10001055u, "packed word3");
+    Check(packed.Word3 == 0x10001000u, "packed word3");
 
     descriptor.Flags = 1u;
     Check(L4::NativeDescriptorPacker(descriptor, packed, types, L4::NativeDescriptorRangeCheck) == L4::DescriptorOk, "packer flag success");
-    Check(packed.Word1 == 0x80040000u && packed.Word3 == 0x10E01055u, "packer flag bits");
+    Check(packed.Word1 == 0x80040000u && packed.Word3 == 0x10E01000u, "packer flag bits");
 
     descriptor.Flags = 0u;
     descriptor.Type = 0x4Eu;
@@ -223,20 +237,37 @@ void TestDescriptorPacker() {
     descriptor.Base = 0x8001u;
     Check(L4::NativeDescriptorPacker(descriptor, packed, types, L4::NativeDescriptorRangeCheck) == L4::DescriptorErrorAlignment, "packer base alignment");
 
-    // flags bit 1 with a zero base skips alignment and passes size (not size-1)
-    // to the range check, exactly like the guest decompile path.
+    // The range check receives the descriptor type and field2, not the range
+    // size; flags only change whether the base alignment check runs.
     descriptor.Base = 0u;
     descriptor.Flags = 2u;
     Check(L4::NativeDescriptorPacker(descriptor, packed, types, RecordingRange) == L4::DescriptorOk, "packer flag2 skips base alignment");
-    Check(gRangeLastByte == descriptor.Size, "packer flag2 zero base range size");
+    Check(gRangeType == descriptor.Type && gRangeField2 == static_cast<std::int32_t>(descriptor.Field2), "packer range arguments");
     descriptor.Base = 0x8000u;
     Check(L4::NativeDescriptorPacker(descriptor, packed, types, RecordingRange) == L4::DescriptorOk, "packer flag2 nonzero base");
-    Check(gRangeLastByte == descriptor.Size - 1u, "packer flag2 nonzero base range size");
+    Check(gRangeType == descriptor.Type && gRangeField2 == static_cast<std::int32_t>(descriptor.Field2), "packer range arguments with base");
 
     descriptor.Flags = 0u;
     descriptor.Base = 0x8000u;
-    const auto rangeFailure = [](std::uint64_t, std::int32_t) -> std::uint64_t { return 0x1234u; };
+    const auto rangeFailure = [](const L4::DescriptorTypeTable&, std::uint32_t, std::int32_t) -> std::uint64_t { return 0x1234u; };
     Check(L4::NativeDescriptorPacker(descriptor, packed, types, rangeFailure) == 0x1234u, "packer range failure propagates");
+}
+
+void TestRangeCheck() {
+    std::array<std::uint64_t, 0xB7> typeIndex{};
+    typeIndex[1] = 0;    // bit 0
+    typeIndex[2] = 3;    // bit 3, present in the class-5 mask
+    typeIndex[3] = 0x40; // raw > 0x3C
+    const std::array<std::uint8_t, 0x40 * 10> entries{};
+    const L4::RawDescriptorTypeTable table(typeIndex, entries);
+
+    Check(L4::NativeDescriptorRangeCheck(table, 1, 0) == L4::DescriptorOk, "range check accepts class 0");
+    Check(L4::NativeDescriptorRangeCheck(table, 1, 5) == L4::DescriptorErrorRangeMask, "range check rejects a type bit absent from the class-5 mask");
+    Check(L4::NativeDescriptorRangeCheck(table, 2, 5) == L4::DescriptorOk, "range check accepts a type bit present in the class-5 mask");
+    Check(L4::NativeDescriptorRangeCheck(table, 1, 5u << 3u) == L4::DescriptorErrorRangeMask, "range check reads field2 bits 3..5");
+    Check(L4::NativeDescriptorRangeCheck(table, 1, 5u << 9u) == L4::DescriptorErrorRangeMask, "range check reads field2 bits 9..11");
+    Check(L4::NativeDescriptorRangeCheck(table, 3, 0) == L4::DescriptorErrorRangeRaw, "range check raw bound");
+    Check(L4::NativeDescriptorRangeCheck(table, 0xB7, 0) == L4::DescriptorErrorRangeType, "range check type bound");
 }
 
 void TestGuestAbi() {
@@ -249,7 +280,7 @@ void TestGuestAbi() {
     };
     store(0x00, 0x8000u, 8);
     store(0x08, 0x11223344u | (std::uint64_t{1u} << 32u), 8); // field1 low dword, type 1 at +0x0C
-    store(0x10, 0x55u, 4);
+    store(0x10, 0x0u, 4);
     store(0x14, 4u, 4);
     store(0x18, 0x10u, 8);
     store(0x20, 1u, 8);
@@ -259,7 +290,7 @@ void TestGuestAbi() {
     const auto result = L4::KytyL4DescriptorPacker(reinterpret_cast<std::uint64_t>(output.data()), reinterpret_cast<std::uint64_t>(descriptor.data()));
     Check(result == L4::DescriptorOk, "guest ABI entry success");
     L4::PackedDescriptor expected{};
-    L4::DescriptorFields fields{0x8000u, 0x11223344u, 0x55u, 4u, 0x10u, 1u, 0u, 1u};
+    L4::DescriptorFields fields{0x8000u, 0x11223344u, 0x0u, 4u, 0x10u, 1u, 0u, 1u};
     Check(L4::NativeDescriptorPacker(fields, expected, types, L4::NativeDescriptorRangeCheck) == L4::DescriptorOk, "guest ABI reference pack");
     std::array<std::byte, 16> expectedBytes{};
     std::memcpy(expectedBytes.data() + 0, &expected.Word0, 4);
@@ -267,6 +298,13 @@ void TestGuestAbi() {
     std::memcpy(expectedBytes.data() + 8, &expected.Word2, 4);
     std::memcpy(expectedBytes.data() + 12, &expected.Word3, 4);
     Check(output == expectedBytes, "guest ABI output bytes");
+
+    // The observer sees the raw guest arguments and the return code.
+    L4::InstallGuestAbiDependencies({&types, L4::NativeDescriptorRangeCheck, L4::DefaultGuestMemoryOps(), RecordingObserver});
+    Check(L4::KytyL4DescriptorPacker(reinterpret_cast<std::uint64_t>(output.data()), reinterpret_cast<std::uint64_t>(descriptor.data())) == L4::DescriptorOk, "guest ABI with observer");
+    Check(gObserved && gObservedOutput == reinterpret_cast<std::uint64_t>(output.data()) &&
+          gObservedDescriptor == reinterpret_cast<std::uint64_t>(descriptor.data()) && gObservedResult == L4::DescriptorOk,
+          "observer receives arguments and result");
 
     // No type table installed: fail closed with the documented sentinel.
     L4::InstallGuestAbiDependencies({});
@@ -316,6 +354,7 @@ int main() {
     TestEncoding();
     TestPlanning();
     TestDescriptorPacker();
+    TestRangeCheck();
     TestGuestAbi();
     TestCounters();
     PrintDryRun();

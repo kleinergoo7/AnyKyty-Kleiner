@@ -254,3 +254,19 @@ add_test(NAME native_backend_render_graph COMMAND native_backend_render_graph_te
 set_tests_properties(native_backend_render_graph PROPERTIES
     PASS_REGULAR_EXPRESSION "ALL PASS"
     FAIL_REGULAR_EXPRESSION "FAIL")
+
+# PREFIX-ISO: independent synchronized capture/replay validation of the native
+# prefix scan. Pure host TU (no Vulkan, no prefixScan.cpp, no production
+# oracle): it parses KYTY_PREFIXSCAN_CAPTURE files written by renderCompute.cpp
+# and validates them against a hand-written guest-semantics reference. No args
+# runs its own synthetic self-test; a path argument replays a real capture.
+#   cmake --build <build> --target native_backend_prefix_scan_capture_tests
+#   ./native_backend_prefix_scan_capture_tests [capture.bin]
+add_executable(native_backend_prefix_scan_capture_tests
+    prefixScanCaptureTest.cpp)
+target_compile_definitions(native_backend_prefix_scan_capture_tests PRIVATE NATIVE_BACKEND_PREFIX_SCAN_CAPTURE_TEST_MAIN=1)
+target_compile_features(native_backend_prefix_scan_capture_tests PRIVATE cxx_std_20)
+add_test(NAME native_backend_prefix_scan_capture COMMAND native_backend_prefix_scan_capture_tests)
+set_tests_properties(native_backend_prefix_scan_capture PROPERTIES
+    PASS_REGULAR_EXPRESSION "prefix_scan_capture: ok"
+    FAIL_REGULAR_EXPRESSION "prefix_scan_capture: FAILED")

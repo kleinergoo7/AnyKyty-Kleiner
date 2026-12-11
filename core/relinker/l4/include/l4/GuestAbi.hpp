@@ -36,6 +36,11 @@ struct GuestMemoryOps {
 
 GuestMemoryOps DefaultGuestMemoryOps();
 
+// Optional observability hook installed by the host module (null in
+// standalone tests). Called once per entry invocation with the raw guest
+// arguments and the return code; the host module throttles its own logging.
+using DescriptorObserver = void (*)(std::uint64_t output, std::uint64_t descriptor, std::uint64_t result);
+
 struct GuestAbiDependencies {
     // Type table over the snapshot of the guest tables at 0xA2C51A0 /
     // 0xA2C5760. Null means the redirect is not wired yet and the entry fails
@@ -43,6 +48,7 @@ struct GuestAbiDependencies {
     const DescriptorTypeTable* Types = nullptr;
     DescriptorRangeCheck RangeCheck = NativeDescriptorRangeCheck;
     GuestMemoryOps Memory = DefaultGuestMemoryOps();
+    DescriptorObserver Observe = nullptr;
 };
 
 // Returned by the guest-ABI entry when no type table is installed. It is an L4

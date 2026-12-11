@@ -1961,6 +1961,10 @@ void PipelineCache::OpenManifest() {
 	ChooseStageLibraryKeys();
 	QueueStoredStageLibraries();
 #endif
+	// MANIFEST-COMPUTE-REC2: compute pipelines installed by WarmUp before the
+	// manifest existed are recorded now, before the manifest workers start
+	// mutating the program maps.
+	RecordInstalledComputePipelines();
 	StartManifestWorkers();
 	state.code_path = folders.back() / (stem + ".code");
 	{
@@ -4320,12 +4324,14 @@ void PipelineCache::PrepareSamplerCandidatePlan(uint32_t index, std::span<const 
 		LockPrograms();
 		m_program_cache.try_emplace(std::move(key),
 		                            Program {.resource_plan = std::make_shared<ShaderRecompiler::IR::ResourcePlan>(std::move(*plan))});
+		NoteModulesChanged(); // MANIFEST-COMPUTE-REC2: program map changed
 		UnlockPrograms();
 	} else if (!prepared && ShaderRecompiler::IR::TakeRuntimeSamplerStop()) {
 		LockPrograms();
 		m_program_cache.try_emplace(std::move(key), Program {.skip_dispatch          = true,
 		                                                     .serve_runtime_samplers = true,
 		                                                     .skip_cause             = Common::SkipLog::Cause::RecompilerStopped});
+		NoteModulesChanged(); // MANIFEST-COMPUTE-REC2: program map changed
 		UnlockPrograms();
 	}
 }
@@ -5182,6 +5188,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 			auto& added_module = program.modules.emplace_back(std::move(*module));
 			added_module.plan  = program.resource_plan.get();
 			added_module.held_plan = program.resource_plan;
+			NoteModulesChanged(); // MANIFEST-COMPUTE-REC2: module added to an existing program
 			compiled           = &added_module;
 			if (!linked) StoreModule(key, program, *compiled, spirv, plain_spirv);
 			added = true;
@@ -5838,6 +5845,10 @@ void PipelineCache::ManifestProgress(bool force) {
 	LogSrtWalkers(idle ? "when the manifest is idle" : "when the manifest stops");
 }
 
+// MANIFEST-COMPUTE-REC2: one cap for every module record, graphics or compute
+// (RecordComputePipeline used to skip the check the graphics path applies).
+constexpr size_t MaxRecordedSpecializationImages = 8192u;
+
 void PipelineCache::RecordModule(const ProgramKey&                       key,
                                  const ShaderRecompiler::CompileOptions& options,
                                  std::span<const uint32_t> code, uint32_t push_data_cursor,
@@ -5845,7 +5856,6 @@ void PipelineCache::RecordModule(const ProgramKey&                       key,
 	if (m_manifest == nullptr || m_manifest->record_path.empty()) {
 		return;
 	}
-	constexpr size_t MaxRecordedSpecializationImages = 8192u;
 	if (!options.generic_graphics && module.specialization.images.size() > MaxRecordedSpecializationImages) {
 		return;
 	}
@@ -5891,6 +5901,210 @@ void PipelineCache::RecordModule(const ProgramKey&                       key,
 		state.module_records[module.plain->id] = {found->second, true};
 	}
 	state.module_generation.fetch_add(1, std::memory_order_release);
+}
+
+// MANIFEST-COMPUTE-REC2: m_module_keys invalidation.
+//
+// The index maps a module id to the program key that owns it. A program can
+// gain modules after it was inserted (RestoreLinkedModule, the async worker,
+// table variants, store restore), so a size check alone is stale. Every
+// module mutation bumps m_module_generation; IndexedProgramKey rebuilds when
+// the generation (or the map size) changed and re-validates a hit, which also
+// covers a program erased and re-inserted at the same size.
+void PipelineCache::NoteModulesChanged() {
+	++m_module_generation;
+}
+
+void PipelineCache::InvalidateModuleIndex() {
+	m_module_keys.clear();
+	m_module_keys_source_size = 0;
+	m_module_keys_generation  = 0; // m_module_generation starts at 0 and only grows: force a rebuild
+}
+
+void PipelineCache::RebuildModuleIndex(size_t source_size) {
+	auto& keys = m_module_keys;
+	keys.clear();
+	keys.reserve(m_program_cache.size());
+	for (const auto& [candidate, program]: m_program_cache) {
+		for (const auto& entry: program.modules) {
+			keys.try_emplace(entry.id, candidate);
+			if (entry.plain != nullptr) keys.try_emplace(entry.plain->id, candidate);
+		}
+	}
+	// Table variants live outside m_program_cache (their modules are not
+	// passed through RecordModule either), so index them here too.
+	for (const auto& [candidate, variants]: m_table_programs) {
+		for (const auto& variant: variants) {
+			if (variant.module) keys.try_emplace(variant.module->id, candidate);
+		}
+	}
+	m_module_keys_generation  = m_module_generation;
+	m_module_keys_source_size = source_size;
+}
+
+bool PipelineCache::ModuleIndexEntryValid(uint64_t module_id, const ProgramKey& key) const {
+	if (const auto program = m_program_cache.find(key); program != m_program_cache.end()) {
+		for (const auto& module: program->second.modules) {
+			if (module.id == module_id || (module.plain != nullptr && module.plain->id == module_id)) return true;
+		}
+	}
+	if (const auto variants = m_table_programs.find(key); variants != m_table_programs.end()) {
+		for (const auto& variant: variants->second) {
+			if (variant.module && variant.module->id == module_id) return true;
+		}
+	}
+	return false;
+}
+
+const ShaderProgramKey* PipelineCache::IndexedProgramKey(uint64_t module_id) { // MANIFEST-COMPUTE-REC2: class-scope alias not visible in leading return type
+	const auto source_size = m_program_cache.size() + m_table_programs.size();
+	bool       rebuilt     = false;
+	if (m_module_keys_generation != m_module_generation || m_module_keys_source_size != source_size) {
+		RebuildModuleIndex(source_size);
+		rebuilt = true;
+	}
+	auto found = m_module_keys.find(module_id);
+	if (found != m_module_keys.end() && !ModuleIndexEntryValid(module_id, found->second)) {
+		RebuildModuleIndex(source_size);
+		rebuilt = true;
+		found   = m_module_keys.find(module_id);
+	}
+	// A miss may come from a mutation site that cannot bump the generation
+	// (Program::ShareModule runs without a PipelineCache reference). The index
+	// is only consulted off the hot path, so one rebuilding retry is cheap
+	// insurance against exactly the staleness this index was fixed for.
+	if (found == m_module_keys.end() && !rebuilt) {
+		RebuildModuleIndex(source_size);
+		found = m_module_keys.find(module_id);
+	}
+	return found != m_module_keys.end() ? &found->second : nullptr;
+}
+
+namespace {
+
+// MANIFEST-COMPUTE-REC2: the manifest keeps a compute module's recipe, and
+// BuildStageStaticKey is the only encoding of that recipe into a program key.
+// When only an installed pipeline is left (harvest, startup flush), rebuild
+// the input fields from the key words and verify by re-encoding, so a wrong
+// guess can never be recorded.
+bool ComputeInputFromStaticKey(std::span<const uint32_t> static_state, ShaderComputeInputInfo& input) {
+	constexpr size_t Words = 13; // BuildStageStaticKey(ShaderComputeInputInfo)
+	if (static_state.size() < Words) return false;
+	size_t index             = 0;
+	input.workgroup_register = static_cast<int>(static_state[index++]);
+	input.wave_size          = static_state[index] & 0xffu;
+	input.float_mode         = static_cast<uint8_t>(static_state[index++] >> 8u);
+	input.host_subgroup_size = static_state[index++];
+	input.thread_ids_num     = static_cast<int>(static_state[index++]);
+	input.lds_size_dwords    = static_state[index++];
+	input.scratch_size_dwords = static_state[index++];
+	for (int stage = 0; stage < 3; ++stage) {
+		input.threads_num[stage] = static_state[index++];
+		input.group_id[stage]   = static_state[index++] != 0;
+	}
+	input.tg_size_en = static_state[index++] != 0;
+	std::vector<uint32_t> check;
+	BuildStageStaticKey(input, check);
+	return std::ranges::equal(check, static_state.first(Words));
+}
+
+} // namespace
+
+// MANIFEST-COMPUTE-REC
+//
+// A compute pipeline is represented in the manifest by its compute module
+// (an M line), never by a P line: P lines are graphics pipelines and both
+// ReadPipeline/PipelineLinkError reject a compute stage. A module that was
+// restored from the binary shader store -- typically because an earlier
+// fatal run never flushed its .kpm -- can therefore have a compute pipeline
+// created without any manifest record, so the saver sees nothing dirty and
+// the seed never learns the shader. Record the module at the creation
+// success, deriving the key fields from the owning program key.
+void PipelineCache::RecordComputePipeline(const ShaderModule& module, const ShaderComputeInputInfo* input) {
+	if (m_manifest == nullptr || m_manifest->record_path.empty() || module.info.stage != ShaderType::Compute) {
+		return;
+	}
+	if (module.specialization.images.size() > MaxRecordedSpecializationImages) return;
+	{
+		// Cheap common case: this session already recorded the module.
+		std::scoped_lock lock(m_manifest->mutex);
+		if (m_manifest->module_records.contains(module.id)) return;
+	}
+	ProgramKey key;
+	bool       found_key = false;
+	LockPrograms();
+	if (const auto* indexed = IndexedProgramKey(module.id)) {
+		key       = *indexed;
+		found_key = true;
+	}
+	UnlockPrograms();
+	if (!found_key) return;
+	// MANIFEST-COMPUTE-REC2: defensive agreement check -- never write an M line
+	// whose stage differs from the module the pipeline was built from.
+	if (key.stage != module.info.stage) return;
+
+	ShaderComputeInputInfo derived;
+	if (input == nullptr) {
+		if (!ComputeInputFromStaticKey(key.static_state, derived)) return;
+		input = &derived;
+	}
+
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	if (state.module_records.contains(module.id)) return;
+	const auto     switches = RuntimeDescriptorSwitches(key.static_state);
+	ManifestModule record {.stage            = key.stage,
+	                       .code_hash        = key.hash,
+	                       .user_data_count  = key.user_data_count,
+	                       .push_data_cursor = 0,
+	                       .runtime_buffers  = switches.runtime_buffers,
+	                       .runtime_samplers = switches.runtime_samplers,
+	                       .generic_graphics = switches.generic_graphics,
+	                       .specialization   = module.specialization,
+	                       .function_code    = module.function_code};
+	record.input = *input;
+	NormalizeManifestInput(record);
+	auto host = record;
+	SetHostInput(host);
+	const auto identity = ManifestModuleIdentity(record, StaticKey(host));
+	const auto [found, inserted] =
+	    state.module_index.try_emplace(identity, static_cast<uint32_t>(state.recorded.modules.size()));
+	if (inserted) {
+		state.recorded.modules.push_back(std::move(record));
+		state.added_modules++;
+		state.MarkDirty();
+	}
+	state.module_records[module.id] = {found->second, false};
+	if (module.plain != nullptr) state.module_records[module.plain->id] = {found->second, true};
+	state.module_generation.fetch_add(1, std::memory_order_release);
+}
+
+// MANIFEST-COMPUTE-REC2: WarmUp creates compute pipelines before OpenManifest
+// (the manifest is only opened afterwards), so their installs could not be
+// recorded at the time. Run this once the manifest exists and before the
+// manifest workers start: every still-installed compute pipeline whose module
+// lives in the program maps gets its M line. Pipelines released after filling
+// the driver cache are recreated at first dispatch and recorded there instead.
+void PipelineCache::RecordInstalledComputePipelines() {
+	if (m_manifest == nullptr || m_manifest->record_path.empty() || m_compute_pipelines.empty()) return;
+	std::vector<const ShaderModule*> pending;
+	{
+		LockPrograms();
+		for (const auto& program: m_program_cache | std::views::values) {
+			for (const auto& module: program.modules) {
+				if (m_compute_pipelines.contains(module.id)) pending.push_back(&module);
+			}
+		}
+		for (const auto& variants: m_table_programs | std::views::values) {
+			for (const auto& variant: variants) {
+				if (variant.module && m_compute_pipelines.contains(variant.module->id)) pending.push_back(&*variant.module);
+			}
+		}
+		UnlockPrograms();
+	}
+	for (const auto* module: pending) {
+		RecordComputePipeline(*module, nullptr);
+	}
 }
 
 void PipelineCache::CaptureQueuedPipeline(const GraphicsPipelineKey& key, const HW::Shader& shaders) {

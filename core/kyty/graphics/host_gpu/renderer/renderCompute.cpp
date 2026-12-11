@@ -55,6 +55,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <filesystem> // TEMPLATE-FIX-B2 (minor7: direct include for the std::filesystem derivation below)
+#include <fstream> // PREFIX-ISO: binary capture writer (KYTY_PREFIXSCAN_CAPTURE)
 #include <fmt/format.h>
 #include <limits>
 #include <mutex>
@@ -3440,6 +3441,42 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 				return NativeBackend::PrefixScanSiteOutcome::Guest; // PREFIX-FIX3 MAJOR-1
 			}
 			last_shadow_tick = cur_tick; // PREFIX-FIX3 MAJOR-1 (note: tick consumed even if a later alloc/validation below fails)
+			// PREFIX-ISO: isolated synchronized capture for offline prefix-scan
+			// replay. KYTY_PREFIXSCAN_CAPTURE=<file> records at most
+			// kCaptureMaxRecords sampled compares: the exact A/B_pre/B_scan
+			// bytes the native combined op consumed (in-stream copies into a
+			// compare-owned stage, i.e. the arena pre-copy sources, not a racy
+			// host read), the native post images, the guest A triage image when
+			// available, and the preamble status word. One ident line at file
+			// open; no per-record logging. The replay tool
+			// (native_backend/tests/prefixScanCaptureTest.cpp) validates the
+			// captured inputs against an independent reference.
+			constexpr uint32_t kCaptureAOffset      = 0;    // PREFIX-ISO: A[64] input (a_seg source)
+			constexpr uint32_t kCaptureBpreOffset   = 256;  // PREFIX-ISO: B_pre[32] input
+			constexpr uint32_t kCaptureBscanOffset  = 384;  // PREFIX-ISO: B_scan[count] input
+			constexpr uint32_t kCaptureMaxScanWords = 8192; // PREFIX-ISO: per-record B_scan cap (32 KiB)
+			constexpr uint32_t kCaptureMaxRecords   = 64;   // PREFIX-ISO: bounded file size
+			constexpr uint64_t kCaptureStageBytes   = 64u << 10u; // PREFIX-ISO: 384B header + max B_scan
+			const char* const capture_env = std::getenv("KYTY_PREFIXSCAN_CAPTURE"); // PREFIX-ISO
+			bool capture_enabled = capture_env != nullptr && capture_env[0] != '\0'; // PREFIX-ISO
+			std::string capture_path; // PREFIX-ISO
+			if (capture_enabled) capture_path.assign(capture_env); // PREFIX-ISO
+			static Buffer* scan_capture_stage = nullptr; // PREFIX-ISO
+			if (capture_enabled) { // PREFIX-ISO
+				if (scan_capture_stage == nullptr || // PREFIX-ISO: same latched-failure guard as scan_arena
+				    static_cast<VkBuffer>(scan_capture_stage->Handle()) == VK_NULL_HANDLE) { // PREFIX-ISO
+					delete scan_capture_stage; // PREFIX-ISO
+					scan_capture_stage = new Buffer(graphics, scheduler, MemoryUsage::Download, 0, // PREFIX-ISO
+					                                AllFlags | vk::BufferUsageFlagBits::eStorageBuffer, // PREFIX-ISO
+					                                kCaptureStageBytes); // PREFIX-ISO
+					if (static_cast<VkBuffer>(scan_capture_stage->Handle()) == VK_NULL_HANDLE) { // PREFIX-ISO
+						delete scan_capture_stage; // PREFIX-ISO
+						scan_capture_stage = nullptr; // PREFIX-ISO
+						capture_enabled = false; // PREFIX-ISO: diagnostic only; never fails the dispatch
+					}
+				}
+			}
+			bool capture_bscan_copied = false; // PREFIX-ISO
 			// Scratch arena replicating the guest span; the
 			// guest binding buffers are copied in first, then
 			// the native combined op runs on the arena.
@@ -3511,6 +3548,19 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			arena_copy(bpre_seg.buffer, bpre_seg.host_offset, bpre_rel, 128);
 			if (s2 && count != 0) {
 				arena_copy(bscan_seg.buffer, bscan_seg.host_offset, bscan_rel, uint64_t {count} * 4);
+			}
+			if (capture_enabled) { // PREFIX-ISO: mirror the arena pre-copy SOURCES into the capture stage
+				const vk::Buffer stage = scan_capture_stage->Handle(); // PREFIX-ISO
+				const vk::BufferCopy cap_a {a_seg.host_offset, kCaptureAOffset, 256}; // PREFIX-ISO
+				vk_buffer.copyBuffer(a_seg.buffer, stage, 1, &cap_a); // PREFIX-ISO
+				const vk::BufferCopy cap_bpre {bpre_seg.host_offset, kCaptureBpreOffset, 128}; // PREFIX-ISO
+				vk_buffer.copyBuffer(bpre_seg.buffer, stage, 1, &cap_bpre); // PREFIX-ISO
+				if (run_scan && count <= kCaptureMaxScanWords) { // PREFIX-ISO
+					const vk::BufferCopy cap_bscan {bscan_seg.host_offset, kCaptureBscanOffset, // PREFIX-ISO
+					                               uint64_t {count} * 4}; // PREFIX-ISO
+					vk_buffer.copyBuffer(bscan_seg.buffer, stage, 1, &cap_bscan); // PREFIX-ISO
+					capture_bscan_copied = true; // PREFIX-ISO
+				}
 			}
 			// L3-SCAN6 shadow: the GPU preamble+scan run on the
 			// arena copies (recorded copies execute in-stream
@@ -3689,7 +3739,10 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			    // classification only; prestatus is this dispatch's
 			    // snapshot-slot word when present, else the live status word). // PRESTATUS-FIX
 			    [cache_ptr, scheduler_ptr, arena_ptr, snapshot_ptr, snapshot_posted, status_ptr, arena_base, a_base, span, a_rel, bpre_rel, bscan_rel, count, tick, bpre_scratch_rel, run_scan, prestatus_shape, status_slot_rel, // COMPARE-FIX2: +scheduler_ptr // PREFIX-FIX2: +snapshot_ptr/snapshot_posted // PREFIX-FIX6: +bpre_scratch_rel/run_scan // PRESTATUS-GATE: +prestatus_shape // PRESTATUS-FIX: +status_slot_rel // PREFIX-TRIAGE: +a_base (live guest A read)
-			     device, pool, pre_set, set, merge, evidence, ident_a_words = a_words]() mutable { // PREFIX-FIX1: record-time ident snapshot (pre-state oracle for the A-diff discriminator)
+			     device, pool, pre_set, set, merge, evidence, ident_a_words = a_words, // PREFIX-FIX1: record-time ident snapshot (pre-state oracle for the A-diff discriminator)
+			     capture_enabled, capture_path, capture_stage = scan_capture_stage, capture_bscan_copied, // PREFIX-ISO
+			     capture_s2 = s2, capture_q32 = q32, capture_q80 = q80, // PREFIX-ISO
+			     kCaptureAOffset, kCaptureBpreOffset, kCaptureBscanOffset, kCaptureMaxRecords]() mutable { // PREFIX-ISO
 				    // GATE-FIX B2/M2: compared/mismatched are the hoisted
 				    // site statics (scan_shadow_* next to scan_seen).
 				    std::vector<uint32_t> guest(span / 4), native(span / 4);
@@ -3815,6 +3868,8 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 				            ident_a_words.data(), guest.data() + a_disc_base,        // PREFIX-ACT2
 				            native.data() + a_disc_base, a_disc_words,               // PREFIX-ACT2
 				            region_a, region_bpre, region_bscan);                    // PREFIX-ACT2
+				    std::array<uint32_t, 64> capture_live_a {}; // PREFIX-ISO: PREFIX-TRIAGE live-now A when it ran
+				    bool capture_live_ok = false; // PREFIX-ISO
 				    if (ok) {
 					    if (first != static_cast<uint32_t>(span / 4) && !artifact) { // PREFIX-ACT
 						    n_mismatch =
@@ -4008,6 +4063,8 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 							    std::array<uint32_t, 64> live_a_words {}; // PREFIX-TRIAGE
 							    bool live_ok = CompareSyncDownload(*cache_ptr, *scheduler_ptr, a_base, 256, tick, false); // PREFIX-TRIAGE: extra read after Wait(tick), never register
 							    live_ok = LibKernel::Memory::TryReadBacking(a_base, live_a_words.data(), sizeof(live_a_words)) && live_ok; // PREFIX-TRIAGE
+							    capture_live_a  = live_a_words; // PREFIX-ISO: reuse the proven live-now A read for the capture
+							    capture_live_ok = live_ok;      // PREFIX-ISO
 							    uint32_t live_eq_ident = 0, live_eq_native = 0, live_eq_snapshot = 0; // PREFIX-TRIAGE
 							    std::string triage_dump; // PREFIX-TRIAGE
 							    uint32_t    triage_shown = 0; // PREFIX-TRIAGE
@@ -4051,6 +4108,100 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 								         static_cast<unsigned long long>(tick), a_tail.c_str()); // PREFIX-FIX7
 							    } // PREFIX-FIX7
 						    }
+					    }
+				    }
+				    if (capture_enabled && ok) { // PREFIX-ISO: append one synchronized record (Wait-proven only)
+					    const uint32_t captured_bscan_words = capture_bscan_copied ? count : 0u; // PREFIX-ISO
+					    uint64_t stage_bytes = kCaptureBpreOffset + 128; // PREFIX-ISO
+					    if (captured_bscan_words != 0) { // PREFIX-ISO
+						    stage_bytes = std::max<uint64_t>(stage_bytes, // PREFIX-ISO
+						                                     kCaptureBscanOffset + uint64_t {captured_bscan_words} * 4); // PREFIX-ISO
+					    }
+					    capture_stage->Invalidate(0, stage_bytes); // PREFIX-ISO
+					    std::array<uint32_t, 64> stage_a {};    // PREFIX-ISO
+					    std::array<uint32_t, 32> stage_bpre {}; // PREFIX-ISO
+					    std::vector<uint32_t>   stage_bscan(captured_bscan_words); // PREFIX-ISO
+					    std::memcpy(stage_a.data(), capture_stage->Mapped().data() + kCaptureAOffset, sizeof(stage_a)); // PREFIX-ISO
+					    std::memcpy(stage_bpre.data(), capture_stage->Mapped().data() + kCaptureBpreOffset, // PREFIX-ISO
+					                sizeof(stage_bpre)); // PREFIX-ISO
+					    if (captured_bscan_words != 0) { // PREFIX-ISO
+						    std::memcpy(stage_bscan.data(), capture_stage->Mapped().data() + kCaptureBscanOffset, // PREFIX-ISO
+						                size_t {captured_bscan_words} * 4); // PREFIX-ISO
+					    }
+					    const uint32_t native_a_words     = a_disc_words == 64 ? 64u : 0u; // PREFIX-ISO
+					    const uint32_t native_bscan_words = captured_bscan_words; // PREFIX-ISO
+					    const uint32_t guest_a_words = capture_live_ok ? 64u : (a_disc_words == 64 ? 64u : 0u); // PREFIX-ISO
+					    uint32_t capture_flags = 1u << 8; // PREFIX-ISO: kFlagWaitProven (guard above)
+					    if (run_scan) capture_flags |= 1u << 0; // PREFIX-ISO kFlagRunScan
+					    if (capture_s2) capture_flags |= 1u << 1; // PREFIX-ISO kFlagS2
+					    if (merge) capture_flags |= 1u << 2; // PREFIX-ISO kFlagMerge
+					    if (status_slot_rel != 0) capture_flags |= 1u << 3; // PREFIX-ISO kFlagStatusSlot
+					    if (guest_a_words != 0 && !capture_live_ok) capture_flags |= 1u << 4; // PREFIX-ISO kFlagGuestSnapshot
+					    if (capture_live_ok) capture_flags |= 1u << 5; // PREFIX-ISO kFlagGuestLive
+					    if (captured_bscan_words != 0) capture_flags |= 1u << 6; // PREFIX-ISO kFlagBscanCopied
+					    capture_flags |= 1u << 7; // PREFIX-ISO kFlagBpreCopied
+
+					    static std::mutex capture_mutex; // PREFIX-ISO
+					    static std::ofstream capture_out; // PREFIX-ISO
+					    static uint32_t capture_records = 0; // PREFIX-ISO
+					    static bool capture_init = false, capture_dead = false; // PREFIX-ISO
+					    std::lock_guard<std::mutex> capture_lock(capture_mutex); // PREFIX-ISO
+					    if (!capture_init) { // PREFIX-ISO
+						    capture_init = true; // PREFIX-ISO
+						    capture_out.open(capture_path, std::ios::binary | std::ios::trunc); // PREFIX-ISO
+						    if (!capture_out) { // PREFIX-ISO
+							    capture_dead = true; // PREFIX-ISO
+						    } else { // PREFIX-ISO
+							    LOGF("[prefixscan-capture] PREFIX-ISO file=%s max_records=%u\n", // PREFIX-ISO
+							         capture_path.c_str(), kCaptureMaxRecords); // PREFIX-ISO
+							    const uint32_t file_header[4] {0x31435350u, 1u, 0u, 0u}; // PREFIX-ISO: "PSC1", version 1
+							    capture_out.write(reinterpret_cast<const char*>(file_header), sizeof(file_header)); // PREFIX-ISO
+						    }
+					    }
+					    if (!capture_dead && capture_records < kCaptureMaxRecords) { // PREFIX-ISO
+						    const auto put32 = [&](uint32_t v) { // PREFIX-ISO
+							    capture_out.write(reinterpret_cast<const char*>(&v), 4); // PREFIX-ISO
+						    }; // PREFIX-ISO
+						    const auto put64 = [&](uint64_t v) { // PREFIX-ISO
+							    capture_out.write(reinterpret_cast<const char*>(&v), 8); // PREFIX-ISO
+						    }; // PREFIX-ISO
+						    const auto put_words = [&](const uint32_t* p, uint32_t n) { // PREFIX-ISO
+							    if (n != 0) capture_out.write(reinterpret_cast<const char*>(p), std::streamsize {n} * 4); // PREFIX-ISO
+						    }; // PREFIX-ISO
+						    put32(0x32435350u);          // PREFIX-ISO record magic "PSC2"
+						    put32(88u);                  // PREFIX-ISO header bytes
+						    put32(capture_flags);        // PREFIX-ISO
+						    put32(pre_status);           // PREFIX-ISO preamble status word (prestatus slot)
+						    put32(count);                // PREFIX-ISO
+						    put32(capture_s2 ? 1u : 0u);  // PREFIX-ISO
+						    put32(64u);                  // PREFIX-ISO A input words
+						    put32(64u);                  // PREFIX-ISO ident A words
+						    put32(32u);                  // PREFIX-ISO B_pre input words
+						    put32(captured_bscan_words); // PREFIX-ISO B_scan input words
+						    put32(native_a_words);       // PREFIX-ISO
+						    put32(native_bscan_words);   // PREFIX-ISO
+						    put32(guest_a_words);        // PREFIX-ISO
+						    put64(tick);                 // PREFIX-ISO
+						    put64(capture_q32);          // PREFIX-ISO
+						    put64(capture_q80);          // PREFIX-ISO
+						    put32(run_scan ? static_cast<uint32_t>( // PREFIX-ISO: B_scan capacity at record time
+						              std::min<uint64_t>((span - bscan_rel) / 4, UINT32_MAX)) : 0u); // PREFIX-ISO
+						    put32(0u); put32(0u); // PREFIX-ISO reserved
+						    put_words(stage_a.data(), 64);       // PREFIX-ISO A input (arena pre-copy source)
+						    put_words(ident_a_words.data(), 64); // PREFIX-ISO record-time ident A
+						    put_words(stage_bpre.data(), 32);     // PREFIX-ISO B_pre input
+						    put_words(stage_bscan.data(), captured_bscan_words); // PREFIX-ISO B_scan input
+						    put_words(native_a_words != 0 ? native.data() + a_disc_base : nullptr, // PREFIX-ISO
+						              native_a_words); // PREFIX-ISO
+						    put_words(native_bscan_words != 0 ? native.data() + bscan_rel / 4 : nullptr, // PREFIX-ISO
+						              native_bscan_words); // PREFIX-ISO
+						    if (guest_a_words != 0) { // PREFIX-ISO
+							    put_words(capture_live_ok ? capture_live_a.data() : guest.data() + a_disc_base, // PREFIX-ISO
+							              guest_a_words); // PREFIX-ISO
+						    }
+						    ++capture_records; // PREFIX-ISO
+						    capture_out.flush(); // PREFIX-ISO: one bounded record at a time survives a crash
+						    if (!capture_out) capture_dead = true; // PREFIX-ISO: stop on write failure
 					    }
 				    }
 				    if (set != nullptr) {

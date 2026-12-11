@@ -20,9 +20,33 @@ DescriptorTypeInfo RawDescriptorTypeTable::Lookup(const std::uint16_t type) cons
     return {raw, derived};
 }
 
-std::uint64_t NativeDescriptorRangeCheck(const std::uint64_t lastByte, const std::int32_t field2) {
-    (void)lastByte;
-    (void)field2;
+namespace {
+
+// The guest helper at 0x1764420 rejects a type when the bit
+// `1 << (table[type] & 63)` is absent from the mask selected by one of the
+// four 3-bit groups of field2 (bits 0..2, 3..5, 6..8, 9..11). Groups other
+// than 5/6/7 select no mask and accept every type.
+std::uint64_t Field2ClassMask(const std::uint32_t group) {
+    switch (group & 7u) {
+    case 5u: return 0x079403BF800F7FE8ull;
+    case 6u: return 0x0400033F800F77C0ull;
+    case 7u: return 0x000238800E5700ull;
+    default: return 0;
+    }
+}
+
+}
+
+std::uint64_t NativeDescriptorRangeCheck(const DescriptorTypeTable& types, const std::uint32_t type, const std::int32_t field2) {
+    if (type > 0xB6u) return DescriptorErrorRangeType;
+    const std::uint32_t raw = types.Lookup(static_cast<std::uint16_t>(type)).Raw;
+    if (raw > 0x3Cu) return DescriptorErrorRangeRaw;
+    const std::uint64_t bit = std::uint64_t{1} << (raw & 0x3Fu);
+    const auto value = static_cast<std::uint32_t>(field2);
+    for (const unsigned shift : {0u, 3u, 6u, 9u}) {
+        const std::uint64_t mask = Field2ClassMask(value >> shift);
+        if (mask != 0u && (bit & mask) == 0u) return DescriptorErrorRangeMask;
+    }
     return DescriptorOk;
 }
 
@@ -34,7 +58,7 @@ std::uint64_t NativeDescriptorPacker(
     NoteNativeEngineFunctionExecuted();
     if (descriptor.Type > 0x4Du) return DescriptorErrorType;
 
-    const auto typeInfo = types.Lookup(descriptor.Type);
+    const auto typeInfo = types.Lookup(static_cast<std::uint16_t>(descriptor.Type));
     std::uint32_t derived = typeInfo.Raw;
     std::uint32_t strideGate = 0;
     const std::uint64_t size = descriptor.Size;
@@ -62,10 +86,9 @@ std::uint64_t NativeDescriptorPacker(
     }
     if (checkAlignment && (((size - 1u) & base) != 0u)) return DescriptorErrorAlignment;
 
-    // Same range length the guest decompile passes to 0x1764420: size-1 normally,
-    // but size when flags bit 1 is set and base is zero (alignment was skipped).
-    const std::uint64_t rangeSize = (checkAlignment || base != 0u) ? size - 1u : size;
-    const std::uint64_t checked = rangeCheck(rangeSize, static_cast<std::int32_t>(descriptor.Field2));
+    // The guest passes (local output, type, field2) to 0x1764420. The local
+    // output is discarded, so only the validation result is observable.
+    const std::uint64_t checked = rangeCheck(types, descriptor.Type, static_cast<std::int32_t>(descriptor.Field2));
     if (static_cast<std::int32_t>(checked) != 0) return checked;
 
     output = {};

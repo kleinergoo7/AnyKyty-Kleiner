@@ -821,6 +821,20 @@ private:
 	friend struct PipelineCacheTestAccess;
 	[[nodiscard]] size_t ManifestWorkerCount() const;
 	CacheMap<ProgramKey, Program, ProgramKeyHash> m_program_cache KYTY_GUARDED_BY(m_program_lock);
+	// MANIFEST-COMPUTE-REC: reverse index from a ShaderModule id to the program
+	// key that owns it, built lazily under m_program_lock. Compute pipelines are
+	// represented in the manifest by their module (M line) only, and a module
+	// restored from the binary store has no other route back to the key fields
+	// (hash, user data count, static-state switches) a manifest record needs.
+	// MANIFEST-COMPUTE-REC2: invalidation is content-based (a generation bumped on
+	// every module add/erase) plus a source-size fallback, so adding a module to an
+	// existing program cannot leave a stale mapping behind.
+	std::unordered_map<uint64_t, ProgramKey, std::hash<uint64_t>, std::equal_to<uint64_t>,
+	                   MemoryTelemetry::PipelineAllocator<std::pair<const uint64_t, ProgramKey>>>
+	    m_module_keys KYTY_GUARDED_BY(m_program_lock);
+	size_t   m_module_keys_source_size KYTY_GUARDED_BY(m_program_lock) = 0; // program + table entries the index covers
+	uint64_t m_module_generation KYTY_GUARDED_BY(m_program_lock)       = 0;
+	uint64_t m_module_keys_generation KYTY_GUARDED_BY(m_program_lock)  = 0;
 	std::array<uint32_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> m_compiled {};
 	ProgramKey                             m_lookup_key KYTY_GUARDED_BY(m_program_lock);
 	bool                                   m_guest_traversal KYTY_GUARDED_BY(m_program_lock) = false;
@@ -1410,6 +1424,16 @@ private:
 #endif
 	void UnlockPrograms() KYTY_RELEASE(m_program_lock);
 	void AssumeProgramsConfined() noexcept KYTY_ASSERT_CAPABILITY(m_program_lock) {}
+	// MANIFEST-COMPUTE-REC2: m_module_keys invalidation. Every mutation of the
+	// modules held by m_program_cache/m_table_programs bumps the generation;
+	// IndexedProgramKey rebuilds when it changed (or when the source map size
+	// did) and re-validates a hit before trusting it.
+	void              NoteModulesChanged() KYTY_REQUIRES(m_program_lock);
+	void              InvalidateModuleIndex() KYTY_REQUIRES(m_program_lock);
+	void              RebuildModuleIndex(size_t source_size) KYTY_REQUIRES(m_program_lock);
+	[[nodiscard]] bool ModuleIndexEntryValid(uint64_t module_id,
+	                                         const ProgramKey& key) const KYTY_REQUIRES(m_program_lock);
+	[[nodiscard]] const ProgramKey* IndexedProgramKey(uint64_t module_id) KYTY_REQUIRES(m_program_lock);
 	const ShaderModule* GetComputeProgramQueued(const HW::ComputeShaderInfo& regs, ShaderComputeInputInfo& input_info,
 	                                            bool& queued, const char* source, bool guest_traversal,
 	                                            bool lane_pairs);
@@ -1798,6 +1822,17 @@ private:
 	void RecordModule(const ProgramKey& key, const ShaderRecompiler::CompileOptions& options,
 	                  std::span<const uint32_t> code, uint32_t push_data_cursor,
 	                  const ShaderModule& module);
+	// MANIFEST-COMPUTE-REC: record the module behind a created compute pipeline
+	// (the manifest's only compute-pipeline representation) when this session
+	// has not recorded it yet, so the saver flushes it into the .kpm.
+	// MANIFEST-COMPUTE-REC2: input may be null when the caller has only the
+	// installed pipeline/module (harvest, startup flush); the recipe is then
+	// rebuilt from the owning program key's static state.
+	void RecordComputePipeline(const ShaderModule& module, const ShaderComputeInputInfo* input);
+	// MANIFEST-COMPUTE-REC2: compute pipelines installed before the manifest was
+	// opened (WarmUp installs into m_compute_pipelines directly) are recorded
+	// once the manifest exists, from the modules still present in the program maps.
+	void RecordInstalledComputePipelines();
 	void NoteMissingGraphicsPipeline(const GraphicsPipelineKey& key, const HW::Shader& shaders);
 	bool RecordPipeline(const GraphicsPipelineKey& key, const ManifestFloatModes& float_modes);
 	void CaptureQueuedPipeline(const GraphicsPipelineKey& key, const HW::Shader& shaders);

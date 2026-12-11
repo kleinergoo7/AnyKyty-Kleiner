@@ -1,5 +1,6 @@
 #include <relinker/pipeline/RelinkerPipeline.hpp>
 #include <l4/Redirect.hpp>
+#include <nid/NidCompute.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
 #include <relinker/analysis/UnusedNidFilter/PltCompactor.hpp>
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
@@ -763,6 +764,13 @@ RelinkResult RelinkerPipeline::Relink() {
                     continue;
                 }
 
+                // The host module exports the NID form of the native symbol
+                // (nid_patcher rewrites its .dynsym export), and the Linux
+                // loader resolves the executable's DT_NEEDED imports by exact
+                // name. Write the NID, not the plain C name: the guest
+                // FindSymbol fallback would accept the plain name, the host
+                // loader would not. Both sides use the same Nid::ComputeNid.
+                const std::string nativeNid = Nid::ComputeNid(std::string(rename->NewSymbol), "");
                 const std::uint64_t gotAddress = l4Imports[rename->ImportIndex].GotAddress;
                 const auto targets = [&](const std::vector<NidReference>& references) {
                     return std::any_of(references.begin(), references.end(), [&](const NidReference& ref) { return ref.RelocationAddress == gotAddress; });
@@ -777,7 +785,7 @@ RelinkResult RelinkerPipeline::Relink() {
                     for (auto* references : {&nidRefs, &dynamicRefs})
                         for (auto& ref : *references) {
                             if (ref.RelocationAddress != gotAddress) continue;
-                            ref.Nid = rename->NewSymbol;
+                            ref.Nid = nativeNid;
                             if (!rename->NativeLibrary.empty()) ref.Library = rename->NativeLibrary;
                         }
                 } else {
@@ -792,7 +800,7 @@ RelinkResult RelinkerPipeline::Relink() {
                         continue;
                     }
                     NidReference readded = *original;
-                    readded.Nid = rename->NewSymbol;
+                    readded.Nid = nativeNid;
                     if (!rename->NativeLibrary.empty()) readded.Library = rename->NativeLibrary;
                     readded.RelocationTableOffset = dynJmpRelOffset + static_cast<FileByteOffset>(pltCount) * relaEntSize;
                     ++pltCount;
@@ -806,6 +814,11 @@ RelinkResult RelinkerPipeline::Relink() {
             // Applied, not planned: a patch refused above did not rename anything.
             L4::AddStaticallyRedirectedCalls(applied);
             L4::AddGuestMemoryDependenciesRemoved(applied);
+            {
+                std::ostringstream message;
+                message << "L4 redirect: applied=" << applied << "/" << l4Plan.Patches.size() << " " << L4::FormatCounts(L4::SnapshotCounts()) << "\n";
+                progress.Message(message.str());
+            }
         }
     }
 

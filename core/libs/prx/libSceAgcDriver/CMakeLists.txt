@@ -33,6 +33,15 @@ add_library(libSceAgcDriver SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ThreadPriority.cpp
         ${kytyShimSources}
 )
+if(NOT ANYPS5_KYTY_DLL)
+    # L4-RUNTIME: the static-redirect entry and its native implementation live
+    # in the relinker's L4 sources; KytyShim/src/L4Runtime.cpp is the shim-side
+    # init/observability source (globbed above).
+    target_sources(libSceAgcDriver PRIVATE
+            ${CMAKE_SOURCE_DIR}/core/relinker/l4/src/GuestAbi.cpp
+            ${CMAKE_SOURCE_DIR}/core/relinker/l4/src/NativeDescriptorPacker.cpp
+            ${CMAKE_SOURCE_DIR}/core/relinker/l4/src/Redirect.cpp)
+endif()
 add_dependencies(libSceAgcDriver agc_trace_revision)
 if(TARGET kyty_gpu)
     # The Kyty archives are consumed as plain file paths below; make sure the
@@ -47,6 +56,7 @@ target_include_directories(libSceAgcDriver PRIVATE
         ${CMAKE_SOURCE_DIR}/core/kyty
         ${CMAKE_SOURCE_DIR}/core/libs
         ${CMAKE_SOURCE_DIR}/core/libs/prx/libSceAgcDriver/KytyShim/include
+        ${CMAKE_SOURCE_DIR}/core/relinker/l4/include
         ${CMAKE_BINARY_DIR}/core/kyty/generated
         ${CMAKE_SOURCE_DIR}/3rdparty/fmt/include
         ${CMAKE_SOURCE_DIR}/3rdparty/xxHash
