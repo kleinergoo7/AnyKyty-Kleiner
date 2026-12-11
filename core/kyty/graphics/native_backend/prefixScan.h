@@ -725,6 +725,32 @@ struct PrefixScanACompareDiscrimination {
                                                                         const uint32_t* native_a_words,
                                                                         uint32_t        word_count) noexcept;
 
+// PREFIX-FIX6: overlay a separately snapshotted B_pre post image onto the
+// guest flat compare image in guest store order (B_pre init/mask stores,
+// then the common A tail, then the B_scan loop). Distinct guest bindings
+// for the A struct and B_pre are distinct host buffers (twins) when their
+// VA ranges overlap, so a single merged snapshot copy sequence cannot
+// represent the guest VA post-state: the B_pre copy overwrites the A
+// copy's A-tail words inside the overlap with the B twin's stale mirror,
+// and an A-first sequence symmetrically loses B_pre-only rows. The
+// caller snapshots B_pre into scratch past the flat span and calls this
+// after the flat memcpy. Words written by the A tail (A-relative word
+// set in the definition, derived from the common-tail stores) keep the
+// A-copy value because the tail stores last in guest order; words in
+// the B_scan range keep the earlier copy when run_scan (scan stores
+// last). Pure host-side; bounds-checked, no-op on any inconsistent
+// argument (nulls, misaligned rels/sizes, out-of-span targets never
+// partially applied for the offending word).
+void OverlayPrefixScanBPreOnGuestImage(uint32_t*       guest_flat_words,
+                                       uint64_t        span_bytes,
+                                       uint64_t        a_rel_bytes,
+                                       uint64_t        bpre_rel_bytes,
+                                       const uint32_t* bpre_words,
+                                       uint64_t        bpre_bytes,
+                                       uint64_t        bscan_rel_bytes,
+                                       uint64_t        bscan_bytes,
+                                       bool            run_scan) noexcept;
+
 // L3-SCAN4 dispatch-site integration (shared by the DispatchDirect record
 // lambda and the thin-replay sites in renderThin.cpp; implemented in
 // renderCompute.cpp, which owns the renderer-side state). Env gates mirror

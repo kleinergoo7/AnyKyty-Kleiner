@@ -1141,6 +1141,57 @@ PrefixScanACompareDiscrimination ClassifyPrefixScanACompare(const uint32_t* iden
 	return out;
 }
 
+// PREFIX-FIX6: see prefixScan.h. A-tail-written A-relative words are the
+// common-tail stores (SimulatePrefixScanPreambleGpu, in guest store
+// order after the B_pre init/mask stores): A+24/+28 (w6,7),
+// A+128/132/136 (w32,33,34), A+144..156 (w36..39), A+160..172
+// (w40..43), A+192..204 (w48..51), A+224..236 (w56..59), A+240 (w60).
+// Only the w32..43 subset can fall inside an overlapping B_pre range in
+// the evidenced geometry, but the full set is applied so any geometry
+// composes in guest order.
+namespace { // PREFIX-FIX6
+[[nodiscard]] bool IsPrefixScanATailWrittenWord(int64_t a_word) noexcept { // PREFIX-FIX6
+	switch (a_word) {                                                        // PREFIX-FIX6
+	case 6: case 7: case 32: case 33: case 34: case 36: case 37: case 38: case 39: // PREFIX-FIX6
+	case 40: case 41: case 42: case 43: case 48: case 49: case 50: case 51:        // PREFIX-FIX6
+	case 56: case 57: case 58: case 59: case 60:                                   // PREFIX-FIX6
+		return true;                                                             // PREFIX-FIX6
+	default:                                                                     // PREFIX-FIX6
+		return false;                                                            // PREFIX-FIX6
+	}                                                                            // PREFIX-FIX6
+}
+} // namespace                                                                // PREFIX-FIX6
+
+void OverlayPrefixScanBPreOnGuestImage(uint32_t*       guest_flat_words,     // PREFIX-FIX6
+                                       uint64_t        span_bytes,           // PREFIX-FIX6
+                                       uint64_t        a_rel_bytes,          // PREFIX-FIX6
+                                       uint64_t        bpre_rel_bytes,       // PREFIX-FIX6
+                                       const uint32_t* bpre_words,           // PREFIX-FIX6
+                                       uint64_t        bpre_bytes,           // PREFIX-FIX6
+                                       uint64_t        bscan_rel_bytes,      // PREFIX-FIX6
+                                       uint64_t        bscan_bytes,          // PREFIX-FIX6
+                                       bool            run_scan) noexcept {  // PREFIX-FIX6
+	if (guest_flat_words == nullptr || bpre_words == nullptr) return;                    // PREFIX-FIX6
+	if (span_bytes == 0 || (span_bytes & 3u) != 0 || (bpre_bytes & 3u) != 0) return;      // PREFIX-FIX6
+	if ((a_rel_bytes & 3u) != 0 || (bpre_rel_bytes & 3u) != 0) return;                   // PREFIX-FIX6
+	if (run_scan && ((bscan_rel_bytes & 3u) != 0 || (bscan_bytes & 3u) != 0)) return;    // PREFIX-FIX6
+	const int64_t flat_words   = static_cast<int64_t>(span_bytes / sizeof(uint32_t));   // PREFIX-FIX6
+	const int64_t a_flat_word  = static_cast<int64_t>(a_rel_bytes / sizeof(uint32_t));  // PREFIX-FIX6
+	const int64_t b_flat_word = static_cast<int64_t>(bpre_rel_bytes / sizeof(uint32_t)); // PREFIX-FIX6
+	const int64_t bscan_flat_word = // PREFIX-FIX6
+	    run_scan ? static_cast<int64_t>(bscan_rel_bytes / sizeof(uint32_t)) : int64_t {-1}; // PREFIX-FIX6
+	const int64_t bscan_words =                                             // PREFIX-FIX6
+	    run_scan ? static_cast<int64_t>(bscan_bytes / sizeof(uint32_t)) : int64_t {0}; // PREFIX-FIX6
+	const int64_t bpre_words_count = static_cast<int64_t>(bpre_bytes / sizeof(uint32_t)); // PREFIX-FIX6
+	for (int64_t j = 0; j < bpre_words_count; ++j) {                        // PREFIX-FIX6
+		const int64_t flat_word = b_flat_word + j;                          // PREFIX-FIX6
+		if (flat_word < 0 || flat_word >= flat_words) continue;             // PREFIX-FIX6
+		if (IsPrefixScanATailWrittenWord(flat_word - a_flat_word)) continue; // PREFIX-FIX6: A tail stores after B_pre in guest order
+		if (run_scan && flat_word >= bscan_flat_word && flat_word < bscan_flat_word + bscan_words) continue; // PREFIX-FIX6: scan stores last
+		guest_flat_words[flat_word] = bpre_words[j];                        // PREFIX-FIX6
+	}                                                                       // PREFIX-FIX6
+}
+
 void PrefixScanHostReference(const uint32_t* input, uint32_t* output, uint32_t count) noexcept {
 	if (input == nullptr || output == nullptr) return;
 	uint32_t acc = 0;

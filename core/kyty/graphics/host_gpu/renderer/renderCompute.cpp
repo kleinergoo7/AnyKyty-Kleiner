@@ -2949,8 +2949,65 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 		} else {
 			hist[5].fetch_add(1, std::memory_order_relaxed);
 		}
-		const Seg a_seg     = find_segment(a_base, NativeBackend::kPrefixScanAStructBytes);
-		const Seg bpre_seg  = find_segment(bpre_eff, NativeBackend::kPrefixScanPreambleInitBytes);
+		// PREFIX-FIX6: twin-aware segment resolution. find_segment's
+		// first-containing match is wrong when distinct bindings' VA
+		// ranges overlap: in the evidenced geometry (qword(A+32)=0)
+		// the 256B A binding [A,A+256) CONTAINS the effective B_pre
+		// range [A+64,A+192) and precedes the B binding, so first-match
+		// returned the A host buffer for B_pre. Guest B_pre stores land
+		// in the distinct B binding's host buffer, so both the arena
+		// pre-copy and the snapshot B_pre copy read the stale A twin
+		// (run 6806: guest w16-19 == ident == 0 vs native 0xffffffff;
+		// eq_ident_only=21 == exactly the init-only words
+		// {16..31,35,44..47} under single-twin sourcing, whereas
+		// correct-twin sourcing predicts 12). Prefer the identified
+		// A binding for A, and for B_pre/B_scan the nominal/exact-base
+		// binding distinct from A, then the identified B binding
+		// (b_index, largest segment), then any containing segment
+		// distinct from A, then the legacy first-containing fallback
+		// (single-binding shapes unchanged).
+		const auto seg_from = [&](const PrefixScanSiteSegment& src, uint64_t guest) { // PREFIX-FIX6
+			Seg seg;                                                                    // PREFIX-FIX6
+			seg.ok          = true;                                                     // PREFIX-FIX6
+			seg.buffer      = static_cast<vk::Buffer>(src.buffer);                    // PREFIX-FIX6
+			seg.host_offset = src.host_offset + (guest - src.address);                // PREFIX-FIX6
+			seg.remaining   = src.size - (guest - src.address);                       // PREFIX-FIX6
+			return seg;                                                                 // PREFIX-FIX6
+		};                                                                              // PREFIX-FIX6
+		const auto segment_contains = [&](const PrefixScanSiteSegment& src, uint64_t guest, uint64_t need) { // PREFIX-FIX6
+			return src.buffer != VK_NULL_HANDLE && guest >= src.address &&            // PREFIX-FIX6
+			       guest - src.address <= src.size && need <= src.size - (guest - src.address); // PREFIX-FIX6
+		};                                                                              // PREFIX-FIX6
+		const auto find_segment_pref = [&](uint64_t guest, uint64_t need, int32_t preferred_index, // PREFIX-FIX6
+		                                   uint64_t preferred_address) {
+			for (uint32_t i = 0; i < segments.size(); ++i) { // PREFIX-FIX6: nominal/exact-base binding, never the A twin
+				if (static_cast<int32_t>(i) == a_index) continue; // PREFIX-FIX6
+				const auto& src = segments[i];                    // PREFIX-FIX6
+				if (src.address == preferred_address && segment_contains(src, guest, need)) { // PREFIX-FIX6
+					return seg_from(src, guest);                  // PREFIX-FIX6
+				}                                               // PREFIX-FIX6
+			}                                                   // PREFIX-FIX6
+			if (preferred_index >= 0 && static_cast<size_t>(preferred_index) < segments.size() && // PREFIX-FIX6
+			    static_cast<int32_t>(preferred_index) != a_index) {                                  // PREFIX-FIX6
+				const auto& src = segments[static_cast<size_t>(preferred_index)]; // PREFIX-FIX6: identified B binding
+				if (segment_contains(src, guest, need)) return seg_from(src, guest); // PREFIX-FIX6
+			}                                                                                         // PREFIX-FIX6
+			for (uint32_t i = 0; i < segments.size(); ++i) { // PREFIX-FIX6: any containing segment distinct from A
+				if (static_cast<int32_t>(i) == a_index) continue; // PREFIX-FIX6
+				const auto& src = segments[i];                    // PREFIX-FIX6
+				if (segment_contains(src, guest, need)) return seg_from(src, guest); // PREFIX-FIX6
+			}                                                              // PREFIX-FIX6
+			return find_segment(guest, need);                              // PREFIX-FIX6: legacy fallback
+		};                                                                 // PREFIX-FIX6
+		const Seg a_seg = [&] { // PREFIX-FIX6: identified A binding (a_index) first, legacy fallback
+			if (a_index >= 0 && static_cast<size_t>(a_index) < segments.size() &&
+			    segment_contains(segments[static_cast<size_t>(a_index)], a_base,
+			                     NativeBackend::kPrefixScanAStructBytes)) { // PREFIX-FIX6
+				return seg_from(segments[static_cast<size_t>(a_index)], a_base); // PREFIX-FIX6
+			}
+			return find_segment(a_base, NativeBackend::kPrefixScanAStructBytes); // PREFIX-FIX6
+		}();                                                                                 // PREFIX-FIX6
+		const Seg bpre_seg  = find_segment_pref(bpre_eff, NativeBackend::kPrefixScanPreambleInitBytes, b_index, bpre_nominal); // PREFIX-FIX6
 		if (!a_seg.ok || !bpre_seg.ok) {
 			note_fallback(NativeBackend::PrefixScanReject::NullBuffer, "a/bpre-identification");
 			return NativeBackend::PrefixScanSiteOutcome::Guest;
@@ -2959,7 +3016,7 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 		Seg bscan_seg;
 		uint32_t bscan_cap_elems = 0;
 		if (s2 && count != 0) {
-			bscan_seg       = find_segment(bscan_guest, 4);
+			bscan_seg       = find_segment_pref(bscan_guest, 4, b_index, bscan_guest); // PREFIX-FIX6: exact-base binding distinct from A twin, then B binding, then legacy
 			bscan_cap_elems = bscan_seg.ok ? static_cast<uint32_t>(std::min<uint64_t>(bscan_seg.remaining / 4, UINT32_MAX)) : 0;
 			const auto validation = NativeBackend::ValidatePrefixScanCount(
 			    count, NativeBackend::PrefixScanCountSource::BufferWord108HostVerified,
@@ -3271,6 +3328,18 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			// out-slot) keeps the compare on the legacy guest-download
 			// path below -- defensive only, all in-tree callers set it.
 			const bool snapshot_posted = input.shadow_snapshot != nullptr; // PREFIX-FIX2
+			// PREFIX-FIX6: nonzero => the B_pre snapshot copy targets
+			// scratch at [span, span+128) in the snapshot buffer and the
+			// compare host-overlays it in guest store order (see
+			// OverlayPrefixScanBPreOnGuestImage); 0 = legacy merged dst
+			// at bpre_rel (scratch does not fit the 4MiB snapshot buffer
+			// allocated above; same bound as the span guard). A merged
+			// copy sequence cannot represent the guest VA post-state
+			// when A/B_pre are distinct host twins: the B_pre copy
+			// overwrites A-twin tail words inside the overlap with the
+			// B twin's stale mirror (and vice versa), losing the union
+			// the single arena buffer (native side) naturally has.
+			uint64_t bpre_scratch_rel = 0; // PREFIX-FIX6
 			if (snapshot_posted) {                                          // PREFIX-FIX2
 				NativeBackend::PrefixScanShadowSnapshot snapshot_desc {};   // PREFIX-FIX2
 				snapshot_desc.valid           = true;                       // PREFIX-FIX2
@@ -3278,6 +3347,10 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 				snapshot_desc.snapshot_buffer = scan_snapshot->Handle();    // PREFIX-FIX2
 				snapshot_desc.copies[0]       = {a_seg.buffer, a_seg.host_offset, a_rel, 256}; // PREFIX-FIX2
 				snapshot_desc.copies[1]       = {bpre_seg.buffer, bpre_seg.host_offset, bpre_rel, 128}; // PREFIX-FIX2
+				if (span + NativeBackend::kPrefixScanPreambleInitBytes <= (uint64_t {4} << 20u)) { // PREFIX-FIX6: fits snapshot buffer (span is 4B-aligned by the span guard above)
+					bpre_scratch_rel                   = span; // PREFIX-FIX6
+					snapshot_desc.copies[1].dst_offset = bpre_scratch_rel; // PREFIX-FIX6: separate B_pre image, overlaid host-side in compare
+				}                                                                            // PREFIX-FIX6
 				snapshot_desc.copy_count      = 2;                          // PREFIX-FIX2
 				if (s2 && count != 0) {                                     // PREFIX-FIX2: mirrors arena pre-copy condition
 					snapshot_desc.copies[2] = {bscan_seg.buffer, bscan_seg.host_offset, bscan_rel, // PREFIX-FIX2
@@ -3320,7 +3393,7 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			PostShadowCompare(scheduler, // COMPARE-RELOCATE (was DeferHostOperation/RunOperation)
 			    // PREFIX-WIRE: evidence captured by value (host snapshot
 			    // classification only; prestatus stays the live status word).
-			    [cache_ptr, scheduler_ptr, arena_ptr, snapshot_ptr, snapshot_posted, status_ptr, arena_base, span, a_rel, bpre_rel, bscan_rel, count, tick, // COMPARE-FIX2: +scheduler_ptr // PREFIX-FIX2: +snapshot_ptr/snapshot_posted
+			    [cache_ptr, scheduler_ptr, arena_ptr, snapshot_ptr, snapshot_posted, status_ptr, arena_base, span, a_rel, bpre_rel, bscan_rel, count, tick, bpre_scratch_rel, run_scan, // COMPARE-FIX2: +scheduler_ptr // PREFIX-FIX2: +snapshot_ptr/snapshot_posted // PREFIX-FIX6: +bpre_scratch_rel/run_scan
 			     device, pool, pre_set, set, merge, evidence, ident_a_words = a_words]() mutable { // PREFIX-FIX1: record-time ident snapshot (pre-state oracle for the A-diff discriminator)
 				    // GATE-FIX B2/M2: compared/mismatched are the hoisted
 				    // site statics (scan_shadow_* next to scan_seen).
@@ -3347,8 +3420,16 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 						    scan_snapshot_deferred.fetch_add(1, std::memory_order_relaxed); // PREFIX-FIX3 MAJOR-2 (surfaced in [prefixscan] hist; compared/mismatched protocol untouched)
 					    }
 					    if (waited) { // PREFIX-FIX3 MINOR-1: structural guard -- never memcpy unproven snapshot/arena contents (consumers below already gate on ok)
-						    snapshot_ptr->Invalidate(0, span); // PREFIX-FIX2
+						    snapshot_ptr->Invalidate(0, span + (bpre_scratch_rel != 0 ? uint64_t {NativeBackend::kPrefixScanPreambleInitBytes} : uint64_t {0})); // PREFIX-FIX2 // PREFIX-FIX6: cover B_pre scratch image
 						    std::memcpy(guest.data(), snapshot_ptr->Mapped().data(), span); // PREFIX-FIX2: guest side = post-dispatch snapshot (PREFIX-FIX1 discriminator below unchanged, now against snapshot content)
+						    if (bpre_scratch_rel != 0) { // PREFIX-FIX6: overlay the separate B_pre post image in guest store order (twin union; A-tail and B_scan words keep the flat-copy values)
+							    std::array<uint32_t, NativeBackend::kPrefixScanPreambleInitBytes / sizeof(uint32_t)> bpre_scratch {}; // PREFIX-FIX6
+							    std::memcpy(bpre_scratch.data(), snapshot_ptr->Mapped().data() + bpre_scratch_rel, sizeof(bpre_scratch)); // PREFIX-FIX6
+							    NativeBackend::OverlayPrefixScanBPreOnGuestImage( // PREFIX-FIX6
+							        guest.data(), span, a_rel, bpre_rel, bpre_scratch.data(), // PREFIX-FIX6
+							        uint64_t {sizeof(bpre_scratch)}, bscan_rel,                 // PREFIX-FIX6
+							        run_scan ? uint64_t {count} * 4u : uint64_t {0}, run_scan);  // PREFIX-FIX6
+						    }                                                                      // PREFIX-FIX6
 						    arena_ptr->Invalidate(0, span); // PREFIX-FIX2
 						    std::memcpy(native.data(), arena_ptr->Mapped().data(), span); // PREFIX-FIX2
 					    }
@@ -3485,7 +3566,7 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 						    if (a_disc_words != 0) { // PREFIX-FIX1 discriminator (same throttle as MISMATCH above)
 							    std::string a_dump; // PREFIX-FIX1
 							    uint32_t    a_shown = 0; // PREFIX-FIX1
-							    for (uint32_t w = 0; w < a_disc_words && a_shown < 12; ++w) { // PREFIX-FIX1
+							    for (uint32_t w = 0; w < a_disc_words && a_shown < 64; ++w) { // PREFIX-FIX1 // PREFIX-FIX6: full A-word dump (was 12) so neither-class words past w12 are identifiable (throttle above unchanged)
 								    const uint32_t g_word = guest[a_disc_base + w]; // PREFIX-FIX1
 								    const uint32_t n_word = native[a_disc_base + w]; // PREFIX-FIX1
 								    if (g_word == n_word) continue; // PREFIX-FIX1
