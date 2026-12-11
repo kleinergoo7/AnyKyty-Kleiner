@@ -770,6 +770,33 @@ struct PrefixScanACompareDiscrimination {
                                                                         const uint32_t* native_a_words,
                                                                         uint32_t        word_count) noexcept;
 
+// PREFIX-ACT2 (PREFIX-ACT review MINOR): pure artifact predicate for the
+// shadow compare, extracted from the renderer so it is unit-testable.
+// Returns true iff the compared A image is a documented pre-state
+// ARTIFACT candidate:
+//   (a) word_count != 0 and all three spans are non-null (the full 64-word
+//       A struct was compared),
+//   (b) every guest A word equals the record-time ident snapshot (the
+//       guest image is still the pre-state),
+//   (c) every mismatch lies in the A region: region_a != 0 and both
+//       region_bpre and region_bscan are 0 (the region counts partition
+//       the mismatched words), and
+//   (d) the A partition shows no third state: neither == 0 and
+//       eq_ident_only == mismatched().
+// HONEST LIMIT (documented, not solved): (b)+(d) also hold for a native
+// bug that FAILED TO WRITE where the guest PRESERVES input -- such a bug
+// is indistinguishable from the pre-state artifact by this predicate.
+// It therefore classifies the artifact shape honestly; it does NOT prove
+// native correctness. Callers must additionally require the compare to
+// be Wait-proven and the artifact-tolerant mode to be enabled.
+[[nodiscard]] bool ClassifyPrefixScanArtifact(const uint32_t* ident_a_words,
+                                              const uint32_t* guest_a_words,
+                                              const uint32_t* native_a_words,
+                                              uint32_t        word_count,
+                                              uint32_t        region_a,
+                                              uint32_t        region_bpre,
+                                              uint32_t        region_bscan) noexcept;
+
 // PREFIX-FIX6: overlay a separately snapshotted B_pre post image onto the
 // guest flat compare image in guest store order (B_pre init/mask stores,
 // then the common A tail, then the B_scan loop). Distinct guest bindings

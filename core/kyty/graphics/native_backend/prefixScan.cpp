@@ -1142,6 +1142,28 @@ PrefixScanACompareDiscrimination ClassifyPrefixScanACompare(const uint32_t* iden
 	return out;
 }
 
+// PREFIX-ACT2: see prefixScan.h. Pure, log-free; the renderer keeps the
+// Wait-proven (ok) and env-mode gates around this call.
+bool ClassifyPrefixScanArtifact(const uint32_t* ident_a_words, const uint32_t* guest_a_words,
+                                const uint32_t* native_a_words, uint32_t word_count,
+                                uint32_t region_a, uint32_t region_bpre,
+                                uint32_t region_bscan) noexcept {
+	if (ident_a_words == nullptr || guest_a_words == nullptr || native_a_words == nullptr ||
+	    word_count == 0) {
+		return false;
+	}
+	// A-only: every mismatched word fell inside the A span.
+	if (region_a == 0 || region_bpre != 0 || region_bscan != 0) return false;
+	// Entire guest A image is still the record-time pre-state.
+	for (uint32_t i = 0; i < word_count; ++i) {
+		if (guest_a_words[i] != ident_a_words[i]) return false;
+	}
+	// No third state; every non-equal word is ident-only.
+	const PrefixScanACompareDiscrimination disc =
+	    ClassifyPrefixScanACompare(ident_a_words, guest_a_words, native_a_words, word_count);
+	return disc.neither == 0 && disc.eq_ident_only == disc.mismatched();
+}
+
 // PREFIX-FIX6: see prefixScan.h. A-tail-written A-relative words are the
 // common-tail stores (SimulatePrefixScanPreambleGpu, in guest store
 // order after the B_pre init/mask stores): A+24/+28 (w6,7),

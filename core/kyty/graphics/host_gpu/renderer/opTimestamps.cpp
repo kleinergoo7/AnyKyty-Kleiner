@@ -217,7 +217,39 @@ void Dump(std::FILE* out) {
 		ok = ScanAvailable(state, first, pairs, results);
 	}
 	std::fprintf(out, "op-ts: allocated=%u scan_first=%u scan_ok=%d\n", last, first, ok ? 1 : 0);
-	if (!ok) return;
+	// Snapshot the side table before the scan so even a failed scan can
+	// still name the newest allocated pair.
+	std::vector<Slot> copies;
+	uint32_t          last_sampled_pending = kInvalid;
+	{
+		std::scoped_lock lock(state.mutex);
+		copies.assign(state.slots.begin(), state.slots.end());
+		// Sample() leaves this untouched when its own scan fails, so it is
+		// the last pair a successful scan saw as begun-but-unfinished.
+		last_sampled_pending = state.pending_pair;
+	}
+	const auto describe_pair = [&](uint32_t pair) {
+		const Slot& slot = copies[pair % kSlots];
+		return slot.seq == pair ? Describe(slot) : std::string("<slot overwritten>");
+	};
+	if (!ok) {
+		// WEDGE-ATTR: keep the attribution greppable even when the query
+		// pool cannot be read after device loss. The newest allocated pair
+		// is a best-effort hint only -- the record thread runs ahead of the
+		// GPU, so it may not be the executing op.
+		const uint32_t newest = last == 0 ? kInvalid : last - 1u;
+		std::fputs("[kyty-op-ts] wedge candidate: unavailable (query scan failed at device loss)", out);
+		if (last_sampled_pending != kInvalid) {
+			std::fprintf(out, "; last sampled pending pair=%u %s", last_sampled_pending,
+			             describe_pair(last_sampled_pending).c_str());
+		}
+		if (newest != kInvalid) {
+			std::fprintf(out, "; newest allocated pair=%u %s (may be ahead of the GPU)", newest,
+			             describe_pair(newest).c_str());
+		}
+		std::fputc('\n', out);
+		return;
+	}
 	uint32_t pending = kInvalid;
 	uint32_t resolved_before = kInvalid;
 	for (uint32_t i = 0; i < pairs; ++i) {
@@ -230,18 +262,13 @@ void Dump(std::FILE* out) {
 			break;
 		}
 	}
-	std::vector<Slot> copies;
-	{
-		std::scoped_lock lock(state.mutex);
-		copies.assign(state.slots.begin(), state.slots.end());
-	}
-	const auto describe_pair = [&](uint32_t pair) {
-		const Slot& slot = copies[pair % kSlots];
-		return slot.seq == pair ? Describe(slot) : std::string("<slot overwritten>");
-	};
 	if (pending != kInvalid) {
 		std::fprintf(out, "op-ts: FIRST PENDING (likely executing/wedged) pair=%u %s\n", pending,
 		             describe_pair(pending).c_str());
+		// WEDGE-ATTR: same prefix as the sampler's stderr line so one
+		// `[kyty-op-ts] wedge` grep finds the attribution in either log.
+		std::fprintf(out, "[kyty-op-ts] wedge candidate: pair %u (%s) start resolved, end pending at device-loss dump\n",
+		             pending, describe_pair(pending).c_str());
 	} else {
 		std::fputs("op-ts: no pending pair in scan window\n", out);
 	}

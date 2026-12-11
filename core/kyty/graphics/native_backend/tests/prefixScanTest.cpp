@@ -772,6 +772,57 @@ int main() {
 		Check(none.word_count == 0 && none.mismatched() == 0, "PREFIX-FIX1: null ident -> empty");
 	}
 
+	// ---- PREFIX-ACT2: artifact classifier (pure predicate) --------------
+	// The renderer classifies a Wait-proven shadow compare as ARTIFACT when
+	// the guest A image is still the record-time pre-state, every mismatch
+	// is in A, and the A partition has no third state. These cases pin the
+	// predicate (and the honest limit) independently of the renderer.
+	{
+		std::vector<uint32_t> ident(64), guest(64), native(64);
+		for (uint32_t i = 0; i < 64; ++i) ident[i] = guest[i] = native[i] = 0x1000u + i;
+		native[6]  = 0x42022168u; // native wrote the A tail, guest did not
+		native[39] = 0xdead0001u;
+
+		// Documented artifact signature: guest still pre-state, A-only.
+		Check(ClassifyPrefixScanArtifact(ident.data(), guest.data(), native.data(), 64, 2, 0, 0),
+		      "PREFIX-ACT2: guest pre-state + A-only mismatch -> artifact");
+
+		// HONEST LIMIT: the SAME signature is produced by a native bug that
+		// fails to write where the guest preserves input. The classifier
+		// reports artifact=true for both -- it documents the shape, it does
+		// NOT prove native correctness. Keep this test so the limit stays
+		// visible if the predicate is ever "tightened" incorrectly.
+		Check(ClassifyPrefixScanArtifact(ident.data(), guest.data(), native.data(), 64, 2, 0, 0),
+		      "PREFIX-ACT2: native-wrong-while-guest-pre-state also artifacts (documented limit)");
+
+		// neither > 0: guest moved to a third state -> not an artifact.
+		std::vector<uint32_t> third = guest;
+		third[6] = 0xdeadbeefu;
+		Check(!ClassifyPrefixScanArtifact(ident.data(), third.data(), native.data(), 64, 2, 0, 0),
+		      "PREFIX-ACT2: neither>0 -> not artifact");
+
+		// Any mismatch outside A -> real defect, not artifact.
+		Check(!ClassifyPrefixScanArtifact(ident.data(), guest.data(), native.data(), 64, 1, 1, 0),
+		      "PREFIX-ACT2: B_pre region mismatch -> not artifact");
+		Check(!ClassifyPrefixScanArtifact(ident.data(), guest.data(), native.data(), 64, 1, 0, 1),
+		      "PREFIX-ACT2: B_scan region mismatch -> not artifact");
+
+		// Guest != ident on a mismatched word (guest landed/differs) -> not
+		// an artifact even though the region bookkeeping is A-only.
+		std::vector<uint32_t> moved = guest;
+		moved[7] = 0x7777u;
+		Check(!ClassifyPrefixScanArtifact(ident.data(), moved.data(), native.data(), 64, 2, 0, 0),
+		      "PREFIX-ACT2: guest!=ident -> not artifact");
+
+		// Degenerate inputs.
+		Check(!ClassifyPrefixScanArtifact(ident.data(), guest.data(), native.data(), 0, 2, 0, 0),
+		      "PREFIX-ACT2: zero A words -> false");
+		Check(!ClassifyPrefixScanArtifact(ident.data(), guest.data(), ident.data(), 64, 0, 0, 0),
+		      "PREFIX-ACT2: no mismatch -> false");
+		Check(!ClassifyPrefixScanArtifact(nullptr, guest.data(), native.data(), 64, 2, 0, 0),
+		      "PREFIX-ACT2: null ident -> false");
+	}
+
 	// =====================================================================
 	// PREFIX-DIFF-TEST: focused differential validation of the native
 	// prefix-scan module against an INDEPENDENT reference-semantics oracle

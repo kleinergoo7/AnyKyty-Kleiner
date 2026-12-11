@@ -2683,6 +2683,7 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 	// download+compare); mismatched is incremented BEFORE compared.
 	static std::atomic<uint64_t> scan_shadow_compared {0};
 	static std::atomic<uint64_t> scan_shadow_mismatched {0};
+	static std::atomic<uint64_t> scan_shadow_artifact {0}; // PREFIX-ACT: artifact-classified samples (always 0 in strict mode)
 	static std::atomic<uint64_t> scan_shadow_suppressed_same_tick {0}; // PREFIX-FIX3 MAJOR-1
 	static std::atomic<uint64_t> scan_snapshot_deferred {0};          // PREFIX-FIX3 MAJOR-2
 	static std::atomic<uint64_t> scan_evidence_gate_logged {0};
@@ -2715,10 +2716,42 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 		const char* setting = std::getenv("KYTY_PREFIXSCAN_PRESTATUS_GATE"); // PRESTATUS-GATE
 		return !(setting != nullptr && std::string_view(setting) == "0"); // PRESTATUS-GATE
 	}();                                                                      // PRESTATUS-GATE
-	// PRESTATUS-GATE: shape index = ((bscan_tier*4)+bpre_tier)*2+a_tier
-	// with a_tier in [0,2), bpre_tier in [0,4), bscan_tier in [0,5)
-	// (4 = no-scan n/a) -> 40 reachable shapes.
-	static constexpr uint32_t               kPrestatusShapeCount = 40; // PRESTATUS-GATE
+	// PREFIX-ACT: evidence mode for the REPLACE evidence gate.
+	// Accepted env values (KYTY_PREFIXSCAN_EVIDENCE_MODE, EXACT string
+	// match, no trimming/case folding): the exact value
+	// "artifact-tolerant" enables the tolerant mode; unset or ANY other
+	// value is "strict" (the default). "strict" is the historical
+	// behaviour: >= 64 ok compares and 0 mismatched. // PREFIX-ACT2
+	// "artifact-tolerant" is a DELIBERATE TRUST DECISION, not a proof
+	// (see the compare classification below): a sampled compare whose
+	// entire 64-word A image equals the record-time ident snapshot
+	// (guest == ident for ALL A words, so neither == 0) with every
+	// mismatch confined to the A region is classified ARTIFACT -- the
+	// documented pre-state snapshot sequencing/twin artifact -- instead
+	// of a mismatch. The gate then requires artifact_count >= 64 AND
+	// ok_count >= 64 AND mismatched_real == 0. // PREFIX-ACT2
+	// MAJOR-1 (review): artifacts are ZERO positive evidence (some "ok"
+	// compares may themselves be both-pre-state), so an artifact
+	// classification may only stop poisoning the mismatch count -- it
+	// must never lower the ok bar; the positive bar stays the historical
+	// >= 64 ok compares in BOTH modes. // PREFIX-ACT2
+	// Any compare with neither > 0, guest != ident on a mismatched word,
+	// or a mismatch outside A stays a REAL mismatch and keeps the gate
+	// closed. Env-gated and reversible; strict mode is byte-identical to
+	// the pre-PREFIX-ACT behaviour.
+	static const bool evidence_mode_artifact_tolerant = [] { // PREFIX-ACT
+		const char* setting = std::getenv("KYTY_PREFIXSCAN_EVIDENCE_MODE"); // PREFIX-ACT
+		return setting != nullptr && std::string_view(setting) == "artifact-tolerant"; // PREFIX-ACT
+	}();                                                                                // PREFIX-ACT
+	static const char* const evidence_mode_name = // PREFIX-ACT
+	    evidence_mode_artifact_tolerant ? "artifact-tolerant" : "strict"; // PREFIX-ACT
+	// PRESTATUS-GATE: shape index = branch*40 + ((bscan_tier*4)+bpre_tier)*2+a_tier
+	// with branch in [0,2) (0 = init, 1 = merge), a_tier in [0,2),
+	// bpre_tier in [0,4), bscan_tier in [0,5) (4 = no-scan n/a)
+	// -> 80 reachable shapes. PREFIX-ACT2 (review MAJOR-2): the branch is
+	// part of the key, so status evidence sampled on an init dispatch can
+	// never arm a merge replacement (or vice versa).
+	static constexpr uint32_t               kPrestatusShapeCount = 80; // PRESTATUS-GATE // PREFIX-ACT2
 	static std::atomic<uint64_t>            prestatus_consec_ok[kPrestatusShapeCount] {}; // PRESTATUS-GATE
 	static std::atomic<uint64_t>            prestatus_fail_by_shape[kPrestatusShapeCount] {}; // PRESTATUS-GATE
 	static std::atomic<uint64_t>            prestatus_ok_samples {0};    // PRESTATUS-GATE
@@ -2765,7 +2798,8 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			     "br_rep_unknown=%llu br_rep_init_only=%llu br_rep_merge_only=%llu "
 			     "br_rep_init_scan=%llu br_rep_merge_scan=%llu "
 			     "shadow_supp_same_tick=%llu snapshot_deferred=%llu "
-			     "prestatus_blocked=%llu prestatus_fail=%llu prestatus_ok=%llu\n", // PREFIX-FIX3 MAJOR-1/2: appended hist fields // PRESTATUS-GATE: appended prestatus fields
+			     "prestatus_blocked=%llu prestatus_fail=%llu prestatus_ok=%llu "
+			     "artifact=%llu real_mismatch=%llu evidence_mode=%s\n", // PREFIX-FIX3 MAJOR-1/2: appended hist fields // PRESTATUS-GATE: appended prestatus fields // PREFIX-ACT: appended artifact/mode fields
 			     static_cast<unsigned long long>(scan_ops.load()),
 			     static_cast<unsigned long long>(hist[0].load()),
 			     static_cast<unsigned long long>(hist[1].load()),
@@ -2794,7 +2828,10 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			     static_cast<unsigned long long>(scan_snapshot_deferred.load()),          // PREFIX-FIX3 MAJOR-2
 			     static_cast<unsigned long long>(prestatus_gate_blocked.load()),          // PRESTATUS-GATE
 			     static_cast<unsigned long long>(prestatus_fail_samples.load()),          // PRESTATUS-GATE
-			     static_cast<unsigned long long>(prestatus_ok_samples.load()));           // PRESTATUS-GATE
+			     static_cast<unsigned long long>(prestatus_ok_samples.load()),           // PRESTATUS-GATE
+			     static_cast<unsigned long long>(scan_shadow_artifact.load()),           // PREFIX-ACT
+			     static_cast<unsigned long long>(scan_shadow_mismatched.load()),         // PREFIX-ACT: real mismatches (artifacts excluded in artifact-tolerant mode)
+			     evidence_mode_name);                                                    // PREFIX-ACT
 		}
 	};
 	const auto note_fallback = [&](NativeBackend::PrefixScanReject reason, const char* what) {
@@ -3217,11 +3254,14 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			}
 		}
 		// PRESTATUS-GATE: resolution-shape index for the prestatus
-		// aggregate (encoding at the statics above; <40 by tier ranges).
+		// aggregate (encoding at the statics above; <80 by tier ranges
+		// and branch). PREFIX-ACT2: branch (0 = init, 1 = merge) is part of
+		// the key so per-branch status evidence stays separate.
 		// Captured by value into the shadow compare and read by the
 		// REPLACE arm below -- both sides key on the tiers resolved
 		// for THIS dispatch, so a shape change re-proves from zero.
-		const uint32_t prestatus_shape = ((bscan_tier * 4u) + bpre_tier) * 2u + a_tier; // PRESTATUS-GATE
+		const uint32_t prestatus_branch = merge_branch ? 1u : 0u; // PREFIX-ACT2
+		const uint32_t prestatus_shape = prestatus_branch * 40u + ((bscan_tier * 4u) + bpre_tier) * 2u + a_tier; // PRESTATUS-GATE // PREFIX-ACT2
 		// PREFIX-WIRE: branch-aware evidence, built after B_scan
 		// segment/caps resolve. Log-only: no gate below reads it, and
 		// on classification failure execution proceeds exactly as
@@ -3753,13 +3793,70 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 				    // race window for a concurrent mismatch.
 				    uint64_t n_compared = scan_shadow_compared.load(std::memory_order_acquire);
 				    uint64_t n_mismatch = scan_shadow_mismatched.load(std::memory_order_acquire);
+				    // PREFIX-ACT: artifact-tolerant classification (see the
+				    // mode comment at the statics above). The signature is
+				    // checked against the record-time ident snapshot and the
+				    // A-region partition. HONEST LIMIT: this is a deliberate
+				    // TRUST DECISION, not proof -- a native bug that failed
+				    // to write where the guest PRESERVES input would also
+				    // show guest == ident. It is accepted only because the
+				    // native module correctness is independently multiply
+				    // proven (asm-exact A+24 formula, SPIR-V/ACO store map
+				    // == native preamble store list, host differential 3950
+				    // cases / 8446 checks 0 failures), the mode is env opt-in
+				    // and reversible, and every classification is logged.
+				    // PREFIX-ACT2: artifact classification extracted to the pure
+				    // helper ClassifyPrefixScanArtifact (prefixScan.h) with unit
+				    // tests. Still gated on a Wait-proven compare (ok), the
+				    // artifact-tolerant mode, and a full A image (a_disc_words).
+				    const bool artifact = ok && evidence_mode_artifact_tolerant && // PREFIX-ACT2
+				        a_disc_words != 0 &&                                         // PREFIX-ACT2
+				        NativeBackend::ClassifyPrefixScanArtifact(                   // PREFIX-ACT2
+				            ident_a_words.data(), guest.data() + a_disc_base,        // PREFIX-ACT2
+				            native.data() + a_disc_base, a_disc_words,               // PREFIX-ACT2
+				            region_a, region_bpre, region_bscan);                    // PREFIX-ACT2
 				    if (ok) {
-					    if (first != static_cast<uint32_t>(span / 4)) {
+					    if (first != static_cast<uint32_t>(span / 4) && !artifact) { // PREFIX-ACT
 						    n_mismatch =
 						        scan_shadow_mismatched.fetch_add(1, std::memory_order_acq_rel) + 1;
 					    }
-					    n_compared =
-					        scan_shadow_compared.fetch_add(1, std::memory_order_acq_rel) + 1;
+					    if (artifact) { // PREFIX-ACT: classified ARTIFACT -- not ok, not mismatch
+						    static std::atomic<uint64_t> artifact_logged {0}; // PREFIX-ACT
+						    const uint64_t n_artifact =
+						        scan_shadow_artifact.fetch_add(1, std::memory_order_acq_rel) + 1; // PREFIX-ACT
+						    const uint64_t n_log =
+						        artifact_logged.fetch_add(1, std::memory_order_relaxed) + 1; // PREFIX-ACT
+						    if (n_log <= 8 || n_log % 64 == 0) { // PREFIX-ACT: first 8 then every 64th
+							    // PREFIX-ACT2: per-word ident/native dump for the differing
+							    // A words (same throttled dump shape as A-diff/A-tail). By
+							    // construction guest == ident on every A word here, so
+							    // ident/native is the complete artifact signature.
+							    std::string artifact_dump; // PREFIX-ACT2
+							    for (uint32_t w = 0; w < a_disc_words; ++w) { // PREFIX-ACT2
+								    const uint32_t i_word = ident_a_words[w];          // PREFIX-ACT2
+								    const uint32_t n_word = native[a_disc_base + w];   // PREFIX-ACT2
+								    if (i_word == n_word) continue; // PREFIX-ACT2: differing words only
+								    artifact_dump += fmt::format(" w{}:ident={:08x},native={:08x};", w, // PREFIX-ACT2
+								                                 i_word, n_word); // PREFIX-ACT2
+							    } // PREFIX-ACT2
+							    LOGF("[prefixscan-shadow] ARTIFACT branch=%s tick=%llu " // PREFIX-ACT
+							         "A_words=%u eq_native=%u eq_ident_only=%u neither=%u " // PREFIX-ACT
+							         "dwordsA=%u dwordsBpre=%u dwordsBscan=%u " // PREFIX-ACT
+							         "artifact=%llu compared=%llu real_mismatch=%llu mode=%s n=%llu " // PREFIX-ACT
+							         "dump=%s\n", // PREFIX-ACT2
+							         branch, static_cast<unsigned long long>(tick), a_disc.word_count, // PREFIX-ACT
+							         a_disc.eq_native, a_disc.eq_ident_only, a_disc.neither, // PREFIX-ACT
+							         region_a, region_bpre, region_bscan, // PREFIX-ACT
+							         static_cast<unsigned long long>(n_artifact), // PREFIX-ACT
+							         static_cast<unsigned long long>(n_compared), // PREFIX-ACT
+							         static_cast<unsigned long long>(n_mismatch), // PREFIX-ACT
+							         evidence_mode_name, static_cast<unsigned long long>(n_log), // PREFIX-ACT
+							         artifact_dump.c_str()); // PREFIX-ACT2
+						    } // PREFIX-ACT
+					    } else {
+						    n_compared =
+						        scan_shadow_compared.fetch_add(1, std::memory_order_acq_rel) + 1;
+					    }
 				    } else {
 					    static std::atomic<uint64_t> compare_failed {0}; // GATE-FIX B2
 					    const uint64_t n_failed =
@@ -3809,9 +3906,9 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 						    prestatus_fail_by_shape[prestatus_shape].fetch_add(1, std::memory_order_acq_rel); // PRESTATUS-GATE
 						    const uint64_t n_pre_fail = prestatus_fail_samples.fetch_add(1, std::memory_order_relaxed) + 1; // PRESTATUS-GATE
 						    if (n_pre_fail <= 8 || n_pre_fail % 64 == 0) { // PRESTATUS-GATE
-							    LOGF("[prefixscan-shadow] prestatus-fail shape=%u status=%s(0x%x) "
-							         "tick=%llu compared=%llu mismatched=%llu n=%llu\n", // PRESTATUS-GATE
-							         prestatus_shape, NativeBackend::PrefixScanPreambleStatusName(pre_status), pre_status, // PRESTATUS-GATE
+							    LOGF("[prefixscan-shadow] prestatus-fail branch=%s shape=%u status=%s(0x%x) "
+							         "tick=%llu compared=%llu mismatched=%llu n=%llu\n", // PRESTATUS-GATE // PREFIX-ACT2: branch is part of the shape key
+							         branch, prestatus_shape, NativeBackend::PrefixScanPreambleStatusName(pre_status), pre_status, // PRESTATUS-GATE // PREFIX-ACT2
 							         static_cast<unsigned long long>(tick), // PRESTATUS-GATE
 							         static_cast<unsigned long long>(n_compared), // PRESTATUS-GATE
 							         static_cast<unsigned long long>(n_mismatch), // PRESTATUS-GATE
@@ -3839,7 +3936,7 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 							     static_cast<unsigned long long>(evidence.b_pre_span_bytes),
 							     static_cast<unsigned long long>(evidence.b_scan_span_bytes));
 					    }
-				    } else {
+				    } else if (!artifact) { // PREFIX-ACT: artifact samples log the ARTIFACT line, not MISMATCH
 					    const uint64_t byte_off = uint64_t {first} * 4;
 					    const char* region =
 					        byte_off >= a_rel && byte_off < a_rel + 256 ? "A" :
@@ -3982,19 +4079,37 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			    scan_shadow_mismatched.load(std::memory_order_acquire); // GATE-FIX B2/M2
 			const uint64_t evidence_compared =
 			    scan_shadow_compared.load(std::memory_order_acquire); // GATE-FIX B2/M2
+			const uint64_t evidence_artifact = // PREFIX-ACT: monotonic threshold, single load is enough
+			    scan_shadow_artifact.load(std::memory_order_acquire); // PREFIX-ACT
 			const uint64_t evidence_mismatched = // GATE-FIX2 MAJOR-1: re-load
 			    scan_shadow_mismatched.load(std::memory_order_acquire);
-			if (evidence_compared < 64 || evidence_mismatched_first != 0 || // GATE-FIX2
-			    evidence_mismatched != 0) {                                  // GATE-FIX2
+			// PREFIX-ACT2: the positive bar stays the historical >=64 ok
+			// compares in BOTH modes (review MAJOR-1: artifacts are zero
+			// positive evidence -- some "ok" samples may be both-pre-state --
+			// so an artifact classification may only stop poisoning the
+			// mismatch count, never lower the ok bar). artifact-tolerant
+			// additionally requires >=64 ARTIFACT samples AND 0 real
+			// mismatches (double-loaded). strict is unchanged: >=64 ok
+			// compares and 0 mismatches.
+			static constexpr uint64_t kEvidenceCompares = 64;         // PREFIX-ACT2
+			static constexpr uint64_t kArtifactEvidenceSamples = 64;  // PREFIX-ACT2
+			const bool evidence_sufficient = evidence_mode_artifact_tolerant // PREFIX-ACT2
+			    ? (evidence_artifact >= kArtifactEvidenceSamples &&          // PREFIX-ACT2
+			       evidence_compared >= kEvidenceCompares)                   // PREFIX-ACT2
+			    : (evidence_compared >= kEvidenceCompares);                  // PREFIX-ACT2
+			if (!evidence_sufficient || evidence_mismatched_first != 0 || // GATE-FIX2 // PREFIX-ACT
+			    evidence_mismatched != 0) {                               // GATE-FIX2
 				note_fallback(NativeBackend::PrefixScanReject::InvalidArgument,
 				              "shadow-evidence-gate"); // GATE-FIX B2
 				const uint64_t n_logged =
 				    scan_evidence_gate_logged.fetch_add(1, std::memory_order_relaxed) + 1;
 				if (n_logged <= 8 || n_logged % 64 == 0) {
 					LOGF("[prefixscan-replace] evidence-gate compared=%llu mismatched=%llu "
-					     "tick=%llu n=%llu\n",
+					     "artifact=%llu mode=%s tick=%llu n=%llu\n", // PREFIX-ACT2: dedup -- mismatched IS the real-mismatch total (artifact samples are not counted there)
 					     static_cast<unsigned long long>(evidence_compared),
 					     static_cast<unsigned long long>(evidence_mismatched),
+					     static_cast<unsigned long long>(evidence_artifact), // PREFIX-ACT
+					     evidence_mode_name,                                  // PREFIX-ACT
 					     static_cast<unsigned long long>(scheduler.CurrentTick()),
 					     static_cast<unsigned long long>(n_logged));
 				}
@@ -4027,8 +4142,9 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 				const uint64_t n_blocked = prestatus_gate_blocked.fetch_add(1, std::memory_order_relaxed) + 1; // PRESTATUS-GATE
 				const uint64_t n_logged  = prestatus_gate_logged.fetch_add(1, std::memory_order_relaxed) + 1; // PRESTATUS-GATE
 				if (n_logged <= 8 || n_logged % 64 == 0) { // PRESTATUS-GATE
-					LOGF("[prefixscan-replace] prestatus-gate blocked shape=%u consec_ok=%llu "
-					     "fail=%llu K=%llu tick=%llu n=%llu\n", // PRESTATUS-GATE
+					LOGF("[prefixscan-replace] prestatus-gate blocked branch=%s shape=%u consec_ok=%llu "
+					     "fail=%llu K=%llu tick=%llu n=%llu\n", // PRESTATUS-GATE // PREFIX-ACT2: branch is part of the shape key
+					     merge_branch ? "merge" : "init", // PREFIX-ACT2
 					     prestatus_shape, // PRESTATUS-GATE
 					     static_cast<unsigned long long>(pre_consec_2), // PRESTATUS-GATE
 					     static_cast<unsigned long long>(pre_fail_2), // PRESTATUS-GATE
@@ -6243,7 +6359,20 @@ struct IndirectThreadPass {
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
 		vk_buffer.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, pipeline_layout, 0, writes);
 		vk_buffer.pushConstants(pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+		// WEDGE-ATTR: bracket the clamp helper dispatch. It is recorded
+		// before the guest dispatch's own op-ts pair, so a wedge here left
+		// no pending pair and the sampler logged no wedge candidate (run
+		// 6814 ring timeout, hanging op type=dispatch-indirect). The pair is
+		// allocated only on this executed path -- the cpu_args refusal arm
+		// returns before Record -- so blocked/skipped dispatches still
+		// allocate nothing. xyz stays 0x0x0: the indirect grid lives in the
+		// args buffer and is unresolved at this point (same convention as
+		// the DispatchIndirect GPU-args arm).
+		const uint32_t op_ts_pair =
+		    OpTimestamps::Alloc(graphics, "dispatch-clamp", shader_hash, scheduler.CurrentTick(), 0, 0, 0);
+		OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, false); // WEDGE-ATTR
 		vk_buffer.dispatch(1, 1, 1);
+		OpTimestamps::Stamp(CommandRecorder {vk_buffer}, op_ts_pair, true); // WEDGE-ATTR
 		vk::MemoryBarrier after {};
 		after.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
 		after.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead | vk::AccessFlagBits::eShaderRead |
