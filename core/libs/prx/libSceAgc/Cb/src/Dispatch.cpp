@@ -23,7 +23,7 @@
 // is insufficient.
 // TOKEN-DERIVE (ENCLOSING_ROUTINES_2.md section 12): mint is record-all --
 // this builder forwards every dispatch (shadow on; TOKEN-GROUP record-all) and EntryGpu
-// records RA + derived data_addr as-is; no expected-address gate exists at
+// records RA as-is; data_addr=0 (walk-derived at stamp time) (TOKEN-FIX6); no expected-address gate exists at
 // mint/stamp/drain any more (expected addr is telemetry baseline only,
 // KYTY_L3_BUILDER_SHADOW_DATA_ADDR). The CP-side match in renderCompute.cpp
 // (effective token data == cs_regs.data_addr, token_ra == cp_ra, hash == 817d)
