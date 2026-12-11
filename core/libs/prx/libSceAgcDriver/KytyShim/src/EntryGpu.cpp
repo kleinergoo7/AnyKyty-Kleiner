@@ -1102,6 +1102,7 @@ struct L3ShadowState {
     std::atomic<std::uint64_t> consumed {0};
     std::atomic<std::uint64_t> stale_dropped {0};  // TOKEN-FIX-6792: head drops via DropHeadIfSeq (not consumed-as-matched)
     std::atomic<std::uint64_t> scan_matched {0};  // TOKEN-SCANPOP: scan-pop consumes (subset of consumed)
+    std::atomic<std::uint64_t> evicted_unstamped {0};  // TOKEN-FIX8: mint-full evictions of oldest unstamped live tokens (stamped never evicted)
     // Phase-2 prep (section 11). suppress_applied is NEVER incremented by
     // this workstream (excision deferred to main; the guest span is always
     // submitted untouched) and exists so summaries/logs state it explicitly.
@@ -1263,8 +1264,40 @@ void L3ShadowRecordToken(const std::uint32_t* packet, std::uint64_t caller_retur
     }
     L3ShadowAdvanceTailLocked(state);  // TOKEN-SCANPOP: free tombstoned head slots before the capacity check (same lock)
     if (state.ring_head - state.ring_tail >= L3ShadowState::RingSlots) {
-        state.dropped.fetch_add(1, std::memory_order_relaxed);
-        return;
+        // TOKEN-FIX8: mint-full unstamped eviction. Under this same
+        // try_lock hold (bounded scan over the live span, span <=
+        // RingSlots), tombstone the OLDEST live unstamped token
+        // (builder_seq != 0 && stamped == 0; stamped tokens are skipped,
+        // never evicted here) exactly like scan-pop tombstones (slot
+        // cleared to L3ShadowToken{}: builder_seq == 0 dead marker,
+        // packet_addr cleared, so L3ShadowStampToken's seq==0 guard and
+        // all later scans skip it). Then re-check capacity: only a
+        // head-reachable eviction frees ring span immediately
+        // (AdvanceTailLocked passes tombstones at the head); an interior
+        // tombstone frees span when ring_tail later reaches it. Admit
+        // only if the re-check passes -- when the ring is full,
+        // ring_head % RingSlots == ring_tail % RingSlots, so appending
+        // without room would overwrite the head token. If still full
+        // (all live tokens stamped, or the eviction was interior),
+        // drop the new token as before (dropped++).
+        bool evicted = false;  // TOKEN-FIX8
+        for (std::uint64_t index = state.ring_tail, scanned = 0;  // TOKEN-FIX8
+             index < state.ring_head && scanned < L3ShadowState::RingSlots; ++index, ++scanned) {  // TOKEN-FIX8: scan bounded to ring size
+            auto& queued = state.ring[index % L3ShadowState::RingSlots];  // TOKEN-FIX8
+            if (queued.builder_seq != 0 && queued.stamped == 0) {  // TOKEN-FIX8: stamped tokens NEVER evicted here
+                queued = L3ShadowToken{};  // TOKEN-FIX8: tombstone (builder_seq == 0 dead marker, as in scan-pop)
+                evicted = true;  // TOKEN-FIX8
+                break;  // TOKEN-FIX8: oldest unstamped only
+            }
+        }
+        if (evicted) {  // TOKEN-FIX8
+            state.evicted_unstamped.fetch_add(1, std::memory_order_relaxed);  // TOKEN-FIX8
+            L3ShadowAdvanceTailLocked(state);  // TOKEN-FIX8: reclaim head slot(s) iff the tombstone run reaches the head
+        }
+        if (state.ring_head - state.ring_tail >= L3ShadowState::RingSlots) {  // TOKEN-FIX8: capacity re-check under the same hold
+            state.dropped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
     }
     state.ring[state.ring_head % L3ShadowState::RingSlots] = token;
     ++state.ring_head;
@@ -1597,7 +1630,7 @@ void L3SuppressLogSummary() {
                  "ack_kind1_only=%llu ack_identity_mismatch=%llu ack_present_token_gone=%llu ack_evicted=%llu "
                  "minted=%llu dropped=%llu addr_vs_expected_mismatch=%llu rejected_addr=%llu "
                  "ra_vs_expected_mismatch=%llu rejected_ra=%llu unresolved=%llu stamped=%llu consumed=%llu "
-                 "stale_dropped=%llu scan_matched=%llu candidates_overflow=%llu excision=deferred\n",  // TOKEN-FIX-6792
+                 "stale_dropped=%llu scan_matched=%llu candidates_overflow=%llu evicted_unstamped=%llu excision=deferred\n",  // TOKEN-FIX-6792; TOKEN-FIX8: evicted_unstamped appended
                  static_cast<unsigned long long>(state.suppress_would.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.suppress_applied.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(fallbacks),
@@ -1623,7 +1656,8 @@ void L3SuppressLogSummary() {
                  static_cast<unsigned long long>(state.consumed.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.stale_dropped.load(std::memory_order_relaxed)),  // TOKEN-FIX-6792
                  static_cast<unsigned long long>(state.scan_matched.load(std::memory_order_relaxed)),  // TOKEN-SCANPOP
-                 static_cast<unsigned long long>(state.suppress_candidates_overflow.load(std::memory_order_relaxed)));
+                 static_cast<unsigned long long>(state.suppress_candidates_overflow.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.evicted_unstamped.load(std::memory_order_relaxed)));  // TOKEN-FIX8
     std::fflush(stderr);
 }
 
@@ -1672,7 +1706,7 @@ void L3ShadowLogTokenCounters() {
                  "ra_vs_expected_mismatch=%llu rejected_ra=%llu unresolved=%llu "
                  "stamped=%llu consumed=%llu stale_dropped=%llu scan_matched=%llu queue_depth=%llu ack_evicted=%llu ack_kind1_only=%llu "  // TOKEN-FIX-6792
                  "ack_identity_mismatch=%llu ack_present_token_gone=%llu candidates_overflow=%llu "
-                 "would_suppress=%llu suppressed=0\n",
+                 "would_suppress=%llu evicted_unstamped=%llu suppressed=0\n",  // TOKEN-FIX8: evicted_unstamped appended
                  static_cast<unsigned long long>(state.minted.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.dropped.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.addr_vs_expected_mismatch.load(std::memory_order_relaxed)),
@@ -1690,7 +1724,8 @@ void L3ShadowLogTokenCounters() {
                  static_cast<unsigned long long>(state.suppress_fb_ack_identity.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.suppress_fb_ack_present_token_gone.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.suppress_candidates_overflow.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(state.suppress_would.load(std::memory_order_relaxed)));
+                 static_cast<unsigned long long>(state.suppress_would.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(state.evicted_unstamped.load(std::memory_order_relaxed)));  // TOKEN-FIX8
     std::fflush(stderr);
 }
 
@@ -1879,6 +1914,7 @@ constexpr std::uint32_t kComputePgmHi = 0x20D;     // pm4.h COMPUTE_PGM_HI
 constexpr std::uint32_t kUseThreadDimensions = 1u << 5u;  // COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS
 constexpr std::uint32_t kWalkMaxDepth = 4;
 constexpr std::uint32_t kWalkBudgetDw = 1u << 22u;
+constexpr std::uint32_t kWalkMaxRewindFollows = 4;  // TOKEN-FIX8: per-walk (per-submit) cap on REWIND crossings followed forward; excess stops the walk as before
 
 std::uint32_t Pm4PacketSizeDw(std::uint32_t header) {
     if ((header & 0x3fffff00u) == 0x3fff1000u) return 1u;
@@ -1939,6 +1975,11 @@ struct BuilderTraceWalk {
     bool stopped = false;
     std::uint32_t budget = kWalkBudgetDw;
     std::unordered_set<std::uint64_t> visited;
+    // TOKEN-FIX8: bounded REWIND-follow cycle guard (packet addresses of
+    // followed REWINDs this walk; forward-only motion already terminates
+    // in-span, this also stops aliased re-entry via INDIRECT_BUFFER).
+    std::array<std::uint64_t, kWalkMaxRewindFollows> rewind_positions{};
+    std::uint32_t rewinds_followed = 0;  // TOKEN-FIX8
     // Phase-2 prep: stampable 817d candidates from this walk, returned to
     // SubmitDescriptor for the log-only drain decision (empty unless
     // KYTY_L3_BUILDER_SUPPRESS=1; see L3SuppressDrainDecide).
@@ -2041,8 +2082,59 @@ struct BuilderTraceWalk {
             position += length;
             const std::uint32_t opcode = (header >> 8u) & 0xffu;
             if (opcode == kPm4Rewind) {
-                stopped = true;
-                return;
+                // TOKEN-FIX8: REWIND is neither a walk stop nor a jump --
+                // there is no target operand to follow. CP semantics
+                // (read-only): pm4.h:69 IT_REWIND=0x59;
+                // pm4Handlers.cpp:621-634 CpOpRewind requires header
+                // 0xc0005900 and rejects any body word with bits outside
+                // 0x81000000 ((buffer[0] & ~0x81000000u) != 0 exits), i.e.
+                // only bit31 (valid, passed to WaitForRewind) and bit24
+                // may be set -- lower 24 bits must be zero, so no
+                // offset/address target exists to decode. The AGC builder
+                // agrees: Patch/src/Rewind.cpp:13-17 writes only
+                // state<<31 into cmd[1] of the 2-dword packet (builder
+                // test tests/RewindPatch.cpp:31). Execution then moves
+                // FORWARD: graphicsRun.cpp:1445-1454 WaitForRewind only
+                // suspends when !valid (else CollectHotPageWrites), and
+                // ProcessPm4 (graphicsRun.cpp:3119-3125) returns before
+                // advancing cursor.offset_dw while suspended, then
+                // advances past this packet to the following packet once
+                // valid -- mirroring that, position already advanced by
+                // `length` above, so simply continue (submitScan.cpp:
+                // 49-52 stopping here is a conservative shadow-scan
+                // terminal, not CP execution). The bit31 value at walk
+                // time is irrelevant: this walk runs at the pre-CP
+                // submit seam, and the CP suspends/resumes and still
+                // executes the following packets. Do not stamp the
+                // rewind itself. INDIRECT_BUFFER recursion re-enters this
+                // same Walk per inner span, so a rewind inside an inner
+                // buffer likewise continues within that inner span;
+                // member data_addr (PGM state) persists across the rewind,
+                // same stream. Guards (TOKEN-FIX8): follow only the exact
+                // CP shape (header 0xc0005900 modulo the predicate bit
+                // the CP masks off, 2 dwords, body bits subset of
+                // 0x81000000), only while the per-walk follow cap
+                // (kWalkMaxRewindFollows, shared across recursion) and
+                // budget remain, and never the same REWIND packet address
+                // twice this walk (bounded visited-position array; the
+                // next position is strictly inside the current span by
+                // construction -- position advanced past this packet
+                // within `commands`). Any guard failure stops the whole
+                // walk exactly as before. Budget: `length` was charged
+                // above and each follow charges one extra dword.
+                const std::uint64_t rewind_addr = reinterpret_cast<std::uint64_t>(packet);  // TOKEN-FIX8
+                bool already_followed = false;  // TOKEN-FIX8
+                for (std::uint32_t i = 0; i < rewinds_followed; ++i)  // TOKEN-FIX8
+                    if (rewind_positions[i] == rewind_addr) already_followed = true;  // TOKEN-FIX8
+                const bool shape_ok = (header & ~1u) == 0xc0005900u && body.size() == 1u &&  // TOKEN-FIX8: CpOpRewind exact header/size
+                                      (body[0] & ~0x81000000u) == 0u;  // TOKEN-FIX8: CpOpRewind payload-bit mask
+                if (!shape_ok || already_followed || rewinds_followed >= kWalkMaxRewindFollows || budget == 0u) {  // TOKEN-FIX8
+                    stopped = true;  // TOKEN-FIX8: stop as before when not provably followable
+                    return;  // TOKEN-FIX8
+                }
+                rewind_positions[rewinds_followed++] = rewind_addr;  // TOKEN-FIX8
+                --budget;  // TOKEN-FIX8: charge per follow step (in addition to `length` above)
+                continue;  // TOKEN-FIX8: follow the CP forward to the next packet (no target operand exists)
             }
             if (opcode == kPm4IndirectBuffer) {
                 if (body.size() == 13u) {
