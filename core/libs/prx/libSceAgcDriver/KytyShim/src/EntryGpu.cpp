@@ -917,8 +917,11 @@ std::uint64_t CaptureBuilderOrigin(const std::uint32_t* packet, std::uint32_t co
 // ---------------------------------------------------------------------------
 // L3 shadow tokens (ENC-IMPL Phase 1, ENCLOSING_ROUTINES_2.md section 10;
 // TOKEN-DERIVE rework, section 12). Authority split after TOKEN-DERIVE:
-//   mint   = record-all: the stub30 builder (libSceAgc Cb/src/Dispatch.cpp,
-//            sceAgcCbDispatch) records one token per dispatch (record-all) when
+//   mint   = record-all, filtered at record entry (TOKEN-FIX10: raw groups
+//            1x1x1 only, KYTY_L3_TOKEN_MINT_FILTER default on / "0" restores
+//            record-all; see L3TokenMintFilterEnabled): the stub30 builder
+//            (libSceAgc Cb/src/Dispatch.cpp, sceAgcCbDispatch) offers one
+//            token per dispatch when
 //            KYTY_L3_BUILDER_SHADOW=1, RA stored AS-IS and data_addr == 0
 //            always (TOKEN-FIX4: derivation moved to the stamp walk; the
 //            builder-side prefix scan returned 0 for ~all dispatches whose
@@ -954,7 +957,7 @@ std::uint64_t CaptureBuilderOrigin(const std::uint32_t* packet, std::uint32_t co
 // run-6768 cluster) now ONLY steers the telemetry baseline: mismatches are
 // counted (addr_vs_expected_mismatch; ra_vs_expected_mismatch likewise for
 // the builder RA) but never reject, drop, or stamp-gate a token. Tokens
-// enter a bounded FIFO ring (4096; try_lock mint: guest builder threads
+// enter a bounded FIFO ring (16384, TOKEN-FIX10; try_lock mint: guest builder threads
 // never block, drops are counted); the CP-side consumer pops tokens in
 // order and logs alignment against the live dispatch. No suppression
 // happens anywhere in Phase 1.
@@ -964,6 +967,44 @@ inline bool L3ShadowEnabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("KYTY_L3_BUILDER_SHADOW");
         return value != nullptr && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
+// TOKEN-FIX10: mint filter (mint pressure: run 6799 minted=11286 offers for
+// stamped=100, evicted_unstamped=7169, queue_depth saturated at RingSlots;
+// tokens minted during the 18k-class mega builds were evicted before the
+// submit walk could stamp them, so the ENC tokens for serial 5364 ordinals
+// 5176..5226 were gone at CP classify time, scan_matched=0). Filter seam is
+// HERE (L3ShadowRecordToken entry), not the Cb builder: the record entry
+// already receives the raw thread groups verbatim and can count filtered
+// offers (mint_filtered) without a new Cb->EntryGpu API; Cb keeps forwarding
+// every dispatch (packet emission unchanged; see Dispatch.cpp TOKEN-FIX10
+// note). Kind is structural at this seam: the only minter is sceAgcCbDispatch
+// (DispatchDirect), and the stamp walk only stamps Direct dispatches
+// (NoteDispatch kind==Direct gate), so kind==Direct needs no separate check
+// here (L3ShadowRecordToken has no kind parameter).
+// Filter predicate: raw groups == 1x1x1. That is exactly the ENC candidate
+// shape in the raw domain: the 817d CP dispatch is workgroup-mode
+// (breadcrumb evidence run 6799: all 51 817d entries dim=1x1x1 with the
+// ThreadDimensions flag CLEAR, so CP raw_groups == converted == 1x1x1 and
+// the builder packet words are 1,1,1). Consumer audit (TOKEN-FIX10): the
+// only consumers that can ever match a token are the ENC-block scan-pop /
+// peek-classify (hash==817d, dims predicate token.groups == CP raw_groups),
+// the kind=1/kind=2 acks those writes produce, and the log-only submit
+// drain (candidate capture is walk-side and does not need a minted token;
+// would-suppress additionally requires the queued token + kind>=2 ack).
+// No non-1x1x1 direct dispatch can satisfy any of those today.
+// TOKEN-FIX10-REVIEW forward-scope: this predicate is evidence-bound to
+// 817d's shape; revisit before any new ENC target or thread-mode shape
+// relies on tokens for excision (env0 restores record-all).
+// Env: KYTY_L3_TOKEN_MINT_FILTER, default on. Exact "1" (or unset) enables
+// the filter; exact "0" restores record-all legacy; any other value also
+// falls back to record-all (safe direction: never starves tokens on a typo).
+inline bool L3TokenMintFilterEnabled() {  // TOKEN-FIX10
+    static const bool enabled = [] {
+        const char* value = std::getenv("KYTY_L3_TOKEN_MINT_FILTER");
+        return value == nullptr || std::string_view(value) == "1";
     }();
     return enabled;
 }
@@ -1044,7 +1085,7 @@ inline std::uint64_t L3ShadowEffectiveData(const L3ShadowToken& token) {
 // dropped into suppress_candidates_overflow (counter retained) instead of
 // growing the vector unboundedly. The old 64 meant target ordinals 12500+
 // in a giant submit never became candidates. Cost bound: drain scans
-// <=1024 candidates x ring 4096 worst case per submit, only when
+// <=1024 candidates x ring 16384 worst case per submit, only when
 // SUPPRESS+SHADOW envs are on (candidates are collected only when
 // L3SuppressRequested()).
 inline constexpr std::size_t kL3MaxSuppressCandidatesPerWalk = 1024;  // TOKEN-OBS
@@ -1084,7 +1125,19 @@ struct L3AckEntry {
 };
 
 struct L3ShadowState {
-    inline static constexpr std::size_t RingSlots = 4096;
+    // TOKEN-FIX10: 4096 -> 16384. L3ShadowToken is 72 bytes (6x u64 + ordinal/
+    // stamped/ra_conjunction + groups[3]: 48 + 24, no tail padding), so the
+    // ring grows 294912 B -> 1179648 B (~1.13 MiB static storage, one
+    // process-lifetime array, no heap growth). Justification: with the
+    // 1x1x1 mint filter the admitted stream is a small subset of offers, so
+    // a full-mint eviction scan (O(RingSlots) under the try_lock hold) stays
+    // rare; the scan-pop / stamp scans are O(live span), bounded by
+    // RingSlots worst-case per attempt but in practice by the filtered live
+    // count. 16384 also covers a whole mega-build admitted burst (run 6799:
+    // 11286 record-all offers total) so ENC tokens survive from mint to the
+    // submit-walk stamp. Stale horizon (kL3StampedStaleSerialHorizon=1024
+    // serials) is unchanged: it is a serial-age bound, not a slot bound.
+    inline static constexpr std::size_t RingSlots = 16384;  // TOKEN-FIX10 (was 4096)
     std::array<L3ShadowToken, RingSlots> ring{};
     std::mutex mutex;  // mint (try_lock) / stamp / consume; never nested inside other EntryGpu locks
     std::uint64_t ring_head = 0;  // accepted mints (monotonic)
@@ -1092,6 +1145,7 @@ struct L3ShadowState {
     std::atomic<std::uint64_t> next_seq {0};
     std::atomic<std::uint64_t> minted {0};
     std::atomic<std::uint64_t> dropped {0};
+    std::atomic<std::uint64_t> mint_filtered {0};  // TOKEN-FIX10: offers rejected by the 1x1x1 mint filter (never seq-assigned, never queued; surfaced appended in [l3-token-counters] / [l3-suppress] summary)
     // TOKEN-DERIVE telemetry (section 12): mismatch-vs-expected counters.
     // Never gates mint/stamp/drain; the old rejected_ra/rejected_addr names
     // are kept as log aliases only (see the counter emitters below).
@@ -1214,7 +1268,7 @@ void L3ShadowLogTokenCounters();
 // ticks (~59 serials at the early ~8.9 ticks/serial rate); run 6798's CP
 // submit-scan lagged the builder by at most ~101 submits (dispatches for
 // submission 4569 discovered while builder serials reached 4670). 1024 is
-// ~10x that worst observed lag, yet << RingSlots (4096) and << the 3829-
+// ~10x that worst observed lag, yet << RingSlots (16384, TOKEN-FIX10) and << the 3829-
 // submit walk-no-rows gap, so a stuck stamped head ages out in-run and
 // mint progress resumes; an 8192 horizon would exceed the whole 6798 run
 // (death at serial 4670, head stamped at 506-619) and never fire.
@@ -1254,7 +1308,7 @@ void L3ShadowAdvanceTailLocked(L3ShadowState& state) {  // TOKEN-SCANPOP (caller
 // mismatches only (addr_vs_expected_mismatch / ra_vs_expected_mismatch).
 // The CP-side match (effective_data == cs data_addr, token_ra == cp_ra,
 // hash == 817d) remains the sole authority; mint sits under a bounded
-// 4096 ring with try_lock so record-all can never block a guest builder
+// 16384 ring (TOKEN-FIX10) with try_lock so record-all can never block a guest builder
 // thread or grow memory (overflow = dropped, counted).
 // TOKEN-FIX4: zero-data tokens are admitted (the builder now passes
 // data_addr == 0 always; derivation lives in the stamp walk). Admission
@@ -1264,6 +1318,17 @@ void L3ShadowRecordToken(const std::uint32_t* packet, std::uint64_t caller_retur
                          std::uint32_t thread_group_x, std::uint32_t thread_group_y, std::uint32_t thread_group_z) {
     if (!L3ShadowEnabled() || packet == nullptr) return;
     auto& state = L3Shadow();
+    // TOKEN-FIX10: 1x1x1 mint filter at record entry (see
+    // L3TokenMintFilterEnabled). Filtered offers consume no builder_seq and
+    // never reach the ring/stamp/consume paths; counted in mint_filtered.
+    // Placed before the mismatch telemetry below, so with the filter on
+    // ra_vs_expected_mismatch/addr_vs_expected_mismatch describe admitted
+    // tokens only (minted + mint_filtered + dropped = total offers). The mint-full
+    // eviction / stale-head logic below is unchanged and now rarely reached.
+    if (L3TokenMintFilterEnabled() && !(thread_group_x == 1u && thread_group_y == 1u && thread_group_z == 1u)) {  // TOKEN-FIX10
+        state.mint_filtered.fetch_add(1, std::memory_order_relaxed);  // TOKEN-FIX10
+        return;  // TOKEN-FIX10
+    }  // TOKEN-FIX10
     if (caller_return != L3ShadowBuilderRa) {
         state.ra_vs_expected_mismatch.fetch_add(1, std::memory_order_relaxed);
     }
@@ -1676,7 +1741,7 @@ void L3SuppressLogSummary() {
                  "ack_kind1_only=%llu ack_identity_mismatch=%llu ack_present_token_gone=%llu ack_evicted=%llu "
                  "minted=%llu dropped=%llu addr_vs_expected_mismatch=%llu rejected_addr=%llu "
                  "ra_vs_expected_mismatch=%llu rejected_ra=%llu unresolved=%llu stamped=%llu consumed=%llu "
-                 "stale_dropped=%llu scan_matched=%llu candidates_overflow=%llu evicted_unstamped=%llu evicted_stamped_stale=%llu excision=deferred\n",  // TOKEN-FIX-6792; TOKEN-FIX8: evicted_unstamped appended; TOKEN-FIX9: evicted_stamped_stale appended
+                 "stale_dropped=%llu scan_matched=%llu candidates_overflow=%llu evicted_unstamped=%llu evicted_stamped_stale=%llu mint_filtered=%llu excision=deferred\n",  // TOKEN-FIX-6792; TOKEN-FIX8: evicted_unstamped appended; TOKEN-FIX9: evicted_stamped_stale appended; TOKEN-FIX10: mint_filtered appended
                  static_cast<unsigned long long>(state.suppress_would.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.suppress_applied.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(fallbacks),
@@ -1704,7 +1769,8 @@ void L3SuppressLogSummary() {
                  static_cast<unsigned long long>(state.scan_matched.load(std::memory_order_relaxed)),  // TOKEN-SCANPOP
                  static_cast<unsigned long long>(state.suppress_candidates_overflow.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.evicted_unstamped.load(std::memory_order_relaxed)),  // TOKEN-FIX8
-                 static_cast<unsigned long long>(state.evicted_stamped_stale.load(std::memory_order_relaxed)));  // TOKEN-FIX9
+                 static_cast<unsigned long long>(state.evicted_stamped_stale.load(std::memory_order_relaxed)),  // TOKEN-FIX9
+                 static_cast<unsigned long long>(state.mint_filtered.load(std::memory_order_relaxed)));  // TOKEN-FIX10
     std::fflush(stderr);
 }
 
@@ -1753,7 +1819,7 @@ void L3ShadowLogTokenCounters() {
                  "ra_vs_expected_mismatch=%llu rejected_ra=%llu unresolved=%llu "
                  "stamped=%llu consumed=%llu stale_dropped=%llu scan_matched=%llu queue_depth=%llu ack_evicted=%llu ack_kind1_only=%llu "  // TOKEN-FIX-6792
                  "ack_identity_mismatch=%llu ack_present_token_gone=%llu candidates_overflow=%llu "
-                 "would_suppress=%llu evicted_unstamped=%llu evicted_stamped_stale=%llu suppressed=0\n",  // TOKEN-FIX8: evicted_unstamped appended; TOKEN-FIX9: evicted_stamped_stale appended
+                 "would_suppress=%llu evicted_unstamped=%llu evicted_stamped_stale=%llu mint_filtered=%llu suppressed=0\n",  // TOKEN-FIX8: evicted_unstamped appended; TOKEN-FIX9: evicted_stamped_stale appended; TOKEN-FIX10: mint_filtered appended
                  static_cast<unsigned long long>(state.minted.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.dropped.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.addr_vs_expected_mismatch.load(std::memory_order_relaxed)),
@@ -1773,7 +1839,8 @@ void L3ShadowLogTokenCounters() {
                  static_cast<unsigned long long>(state.suppress_candidates_overflow.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.suppress_would.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(state.evicted_unstamped.load(std::memory_order_relaxed)),  // TOKEN-FIX8
-                 static_cast<unsigned long long>(state.evicted_stamped_stale.load(std::memory_order_relaxed)));  // TOKEN-FIX9
+                 static_cast<unsigned long long>(state.evicted_stamped_stale.load(std::memory_order_relaxed)),  // TOKEN-FIX9
+                 static_cast<unsigned long long>(state.mint_filtered.load(std::memory_order_relaxed)));  // TOKEN-FIX10
     std::fflush(stderr);
 }
 

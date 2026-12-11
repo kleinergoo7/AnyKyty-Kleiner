@@ -1119,6 +1119,28 @@ uint32_t SimulatePrefixScanPreambleGpu(uint32_t* flat_words, uint64_t flat_word_
 	return status;
 }
 
+// PREFIX-FIX1: see prefixScan.h. Null spans classify as an empty
+// (all-zero) discrimination; the three counters always partition
+// word_count (eq_native + eq_ident_only + neither == word_count).
+PrefixScanACompareDiscrimination ClassifyPrefixScanACompare(const uint32_t* ident_a_words,
+                                                            const uint32_t* guest_a_words,
+                                                            const uint32_t* native_a_words,
+                                                            uint32_t        word_count) noexcept {
+	PrefixScanACompareDiscrimination out;
+	if (ident_a_words == nullptr || guest_a_words == nullptr || native_a_words == nullptr) return out;
+	out.word_count = word_count;
+	for (uint32_t i = 0; i < word_count; ++i) {
+		if (guest_a_words[i] == native_a_words[i]) {
+			++out.eq_native;
+		} else if (guest_a_words[i] == ident_a_words[i]) {
+			++out.eq_ident_only;
+		} else {
+			++out.neither;
+		}
+	}
+	return out;
+}
+
 void PrefixScanHostReference(const uint32_t* input, uint32_t* output, uint32_t count) noexcept {
 	if (input == nullptr || output == nullptr) return;
 	uint32_t acc = 0;

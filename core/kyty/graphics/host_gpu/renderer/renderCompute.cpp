@@ -2562,6 +2562,39 @@ static bool CompareSyncDownload(BufferCache& cache, CommandScheduler& scheduler,
 	return ok; // COMPARE-FIX2
 }
 
+// PREFIX-FIX2: record the post-dispatch snapshot copies. Mechanism mirrors
+// the arena PRE-copies in the sampled-shadow arm below EXACTLY
+// (ShaderAccessBarrier(compute) + vk_buffer.copyBuffer on the same
+// CommandRecorder): the barrier makes the just-recorded guest compute
+// writes visible to the transfer copies, and the trailing transfer
+// barrier makes the copies complete before any later op in the stream
+// rewrites the guest ranges (the rebuild hazard this snapshot exists to
+// defeat on the read side). Stream order at every call site is
+// guest dispatch recorded FIRST, this helper second -- both go through
+// the caller's CommandRecorder (stream or direct), so recording order is
+// execution order within the tick segment Wait(tick) later waits.
+void NativeBackend::RecordPrefixScanShadowSnapshot(const PrefixScanShadowSnapshot& snapshot) { // PREFIX-FIX2
+	if (!snapshot.valid || snapshot.command_buffer == nullptr || snapshot.snapshot_buffer == VK_NULL_HANDLE ||
+	    snapshot.copy_count == 0 || snapshot.copy_count > 3) {
+		return;
+	}
+	const auto vk_buffer = snapshot.command_buffer->Handle(); // PREFIX-FIX2
+	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader); // PREFIX-FIX2: guest writes -> transfer reads
+	for (uint32_t i = 0; i < snapshot.copy_count; ++i) { // PREFIX-FIX2
+		const auto&      copy   = snapshot.copies[i];      // PREFIX-FIX2
+		const vk::BufferCopy region {copy.src_offset, copy.dst_offset, copy.size}; // PREFIX-FIX2
+		if (copy.src_buffer != VK_NULL_HANDLE && copy.size != 0) { // PREFIX-FIX2
+			vk_buffer.copyBuffer(copy.src_buffer, snapshot.snapshot_buffer, 1, &region); // PREFIX-FIX2
+		}
+	}
+	const vk::MemoryBarrier done { // PREFIX-FIX2: snapshot reads/writes complete before later stream ops
+	    .srcAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite, // PREFIX-FIX2
+	    .dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite};     // PREFIX-FIX2
+	vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, // PREFIX-FIX2
+	                          vk::PipelineStageFlagBits::eAllCommands, vk::DependencyFlags {}, 1, &done, 0, nullptr, 0,
+	                          nullptr); // PREFIX-FIX2
+}
+
 // L3-SCAN4 shared dispatch-site implementation (record lambda + thin sites).
 // Extracted verbatim from the DispatchDirect record lambda (L3-SCAN3) with
 // only mechanical substitutions (guest segments / scheduler / RA inputs)
@@ -2587,6 +2620,8 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 	// download+compare); mismatched is incremented BEFORE compared.
 	static std::atomic<uint64_t> scan_shadow_compared {0};
 	static std::atomic<uint64_t> scan_shadow_mismatched {0};
+	static std::atomic<uint64_t> scan_shadow_suppressed_same_tick {0}; // PREFIX-FIX3 MAJOR-1
+	static std::atomic<uint64_t> scan_snapshot_deferred {0};          // PREFIX-FIX3 MAJOR-2
 	static std::atomic<uint64_t> scan_evidence_gate_logged {0};
 	const uint64_t dispatch_index    = scan_seen.fetch_add(1, std::memory_order_relaxed);
 	const bool     sampled_shadow    = PrefixScanShadowEnabled() && (dispatch_index % 64 == 0);
@@ -2626,7 +2661,8 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			     "br_att_unknown=%llu br_att_init_only=%llu br_att_merge_only=%llu "
 			     "br_att_init_scan=%llu br_att_merge_scan=%llu "
 			     "br_rep_unknown=%llu br_rep_init_only=%llu br_rep_merge_only=%llu "
-			     "br_rep_init_scan=%llu br_rep_merge_scan=%llu\n",
+			     "br_rep_init_scan=%llu br_rep_merge_scan=%llu "
+			     "shadow_supp_same_tick=%llu snapshot_deferred=%llu\n", // PREFIX-FIX3 MAJOR-1/2: appended hist fields
 			     static_cast<unsigned long long>(scan_ops.load()),
 			     static_cast<unsigned long long>(hist[0].load()),
 			     static_cast<unsigned long long>(hist[1].load()),
@@ -2650,7 +2686,9 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			     static_cast<unsigned long long>(branch_replaced[1].load()),
 			     static_cast<unsigned long long>(branch_replaced[2].load()),
 			     static_cast<unsigned long long>(branch_replaced[3].load()),
-			     static_cast<unsigned long long>(branch_replaced[4].load()));
+			     static_cast<unsigned long long>(branch_replaced[4].load()),
+			     static_cast<unsigned long long>(scan_shadow_suppressed_same_tick.load()), // PREFIX-FIX3 MAJOR-1
+			     static_cast<unsigned long long>(scan_snapshot_deferred.load()));          // PREFIX-FIX3 MAJOR-2
 		}
 	};
 	const auto note_fallback = [&](NativeBackend::PrefixScanReject reason, const char* what) {
@@ -3046,14 +3084,63 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			});
 		};
 		if (sampled_shadow) {
+			// PREFIX-FIX3 MAJOR-1: per-tick RECORDING suppression. This
+			// sampled-arm entry is after the ident download above
+			// (DownloadMemorySync(a_base, 256)) and BEFORE any arena
+			// pre-copy / native recording / compare posting below.
+			// At most one sampled shadow may record per scheduler
+			// tick: a second sampled dispatch in the same tick returns
+			// Guest WITHOUT recording native shadow or posting a
+			// compare (record-but-don't-post would still overwrite the
+			// shared arena/snapshot before the first compare runs).
+			static uint64_t  last_shadow_tick = UINT64_MAX; // PREFIX-FIX3 MAJOR-1
+			const uint64_t   cur_tick         = scheduler.CurrentTick(); // PREFIX-FIX3 MAJOR-1
+			if (cur_tick == last_shadow_tick) { // PREFIX-FIX3 MAJOR-1
+				scan_shadow_suppressed_same_tick.fetch_add(1, std::memory_order_relaxed); // PREFIX-FIX3 MAJOR-1
+				return NativeBackend::PrefixScanSiteOutcome::Guest; // PREFIX-FIX3 MAJOR-1
+			}
+			last_shadow_tick = cur_tick; // PREFIX-FIX3 MAJOR-1 (note: tick consumed even if a later alloc/validation below fails)
 			// Scratch arena replicating the guest span; the
 			// guest binding buffers are copied in first, then
 			// the native combined op runs on the arena.
 			static Buffer* scan_arena = nullptr;
-			if (scan_arena == nullptr) {
+			// PREFIX-FIX3 MINOR-2: a non-null pointer with a null
+			// (VK_NULL_HANDLE) handle is a latched allocation
+			// failure, not a usable buffer: treat as unallocated and
+			// retry here; on renewed failure drop the pointer (delete
+			// tolerates a null handle / nullptr) so the next sampled
+			// dispatch retries instead of reusing the dead handle.
+			if (scan_arena == nullptr ||
+			    static_cast<VkBuffer>(scan_arena->Handle()) == VK_NULL_HANDLE) { // PREFIX-FIX3 MINOR-2
+				delete scan_arena; // PREFIX-FIX3 MINOR-2
 				scan_arena = new Buffer(graphics, scheduler, MemoryUsage::Download, 0,
 				                        AllFlags | vk::BufferUsageFlagBits::eStorageBuffer, uint64_t {4} << 20u);
-				if (scan_arena->Handle() == nullptr) return NativeBackend::PrefixScanSiteOutcome::Guest;
+				if (static_cast<VkBuffer>(scan_arena->Handle()) == VK_NULL_HANDLE) { // PREFIX-FIX3 MINOR-2
+					delete scan_arena;      // PREFIX-FIX3 MINOR-2
+					scan_arena = nullptr;   // PREFIX-FIX3 MINOR-2: unlatch for retry
+					return NativeBackend::PrefixScanSiteOutcome::Guest; // PREFIX-FIX3 MINOR-2
+				}
+			}
+			// PREFIX-FIX2: separate compare-owned snapshot buffer (same
+			// leaked-static pattern/size as scan_arena). Guest code never
+			// binds it, so a later op rebuilding A/B in this submit cannot
+			// overwrite the post-dispatch state the compare reads. Allocated
+			// BEFORE any native recording below: failure -> Guest fallback
+			// with nothing recorded and no compare posted.
+			static Buffer* scan_snapshot = nullptr; // PREFIX-FIX2
+			// PREFIX-FIX3 MINOR-2: same latched-failure guard as
+			// scan_arena above (non-null ptr + VK_NULL_HANDLE ->
+			// retry allocation; renewed failure -> unlatch + Guest).
+			if (scan_snapshot == nullptr ||
+			    static_cast<VkBuffer>(scan_snapshot->Handle()) == VK_NULL_HANDLE) { // PREFIX-FIX3 MINOR-2
+				delete scan_snapshot; // PREFIX-FIX3 MINOR-2
+				scan_snapshot = new Buffer(graphics, scheduler, MemoryUsage::Download, 0, // PREFIX-FIX2
+				                           AllFlags | vk::BufferUsageFlagBits::eStorageBuffer, uint64_t {4} << 20u); // PREFIX-FIX2
+				if (static_cast<VkBuffer>(scan_snapshot->Handle()) == VK_NULL_HANDLE) { // PREFIX-FIX3 MINOR-2
+					delete scan_snapshot;    // PREFIX-FIX3 MINOR-2
+					scan_snapshot = nullptr; // PREFIX-FIX3 MINOR-2: unlatch for retry
+					return NativeBackend::PrefixScanSiteOutcome::Guest; // PREFIX-FIX3 MINOR-2
+				}
 			}
 			// L3-SCAN5: span starts at the EFFECTIVE B_pre base, not the
 			// nominal base; the [nominal, eff) gap is never written by
@@ -3119,22 +3206,62 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			                set, scan_desc);
 			// PREFIX-WIRE: shadow evidence spans describe the arena
 			// geometry (128B B_pre copy), not the real segment remaining.
-			// Compare regions/bucketing below are unchanged (A-region
-			// compare-time overwrite remains documented behavior).
+			// Compare regions/bucketing below are unchanged (PREFIX-FIX2:
+			// A-region compare-time overwrite is fixed on the snapshot path;
+			// the legacy fallback keeps the old documented behavior).
 			if (evidence_ok) {
 				NativeBackend::SetPrefixScanEvidenceSpans(
 				    &evidence, NativeBackend::kPrefixScanPreambleInitBytes,
 				    run_scan ? uint64_t {count} * 4 : uint64_t {0});
 			}
+			// PREFIX-FIX2: fill the caller-owned snapshot descriptor (same
+			// src ranges/dst layout as the arena pre-copies above). The
+			// caller records the copies AFTER its guest dispatch (see
+			// RecordPrefixScanShadowSnapshot); snapshot_posted=false (no
+			// out-slot) keeps the compare on the legacy guest-download
+			// path below -- defensive only, all in-tree callers set it.
+			const bool snapshot_posted = input.shadow_snapshot != nullptr; // PREFIX-FIX2
+			if (snapshot_posted) {                                          // PREFIX-FIX2
+				NativeBackend::PrefixScanShadowSnapshot snapshot_desc {};   // PREFIX-FIX2
+				snapshot_desc.valid           = true;                       // PREFIX-FIX2
+				snapshot_desc.command_buffer  = input.command_buffer;       // PREFIX-FIX2
+				snapshot_desc.snapshot_buffer = scan_snapshot->Handle();    // PREFIX-FIX2
+				snapshot_desc.copies[0]       = {a_seg.buffer, a_seg.host_offset, a_rel, 256}; // PREFIX-FIX2
+				snapshot_desc.copies[1]       = {bpre_seg.buffer, bpre_seg.host_offset, bpre_rel, 128}; // PREFIX-FIX2
+				snapshot_desc.copy_count      = 2;                          // PREFIX-FIX2
+				if (s2 && count != 0) {                                     // PREFIX-FIX2: mirrors arena pre-copy condition
+					snapshot_desc.copies[2] = {bscan_seg.buffer, bscan_seg.host_offset, bscan_rel, // PREFIX-FIX2
+					                           uint64_t {count} * 4};                                 // PREFIX-FIX2
+					snapshot_desc.copy_count = 3;                                                 // PREFIX-FIX2
+				}
+				*input.shadow_snapshot = snapshot_desc; // PREFIX-FIX2
+			}
 			// COMPARE-RELOCATE: FULL-span compare posted to the execution
 			// thread (PostShadowCompare); runs after this dispatch op
-			// (guest included) finishes recording, before the next op --
-			// stream-adjacent, and arena reuse by a later shadow dispatch
-			// cannot overwrite the arena first (single-threaded drain).
+			// (guest included) finishes recording, before the next op.
+			// PREFIX-FIX3 MAJOR-1: corrected reuse invariant (replaces
+			// the PREFIX-FIX2 drain-only argument). Two conjuncts, not
+			// one: (1) today PostShadowCompare drains per-GpuOperation
+			// (urgent command at the next operation boundary, or the
+			// non-pipelined DeferHostOperation fallback), so this
+			// compare's host memcpy runs before any later op records;
+			// AND (2) per-tick recording suppression at the sampled-arm
+			// entry above guarantees at most one sampled shadow
+			// records per scheduler tick -- no same-tick second sampled
+			// dispatch can record arena pre-copies or snapshot copies
+			// overwriting scan_arena/scan_snapshot before this
+			// compare's Wait(tick) + memcpy. Conjunct (2) makes the
+			// invariant same-tick-independent: even a pipelined/
+			// delayed drain cannot race a same-tick rewrite; cross-tick
+			// ordering still relies on conjunct (1) (a later-tick sampled
+			// dispatch records in a later segment, execution-ordered
+			// after this tick's segment, but a delayed compare memcpy
+			// could still race it if conjunct (1) ever breaks).
 			// Branch logged per compare; counter protocol unchanged.
 			auto* const cache_ptr = &cache;
 			auto* const scheduler_ptr = &scheduler; // COMPARE-FIX2
 			Buffer* const arena_ptr = scan_arena;
+			Buffer* const snapshot_ptr = scan_snapshot; // PREFIX-FIX2
 			const uint64_t tick = scheduler.CurrentTick();
 			const vk::Device device = graphics.device;
 			const vk::DescriptorPool pool = scan_pool;
@@ -3143,15 +3270,49 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			PostShadowCompare(scheduler, // COMPARE-RELOCATE (was DeferHostOperation/RunOperation)
 			    // PREFIX-WIRE: evidence captured by value (host snapshot
 			    // classification only; prestatus stays the live status word).
-			    [cache_ptr, scheduler_ptr, arena_ptr, status_ptr, arena_base, span, a_rel, bpre_rel, bscan_rel, count, tick, // COMPARE-FIX2: +scheduler_ptr
-			     device, pool, pre_set, set, merge, evidence]() mutable {
+			    [cache_ptr, scheduler_ptr, arena_ptr, snapshot_ptr, snapshot_posted, status_ptr, arena_base, span, a_rel, bpre_rel, bscan_rel, count, tick, // COMPARE-FIX2: +scheduler_ptr // PREFIX-FIX2: +snapshot_ptr/snapshot_posted
+			     device, pool, pre_set, set, merge, evidence, ident_a_words = a_words]() mutable { // PREFIX-FIX1: record-time ident snapshot (pre-state oracle for the A-diff discriminator)
 				    // GATE-FIX B2/M2: compared/mismatched are the hoisted
 				    // site statics (scan_shadow_* next to scan_seen).
 				    std::vector<uint32_t> guest(span / 4), native(span / 4);
-				    bool ok = CompareSyncDownload(*cache_ptr, *scheduler_ptr, arena_base, span, tick); // COMPARE-FIX2 (was DownloadMemorySync)
-				    ok = LibKernel::Memory::TryReadBacking(arena_base, guest.data(), span) && ok;
-				    arena_ptr->Invalidate(0, span);
-				    std::memcpy(native.data(), arena_ptr->Mapped().data(), span);
+				    bool ok = false; // PREFIX-FIX2
+				    if (snapshot_posted) { // PREFIX-FIX2: compare reads the in-stream snapshot, not guest ranges
+					    // PREFIX-FIX2: Wait(tick) is the execution proof (same guard conjuncts as
+					    // CompareSyncDownload's drained path, COMPARE-FIX3 (c)): the tick segment
+					    // contains, in stream order, the native arena op, the guest dispatch, and
+					    // the snapshot copies recorded after it by the caller -- all one op/tick.
+					    // No guest download, ProcessWriteBuffer drain, or RegisterProvenGpuWrites:
+					    // the snapshot is a compare-owned host Buffer with no guest VA to track or
+					    // register. Unproven (deferred/no-drain) -> ok=false -> compare-failed,
+					    // counted in neither compared nor mismatched (gate semantics preserved).
+					    const bool deferred = CommandScheduler::InDeferredOperation(); // PREFIX-FIX2
+					    bool       waited   = false; // PREFIX-FIX2
+					    if (!deferred && scheduler_ptr->Active() && scheduler_ptr->Recording() && // PREFIX-FIX2
+					        tick <= scheduler_ptr->CurrentTick()) {                               // PREFIX-FIX2
+						    scheduler_ptr->Wait(tick); // PREFIX-FIX2
+						    waited = true;             // PREFIX-FIX2
+					    }
+					    ok = waited; // PREFIX-FIX2
+					    if (!waited) { // PREFIX-FIX3 MAJOR-2: degraded (deferred / inactive / not recording / tick not yet submitted)
+						    scan_snapshot_deferred.fetch_add(1, std::memory_order_relaxed); // PREFIX-FIX3 MAJOR-2 (surfaced in [prefixscan] hist; compared/mismatched protocol untouched)
+					    }
+					    if (waited) { // PREFIX-FIX3 MINOR-1: structural guard -- never memcpy unproven snapshot/arena contents (consumers below already gate on ok)
+						    snapshot_ptr->Invalidate(0, span); // PREFIX-FIX2
+						    std::memcpy(guest.data(), snapshot_ptr->Mapped().data(), span); // PREFIX-FIX2: guest side = post-dispatch snapshot (PREFIX-FIX1 discriminator below unchanged, now against snapshot content)
+						    arena_ptr->Invalidate(0, span); // PREFIX-FIX2
+						    std::memcpy(native.data(), arena_ptr->Mapped().data(), span); // PREFIX-FIX2
+					    }
+				    } else { // PREFIX-FIX2: legacy fallback (no caller out-slot; defensive, unused in-tree)
+					    // PREFIX-FIX3 MINOR-3: log-once resurrection visibility for the legacy path.
+					    static std::atomic<uint64_t> legacy_compare_logged {0}; // PREFIX-FIX3 MINOR-3
+					    if (legacy_compare_logged.fetch_add(1, std::memory_order_relaxed) == 0) { // PREFIX-FIX3 MINOR-3
+						    LOGF("[prefixscan-shadow] legacy compare fallback (no snapshot slot)\n"); // PREFIX-FIX3 MINOR-3
+					    }
+					    ok = CompareSyncDownload(*cache_ptr, *scheduler_ptr, arena_base, span, tick); // COMPARE-FIX2 (was DownloadMemorySync) // PREFIX-FIX2: legacy fallback
+					    ok = LibKernel::Memory::TryReadBacking(arena_base, guest.data(), span) && ok; // PREFIX-FIX2: legacy fallback
+					    arena_ptr->Invalidate(0, span); // PREFIX-FIX2: legacy fallback
+					    std::memcpy(native.data(), arena_ptr->Mapped().data(), span); // PREFIX-FIX2: legacy fallback
+				    }
 				    uint32_t first = static_cast<uint32_t>(span / 4);
 				    uint32_t region_a = 0, region_bpre = 0, region_bscan = 0;
 				    for (uint32_t i = 0; i < span / 4; ++i) {
@@ -3165,6 +3326,19 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 					    } else {
 						    ++region_bscan;
 					    }
+				    }
+				    // PREFIX-FIX1: A-region discriminator partition (guest vs
+				    // record-time ident snapshot vs native arena post-state).
+				    // The arena A span is [a_rel, a_rel+256) inside the compared
+				    // span by construction (arena_end >= a_base+256); guard anyway.
+				    NativeBackend::PrefixScanACompareDiscrimination a_disc {};
+				    const uint32_t a_disc_base = static_cast<uint32_t>(a_rel / sizeof(uint32_t));
+				    const uint32_t a_disc_words =
+				        (a_rel + 256 <= span) ? 64u : 0u; // PREFIX-FIX1
+				    if (a_disc_words != 0) {
+					    a_disc = NativeBackend::ClassifyPrefixScanACompare(
+					        ident_a_words.data(), guest.data() + a_disc_base,
+					        native.data() + a_disc_base, a_disc_words); // PREFIX-FIX1
 				    }
 				    uint32_t pre_status = 0;
 				    status_ptr->Invalidate(0, NativeBackend::kPrefixScanPreambleStatusBytes);
@@ -3258,6 +3432,24 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 							     evidence.proofs.scan_capacity_sufficient ? 1 : 0,
 							     static_cast<unsigned long long>(evidence.b_pre_span_bytes),
 							     static_cast<unsigned long long>(evidence.b_scan_span_bytes));
+						    if (a_disc_words != 0) { // PREFIX-FIX1 discriminator (same throttle as MISMATCH above)
+							    std::string a_dump; // PREFIX-FIX1
+							    uint32_t    a_shown = 0; // PREFIX-FIX1
+							    for (uint32_t w = 0; w < a_disc_words && a_shown < 12; ++w) { // PREFIX-FIX1
+								    const uint32_t g_word = guest[a_disc_base + w]; // PREFIX-FIX1
+								    const uint32_t n_word = native[a_disc_base + w]; // PREFIX-FIX1
+								    if (g_word == n_word) continue; // PREFIX-FIX1
+								    const char* cls = g_word == ident_a_words[w] ? "I" : "X"; // PREFIX-FIX1: I=guest==ident, X=neither
+								    a_dump += fmt::format(" w{}:ident={:08x},guest={:08x},native={:08x},{};", w, // PREFIX-FIX1
+								                          ident_a_words[w], g_word, n_word, cls); // PREFIX-FIX1
+								    ++a_shown; // PREFIX-FIX1
+							    }
+							    LOGF("[prefixscan-shadow] A-diff PREFIX-FIX1 tick=%llu a_words=%u "
+							         "eq_native=%u eq_ident_only=%u neither=%u mismatched=%u dump=%s\n", // PREFIX-FIX1
+							         static_cast<unsigned long long>(tick), a_disc.word_count, // PREFIX-FIX1
+							         a_disc.eq_native, a_disc.eq_ident_only, a_disc.neither, // PREFIX-FIX1
+							         a_disc.mismatched(), a_dump.c_str()); // PREFIX-FIX1
+						    }
 					    }
 				    }
 				    if (set != nullptr) {
@@ -4328,6 +4520,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			}
 		}
 		bool prefixscan_replaced = false;
+		NativeBackend::PrefixScanShadowSnapshot prefix_snapshot {}; // PREFIX-FIX2: filled on ShadowRecorded; recorded after the guest dispatch below
 		if (program.shader_hash == NativeBackend::kPrefixScanGuestShaderHash && rt_pass == 0 &&
 		    !op_ts_suspect && NativeBackend::PrefixScanIntegrationEnabled()) {
 			std::vector<NativeBackend::PrefixScanSiteSegment> scan_segments;
@@ -4359,6 +4552,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			scan_input.builder_ra = ComputeDispatchTrace::current.caller_return;
 			scan_input.suspect    = op_ts_suspect;
 			scan_input.segments   = scan_segments;
+			scan_input.shadow_snapshot = &prefix_snapshot; // PREFIX-FIX2
 			prefixscan_replaced = NativeBackend::TryPrefixScanAtDispatchSite(scan_input) ==
 			                        NativeBackend::PrefixScanSiteOutcome::Replaced;
 		}
@@ -5080,6 +5274,11 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		} else {
 			vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 		}
+		// PREFIX-FIX2: post-dispatch snapshot copies, recorded AFTER the
+		// guest dispatch above in the same record lambda/stream (valid
+		// only on the sampled-shadow arm; guest-suppressed/suspect arms
+		// never fill it). Wait(tick) in the compare covers this segment.
+		NativeBackend::RecordPrefixScanShadowSnapshot(prefix_snapshot); // PREFIX-FIX2
 		OpTimestamps::Stamp(vk_buffer, op_ts_pair, true);
 		if (!op_ts_suspect && !prefixscan_replaced && !argsgen_replaced && rt_pass == 0) { // PM4-D2B (PM4-D2): check passes never count; sampled dispatches count 0 (PM4_COUNTERS §7.5 D2)
 			m_context.GetCommandScheduler().NotePm4Dispatch();
@@ -7738,6 +7937,44 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		// inside ConsumerRangesOf, no intervening Consumer/ProducerRangesOfStage
 		// call, NoteProducerSkipped copies synchronously).
 		const auto consumer_ranges = ConsumerRangesOf(m_context, input_info.stage, *descriptor_stage);
+		// FB3C-P5: freshness-positive snapshot for the DispatchIndirect dep
+		// gate below, mirroring DispatchIndirectThreads (FB3C-P2/P3/P4). Taken
+		// HERE -- immediately after consumer_ranges (the bound/BDA ranges the
+		// gate recomputes) and before every noting call that follows in this
+		// lambda (the taint registration just below, the watch notes,
+		// PrepareIndirectWriteTargets/PrepareSelfSizedBuffers,
+		// PrepareShaderBda, the rebinds, and RecordIndirectDispatchArgs at
+		// the clamp record). The snapshot is consumer_ranges PLUS the
+		// args_addr range the classic gate appends (ConsumerRangesOf(...,
+		// args_addr, sizeof(DispatchIndirectCommand)) at the gate): tick
+		// evidence, the armed dep test and the confirmed-arm keys all range
+		// over exactly the gate ranges. The append is done on the owned copy
+		// (no second ConsumerRangesOf call), so the thread_local span behind
+		// consumer_ranges -- still needed by the taint block below -- is not
+		// refreshed. Evidence is the PROVEN domain only
+		// (LatestProvenGpuWriteTick: bitmap-drain / fence-proven; binds at
+		// PrepareBindings/FindBuffers above never stamp proven ticks, so the
+		// post-bind snapshot cannot manufacture evidence -- FB3C-P2).
+		// FB3C-P5 cpu_args: sampling is skipped when cpu_args (see gate):
+		// cpu_args args are host-read mirror words already freshness-checked
+		// at entry (no pending guest ops / GPU-dirty / GPU-modified over the
+		// args range, nonzero) and DispatchGuard-bounded at the clamp record,
+		// and CPU-written args legitimately carry no proven GPU-write tick --
+		// the tick arm has no valid evidence source there and would
+		// false-block. cpu_args keeps the classic dep gate byte-identical.
+		const bool     fb3c_freshness_armed = Fb3cFreshnessReleaseEnabled(); // FB3C-P5 (env shared with Threads)
+		std::vector<std::pair<uint64_t, uint64_t>> fb3c_consumer_ranges_snapshot { // FB3C-P5: non-const for the disarmed gate recompute (FB3C-P4 shape)
+		    consumer_ranges.begin(), consumer_ranges.end()}; // FB3C-P5
+		fb3c_consumer_ranges_snapshot.emplace_back(args_addr, sizeof(vk::DispatchIndirectCommand)); // FB3C-P5: gate-appended args range
+		uint64_t       fb3c_writer_tick     = 0; // FB3C-P5: max proven tick over the snapshot
+		bool           fb3c_registry_active = false; // FB3C-P5
+		if (fb3c_freshness_armed && !cpu_args) { // FB3C-P5: GPU-read args only (cpu_args rationale above)
+			for (const auto& [address, size]: fb3c_consumer_ranges_snapshot) { // FB3C-P5
+				fb3c_writer_tick = std::max(fb3c_writer_tick, // FB3C-P5
+				                            m_context.GetBufferCache().LatestProvenGpuWriteTick(address, size)); // FB3C-P5
+			} // FB3C-P5
+			fb3c_registry_active = m_context.GetPipelineCache().HasLiveSkippedProducers(); // FB3C-P5
+		} // FB3C-P5
 		if (m_context.GetPipelineCache().SkippedProducerIntersects(consumer_ranges)) {
 			// DEFER3-FIX2 (MAJOR-2b): own-key invalidation immediately before
 			// the taint registration (this dispatch's outputs are now
@@ -7839,10 +8076,113 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		// its horizon for registered compute producers. Residual gap:
 		// args written by producers outside the three registration sites
 		// (e.g. BDA-only writes not among the producer's bound buffers).
+		// FB3C-P5: freshness-positive release, mirroring DispatchIndirectThreads
+		// (FB3C-P1..P4). The decision is evaluated HERE, at the classic dep gate,
+		// so the only GPU recording withheld is the dispatchIndirect itself
+		// (else-branch op-ts pair + dispatchIndirect below). The clamp pass
+		// inside RecordIndirectDispatchArgs above already recorded in both
+		// branches (classic behavior, preserved): it is a single-workgroup
+		// fixed-offset SSBO read writing scratch only (IndirectThreadPass::
+		// Record dispatch(1,1,1) with push.local_size 1,1,1) -- it cannot
+		// pointer-chase args contents and writes nothing guest-visible when
+		// the dispatch is withheld, so withholding it is not required for
+		// wedge safety (the guest shader's loop over unwritten producer data
+		// is the wedge, exactly as in Threads). Moving the gate ahead of the
+		// clamp/bind/barrier recording (and its tail: breadcrumbs, counters,
+		// ResetBindings) would change the classic dep-block path's recorded
+		// stream -- rejected (FB3C-P5): gate-first vs gate-at-dispatch is
+		// recording-identical, not execution-identical, and only the latter
+		// preserves legacy behavior.
+		// FB3C-P5 (FB3C-P4 MINOR-1 shape): fb3c_gate_armed is env-armed AND
+		// registry-active at snapshot AND GPU-args (!cpu_args; rationale at
+		// the snapshot). When false (env0, registry inactive at snapshot, or
+		// cpu_args) no freshness release/block can fire, so restore HEAD
+		// behavior exactly: recompute the gate ranges HERE (ConsumerRangesOf
+		// with the args range appended, as HEAD) instead of using the
+		// snapshot for the dep test -- the bind/DMA preparation between
+		// snapshot and gate can change ConsumerRangesOf's result, and HEAD's
+		// gate-time recompute observed that delta. The recomputed span is
+		// copied straight into the owned snapshot vector before any other
+		// ConsumerRangesOf call can refresh the thread_local. When armed the
+		// snapshot is kept, so dep test + keys stay consistent with the ranges
+		// the tick evidence was computed over (FB3C-P3/P4 behavior).
+		const bool fb3c_gate_armed = fb3c_freshness_armed && fb3c_registry_active && !cpu_args; // FB3C-P5
+		if (!fb3c_gate_armed) { // FB3C-P5: legacy mode -> gate-time recompute (HEAD)
+			const auto fb3c_recomputed_ranges = ConsumerRangesOf(m_context, input_info.stage, *descriptor_stage, args_addr,
+			                                                     sizeof(vk::DispatchIndirectCommand)); // FB3C-P5
+			fb3c_consumer_ranges_snapshot.assign(fb3c_recomputed_ranges.begin(), // FB3C-P5
+			                                     fb3c_recomputed_ranges.end()); // FB3C-P5
+		} // FB3C-P5
 		const bool dep_blocked_indirect = m_context.GetPipelineCache().SkippedProducerIntersects(
-		    ConsumerRangesOf(m_context, input_info.stage, *descriptor_stage, args_addr,
-		                     sizeof(vk::DispatchIndirectCommand)));
-		if (dep_blocked_indirect) {
+		    fb3c_consumer_ranges_snapshot); // FB3C-P5: snapshot (armed) / HEAD recompute (disarmed)
+		// FB3C-P5: (a) non-intersecting dispatches need a proven GPU-write tick
+		// over the snapshot ranges within the freshness window (the 6799
+		// disease: drift/non-intersection release with unwritten args data);
+		// (b) dep-blocked dispatches release only when every OTHER intersecting
+		// skipped-producer key is replay-confirmed AND the pass-equivalent
+		// guards hold (FB3C-P3/P4 shapes, own key = this shader/module):
+		// no producer-kind retained record for any intersecting key incl. own,
+		// no any-kind retained record for ANY intersecting key, no any-kind
+		// retained record for the own key. Own key is excluded from the
+		// CONFIRMED test only (the taint registration above re-registered this
+		// dispatch's ranges under its own key and invalidated it).
+		bool fb3c_tick_evidence         = false; // FB3C-P5
+		bool fb3c_confirmed_evidence    = false; // FB3C-P5
+		bool fb3c_freshness_blocked     = false; // FB3C-P5
+		bool fb3c_dep_confirmed_release = false; // FB3C-P5
+		if (fb3c_gate_armed) { // FB3C-P5
+			if (!dep_blocked_indirect) { // FB3C-P5: tick-evidence arm (proven domain)
+				const auto fb3c_now = m_context.GetCommandScheduler().CurrentTick(); // FB3C-P5
+				fb3c_tick_evidence = fb3c_writer_tick != 0 && fb3c_writer_tick <= fb3c_now && // FB3C-P5
+				                     fb3c_now - fb3c_writer_tick <= Fb3cFreshnessWindowTicks(); // FB3C-P5
+				fb3c_freshness_blocked = !fb3c_tick_evidence; // FB3C-P5
+			} else { // FB3C-P5: confirmed arm -- dep-blocked but all other keys confirmed
+				const auto fb3c_keys = m_context.GetPipelineCache().SkippedProducerKeysIntersecting( // FB3C-P5
+				    fb3c_consumer_ranges_snapshot); // FB3C-P5
+				const std::pair<uint64_t, uint64_t> fb3c_own_key {program.shader_hash, // FB3C-P5
+				                                                  input_info.stage.module->id}; // FB3C-P5
+				const bool fb3c_has_other_key = std::ranges::any_of(fb3c_keys, [&](const auto& key) { // FB3C-P5
+					return key != fb3c_own_key; // FB3C-P5
+				}); // FB3C-P5
+				const bool fb3c_no_producer_record_for_keys = // FB3C-P5 (FB3C-P3 MAJOR-1a shape)
+				    std::ranges::all_of(fb3c_keys, [&](const auto& key) { // FB3C-P5
+					    return std::ranges::none_of(m_retained_dispatches, [&](const auto& entry) { // FB3C-P5
+						    // FB3C-P5: local copy of the pass is_producer kind test (3 producer kinds)
+						    const bool fb3c_is_producer =
+						        entry.kind == RetainedDispatchKind::ProducerDirect || // FB3C-P5
+						        entry.kind == RetainedDispatchKind::ProducerIndirectThreads || // FB3C-P5
+						        entry.kind == RetainedDispatchKind::ProducerIndirect; // FB3C-P5
+						    return fb3c_is_producer && entry.shader_hash == key.first && // FB3C-P5
+						           entry.module_id == key.second; // FB3C-P5
+					    }); // FB3C-P5
+				    }); // FB3C-P5
+				const bool fb3c_no_record_for_all_keys_any_kind = // FB3C-P5 (FB3C-P4 MAJOR-1 shape)
+				    std::ranges::all_of(fb3c_keys, [&](const auto& key) { // FB3C-P5
+					    return std::ranges::none_of(m_retained_dispatches, [&](const auto& entry) { // FB3C-P5
+						    return entry.shader_hash == key.first && // FB3C-P5: any kind (no kind test)
+						           entry.module_id == key.second; // FB3C-P5
+					    }); // FB3C-P5
+				    }); // FB3C-P5
+				const bool fb3c_no_record_for_own_key = // FB3C-P5 (FB3C-P3 MAJOR-1b shape; unconditional own-key scan)
+				    std::ranges::none_of(m_retained_dispatches, [&](const auto& entry) { // FB3C-P5
+					    return entry.shader_hash == fb3c_own_key.first && // FB3C-P5: any kind
+					           entry.module_id == fb3c_own_key.second; // FB3C-P5
+				    }); // FB3C-P5
+				fb3c_confirmed_evidence = fb3c_has_other_key && std::ranges::all_of(fb3c_keys, [&](const auto& key) { // FB3C-P5
+					return key == fb3c_own_key || // FB3C-P5: self-exclusion (confirmed test only; guards above cover own key)
+					       DeferredKeyConfirmed(DeferredReplayStats(), key.first, key.second); // FB3C-P5
+				}) && fb3c_no_producer_record_for_keys && fb3c_no_record_for_all_keys_any_kind && // FB3C-P5
+				    fb3c_no_record_for_own_key; // FB3C-P5
+				fb3c_dep_confirmed_release = fb3c_confirmed_evidence; // FB3C-P5
+			} // FB3C-P5
+		} // FB3C-P5
+		// FB3C-P5: disarmed -> fb3c_blocked_indirect == dep_blocked_indirect
+		// (HEAD byte-identical); armed+dep-blocked -> confirmed arm decides;
+		// armed+non-intersecting -> tick arm decides.
+		const bool fb3c_blocked_indirect = fb3c_gate_armed // FB3C-P5
+		    ? (dep_blocked_indirect ? !fb3c_dep_confirmed_release : fb3c_freshness_blocked) // FB3C-P5
+		    : dep_blocked_indirect; // FB3C-P5
+		if (fb3c_blocked_indirect) { // FB3C-P5
 			// DEFER-REPLAY: consumer capture at the dep-block drop site
 			// (rt_pass 0 only; snapshot/input_info as producer captures).
 			// DEFER1-FIX (M3): same thread_groups sentinel as the
@@ -7851,8 +8191,14 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			// DEFER1-FIX2 (MINOR-5): GPU-args arm is the literal
 			// std::array<uint32_t,3>{} ({0,0,0} sentinel: grid in guest
 			// args buffer); cpu_args arm keeps the real args.xyz.
-			if (rt_pass == 0 &&
-			    DeferredReplayCaptureEnabledFor(RetainedDispatchKind::ConsumerIndirect)) {
+			// FB3C-P5: freshness-only blocks are NOT retained (guarded on
+			// dep_blocked_indirect): an empty blocked_by could read as
+			// vacuously ready on the replay path, which executes without
+			// this gate (FB3C-P1/P2 rationale). Guest re-issue next tick
+			// re-evaluates both arms. A dep-blocked dispatch released by the
+			// confirmed arm never reaches this branch (it executes below).
+			if (dep_blocked_indirect && rt_pass == 0 &&
+			    DeferredReplayCaptureEnabledFor(RetainedDispatchKind::ConsumerIndirect)) { // FB3C-P5: dep_blocked guard
 				const auto dep_ranges = ConsumerRangesOf(m_context, input_info.stage, *descriptor_stage, args_addr,
 				                                         sizeof(vk::DispatchIndirectCommand));
 				const auto blocked_by =
@@ -7865,6 +8211,18 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 				    m_context.GetCommandScheduler().CurrentTick(),
 				    static_cast<uint64_t>(m_context.GetGpu().GetFrameNum()));
 			}
+			if (fb3c_freshness_blocked && !dep_blocked_indirect) { // FB3C-P5
+				static std::atomic<uint64_t> fb3c_blocked_logged {0}; // FB3C-P5
+				const auto                   n = fb3c_blocked_logged.fetch_add(1, std::memory_order_relaxed) + 1; // FB3C-P5
+				if (n <= 16) { // FB3C-P5
+					LOGF("[fb3c-freshness] blocked-indirect shader=0x%016llx tick=%llu writer_tick=%llu window=%llu " // FB3C-P5
+					     "reason=producer-unwritten (no execution-proven gpu-write evidence for this allocation)\n", // FB3C-P5
+					     static_cast<unsigned long long>(program.shader_hash), // FB3C-P5
+					     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()), // FB3C-P5
+					     static_cast<unsigned long long>(fb3c_writer_tick), // FB3C-P5
+					     static_cast<unsigned long long>(Fb3cFreshnessWindowTicks())); // FB3C-P5
+				} // FB3C-P5
+			} // FB3C-P5
 			LOGF("GPU: skipped indirect dispatch shader 0x%016llx (dependency-blocked: producer "
 			     "skipped, stale/unwritten args?)\n",
 			     static_cast<unsigned long long>(program.shader_hash));
@@ -7879,6 +8237,18 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			// before/at the live dispatchIndirect below. Groups mirror
 			// the capture arms: cpu_args keeps args.xyz, GPU-args is the
 			// literal std::array<uint32_t,3>{} sentinel.
+			if (fb3c_gate_armed && (fb3c_tick_evidence || fb3c_confirmed_evidence)) { // FB3C-P5
+				static std::atomic<uint64_t> fb3c_released_logged {0}; // FB3C-P5
+				const auto                   n = fb3c_released_logged.fetch_add(1, std::memory_order_relaxed) + 1; // FB3C-P5
+				if (n <= 16) { // FB3C-P5
+					LOGF("[fb3c-freshness] released-evidence-indirect shader=0x%016llx tick=%llu writer_tick=%llu " // FB3C-P5
+					     "confirmed=%d (positive proven writer evidence under live skipped-producer registry)\n", // FB3C-P5
+					     static_cast<unsigned long long>(program.shader_hash), // FB3C-P5
+					     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()), // FB3C-P5
+					     static_cast<unsigned long long>(fb3c_writer_tick), // FB3C-P5
+					     fb3c_confirmed_evidence ? 1 : 0); // FB3C-P5
+				} // FB3C-P5
+			} // FB3C-P5
 			if (rt_pass == 0 && DeferredReplayEnabled() && DeferredReplayBudget() > 0 &&
 			    !m_retained_dispatches.empty()) { // DEFER3-FIX (M1)
 				DeferredReplayLiveMatchDrop(

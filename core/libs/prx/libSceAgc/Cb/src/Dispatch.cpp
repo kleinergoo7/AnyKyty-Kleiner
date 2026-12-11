@@ -89,11 +89,19 @@ std::uint32_t* APS5_VABI sceAgcCbDispatch(CommandBuffer* buf, std::uint32_t thre
     // effective token data == cs data_addr, hash == 817d) remains the sole
     // authority (TOKEN-FIX5 MINOR-2: effective = stamped_data_addr if
     // present else mint data_addr; builder passes 0 since TOKEN-FIX4).
+    // TOKEN-FIX10: mint filtering lives at the EntryGpu record entry
+    // (L3ShadowRecordToken, KYTY_L3_TOKEN_MINT_FILTER default on: raw groups
+    // 1x1x1 only, counted as mint_filtered there), NOT at this call site --
+    // this builder keeps offering every dispatch (packet emission and this
+    // call are unchanged), and EntryGpu already receives threadGroupX/Y/Z
+    // verbatim so the filter + counter need no new API. Record-all legacy is
+    // restored with KYTY_L3_TOKEN_MINT_FILTER=0.
     // TOKEN-GROUP ring pressure: record-all now offers every CbDispatch
-    // (25k+/run observed in builder-trace) to EntryGpu's 4096-slot ring.
+    // (25k+/run observed in builder-trace) to EntryGpu's ring (16384 slots
+    // since TOKEN-FIX10).
     // EntryGpu drops at mint on try_lock failure or a full ring (dropped
     // counter), so blocking/memory stay bounded, but drain is head-bound:
-    // the first 4096 tokens fill the ring, the head (oldest) is likely
+    // the first 16384 tokens fill the ring, the head (oldest) is likely
     // non-817d/unstamped/mismatched, and CP pops only on a full match.
     // Stale-head drop (K=16) clears a head only after 16 consecutive stale
     // classifications, which occur only at 817d-hash dispatches, and most
@@ -102,7 +110,7 @@ std::uint32_t* APS5_VABI sceAgcCbDispatch(CommandBuffer* buf, std::uint32_t thre
     // TOKEN-FIX4 ring pressure: admission is now limited by capacity only
     // (zero-data tokens are admitted; derive moved to the stamp walk), so
     // ~12k previously-unresolved offers/run now contend for the same
-    // 4096 slots -- drops at mint (try_lock/full) are counted in `dropped`.
+    // 16384 slots -- drops at mint (try_lock/full) are counted in `dropped`.
     // SCANPOP-MINORS: CP-side scan-pop now leapfrogs stamped matches
     // (TOKEN-SCANPOP); head-bound behavior remains only for
     // unstamped/non-matching heads (K=16 stale-drop) and mint-capacity

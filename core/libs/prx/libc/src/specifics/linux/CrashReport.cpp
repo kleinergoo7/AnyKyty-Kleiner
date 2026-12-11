@@ -293,6 +293,16 @@ void Report(int signal, const siginfo_t* info, const ucontext_t* context) {
         if (next <= rbp) break;
         rbp = next;
     }
+    { // CRASH-TOP: unconditional top-of-stack word (return-address candidate
+      // into the caller of the faulting frame; frameless callees hide this
+      // from the rbp walk above, e.g. indirect-call dispatchers).
+        std::uint64_t top = 0;
+        if (ReadWord(rsp, top)) {
+            line.Text("    [rsp+0] top-of-stack: ");
+            DescribeAddress(line, top);
+            line.Write();
+        }
+    }
     line.Text("  stack words that point at code, from rsp:").Write();
     int candidates = 0;
     for (std::uint64_t address = rsp & ~std::uint64_t{7}; address < rsp + CandidateSpan && candidates < CandidateLimit; address += 8) {

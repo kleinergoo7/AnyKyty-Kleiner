@@ -331,6 +331,7 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 				group_counts[axis] = groups[axis] / size + (groups[axis] % size != 0u);
 			}
 		}
+		NativeBackend::PrefixScanShadowSnapshot scan_snapshot_shadow_bound {}; // PREFIX-FIX2: out-slot scope spans the Try call and the post-Commit record below (inner blocks close in between)
 		std::vector<uint32_t> local_shader_data = bound.stage_push.shader_data;
 		if (bound.thread_dimensions && args_addr == 0 &&
 		    bound.stage_push.dispatch_thread != ShaderRecompiler::IR::PushData::NoStart) {
@@ -437,6 +438,7 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 				scan_input.groups[2]      = group_counts[2];
 				scan_input.builder_ra     = ComputeDispatchTrace::current.caller_return;
 				scan_input.segments       = scan_segments;
+				scan_input.shadow_snapshot = &scan_snapshot_shadow_bound; // PREFIX-FIX2
 				buffer.EndRendering();
 				m_context.GetOcclusionQueries().WriteForReaders();
 				if (NativeBackend::TryPrefixScanAtDispatchSite(scan_input) ==
@@ -461,6 +463,10 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 		}
 		CommitThinDispatch(buffer, bound, cs_regs, group_counts, args_addr, cpu_args, indirect_args,
 		                   local_shader_data, {}, {}, {});
+		// PREFIX-FIX2: snapshot copies recorded AFTER CommitThinDispatch
+		// recorded the guest dispatch (same stream/tick segment); no-op
+		// unless the sampled-shadow arm filled the descriptor above.
+		NativeBackend::RecordPrefixScanShadowSnapshot(scan_snapshot_shadow_bound); // PREFIX-FIX2
 		return true;
 	}
 	if (op->m_kind != Thin::OperationKind::Direct) {
@@ -470,6 +476,9 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 	// L3-SCAN4: the plain thin plan carries no bound guest buffers, so the
 	// 817d shadow/replacement cannot run here; decline to the resolved /
 	// record paths (which implement it) while integration envs are on.
+	// PREFIX-FIX2: no prefix compare is posted on this path (declined
+	// before any TryPrefixScanAtDispatchSite call), so no post-dispatch
+	// snapshot is owed here; bound/resolved sites above record theirs.
 	if (op->m_kind == Thin::OperationKind::Direct && args_addr == 0) {
 		const uint64_t plan_hash = entry->plan.module != nullptr
 		                               ? entry->plan.module->info.shader_hash
@@ -922,6 +931,7 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 	// TOKEN-FIX7), shadow does not.
 	// If replacement fires, the native op is recorded and thin replay is
 	// suppressed (return true without CommitThinDispatch).
+	NativeBackend::PrefixScanShadowSnapshot scan_snapshot_shadow_resolved {}; // PREFIX-FIX2: scope spans Try call and post-Commit record below
 	if (program.shader_hash == NativeBackend::kPrefixScanGuestShaderHash && args_addr == 0 &&
 	    NativeBackend::PrefixScanIntegrationEnabled() &&
 	    !m_context.GetPipelineCache().AnySyncBudgetSkipThisFrame()) {
@@ -958,6 +968,7 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 		scan_input.groups[2]      = input_info.workgroup_counts[2];
 		scan_input.builder_ra     = ComputeDispatchTrace::current.caller_return;
 		scan_input.segments       = scan_segments;
+		scan_input.shadow_snapshot = &scan_snapshot_shadow_resolved; // PREFIX-FIX2
 		buffer.EndRendering();
 		m_context.GetOcclusionQueries().WriteForReaders();
 		if (NativeBackend::TryPrefixScanAtDispatchSite(scan_input) ==
@@ -981,6 +992,10 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 	}
 	CommitThinDispatch(buffer, bound, cs_regs, groups, args_addr, cpu_args, indirect_args, local_shader_data,
 	                   snapshot.flattened_srt, stage_buffers, stage_uniforms);
+	// PREFIX-FIX2: snapshot copies recorded AFTER CommitThinDispatch
+	// recorded the guest dispatch (same stream/tick segment); no-op
+	// unless the sampled-shadow arm filled the descriptor above.
+	NativeBackend::RecordPrefixScanShadowSnapshot(scan_snapshot_shadow_resolved); // PREFIX-FIX2
 	return true;
 }
 

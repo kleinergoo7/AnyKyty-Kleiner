@@ -572,6 +572,77 @@ int main() {
 		}
 	}
 
+	// ---- PREFIX-FIX1: run-6799 A+24 word + A-compare discriminator -----
+	// Guest asm tail is (w & 0x9fffffff) | 0x40000000 (V_AND_OR_B32 at
+	// 0x2a0, store offset=24 at 0x2dc); the evidenced input word
+	// 0x22022168 (init: bit11 clear, low12=0x168!=0; s2 bit4 clear, so
+	// init-only, no scan) maps to native 0x42022168. A one-word
+	// mismatch signature is exactly this tail word; the discriminator
+	// must instead report the run-6799 signature (guest still ident)
+	// as eq_ident_only, never neither.
+	{
+		uint32_t a[64];
+		MakeA(a, /*a24=*/0x22022168u, /*count=*/2, /*magic=*/0x1234);
+		PrefixScanPreamblePlan plan;
+		Check(ComputePrefixScanPreamble(a, nullptr, &plan, nullptr), "PREFIX-FIX1: 6799-word plan computes");
+		Check(plan.ok && !plan.merge && !plan.scan_enabled && plan.count == 2,
+		      "PREFIX-FIX1: 6799 word is init-only (s2 clear)");
+		Check(plan.a_out[24 / 4] == 0x42022168u, "PREFIX-FIX1: tail maps 0x22022168 -> 0x42022168");
+
+		// Native post-state via the GPU-preamble CPU simulation on the
+		// ident snapshot (q32=0 geometry: B_pre eff rows at A+64).
+		std::vector<uint32_t> native_post(a, a + 64);
+		PrefixScanPreambleGpuInputs sim_in;
+		sim_in.host_count             = 2;
+		sim_in.scan_capacity_elems    = 1024;
+		sim_in.host_q32               = 0;
+		sim_in.host_q80               = 0;
+		sim_in.predicted_scan_enabled = false;
+		sim_in.bpre_eff_rel_a_bytes   = 64;
+		// MakeA filled A+32/A+80 from its pattern; zero the qword lanes
+		// so live qwords match the host gates above.
+		native_post[32 / 4] = 0;
+		native_post[36 / 4] = 0;
+		native_post[80 / 4] = 0;
+		native_post[84 / 4] = 0;
+		std::vector<uint32_t> ident_snapshot = native_post;
+		Check(SimulatePrefixScanPreambleGpu(native_post.data(), native_post.size(), 0, sim_in) ==
+		          kPrefixScanPreambleStatusOk,
+		      "PREFIX-FIX1: gpu-sim on 6799 ident snapshot ok");
+		Check(native_post[24 / 4] == 0x42022168u, "PREFIX-FIX1: gpu-sim tail word");
+
+		// Guest still at ident (pre-state): every native-written change
+		// is eq_ident_only, nothing is neither.
+		const auto pre = ClassifyPrefixScanACompare(ident_snapshot.data(), ident_snapshot.data(),
+		                                            native_post.data(), 64);
+		Check(pre.word_count == 64 && pre.eq_native + pre.eq_ident_only + pre.neither == 64,
+		      "PREFIX-FIX1: pre-state partition sums to word_count");
+		Check(pre.neither == 0 && pre.eq_ident_only == pre.mismatched() && pre.mismatched() > 1,
+		      "PREFIX-FIX1: pre-state signature (ident-only, multi-word)");
+		Check(ident_snapshot[24 / 4] == 0x22022168u && pre.eq_ident_only >= 1,
+		      "PREFIX-FIX1: w6 counts as ident-only in pre-state");
+
+		// Guest landed (guest == native post): all eq_native.
+		const auto landed = ClassifyPrefixScanACompare(ident_snapshot.data(), native_post.data(),
+		                                               native_post.data(), 64);
+		Check(landed.eq_native == 64 && landed.mismatched() == 0 && landed.neither == 0,
+		      "PREFIX-FIX1: landed signature (all eq_native)");
+
+		// Hypothetical single-word native-formula bug: guest == post
+		// everywhere except w6, where guest differs from both ident
+		// and native -> exactly one neither, at the tail word.
+		std::vector<uint32_t> guest_bug = native_post;
+		guest_bug[24 / 4] = 0x22022168u ^ 0x20000000u; // neither ident (bit29 flip) nor native
+		const auto bug = ClassifyPrefixScanACompare(ident_snapshot.data(), guest_bug.data(),
+		                                            native_post.data(), 64);
+		Check(bug.mismatched() == 1 && bug.neither == 1 && bug.eq_ident_only == 0,
+		      "PREFIX-FIX1: single-word bug signature is one neither");
+
+		// Null spans: empty discrimination, mismatched() stays sane.
+		const auto none = ClassifyPrefixScanACompare(nullptr, ident_snapshot.data(), native_post.data(), 64);
+		Check(none.word_count == 0 && none.mismatched() == 0, "PREFIX-FIX1: null ident -> empty");
+	}
+
 	std::printf("native_backend_prefix_scan: %s (%d checks, %d failures)\n", g_failures == 0 ? "ok" : "FAILED",
 	            g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;

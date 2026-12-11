@@ -697,6 +697,34 @@ struct PrefixScanPreambleGpuInputs {
                                                      uint32_t a_word_offset,
                                                      const PrefixScanPreambleGpuInputs& inputs) noexcept;
 
+// PREFIX-FIX1 discriminator for the run-6799 A-region mismatch
+// (branch=init, A+24 guest=0x22022168 native=0x42022168, dwordsA=39).
+// The native A+24 tail word (w & 0x9fffffff) | 0x40000000 is guest-exact
+// (guest asm V_AND_OR_B32 0x9fffffff / 2.0 at 0x2a0, store offset=24 at
+// 0x2dc), and the shadow arena starts as an in-stream copy of the live
+// guest A, so a one-word native-formula bug would mismatch exactly one
+// dword; 39 mismatching dwords instead prove the compare-time guest A
+// snapshot is not the post-dispatch state. This pure classifier splits
+// every A word into a disjoint partition so the next shadow run states
+// WHICH state the guest snapshot actually is: guest==native (landed),
+// guest==ident-only (still the record-time downloaded input snapshot),
+// or neither (moved to a third state, e.g. overwritten by a later
+// producer). It changes no gate or count semantics (log-only).
+struct PrefixScanACompareDiscrimination {
+	uint32_t word_count     = 0;
+	uint32_t eq_native      = 0; // guest == native (incl. all-equal words)
+	uint32_t eq_ident_only  = 0; // guest == ident snapshot, guest != native
+	uint32_t neither        = 0; // guest differs from both ident and native
+	[[nodiscard]] uint32_t mismatched() const noexcept {
+		return word_count >= eq_native ? word_count - eq_native : 0;
+	}
+};
+
+[[nodiscard]] PrefixScanACompareDiscrimination ClassifyPrefixScanACompare(const uint32_t* ident_a_words,
+                                                                        const uint32_t* guest_a_words,
+                                                                        const uint32_t* native_a_words,
+                                                                        uint32_t        word_count) noexcept;
+
 // L3-SCAN4 dispatch-site integration (shared by the DispatchDirect record
 // lambda and the thin-replay sites in renderThin.cpp; implemented in
 // renderCompute.cpp, which owns the renderer-side state). Env gates mirror
@@ -716,11 +744,41 @@ struct PrefixScanSiteSegment {
 	bool         written     = false;
 };
 
+// PREFIX-FIX2: compare-owned post-dispatch snapshot descriptor. Filled by
+// TryPrefixScanAtDispatchSite ONLY on the ShadowRecorded arm (valid=true);
+// the CALLER records the copies via RecordPrefixScanShadowSnapshot
+// immediately AFTER its guest 817d dispatch is recorded in the same command
+// segment (DispatchDirect: after vk_buffer.dispatch; thin sites: after
+// CommitThinDispatch). Copies mirror the arena pre-copies exactly (A 256B,
+// B_pre 128B, B_scan count*4 when run_scan) but target a separate
+// compare-owned snapshot buffer that guest code never writes, so the
+// deferred compare reads the true post-dispatch guest state instead of
+// re-downloading guest ranges that a later op in the same submit may
+// already have rebuilt (run-6799 PREFIX-MISMATCH verdict).
+struct PrefixScanSnapshotCopy {
+	VkBuffer     src_buffer  = VK_NULL_HANDLE;
+	VkDeviceSize src_offset  = 0;
+	VkDeviceSize dst_offset  = 0;
+	VkDeviceSize size        = 0;
+};
+
+struct PrefixScanShadowSnapshot {
+	bool                   valid            = false; // PREFIX-FIX2
+	CommandBuffer*         command_buffer   = nullptr; // PREFIX-FIX2
+	VkBuffer               snapshot_buffer  = VK_NULL_HANDLE; // PREFIX-FIX2
+	PrefixScanSnapshotCopy copies[3]        = {}; // PREFIX-FIX2: A, B_pre, B_scan
+	uint32_t               copy_count       = 0; // PREFIX-FIX2
+};
+
 struct PrefixScanSiteInput {
 	CommandBuffer*    command_buffer = nullptr;
 	GraphicContext*   graphics       = nullptr;
 	BufferCache*      buffer_cache   = nullptr;
 	CommandScheduler* scheduler      = nullptr;
+	// PREFIX-FIX2: optional caller-owned out-slot for the post-dispatch
+	// snapshot descriptor (see PrefixScanShadowSnapshot). Null = legacy
+	// guest-download compare (defensive fallback; all in-tree callers set it).
+	PrefixScanShadowSnapshot* shadow_snapshot = nullptr;
 	uint32_t          subgroup_size  = 0;
 	uint32_t          groups[3]      = {0, 0, 0};
 	// Builder guest RA for THIS dispatch (ComputeDispatchTrace current
@@ -759,6 +817,13 @@ inline bool PrefixScanIntegrationEnabled() {
 }
 
 [[nodiscard]] PrefixScanSiteOutcome TryPrefixScanAtDispatchSite(const PrefixScanSiteInput& input);
+
+// PREFIX-FIX2: record the in-stream post-dispatch snapshot copies described
+// by a filled PrefixScanShadowSnapshot. MUST be called by the caller AFTER
+// the guest dispatch has been recorded (same CommandRecorder stream), so
+// execution order is guest dispatch -> snapshot copies. No-op when
+// !snapshot.valid. Implemented in renderCompute.cpp next to the site.
+void RecordPrefixScanShadowSnapshot(const PrefixScanShadowSnapshot& snapshot);
 
 // Host-side models (no Vulkan), used by the offline correctness proof
 // and available to the integrator for differential checks. The serial
