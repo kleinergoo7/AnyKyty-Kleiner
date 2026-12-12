@@ -25,6 +25,19 @@ identifiers (revisions, run stamps) only, no proprietary content.
   implementations, checkpoints and the L3/L4 architecture are preserved;
   no speculative whole-renderer rewrite.
 
+## 2026-12-12 — PREFIX-ACT4: validated-mode mismatch conjunct (wave-27, `7462c206c5`)
+
+- Run 6828 (stride 1, validated): gate opened, ACT3 routing fired 8+
+  dispatches to the replace arm, but `replaced=0` — the arm's common
+  conjunct still required `scan_shadow_mismatched == 0`, a counter the
+  proven-artifact readback compare increments on exactly the validated
+  samples (compared=8 mismatched=8 while validated_mismatch=0). In
+  validated mode the conjunct now reads `validated_mismatch == 0` (the
+  in-process reference is the adjudicator; the prestatus per-shape gate
+  still applies). Strict/artifact-tolerant keep the shadow conjunct.
+  Generalize carefully: argsgen/visibility gates carry the same shape
+  and were not part of A2.
+
 ## 2026-12-12 — PREFIX-ACT3: gate-open routing (wave-26, `10ff9b7fbc`)
 
 - Once the validated evidence gate is open at entry (validated ≥ 8,

@@ -62,15 +62,15 @@
 //
 // =============================================================================
 // BEGIN FIXTURE-ORDER REGISTRATION
-# add_executable(native_backend_producer_consumer_fixture_tests
-#     producerConsumerFixtureTest.cpp)
-# target_compile_definitions(native_backend_producer_consumer_fixture_tests PRIVATE NATIVE_BACKEND_PRODUCER_CONSUMER_FIXTURE_TEST_MAIN=1)
-# target_compile_features(native_backend_producer_consumer_fixture_tests PRIVATE cxx_std_20)
-# add_test(NAME native_backend_producer_consumer_fixture COMMAND native_backend_producer_consumer_fixture_tests)
-# set_tests_properties(native_backend_producer_consumer_fixture PROPERTIES
-#     PASS_REGULAR_EXPRESSION "native_backend_producer_consumer_fixture: ok"
-#     FAIL_REGULAR_EXPRESSION "FAILED")
-# END FIXTURE-ORDER REGISTRATION
+// add_executable(native_backend_producer_consumer_fixture_tests
+//     producerConsumerFixtureTest.cpp)
+// target_compile_definitions(native_backend_producer_consumer_fixture_tests PRIVATE NATIVE_BACKEND_PRODUCER_CONSUMER_FIXTURE_TEST_MAIN=1)
+// target_compile_features(native_backend_producer_consumer_fixture_tests PRIVATE cxx_std_20)
+// add_test(NAME native_backend_producer_consumer_fixture COMMAND native_backend_producer_consumer_fixture_tests)
+// set_tests_properties(native_backend_producer_consumer_fixture PROPERTIES
+//     PASS_REGULAR_EXPRESSION "native_backend_producer_consumer_fixture: ok"
+//     FAIL_REGULAR_EXPRESSION "FAILED")
+// END FIXTURE-ORDER REGISTRATION
 // FIXTURE-STALE agent: append the block between the BEGIN/END markers
 // verbatim at EOF of tests/CMakeLists.txt. Do not add it from this file.
 // =============================================================================
