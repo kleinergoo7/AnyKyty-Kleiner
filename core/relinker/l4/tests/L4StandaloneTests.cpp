@@ -127,7 +127,7 @@ void TestEncoding() {
 
 void TestPlanning() {
     const std::vector<L4::ImportSlot> imports{{"synthetic_unused_nid", 0x0A7EB500u, 0x9368D50u, 0x100u, true}};
-    const std::vector<L4::FunctionRange> functions{{0x175FE50u, 424u, {}, {}}};
+    const std::vector<L4::FunctionRange> functions{{0x135FE50u, 424u, {}, {}}};
     const std::set<std::string> libraries{"libSceAgcDriver.prx"};
 
     const auto plan = L4::PlanRedirects(L4::SelectRedirects("descriptor_packer@synthetic_unused_nid"), imports, functions, libraries);
@@ -135,8 +135,8 @@ void TestPlanning() {
     Check(plan.Renames.front().OldNid == "synthetic_unused_nid" && plan.Renames.front().NewSymbol == "KytyL4DescriptorPacker", "plan rename content");
     Check(plan.Renames.front().NativeLibrary == "libSceAgcDriver.prx", "plan rename library");
     Check(plan.Patches.size() == 1, "plan patches one entry");
-    Check(plan.Patches.front().FunctionVa == 0x175FE50u && plan.Patches.front().TargetVa == 0x0A7EB500u, "plan patch addresses");
-    Check(plan.Patches.front().Bytes == L4::EncodeGotJump(0x175FE50u, 0x0A7EB500u), "plan patch bytes");
+    Check(plan.Patches.front().FunctionVa == 0x135FE50u && plan.Patches.front().TargetVa == 0x0A7EB500u, "plan patch addresses");
+    Check(plan.Patches.front().Bytes == L4::EncodeGotJump(0x135FE50u, 0x0A7EB500u), "plan patch bytes");
     Check(plan.Patches.front().ImportIndex == plan.Renames.front().ImportIndex, "plan patch pairs with rename");
     Check(plan.Counts.StaticallyRedirectedCalls == 1 && plan.Counts.GuestMemoryDependenciesRemoved == 1, "plan counts");
 
@@ -164,30 +164,30 @@ void TestPlanning() {
     Check(appended.Renames.size() == 1 && appended.Renames.front().AppendsImport, "append strategy renames a new import");
     Check(appended.Patches.size() == 1 && appended.Patches.front().TargetVa == 0x0A3EB700u, "append strategy targets the new GOT slot");
     Check(appended.Patches.front().ImportIndex == imports.size(), "append import index is the sentinel");
-    Check(appended.Patches.front().Bytes == L4::EncodeGotJump(0x175FE50u, 0x0A3EB700u), "append patch bytes");
+    Check(appended.Patches.front().Bytes == L4::EncodeGotJump(0x135FE50u, 0x0A3EB700u), "append patch bytes");
     const L4::NewImportSlot noFreeSlot{false, 0, "no linker fill"};
     const auto noAppend = L4::PlanRedirects(L4::SelectRedirects("descriptor_packer"), imports, functions, libraries, noFreeSlot);
     Check(noAppend.Patches.empty() && !noAppend.Diagnostics.empty(), "append without a free slot is refused");
 
     // L4-DIAG: RangeKnown separates "no range" from a genuinely empty range.
-    const std::vector<L4::FunctionRange> unknownRange{{0x175FE50u, 0u, {}, {}, false, {}}};
+    const std::vector<L4::FunctionRange> unknownRange{{0x135FE50u, 0u, {}, {}, false, {}}};
     Check(L4::PlanRedirects(L4::SelectRedirects("descriptor_packer@synthetic_unused_nid"), imports, unknownRange, libraries).Patches.empty(), "unknown range is refused");
 
     Check(L4::PlanRedirects(L4::SelectRedirects("descriptor_packer@synthetic_unused_nid"), imports, {}, libraries).Patches.empty(), "missing function is refused");
 
     Check(L4::PlanRedirects(L4::SelectRedirects(""), imports, functions, libraries).Patches.empty(), "disabled selection plans nothing");
 
-    const std::vector<L4::FunctionRange> tiny{{0x175FE50u, 5u, {}, {}}};
+    const std::vector<L4::FunctionRange> tiny{{0x135FE50u, 5u, {}, {}}};
     Check(L4::PlanRedirects(L4::SelectRedirects("descriptor_packer@synthetic_unused_nid"), imports, tiny, libraries).Patches.empty(), "tiny function is refused");
 
     // Exactly the 6 bytes the GOT jump needs is accepted.
-    const std::vector<L4::FunctionRange> exact{{0x175FE50u, L4::GotJumpSize, {}, {}}};
+    const std::vector<L4::FunctionRange> exact{{0x135FE50u, L4::GotJumpSize, {}, {}}};
     Check(L4::PlanRedirects(L4::SelectRedirects("descriptor_packer@synthetic_unused_nid"), imports, exact, libraries).Patches.size() == 1, "exactly six byte function is accepted");
 
-    const std::vector<L4::FunctionRange> fingerprinted{{0x175FE50u, 424u, {0x55u, 0x48u}, {0x55u, 0x48u}}};
+    const std::vector<L4::FunctionRange> fingerprinted{{0x135FE50u, 424u, {0x55u, 0x48u}, {0x55u, 0x48u}}};
     Check(L4::PlanRedirects(L4::SelectRedirects("descriptor_packer@synthetic_unused_nid"), imports, fingerprinted, libraries).Patches.size() == 1, "matching fingerprint is accepted");
 
-    const std::vector<L4::FunctionRange> mismatched{{0x175FE50u, 424u, {0x55u, 0x49u}, {0x55u, 0x48u}}};
+    const std::vector<L4::FunctionRange> mismatched{{0x135FE50u, 424u, {0x55u, 0x49u}, {0x55u, 0x48u}}};
     Check(L4::PlanRedirects(L4::SelectRedirects("descriptor_packer@synthetic_unused_nid"), imports, mismatched, libraries).Patches.empty(), "mismatched fingerprint is refused");
 
     // NeedsImportSlot=false is a documented refusal, never a silent success.
@@ -200,8 +200,8 @@ void TestPlanning() {
         {"synthetic_unused_nid", 0x0A7EB500u, 0x9368D50u, 0x100u, true},
         {"synthetic_unused_nid2", 0x0A7EB508u, 0x9368D58u, 0x120u, true}};
     const std::vector<L4::FunctionRange> twoFunctions{
-        {0x175FE50u, 424u, {}, {}},
-        {0x4012D0u, 1u, {}, {}}};
+        {0x135FE50u, 424u, {}, {}},
+        {0x12D0u, 1u, {}, {}}};
     const auto multiple = L4::PlanRedirects(L4::SelectRedirects("descriptor_packer@synthetic_unused_nid,default_noop_callback@synthetic_unused_nid2"), twoImports, twoFunctions, libraries);
     Check(multiple.Patches.size() == 1 && multiple.Renames.size() == 1, "multiple requests apply only the supported one");
     const auto duplicate = L4::PlanRedirects(L4::SelectRedirects("descriptor_packer@synthetic_unused_nid,descriptor_packer@synthetic_unused_nid"), imports, functions, libraries);
@@ -347,7 +347,7 @@ void TestCounters() {
 
 void PrintDryRun() {
     const std::vector<L4::ImportSlot> imports{{"synthetic_unused_nid", 0x0A7EB500u, 0x9368D50u, 0x100u, true}};
-    const std::vector<L4::FunctionRange> functions{{0x175FE50u, 424u, {}, {}}};
+    const std::vector<L4::FunctionRange> functions{{0x135FE50u, 424u, {}, {}}};
     const std::set<std::string> libraries{"libSceAgcDriver.prx"};
     const auto plan = L4::PlanRedirects(L4::SelectRedirects("descriptor_packer@synthetic_unused_nid"), imports, functions, libraries);
     std::cout << "dry-run (synthetic fixture, KYTY_L4_REDIRECT=descriptor_packer@synthetic_unused_nid)\n";

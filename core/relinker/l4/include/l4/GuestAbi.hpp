@@ -1,4 +1,5 @@
 // L4-BOOT2
+// L4-RUNTIME2
 #ifndef L4_GUESTABI_HPP
 #define L4_GUESTABI_HPP
 
@@ -58,6 +59,19 @@ inline constexpr std::uint64_t DescriptorErrorUnavailable = 0x8A6C0001u;
 
 void InstallGuestAbiDependencies(const GuestAbiDependencies& dependencies);
 GuestAbiDependencies CurrentGuestAbiDependencies();
+
+// L4-RUNTIME2: fallback trampoline built by the host module from the
+// displaced entry bytes the relinker preserves next to the redirected
+// function. It replays those bytes and jumps back to the first untouched
+// guest instruction. The runtime installs it before it reads any guest table.
+// When it is set and the native entry cannot run (dependency install failed,
+// malformed table, ...), the entry jumps to it instead of returning
+// DescriptorErrorUnavailable: the guest callers of 0x175FE50 do not check RAX,
+// so a sentinel return would let them consume an unwritten output buffer. Zero
+// means "no trampoline" and keeps the documented fail-closed sentinel
+// behaviour.
+void SetFallbackTrampoline(std::uint64_t address);
+std::uint64_t FallbackTrampoline();
 
 }
 

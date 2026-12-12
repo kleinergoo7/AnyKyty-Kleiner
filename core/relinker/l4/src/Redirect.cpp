@@ -13,9 +13,17 @@ namespace L4 {
 
 namespace {
 
+// L4-RUNTIME2: GuestVa is the *relinker input* (eboot) VA, the address space
+// the L4 hook plans in. The database/Ghidra and runtime (fixed-base Linux
+// output) VA is 0x400000 higher: the relinker places the lowest eboot load at
+// its 0x400000 fixed base (LinuxElfPatcher/ProgramHeaderLayoutBuilder). The
+// descriptor packer is therefore input 0x135FE50 == DB/runtime 0x175FE50.
+// Planning at the DB VA patched an unrelated function at runtime 0x1B5FE50
+// (observed wave-20 run 0x70726f681a: the native entry was called, dependency
+// install failed, and the guest died in sceAgcDcbSetFlip).
 const std::vector<RedirectEntry> kEntries{
-    {"default_noop_callback", 0x4012D0u, 1u, "KytyL4DefaultNoopCallback", "", false},
-    {"descriptor_packer", 0x175FE50u, 424u, "KytyL4DescriptorPacker", "libSceAgcDriver.prx", true},
+    {"default_noop_callback", 0x12D0u, 1u, "KytyL4DefaultNoopCallback", "", false},
+    {"descriptor_packer", 0x135FE50u, 424u, "KytyL4DescriptorPacker", "libSceAgcDriver.prx", true},
 };
 
 std::atomic<std::uint64_t> gNativeEngineFunctionsExecuted{0};

@@ -1,6 +1,7 @@
 #include <relinker/pipeline/RelinkerPipeline.hpp>
 #include <l4/Redirect.hpp>
 #include <nid/NidCompute.hpp>
+#include <codegen/IInstructionScanner.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
 #include <relinker/analysis/UnusedNidFilter/PltCompactor.hpp>
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
@@ -31,6 +32,29 @@ constexpr std::uint16_t kEtRel = 1;
 constexpr std::uint16_t kEtCore = 4;
 constexpr std::uint16_t kEtSceDynExec = 0xfe10;
 constexpr std::uint16_t kEtSceDynamic = 0xfe18;
+
+// L4-RUNTIME2: true when `boundary` is an instruction boundary in the entry
+// bytes, i.e. the fallback trampoline can replay exactly that many bytes and
+// continue at entry + boundary. The decoder is the relinker's own x86-64
+// scanner, so no byte pattern is embedded.
+bool EntryPrefixEndsAtInstructionBoundary(const std::vector<std::uint8_t>& entryBytes, const std::size_t boundary) {
+    if (entryBytes.size() < boundary) return false;
+    bool found = false;
+    try {
+        const auto limit = std::min<std::size_t>(entryBytes.size(), 16);
+        const std::vector<std::uint8_t> code(entryBytes.begin(), entryBytes.begin() + static_cast<std::ptrdiff_t>(limit));
+        const auto scanner = Codegen::MakeInstructionScanner();
+        std::size_t offset = 0;
+        scanner->VisitCodeSection(code, 0, limit, [&](const Codegen::InstructionMatch& match) {
+            offset += match.Length;
+            if (offset == boundary) found = true;
+        });
+    } catch (...) {
+        // The short window can end in the middle of an instruction; the
+        // boundaries visited before that point are still valid.
+    }
+    return found;
+}
 
 }
 
@@ -886,6 +910,39 @@ RelinkResult RelinkerPipeline::Relink() {
                     nidRefs.push_back(appended);
                     dynamicRefs.push_back(std::move(appended));
                     l4Patches.push_back({fileOffset, patch.Bytes});
+                    // L4-RUNTIME2: preserve the displaced entry bytes in the
+                    // verified fill right after the function so the runtime can
+                    // build a fallback trampoline when the native entry cannot
+                    // run. The guest callers discard RAX, so a sentinel return
+                    // would leave their output buffer unwritten and they would
+                    // build garbage command buffers from it.
+                    //
+                    // Layout at entry + function size (8 bytes of 0xcc fill):
+                    //   'L', <length>, <length displaced entry bytes>
+                    // The runtime validates the marker and length; a title
+                    // without that fill simply gets no fallback.
+                    const auto function = std::find_if(l4Functions.begin(), l4Functions.end(), [&](const L4::FunctionRange& range) { return range.Address == patch.FunctionVa; });
+                    if (function == l4Functions.end() || function->EntryBytes.size() < L4::GotJumpSize ||
+                        !EntryPrefixEndsAtInstructionBoundary(function->EntryBytes, L4::GotJumpSize)) {
+                        progress.Message("L4 fallback: the displaced entry prefix is not a whole instruction sequence; no fallback published\n");
+                    } else {
+                        constexpr std::size_t FallbackPayloadBytes = 2 + L4::GotJumpSize;
+                        const std::uint64_t payloadAddress = patch.FunctionVa + function->Size;
+                        const auto payloadOffset = elfReader->TranslateVirtualAddress(payloadAddress);
+                        const bool inFile = payloadOffset <= raw.size() && FallbackPayloadBytes <= raw.size() - payloadOffset;
+                        const bool fill = inFile && std::all_of(raw.begin() + static_cast<std::ptrdiff_t>(payloadOffset),
+                                                               raw.begin() + static_cast<std::ptrdiff_t>(payloadOffset + FallbackPayloadBytes),
+                                                               [](const std::uint8_t byte) { return byte == 0xcc; });
+                        if (!inFile) progress.Message("L4 fallback: " + hex(payloadAddress) + " has no file bytes; no fallback published\n");
+                        else if (!fill) progress.Message("L4 fallback: " + hex(payloadAddress) + " is not 0xcc fill; no fallback published\n");
+                        else if (patchOverlaps(payloadOffset, FallbackPayloadBytes)) progress.Message("L4 fallback: " + hex(payloadAddress) + " overlaps another patch; no fallback published\n");
+                        else {
+                            std::vector<std::uint8_t> payload{'L', static_cast<std::uint8_t>(L4::GotJumpSize)};
+                            payload.insert(payload.end(), function->EntryBytes.begin(), function->EntryBytes.begin() + static_cast<std::ptrdiff_t>(L4::GotJumpSize));
+                            l4Patches.push_back({payloadOffset, std::move(payload)});
+                            progress.Message("L4 fallback: " + hex(payloadAddress) + " holds " + std::to_string(L4::GotJumpSize) + " displaced entry bytes\n");
+                        }
+                    }
                     ++applied;
                     continue;
                 }

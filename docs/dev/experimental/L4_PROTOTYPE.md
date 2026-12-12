@@ -1,15 +1,18 @@
-# L4-BOOT / L4-BOOT2 / L4-RUNTIME — relink-time redirection of one small engine function
+# L4-BOOT / L4-BOOT2 / L4-RUNTIME / L4-RUNTIME2 — relink-time redirection of one small engine function
 
 **Status:** experimental prototype, design + standalone-tested code, wired
 into the relinker behind the env gate, and runtime-wired into
-`libSceAgcDriver` (export, dependency install, observability). No emulator
-build, no GPU run, no game run in this workstream; the build and the game run
-belong to the main session.
-**Branch:** `experimental/engine-native-backend` (HEAD `e0d79378d3` at the
-time L4-RUNTIME was written)
+`libSceAgcDriver` (export, dependency install, observability). L4-RUNTIME2
+fixes the runtime guest-memory access, corrects the redirect VA to the
+relinker's input address space, and adds a fallback trampoline for a native
+entry that cannot run. No emulator build, no GPU run, no game run in this
+workstream; the build and the game run belong to the main session.
+**Branch:** `experimental/engine-native-backend` (HEAD `70d2f1a887` when
+L4-RUNTIME2 was written)
 **Markers:** `// L4-BOOT` for the original prototype, `// L4-BOOT2` for the
 review fixes (real pipeline data, atomic apply, guest-ABI entry, packer and
-overlap fixes), `// L4-RUNTIME` for the host-module wiring.
+overlap fixes), `// L4-RUNTIME` for the host-module wiring, `// L4-RUNTIME2`
+for the guest-memory accessor, redirect-VA and fallback-trampoline fixes.
 **Env gate:** `KYTY_L4_REDIRECT`, default unset = fully OFF.
 
 L4-BOOT2 changes `core/relinker/relinker/src/pipeline/RelinkerPipeline.cpp`
@@ -120,6 +123,14 @@ Sources: DB `functions.id=110`, `contracts.function_id=110`
 (`/mnt/hdd/anykyty-re/db/re.sqlite`), Ghidra
 `findings/GHIDRA/decompiled/0175fe50_descriptor_packer.c` (424 bytes,
 status OK), `findings/GHIDRA/INDEX.md:24,75-77`.
+
+**Address spaces (L4-RUNTIME2):** the database/Ghidra space and the runtime
+(fixed-base Linux output) space agree: the packer is `0x175FE50` and the type
+tables are `0xA2C51A0`/`0xA2C5760` there. The relinker plans against the
+*unrebased* eboot, whose lowest load is at 0 and which the patcher places at
+the `0x400000` fixed base, so the same packer is `0x135FE50` in the L4 redirect
+table. Mixing the two spaces is what patched the wrong function in wave 20
+(§3.6, §3.7).
 
 **Calling convention (SysV x86-64), proven from the decompile:**
 
@@ -378,13 +389,18 @@ Without a type table the entry fails closed with `DescriptorErrorUnavailable`
    `KytyShim/src/L4Runtime.cpp` is picked up by the existing
    `KytyShim/src/*.cpp` glob.
 2. **Dependencies.** `L4Runtime.cpp` snapshots `0xB7` qwords at `0xA2C51A0`
-   and `0x40*10` bytes at `0xA2C5760` through
-   `Libs::LibKernel::Memory::TryReadBacking` (the PRX's own guest-backing
-   read, not a private-DB copy), builds a `RawDescriptorTypeTable` over the
-   snapshot, installs `NativeDescriptorRangeCheck`, and installs
-   `TryReadBacking`/`TryWriteBacking` adapters for the descriptor reads and
-   the 16-byte output write. A failed read throws; the entry turns it into a
-   fail-closed error and retries on the next call.
+   and `0x40*10` bytes at `0xA2C5760` through `TryReadGuest` (L4-RUNTIME2):
+   a direct copy when `IsFullyMapped` proves the guest mapping is readable,
+   otherwise `TryReadBacking` (the PRX's own guest-backing read, not a
+   private-DB copy). The type tables live in the statically loaded executable
+   image, which the libkernel backing tables do not track, so the direct read
+   is the path that succeeds there. It builds a `RawDescriptorTypeTable` over
+   the snapshot, installs `NativeDescriptorRangeCheck`, and installs
+   `TryReadGuest`/`TryWriteGuest` adapters for the descriptor reads and the
+   16-byte output write. A failed read throws; the entry falls back to the
+   guest code when the relinker preserved its displaced bytes (L4-RUNTIME2,
+   §3.7) and otherwise returns the fail-closed sentinel and retries on the
+   next call.
 3. **When.** Installation is lazy on the first redirected call: the entry
    calls a weak, hidden `KytyL4EnsureDependencies` hook (defined by
    `L4Runtime.cpp`, absent in the standalone tests) when no table is
@@ -475,6 +491,110 @@ produce SHA-256
 byte-identical (`cmp`) to the `app.elf.pre-l4` backup and to the earlier
 `app.elf.new`/`app.elf.l4test` outputs. The L4 run differs.
 
+**Correction (L4-RUNTIME2):** the conclusion above that the redirect was
+correct is wrong. `0x175FE50` is the database *and runtime* VA; the relinker
+input VA is `0x135FE50`. The patch verified above landed at input
+`0x175FE50`, i.e. runtime `0x1B5FE50`, an unrelated function. The `--winelib`
+check looked at the same input VA and therefore also "succeeded" against the
+wrong entry. See §3.7.
+
+### 3.7 L4-RUNTIME2: guest memory, redirect VA and failure fallback
+
+**Run 0x70726f681a evidence** (`/mnt/hdd/anykyty-test/phase8-20261208/gameplay/input-0x70726f681a/game.log`):
+
+```
+L4 redirect: applied=1/1 ... statically_redirected_calls=1
+[kyty-l4] dependency install failed n=1: L4: guest read failed
+[libc] unhandled exception 'St13runtime_error' thrown from 0x7ffff6f21b25
+terminate called after throwing an instance of 'std::runtime_error'
+  what():  sceAgcDcbSetFlip: misaligned command buffer
+```
+
+**1. `guest read failed`.** `L4Runtime.cpp` read the type tables through
+`Libs::LibKernel::Memory::TryReadBacking`. `TryReadBacking`
+(`MemoryBacking.cpp:1125`) first requires `Shim::IsBacked`, which only covers
+pages tracked by the libkernel backing tables. The statically loaded main
+executable image has no such backing entry even though its VAs are mapped and
+readable, so the read was refused (`0xA2C51A0` is in the executable's
+read-only `PT_LOAD`). Fix: `TryReadGuest` reads directly when `IsFullyMapped`
+is true (the same TOCTOU-bounded pattern as the PM4 walkers,
+`EntryGpu.cpp:2113/2622`), and keeps `TryReadBacking` as the fallback; writes
+keep the backing path first and use a direct copy only when fully mapped.
+
+**2. Redirect VA.** The L4 table stored the database VA `0x175FE50`. The
+pipeline plans in eboot VAs (`RelinkerPipeline.cpp` reads the executable
+segments with their input `MappedAddress`), so it found the merged FDE that
+merely contains `0x175FE50` and patched an unrelated entry. At the correct
+`0x135FE50` the packer has an exact `.eh_frame`/dynsym range:
+`L4 range descriptor_packer: VA 0x135fe50 size=424 source=eh_frame/dynsym`
+(the old run said `VA 0x175fe50 size=424 source=eh_frame-containing+contract`).
+The table now stores the input VAs and §2.1/§3.6 note the mapping.
+
+**3. Sentinel is not handled by the callers.** The four decompiled callers
+(`0x93573A0`, `0x2C6E940`, `0x2F90380`, `0x93515B0`) call the packer and
+discard RAX (e.g. `func_0x0135fe50();`), and the guest itself writes the
+16-byte output only on success. A fail-closed sentinel therefore leaves the
+caller's output buffer unwritten, and the caller feeds it into command-buffer
+construction. The crash string appears in no other run of the corpus (a
+recursive grep of `phase8-20261208/**/game.log` finds only this run and its
+bench copy, which are the same file), so the flip crash is L4-induced.
+
+**Fallback trampoline.** The relinker now preserves the displaced entry bytes
+after the function range, in the verified `0xcc` fill:
+
+* it requires `entry + function size` to be at least 8 bytes of `0xcc` in the
+  executable segment, not overlapping another patch, and
+* it requires the displaced 6-byte prefix to be a whole instruction sequence
+  (decoded with the relinker's own scanner), and
+* writes `'L', 6, <6 entry bytes>` there (runtime `0x175FFF8`:
+  `4c 06 55 48 89 e5 41 57`).
+
+At install, `L4Runtime.cpp` reads that payload and builds an executable page
+(`mmap` + `mprotect`, or `VirtualAlloc`) with:
+
+```
+55 48 89 e5 41 57              ; the displaced entry bytes
+ff 25 00 00 00 00             ; jmp qword ptr [rip+0]
+<absolute entry+6>            ; back to the first untouched instruction
+```
+
+`GuestAbi.cpp`'s entry is a naked SysV function: it saves RDI/RSI in
+R12/R13, calls the implementation, and when the native path could not run
+(returns `EntryResult{DescriptorErrorUnavailable, fallback=1}`) it restores
+the exact entry state and jumps to the trampoline. The absolute jump back is
+needed because the trampoline lives in a host allocation far outside rel32
+range. Without a published payload the behaviour is unchanged (sentinel).
+
+**Relinker dry-run evidence** (relinker-only build, `ANYPS5_RELINKER_ONLY`,
+no emulator build; real eboot):
+
+```
+L4 range descriptor_packer: VA 0x135fe50 size=424 source=eh_frame/dynsym
+L4 new import slot: 0xa3eb700
+L4 appended import: 4wEPd7vQqB0 (libSceAgcDriver.prx) GOT 0xa3eb700 rela 0xabf14c8
+L4 fallback: 0x135fff8 holds 6 displaced entry bytes
+L4 redirect: applied=1/1 ... statically_redirected_calls=1 ...
+```
+
+Output bytes (runtime VAs): `0x175FE50: ff 25 aa b8 08 09` =
+`jmp [rip+0x0908b8aa]` = GOT `0xA7EB700`; `0x175FFF8:
+4c 06 55 48 89 e5 41 57`. With `KYTY_L4_REDIRECT` unset the output is
+byte-identical (`cmp`) to the pre-change baseline.
+
+**Standalone verification** (no emulator): the L4 standalone tests pass, the
+L4 sources link as a `-fPIC` shared object with only `KytyL4DescriptorPacker`
+exported, and a host harness that installs no type table but a synthetic
+trampoline over a real prologue returns the guest continuation's value
+(`0x1234`) with an intact stack.
+
+**Residual risks:** the fallback depends on the 8-byte `0xcc` padding after
+the function and on the 6-byte prefix being whole instructions (both checked,
+otherwise no fallback is published); the entry state restore assumes SysV
+x86-64 (the Windows entry keeps the sentinel path); the stored payload is not
+checksummed (the `'L', 6` marker plus the instruction check are the guard);
+and the direct guest read keeps the existing TOCTOU bound of every direct
+guest access in the shim.
+
 ---
 
 ## 4. Dry-run evidence
@@ -495,7 +615,7 @@ Output (L4-BOOT2):
 ```
 dry-run (synthetic fixture, KYTY_L4_REDIRECT=descriptor_packer@synthetic_unused_nid)
   rename import[0]: synthetic_unused_nid -> KytyL4DescriptorPacker (libSceAgcDriver.prx)
-  patch L4 descriptor_packer: 0x175fe50 -> GOT 0xa7eb500 (KytyL4DescriptorPacker) bytes=ff 25 aa b6 8 9 
+  patch L4 descriptor_packer: 0x135fe50 -> GOT 0xa7eb500 (KytyL4DescriptorPacker) bytes=ff 25 aa b6 48 9
   L4 counters: native_engine_functions_executed=0 statically_redirected_calls=1 pm4_packets_eliminated=0 guest_memory_dependencies_removed=1
 L4 standalone tests passed
 ```
@@ -527,8 +647,9 @@ repeated for L4-RUNTIME (output unchanged).
    repurpose strategy expect the existing import's name to change instead.
    `--dry-run` must show the same plan, and the `L4 redirect: applied=1/1`
    line must appear. `nm -D` on the patched `libSceAgcDriver.prx` must show
-   `4wEPd7vQqB0`. Remember the Linux fixed base shifts VAs by `+0x400000`
-   unless `--winelib` is used.
+   `4wEPd7vQqB0`. Remember the fixed-base output adds `0x400000` at runtime:
+   the relinker plans at input `0x135FE50` and the runtime entry is
+   `0x175FE50` (§2.1, §3.7).
 2. **GDB, original VA**: the Linux executable is fixed at `0x400000` by
    default, so `0x175FE50` is the runtime VA. Concrete plan (run by main, not
    this workstream):

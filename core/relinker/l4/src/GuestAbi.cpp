@@ -1,5 +1,6 @@
 // L4-BOOT2
 // L4-RUNTIME
+// L4-RUNTIME2
 #include <l4/GuestAbi.hpp>
 #include <array>
 #include <atomic>
@@ -34,6 +35,14 @@ void DirectWrite(const std::uint64_t address, const std::span<const std::byte> s
 
 }
 
+// L4-RUNTIME2: the fallback trampoline address, published by the host module
+// before the first entry call. The naked entry reads the symbol directly, the
+// implementation reads it through FallbackTrampoline(). Hidden so the
+// assembly's direct RIP-relative reference is valid in a shared object.
+extern "C" {
+__attribute__((visibility("hidden"))) std::uint64_t KytyL4FallbackTrampoline = 0;
+}
+
 GuestMemoryOps DefaultGuestMemoryOps() {
     return {DirectRead, DirectWrite};
 }
@@ -47,6 +56,14 @@ GuestAbiDependencies CurrentGuestAbiDependencies() {
     return gDependencies;
 }
 
+void SetFallbackTrampoline(const std::uint64_t address) {
+    KytyL4FallbackTrampoline = address;
+}
+
+std::uint64_t FallbackTrampoline() {
+    return KytyL4FallbackTrampoline;
+}
+
 // Installed by the host module's L4 runtime source. The entry calls it once
 // when no dependencies are installed yet, so the guest type table is
 // snapshotted at the first redirected call (guest memory is certainly live
@@ -56,8 +73,30 @@ GuestAbiDependencies CurrentGuestAbiDependencies() {
 extern "C" void KytyL4EnsureDependencies() __attribute__((weak, visibility("hidden")));
 #endif
 
-// Guest ABI entry: RDI = output, RSI = descriptor, RAX = return code.
-extern "C" std::uint64_t KytyL4DescriptorPacker(const std::uint64_t output, const std::uint64_t descriptor) {
+namespace {
+
+// L4-RUNTIME2: two-word return so the entry can distinguish "the native code
+// produced this guest return code" from "the native code could not run, replay
+// the guest entry". SysV returns the two integer eightbytes in RAX:RDX; the
+// assembly entry below depends on that (static_assert at the definition).
+struct EntryResult {
+    std::uint64_t Code;
+    std::uint64_t Fallback;
+};
+
+static_assert(sizeof(EntryResult) == 16, "the entry assembly expects RAX:RDX");
+
+}
+
+// L4-RUNTIME2: on a dependency failure the guest function must still run. The
+// relinker preserves the displaced entry bytes after the redirected function
+// and the host module turns them into a trampoline. Callers of 0x175FE50
+// discard RAX (decompiled 0x93573A0/0x2C6E940/0x2F90380/0x93515B0), so
+// returning DescriptorErrorUnavailable leaves their output buffer unwritten
+// and they build garbage command buffers from it (observed as
+// "sceAgcDcbSetFlip: misaligned command buffer").
+extern "C" __attribute__((used, visibility("hidden"))) EntryResult
+KytyL4DescriptorPackerImpl(const std::uint64_t output, const std::uint64_t descriptor) {
     std::uint64_t result = DescriptorErrorUnavailable;
     try {
 #if defined(__GNUC__) || defined(__clang__)
@@ -95,7 +134,51 @@ extern "C" std::uint64_t KytyL4DescriptorPacker(const std::uint64_t output, cons
     }
     if (gReady.load(std::memory_order_acquire) && gDependencies.Observe != nullptr)
         gDependencies.Observe(output, descriptor, result);
-    return result;
+    const bool fallback = result == DescriptorErrorUnavailable && KytyL4FallbackTrampoline != 0;
+    return {result, fallback ? 1u : 0u};
 }
+
+// Guest ABI entry: RDI = output, RSI = descriptor, RAX = return code.
+//
+// L4-RUNTIME2: the entry saves the guest arguments in callee-saved registers
+// (the C++ call may clobber RDI/RSI), calls the implementation, and on a
+// dependency failure restores the exact entry state (RSP at the return
+// address, every callee-saved register as the caller left it) before jumping
+// to the fallback trampoline. The trampoline replays the displaced entry bytes
+// and continues at the first untouched guest instruction, so the guest sees a
+// normal call.
+#if defined(__x86_64__) && !defined(_WIN32)
+extern "C" __attribute__((naked)) std::uint64_t KytyL4DescriptorPacker(std::uint64_t, std::uint64_t) {
+    __asm__ volatile(
+        "pushq %rbp\n\t"
+        "pushq %r15\n\t"
+        "pushq %r12\n\t"
+        "pushq %r13\n\t"
+        "subq $8, %rsp\n\t"          // entry RSP is 8 mod 16; 4 pushes + 8 keeps the call aligned
+        "movq %rdi, %r12\n\t"
+        "movq %rsi, %r13\n\t"
+        "call KytyL4DescriptorPackerImpl\n\t"
+        "addq $8, %rsp\n\t"
+        "testq %rdx, %rdx\n\t"
+        "jne 1f\n\t"
+        "popq %r13\n\t"
+        "popq %r12\n\t"
+        "popq %r15\n\t"
+        "popq %rbp\n\t"
+        "ret\n\t"
+        "1:\n\t"
+        "movq %r12, %rdi\n\t"
+        "movq %r13, %rsi\n\t"
+        "popq %r13\n\t"
+        "popq %r12\n\t"
+        "popq %r15\n\t"
+        "popq %rbp\n\t"
+        "jmp *KytyL4FallbackTrampoline(%rip)\n\t");
+}
+#else
+extern "C" std::uint64_t KytyL4DescriptorPacker(const std::uint64_t output, const std::uint64_t descriptor) {
+    return KytyL4DescriptorPackerImpl(output, descriptor).Code;
+}
+#endif
 
 }
