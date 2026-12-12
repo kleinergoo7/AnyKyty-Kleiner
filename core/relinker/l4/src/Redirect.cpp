@@ -1,6 +1,7 @@
 // L4-BOOT
 // L4-BOOT2
 // L4-RUNTIME5
+// L4-RUNTIME6
 #include <l4/Redirect.hpp>
 #include <algorithm>
 #include <atomic>
@@ -194,6 +195,26 @@ RedirectPlan PlanRedirects(
                     + ": no import NID supplied and no free GOT slot for a new import"
                     + (newImport.Diagnostic.empty() ? std::string{} : ": " + newImport.Diagnostic));
                 continue;
+            }
+            // L4-RUNTIME6: the import list's own invariants. The pipeline owns
+            // the image-level checks (the slot is no PLT stub target, no table
+            // hole and no code reference); here the slot must be a real
+            // 8-byte address that is distinct from, and not interleaved with,
+            // the existing PLT GOT entries.
+            if (newImport.GotAddress == 0 || (newImport.GotAddress & 7u) != 0) {
+                plan.Diagnostics.push_back(std::string("L4 ") + std::string(entry.Name) + ": new GOT slot is not a valid 8-byte address");
+                continue;
+            }
+            if (std::any_of(imports.begin(), imports.end(), [&](const ImportSlot& slot) { return slot.GotAddress == newImport.GotAddress; })) {
+                plan.Diagnostics.push_back(std::string("L4 ") + std::string(entry.Name) + ": new GOT slot collides with an existing import");
+                continue;
+            }
+            if (!imports.empty()) {
+                const auto [lowest, highest] = std::minmax_element(imports.begin(), imports.end(), [](const ImportSlot& left, const ImportSlot& right) { return left.GotAddress < right.GotAddress; });
+                if (newImport.GotAddress > lowest->GotAddress && newImport.GotAddress < highest->GotAddress) {
+                    plan.Diagnostics.push_back(std::string("L4 ") + std::string(entry.Name) + ": new GOT slot interleaves the existing PLT GOT table");
+                    continue;
+                }
             }
             std::vector<std::uint8_t> bytes;
             try {

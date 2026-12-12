@@ -56,6 +56,89 @@ bool EntryPrefixEndsAtInstructionBoundary(const std::vector<std::uint8_t>& entry
     return found;
 }
 
+// L4-RUNTIME6: the PLT of the input image. The header is the canonical
+// `ff 35 <GOT+8>` / `ff 25 <GOT+16>` pair; stub i is the next 16-byte entry and
+// normally jumps through `GOT+24+8*i`. A stub that was replaced by a direct
+// jump keeps its address but has no GOT target (0). Reading the real stubs is
+// what lets the planner assert that no branch reaches the new GOT slot.
+struct PltLayout {
+    bool Found = false;
+    VirtualAddress Header = 0;
+    std::vector<VirtualAddress> StubAddresses;
+    std::vector<VirtualAddress> StubGotTargets;
+};
+
+PltLayout ReadPltLayout(const std::vector<std::tuple<std::vector<std::uint8_t>, VirtualAddress, FileByteOffset>>& segments,
+                        const std::uint64_t pltGot, const std::uint64_t relocationCount) {
+    PltLayout layout;
+    if (pltGot == 0 || relocationCount == 0) return layout;
+    const auto readI32 = [](const std::vector<std::uint8_t>& bytes, const std::size_t at) {
+        std::int32_t value = 0;
+        std::memcpy(&value, bytes.data() + at, sizeof(value));
+        return value;
+    };
+    const auto resolve = [](const VirtualAddress next, const std::int32_t displacement) {
+        return next + static_cast<std::uint64_t>(static_cast<std::int64_t>(displacement));
+    };
+    for (const auto& [segment, segmentVAddr, segmentFileOffset] : segments) {
+        static_cast<void>(segmentFileOffset);
+        if (segment.size() < 16) continue;
+        for (std::size_t at = 0; at + 16 <= segment.size(); ++at) {
+            if (segment[at] != 0xff || segment[at + 1] != 0x35 || segment[at + 6] != 0xff || segment[at + 7] != 0x25) continue;
+            if (resolve(segmentVAddr + at + 6, readI32(segment, at + 2)) != pltGot + 8) continue;
+            if (resolve(segmentVAddr + at + 12, readI32(segment, at + 8)) != pltGot + 16) continue;
+            if (relocationCount > (segment.size() - at - 16) / 16) return layout;
+            layout.Found = true;
+            layout.Header = segmentVAddr + at;
+            for (std::uint64_t index = 0; index < relocationCount; ++index) {
+                const std::size_t stub = at + 16 + static_cast<std::size_t>(index) * 16;
+                layout.StubAddresses.push_back(segmentVAddr + stub);
+                std::uint64_t target = 0;
+                if (segment[stub] == 0xff && segment[stub + 1] == 0x25)
+                    target = resolve(segmentVAddr + stub + 6, readI32(segment, stub + 2));
+                layout.StubGotTargets.push_back(target);
+            }
+            return layout;
+        }
+    }
+    return layout;
+}
+
+// L4-RUNTIME6: one qword of the loaded image. A VA in the zero-filled part of a
+// PT_LOAD (p_memsz beyond p_filesz) reads as zero; an unmapped VA is nullopt.
+std::optional<std::uint64_t> ReadImageQword(const std::vector<std::uint8_t>& raw, const std::vector<ProgramHeader>& headers, const std::uint64_t address) {
+    for (const auto& header : headers) {
+        if (header.Type != PT_LOAD || address < header.MappedAddress || address - header.MappedAddress >= header.MemorySize) continue;
+        const auto offset = address - header.MappedAddress;
+        if (offset + 8 > header.FileSize) return std::uint64_t{0};
+        if (header.Offset + offset + 8 > raw.size()) return std::nullopt;
+        std::uint64_t value = 0;
+        std::memcpy(&value, raw.data() + header.Offset + offset, sizeof(value));
+        return value;
+    }
+    return std::nullopt;
+}
+
+// L4-RUNTIME6: the first RIP-relative operand in executable code that resolves
+// to `target`, or nullopt. This is the same "any opcode with a disp32 after a
+// modrm RIP operand" shape the x86 decoder sees; scanning raw windows finds
+// references the PLT map alone would miss (e.g. a pointer loaded into a
+// register and called later).
+std::optional<VirtualAddress> FindRipRelativeReference(
+    const std::vector<std::tuple<std::vector<std::uint8_t>, VirtualAddress, FileByteOffset>>& segments,
+    const std::uint64_t target) {
+    for (const auto& [segment, segmentVAddr, segmentFileOffset] : segments) {
+        static_cast<void>(segmentFileOffset);
+        for (std::size_t at = 0; at + 4 <= segment.size(); ++at) {
+            std::int32_t displacement = 0;
+            std::memcpy(&displacement, segment.data() + at, sizeof(displacement));
+            if (segmentVAddr + at + 4 + static_cast<std::uint64_t>(static_cast<std::int64_t>(displacement)) == target)
+                return segmentVAddr + at;
+        }
+    }
+    return std::nullopt;
+}
+
 }
 
 RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots)
@@ -785,53 +868,112 @@ RelinkResult RelinkerPipeline::Relink() {
                 l4Functions.push_back(std::move(function));
             }
 
-            // L4-DIAG: GOT slot for a newly appended JUMP_SLOT import. At
-            // filter level 0/1 every PLT slot stays referenced, so repurposing
-            // an import is not available; a new slot is. It must be the
-            // 8-byte linker fill right after the last PLT GOT slot, inside an
-            // original writable PT_LOAD, and targeted by no RELA/JMPREL/RELR
-            // relocation. Anything else is a refusal, never a guess.
+            // L4-RUNTIME6: GOT slot for a newly appended JUMP_SLOT import. The
+            // slot must be free *and* unreachable: a JUMP_SLOT writes a
+            // function address into the slot, so a slot that is a terminator,
+            // a table hole or a PLT stub target turns the loader write into a
+            // call to the native entry from unrelated code (the wave-24 run C
+            // crash: GOT 0xA7EB700 was the -1 terminator of the csu-style
+            // pointer walk at 0x400045/0x400062, so the walk called it).
             L4::NewImportSlot newImport;
+            const auto pltLayout = ReadPltLayout(executableSegments, gotVAddr, static_cast<std::uint64_t>(dynJmpRelSize / relaEntSize));
             {
                 std::uint64_t highest = 0;
                 for (const auto& ref : originalNidRefs)
                     if (ref.RelocationTypeValue == R_X86_64_JUMP_SLOT && ref.RelocationAddress > highest)
                         highest = ref.RelocationAddress;
-                if (highest == 0) {
-                    newImport.Diagnostic = "no existing JUMP_SLOT import anchors the GOT end";
-                } else {
-                    const std::uint64_t candidate = (highest + 8 + 7) & ~std::uint64_t{7};
+                {
+                    std::ostringstream message;
+                    message << "L4 PLT layout: " << (pltLayout.Found ? "header " + hex(pltLayout.Header) + " stubs " + std::to_string(pltLayout.StubGotTargets.size()) : std::string("not found")) << "\n";
+                    progress.Message(message.str());
+                }
+                const auto targeted = [&](const FileByteOffset table, const ByteCount size, const std::uint64_t address) {
+                    for (ByteCount off = 0; size >= relaEntSize && off <= size - relaEntSize; off += relaEntSize) {
+                        if (table > raw.size() || off > raw.size() - table || 8 > raw.size() - table - off) return false;
+                        std::uint64_t offset = 0;
+                        std::memcpy(&offset, raw.data() + table + off, sizeof(offset));
+                        if (offset == address) return true;
+                    }
+                    return false;
+                };
+                const auto relocationTarget = [&](const std::uint64_t address) {
+                    return targeted(dynRelaOffset, dynRelaSize, address) || targeted(dynJmpRelOffset, dynJmpRelSize, address)
+                        || relrRelocations.contains(address);
+                };
+                // A free slot inside a -1-terminated pointer table is a hole the
+                // loader will fill and a downward walk will then call. The
+                // nearest sentinel at or above the slot bounds such a table;
+                // when everything between is zero or a relocation target, the
+                // slot belongs to it and is refused.
+                const auto insidePointerTable = [&](const std::uint64_t candidate, const ProgramHeader& segment) {
+                    const auto end = segment.MappedAddress + segment.MemorySize;
+                    for (std::uint64_t at = candidate; at + 8 <= end; at += 8) {
+                        const auto value = ReadImageQword(raw, programHeaders, at);
+                        if (!value) return false;
+                        if (*value == std::numeric_limits<std::uint64_t>::max()) return true;
+                        if (*value == 0 || relocationTarget(at)) continue;
+                        return false;
+                    }
+                    return false;
+                };
+                const auto slotProblem = [&](const std::uint64_t candidate) -> std::string {
                     const auto writable = std::find_if(programHeaders.begin(), programHeaders.end(), [&](const ProgramHeader& header) {
                         return header.Type == PT_LOAD && (header.Flags & PF_W) != 0
                             && candidate >= header.MappedAddress && candidate - header.MappedAddress < header.MemorySize
                             && 8 <= header.MemorySize - (candidate - header.MappedAddress);
                     });
-                    if (writable == programHeaders.end()) {
-                        newImport.Diagnostic = "candidate " + hex(candidate) + " is not in a writable PT_LOAD";
-                    } else {
-                        const auto targeted = [&](const FileByteOffset table, const ByteCount size) {
-                            for (ByteCount off = 0; size >= relaEntSize && off <= size - relaEntSize; off += relaEntSize) {
-                                if (table > raw.size() || off > raw.size() - table || 8 > raw.size() - table - off) return false;
-                                std::uint64_t offset = 0;
-                                std::memcpy(&offset, raw.data() + table + off, sizeof(offset));
-                                if (offset == candidate) return true;
+                    if (writable == programHeaders.end()) return "is not in a writable PT_LOAD";
+                    if ((candidate & 7u) != 0) return "is not 8-byte aligned";
+                    if (relocationTarget(candidate)) return "is targeted by a relocation";
+                    if (pltLayout.Found) {
+                        for (std::size_t index = 0; index < pltLayout.StubGotTargets.size(); ++index)
+                            if (pltLayout.StubGotTargets[index] == candidate)
+                                return "is the GOT target of PLT stub " + std::to_string(index);
+                    }
+                    const auto value = ReadImageQword(raw, programHeaders, candidate);
+                    if (!value) return "has no image bytes";
+                    if (*value == std::numeric_limits<std::uint64_t>::max()) return "holds the 0xffffffffffffffff sentinel (a table terminator), not free space";
+                    if (*value != 0) return "does not hold zero fill";
+                    if (const auto reference = FindRipRelativeReference(executableSegments, candidate))
+                        return "is referenced by a RIP-relative operand at " + hex(*reference);
+                    if (insidePointerTable(candidate, *writable)) return "lies inside a -1-terminated pointer table";
+                    return {};
+                };
+                if (highest == 0) {
+                    newImport.Diagnostic = "no existing JUMP_SLOT import anchors the GOT end";
+                } else {
+                    const std::uint64_t adjacent = (highest + 8 + 7) & ~std::uint64_t{7};
+                    std::uint64_t candidate = adjacent;
+                    const std::string problem = slotProblem(candidate);
+                    bool usable = problem.empty();
+                    if (!usable) {
+                        // Search the containing writable segment from its end
+                        // downward: the zero-filled tail is outside every table
+                        // the image declares, while the bytes right above the
+                        // PLT GOT are table data.
+                        std::uint64_t alternative = 0;
+                        const auto writable = std::find_if(programHeaders.begin(), programHeaders.end(), [&](const ProgramHeader& header) {
+                            return header.Type == PT_LOAD && (header.Flags & PF_W) != 0
+                                && candidate >= header.MappedAddress && candidate - header.MappedAddress < header.MemorySize;
+                        });
+                        if (writable != programHeaders.end()) {
+                            const auto end = writable->MappedAddress + writable->MemorySize;
+                            std::size_t attempts = 0;
+                            for (std::uint64_t at = (end - 8) & ~std::uint64_t{7}; at > candidate && attempts < 0x1000; at -= 8, ++attempts) {
+                                if (slotProblem(at).empty()) { alternative = at; break; }
                             }
-                            return false;
-                        };
-                        if (targeted(dynRelaOffset, dynRelaSize) || targeted(dynJmpRelOffset, dynJmpRelSize) || relrRelocations.contains(candidate)) {
-                            newImport.Diagnostic = "candidate " + hex(candidate) + " is targeted by a relocation";
-                        } else {
-                            const auto fileOffset = elfReader->TranslateVirtualAddress(candidate);
-                            const bool inFile = fileOffset <= raw.size() && 8 <= raw.size() - fileOffset;
-                            const bool fill = inFile && [&] {
-                                const auto begin = raw.begin() + static_cast<std::ptrdiff_t>(fileOffset);
-                                return std::all_of(begin, begin + 8, [](const std::uint8_t byte) { return byte == 0x00; })
-                                    || std::all_of(begin, begin + 8, [](const std::uint8_t byte) { return byte == 0xff; });
-                            }();
-                            if (!inFile) newImport.Diagnostic = "candidate " + hex(candidate) + " has no file bytes";
-                            else if (!fill) newImport.Diagnostic = "candidate " + hex(candidate) + " does not hold linker fill (0x00/0xff)";
-                            else { newImport.Available = true; newImport.GotAddress = candidate; }
                         }
+                        if (alternative == 0) {
+                            newImport.Diagnostic = "adjacent slot " + hex(adjacent) + " " + problem + "; no safe slot in the writable segment";
+                        } else {
+                            newImport.Diagnostic = "adjacent slot " + hex(adjacent) + " " + problem + "; using " + hex(alternative);
+                            candidate = alternative;
+                            usable = true;
+                        }
+                    }
+                    if (usable) {
+                        newImport.Available = true;
+                        newImport.GotAddress = candidate;
                     }
                 }
                 progress.Message("L4 new import slot: " + (newImport.Available ? hex(newImport.GotAddress) : std::string("unavailable"))
@@ -898,6 +1040,35 @@ RelinkResult RelinkerPipeline::Relink() {
                     appended.RelocationAddress = patch.TargetVa;
                     appended.Function = true;
                     appended.SymbolType = STT_FUNC;
+                    // L4-RUNTIME6: install-time verification of the planned
+                    // output before the rename is committed. The new GOT slot
+                    // must not be a PLT stub target, and the entry patch must
+                    // decode back to exactly that slot (or, in import-only
+                    // mode, the entry must still hold its original bytes).
+                    if (pltLayout.Found && std::find(pltLayout.StubGotTargets.begin(), pltLayout.StubGotTargets.end(), patch.TargetVa) != pltLayout.StubGotTargets.end()) {
+                        progress.Message("L4 appended import: new GOT slot " + hex(patch.TargetVa) + " is a PLT stub target; import not applied\n");
+                        continue;
+                    }
+                    if (!patch.Bytes.empty()) {
+                        std::uint64_t decoded = 0;
+                        if (patch.Bytes.size() == L4::GotJumpSize && patch.Bytes[0] == 0xff && patch.Bytes[1] == 0x25) {
+                            std::int32_t displacement = 0;
+                            std::memcpy(&displacement, patch.Bytes.data() + 2, sizeof(displacement));
+                            decoded = patch.FunctionVa + L4::GotJumpSize + static_cast<std::uint64_t>(static_cast<std::int64_t>(displacement));
+                        }
+                        if (decoded != patch.TargetVa) {
+                            progress.Message("L4 appended import: entry patch at " + hex(patch.FunctionVa) + " does not decode to GOT " + hex(patch.TargetVa) + "; import not applied\n");
+                            continue;
+                        }
+                    } else {
+                        const auto function = std::find_if(l4Functions.begin(), l4Functions.end(), [&](const L4::FunctionRange& range) { return range.Address == patch.FunctionVa; });
+                        const auto current = entryBytes(patch.FunctionVa, L4::GotJumpSize);
+                        if (function == l4Functions.end() || current.size() < L4::GotJumpSize || function->EntryBytes.size() < L4::GotJumpSize
+                            || !std::equal(current.begin(), current.end(), function->EntryBytes.begin())) {
+                            progress.Message("L4 import-only: entry at " + hex(patch.FunctionVa) + " already differs from the original bytes; import not applied\n");
+                            continue;
+                        }
+                    }
                     ++pltCount;
                     {
                         std::ostringstream message;

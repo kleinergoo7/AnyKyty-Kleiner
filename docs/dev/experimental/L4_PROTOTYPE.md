@@ -1,4 +1,4 @@
-# L4-BOOT / L4-BOOT2 / L4-RUNTIME / L4-RUNTIME2 / L4-RUNTIME3 / L4-RUNTIME4 / L4-RUNTIME5 — relink-time redirection of one small engine function
+# L4-BOOT / L4-BOOT2 / L4-RUNTIME / L4-RUNTIME2 / L4-RUNTIME3 / L4-RUNTIME4 / L4-RUNTIME5 / L4-RUNTIME6 — relink-time redirection of one small engine function
 
 **Status:** experimental prototype, design + standalone-tested code, wired
 into the relinker behind the env gate, and runtime-wired into
@@ -9,18 +9,22 @@ entry that cannot run. L4-RUNTIME3 falls back on every native error, restores
 the complete volatile register state before the replay, and adds descriptor
 probe mode. L4-RUNTIME4 adds the caller/stack context probe. L4-RUNTIME5 adds
 the force-fallback A/B switch, the trampoline payload audit log, the
-import-only control and the entry/continuation bytes in the probe. No
+import-only control and the entry/continuation bytes in the probe.
+L4-RUNTIME6 audits the appended import against the real PLT/GOT layout and
+fixes the GOT-slot aliasing that made run C call the native entry with the
+entry left unpatched (§3.11). No
 emulator build, no GPU run, no game run in this workstream; the build and the
 game run belong to the main session.
-**Branch:** `experimental/engine-native-backend` (HEAD `02b1f30016`, wave-23,
-when L4-RUNTIME5 was written)
+**Branch:** `experimental/engine-native-backend` (HEAD `58e5ece4ba`, wave-24,
+when L4-RUNTIME6 was written)
 **Markers:** `// L4-BOOT` for the original prototype, `// L4-BOOT2` for the
 review fixes (real pipeline data, atomic apply, guest-ABI entry, packer and
 overlap fixes), `// L4-RUNTIME` for the host-module wiring, `// L4-RUNTIME2`
 for the guest-memory accessor, redirect-VA and fallback-trampoline fixes,
 `// L4-RUNTIME3` for the ABI-state-preserving fallback and descriptor probe,
 `// L4-RUNTIME4` for the entry-context probe, `// L4-RUNTIME5` for the A/B
-isolation switches and trampoline audit.
+isolation switches and trampoline audit, `// L4-RUNTIME6` for the PLT/GOT
+aliasing audit and the safe-slot selection.
 **Env gate:** `KYTY_L4_REDIRECT`, default unset = fully OFF.
 **Probe:** `KYTY_L4_PROBE_DESC=1`, default unset = no probe.
 **A/B controls (L4-RUNTIME5):** `KYTY_L4_FORCE_FALLBACK=1` forces the guest
@@ -481,6 +485,13 @@ With a relinker built from this tree the real executable gives:
   slot search fails closed with a diagnostic when any condition does not
   hold, so a title with a different GOT layout is refused rather than
   guessed.
+  **Correction (L4-RUNTIME6):** `0xA3EB700` is not linker padding. It is the
+  `-1` terminator of a csu-style pointer walk (runtime `0x400045`/`0x400062`:
+  start `0xA7ED960`, walk down, stop at the first `-1`). The loader wrote the
+  native address over the terminator, so the walk called the native entry
+  even with the entry patch disabled. The slot is now rejected as a sentinel
+  and the appended `JUMP_SLOT` goes to the zero-filled segment tail
+  (`0xA3EFFF8`) instead; see §3.11.
 
 Result with the final binary (`--winelib` so guest VAs are not shifted by the
 Linux fixed base):
@@ -1161,9 +1172,20 @@ The planner still appends the new `JUMP_SLOT` and renames it
 (`AppendsImport`), but plans a zero-length entry patch (the description says
 `[import-only: entry not patched]`). The pipeline applies the rename, grows
 the PLT and writes no entry bytes; the redirect is still counted
-(`applied=1`). With the entry unpatched the native function is never called,
-so this run isolates (c). It requires `KYTY_L4_REDIRECT` to be on (the import
-only exists in a redirect plan).
+(`applied=1`). With the entry unpatched the redirect itself never runs. It
+requires `KYTY_L4_REDIRECT` to be on (the import only exists in a redirect
+plan).
+
+**Correction (L4-RUNTIME6):** the predicted signature "no native entry call"
+is wrong. The run-C game log
+(`logs/game-20261212-133926.log`) contains
+`[kyty-l4] dependencies installed ... fallback=0x0` and
+`native descriptor packer executed n=1 ... native_counter=1`, with the entry
+verified at its original prologue `554889e54157` and no trampoline payload.
+The native entry was reached through the appended GOT slot, which had been
+placed on the `-1` terminator of the pointer walk (§3.11), not through the
+entry patch. Run C therefore isolates neither (c) alone nor the entry patch;
+it proves the GOT slot is the call path.
 
 #### A/B/C decision matrix
 
@@ -1195,6 +1217,143 @@ or the resumed instruction), not the import.
 
 No emulator build and no GPU/game run was performed for this section; the
 standalone L4 test TU is the only build.
+
+---
+
+### 3.11 L4-RUNTIME6: PLT/GOT aliasing audit and the real run-C call path
+
+**Question.** Run C (`KYTY_L4_REDIRECT=descriptor_packer
+KYTY_L4_TEST_IMPORT_ONLY=1`) left the entry at its original prologue and
+published no trampoline, yet the game log reported
+`[kyty-l4] dependencies installed ... fallback=0x0` and
+`native descriptor packer executed n=1 ... native_counter=1`. Since
+`KytyL4EnsureDependencies` and the native entry only run when
+`KytyL4DescriptorPacker` is entered, something called the host entry. The
+working hypothesis was that appending `JUMP_SLOT` 730 changed an existing PLT
+stub so a call site now jumps to the new GOT slot. That hypothesis is
+**refuted** at byte level; the real alias is a pointer-table terminator.
+
+**Method.** Independent Python ELF reader over the program headers and
+`PT_DYNAMIC` (the images carry no section headers), plus Capstone 5.0.7 for
+the caller. Analysed images:
+
+* baseline `/mnt/hdd/anykyty-runtime/2026-12-06-gta6/run/app.elf.pre-l4`
+  (SHA-256 `a5881357…`),
+* import-only `work/app.elf.c-test` and `run/app.elf` (the file the run
+  actually executed, mtime 13:39, game start 13:39:26),
+* redirect `work/app.elf.l4`.
+
+#### PLT structure (byte level)
+
+| property | baseline | import-only/redirect |
+|---|---|---|
+| `DT_PLTGOT` | `0xA7EA018` | `0xA7EA018` |
+| `DT_JMPREL` | `0x10852798` | `0x108527B0` |
+| `DT_PLTRELSZ` | `730*24` | `731*24` |
+| PLT header | `0x93664E0` (`ff35`→`GOT+8`, `ff25`→`GOT+16`) | same |
+| PLT stubs (16 B) | 730, `0x93664F0`…`0x9369280` | same |
+| stub *i* target | `GOT+24+8*i` | same |
+| last stub (729) target | `0xA7EB6F8` | `0xA7EB6F8` |
+| stub-target mismatches | 0 | 0 |
+| `.plt` bytes SHA-256 | `b2bd502d…` | `b2bd502d…` (identical) |
+
+One stub is replaced by a direct jump (`stub[632]` at `0x9368C70`,
+`e9 4d aa 1b f7` → `0x5236C2`; the relinker already reports it as a replaced
+PLT stub). It has no GOT target in any image.
+
+**Stub→GOT→import mapping, baseline vs import-only.** Every one of the 730
+stubs that still jumps through the GOT resolves to `GOT+24+8*i` in both
+images; no stub target changed and no stub was added. A census over all
+executable segments (direct `E8`/`E9`, RIP-relative operands, literal
+qwords, relocation offsets and addends) finds **no stub unreferenced**:
+each stub is reached by at least one of those forms, so "repurpose an
+unreferenced stub" is not available for this title. The appended
+`JUMP_SLOT` 730 has **no PLT stub at all** (the PLT still ends at stub 729),
+and **no stub targets it**.
+
+#### The real alias: the GOT slot was a table terminator
+
+The function at `0x400010` in `app.elf` is a csu-style registry walk
+(`call rax` at `0x400041` forward, `0x400062` backward):
+
+* forward: `rbx = 0xA7ED980`, end `[0xA7E9FB0] = 0xA7ED980` (relocated), empty;
+* backward: `rbx = 0xA7ED960`, walk **down**, skip zero, stop at `-1`,
+  otherwise `call rax`.
+
+The first `-1` qword below `0xA7ED960` is exactly
+`0xA7EB700 = highest_plt_got + 8`. In the baseline it is skipped as the
+terminator. The appended `JUMP_SLOT` relocation wrote the native address
+there, so the walk no longer terminated: it called the native entry from
+`0x400062`. The return address is `0x400064`, matching the probe lines from
+runs A/B (`ret=0x400064`). This also explains why `RSI=0x41AA930` (leftover
+walker state) was never a descriptor, and why `entry6=ff25…` in those runs was
+incidental: the call did not go through the entry patch.
+
+**Verdict:** the call path was
+`0x400045 walk → call rax (0x400062) → GOT 0xA7EB700 = native`.
+There is no PLT-stub aliasing. The bug is that the slot search accepted a
+sentinel (`0xff` fill) as "free".
+
+#### Fix
+
+`RelinkerPipeline.cpp` (L4 hook, `// L4-RUNTIME6`):
+
+* reads the real PLT layout from `DT_PLTGOT`/`DT_PLTRELSZ` and records every
+  stub's GOT target (replaced stubs have none);
+* a candidate slot is refused when it is targeted by `RELA`/`JMPREL`/`RELR`,
+  is a PLT stub target, holds anything but zero fill (a `-1`/`0xff`
+  terminator is never free space), is referenced by a RIP-relative operand,
+  or lies inside a `-1`-terminated pointer table (nearest sentinel above;
+  everything between must be zero or a relocation target);
+* when the adjacent slot is refused, it searches the containing writable
+  `PT_LOAD` from its end downward, i.e. the zero-filled segment tail, which
+  no declared table reaches;
+* the planned entry patch is decoded back and must equal the chosen GOT
+  address; in import-only mode the entry bytes must still equal the original;
+* the new GOT must not be a PLT stub target.
+
+`Redirect.cpp`: the new slot must be non-zero, 8-byte aligned, distinct from
+every existing import GOT and not interleaved with the PLT GOT span.
+
+#### Verification (relinker CLI, no emulator)
+
+Three runs of the rebuilt relinker on `inputs/eboot.elf` with
+`--sce-module-path inputs`:
+
+| file | PLT stubs | stub-target mismatches | appended `rela[730]` | entry6 | payload `+424` |
+|---|---|---|---|---|---|
+| baseline | 730 | 0 | none | `554889e54157` (original) | `cc…` |
+| import-only | 730 | 0 | `r_offset=0xA7EFFF8`, `4wEPd7vQqB0` | `554889e54157` (original) | `cc…` |
+| redirect | 730 | 0 | `r_offset=0xA7EFFF8`, `4wEPd7vQqB0` | `ff25a2010909` → `0xA7EFFF8` | `4c06 554889e54157` |
+
+* Baseline is byte-identical to `app.elf.pre-l4` (`a5881357…`).
+* The `.plt` bytes are identical in all three outputs.
+* `0xA7EB700` still holds `ffffffffffffffff` in all three outputs. The
+  downward walk still stops there; the init walk end is still `0xA7ED980`.
+* The new slot `0xA7EFFF8` is above the walk start `0xA7ED960` and above the
+  sentinel `0xA7ED970`, so neither walk can reach it.
+* References to `0xA7EFFF8`: baseline none; import-only only the
+  `.rela.plt` `r_offset` literal; redirect the same plus the intended
+  `ff25` displacement at `0x175FE52`. No RIP-relative operand, stub or other
+  relocation targets it.
+
+#### Risks
+
+* The chosen slot is in the zero-filled tail of a writable `PT_LOAD`
+  (`p_memsz` beyond `p_filesz`). It is guaranteed zero at load and is
+  unreferenced by any operand, literal, stub or relocation we can see, but a
+  pointer computed at runtime could still name it; that residual risk is
+  smaller than the known terminator conflict and is the same class as the
+  previous slot's "fill is padding" assumption.
+* Appending a PLT symbol shifts later `dynsym` indices. The output was
+  checked to be consistent: the in-place `.rela.dyn` entries use the shifted
+  indices (`732…738` for the former `731…737`) and `DT_HASH.nchain` is 739.
+* The entry patch is now the only path to the native entry in a normal run.
+  Its first real in-game execution has not been observed yet and belongs to
+  the main session.
+
+No emulator build and no GPU/game run was performed for this section; only
+the relinker was built and run, and the L4 standalone test TU passes.
 
 ---
 
@@ -1352,12 +1511,16 @@ conservative count of one per redirect.
   that NID to be unused; the pipeline supplies `Unused` from the surviving
   reference list after the unused-NID filter. With filtering disabled nothing
   is unused, so L4 refuses instead of guessing.
-* **Appended GOT slot**: the new `JUMP_SLOT` uses the 8-byte linker fill right
-  after the last PLT GOT slot. The pipeline proves it is writable, is not
-  targeted by any `RELA`/`JMPREL`/`RELR` relocation and holds uniform
-  `0x00`/`0xff` fill before using it, and refuses otherwise. The residual risk
-  is that a future title's linker fill is meaningful data rather than
-  padding; the fill and no-relocation checks are the guard, not a proof.
+* **Appended GOT slot**: the new `JUMP_SLOT` used to be placed in the 8-byte
+  "linker fill" right after the last PLT GOT slot. L4-RUNTIME6 showed that
+  this qword is the `-1` terminator of a csu-style pointer walk, so the loader
+  write turned the walk into a call to the native entry (§3.11). The slot is
+  now chosen from the zero-filled tail of the containing writable `PT_LOAD`:
+  it must be zero fill, no `RELA`/`JMPREL`/`RELR` target, no PLT stub target,
+  no RIP-relative reference and not inside a `-1`-terminated pointer table,
+  and the planned entry jump is decoded back before it is accepted. The
+  residual risk is a runtime-computed pointer to that padding; the checks are
+  a strong guard, not a proof.
 * **Lazy binding**: the entry jumps straight to the GOT slot, bypassing the
   PLT stub. With eager binding (the relinker default, `DT_FLAGS=DF_BIND_NOW`)
   the loader has already filled the slot. With `--lazy-binding` the slot can
