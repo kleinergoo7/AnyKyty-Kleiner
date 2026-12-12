@@ -1,6 +1,7 @@
 // L4-BOOT2
 // L4-RUNTIME2
 // L4-RUNTIME3
+// L4-RUNTIME4
 #ifndef L4_GUESTABI_HPP
 #define L4_GUESTABI_HPP
 
@@ -29,6 +30,15 @@ namespace L4 {
 // L4-RUNTIME3: KYTY_L4_PROBE_DESC=1 enables throttled stderr probes that dump
 // the raw 0x28 descriptor bytes at entry (before interpretation) and the 16
 // output bytes before and after the native packer. Diagnostic only.
+//
+// L4-RUNTIME4: the entry probe also reports the caller continuation and the
+// caller's stack context: `ret` is the return address pushed by the caller
+// ([RSP] at entry), `ret_off` is that VA rebased to the relinker input space
+// (ret - 0x400000, the fixed executable base), plus the entry RAX and the four
+// stack qwords above the return address. This identifies the exact call site
+// (see the caller table in docs/dev/experimental/L4_PROTOTYPE.md) and shows
+// whether RSI is a real descriptor pointer or, as in the first in-game call, a
+// code address.
 extern "C" std::uint64_t KytyL4DescriptorPacker(std::uint64_t output, std::uint64_t descriptor);
 
 // Guest memory access used by the entry. The default performs a direct copy,

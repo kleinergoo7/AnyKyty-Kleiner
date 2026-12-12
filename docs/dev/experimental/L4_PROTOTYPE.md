@@ -619,15 +619,16 @@ guest access in the shim.
 Entry state is SysV: on entry `RSP ≡ 8 (mod 16)`, RDI = output, RSI =
 descriptor, RAX undefined, RBX/RBP/R12-R15 and RSP callee-saved.
 
-* **Stack alignment.** L4-RUNTIME3 uses six pushes (RBP, RBX, R12-R15) and
-  `sub $0x158, %rsp`. `0x158 = 344 ≡ 8 (mod 16)`, so after `8 - 0 - 8` the
+* **Stack alignment.** L4-RUNTIME4 uses six pushes (RBP, RBX, R12-R15) and
+  `sub $0x188, %rsp`. `0x188 = 392 ≡ 8 (mod 16)`, so after `8 - 0 - 8` the
   stack is `0 (mod 16)` immediately before `call`; the callee sees `8`, as
-  required. The previous L4-RUNTIME2 frame (four pushes + 8) had the same
-  property (`8 - 0 - 8 = 0`).
+  required. The L4-RUNTIME2/RUNTIME3 frame (`0x158`) had the same property.
 * **Callee-saved registers.** RBP/RBX/R12/R13/R14/R15 are saved by the entry
-  and popped on both exits. R12/R13 hold RDI/RSI; the C++ implementation
-  preserves RBX/R14 by the ABI and the entry never writes them. RSP is
-  restored to the entry value on both paths (`add $0x158`, six pops).
+  and popped on both exits. RDI/RSI are kept in stack slots (0x20/0x18), not
+  in R12/R13 (the earlier "R12/R13 hold RDI/RSI" note described a draft entry
+  that was not committed); the C++ implementation preserves RBX/R14 by the
+  ABI. RSP is restored to the entry value on both paths (`add $0x188`, six
+  pops).
 * **The implementation sees the original RSI.** RDI/RSI are not written
   between entry and `call KytyL4DescriptorPackerImpl`; only copies go to
   R12/R13.
@@ -789,6 +790,298 @@ distinguishes these cases.
 * The probe is throttled and reads guest memory; a bogus descriptor prints as
   unreadable rather than faulting, but a race with another thread writing the
   descriptor can still show a torn snapshot (it is diagnostic).
+
+### 3.9 L4-RUNTIME4: entry context, the caller table and 0x41AA930
+
+**Run 0x70726f6822 evidence** (wave 22):
+
+```
+[kyty-l4-probe] n=1 entry out=0xebc3288 desc=0x41aa930 desc28=554889e55350488b1d5b3be306...
+out16_before=c0832204000000007832bc0e00000000
+[kyty-l4] fallback reason=0x8a6c0010 n=1 fallback_n=1 success_n=0
+```
+
+`0x41AA930` is a function prologue, not a descriptor: the five logged fields
+are the bytes of its code (`desc28` starts `55 48 89 e5 ...`). `out=0xEBC3288`
+is a 16-byte object in the writable LOAD whose first qword is a code pointer
+(`0x42283C0`). The guest error path (`LAB_0135ffdb`) only checks the canary and
+returns, so for the same arguments the guest returns the same `0x8A6C0010`;
+the terminate (`sceAgcDcbSetFlip: invalid command buffer cursors`, and
+`command buffer exhausted` in the previous run) must come from the caller's
+state, not from the packer's return value.
+
+#### Entry-context probe
+
+`EntryContext` (7 qwords) is built by the naked entry before the C++ call and
+passed as the third argument (RDX); `ProbeEntry` logs it:
+
+* RAX at entry (`0x150`) - caller-visible, undefined on entry.
+* RSI at entry (`0x158`), copied from the saved slot `0x18`.
+* the return address `[RSP]` at entry (`0x160`) and the four qwords above it
+  (`0x168..0x180`).
+* `ret_off = ret - 0x400000`, the relinker-input VA. The dump, the database
+  and the GHIDRA decompiles are in the *runtime* VA space, i.e. `ret_off +
+  0x400000` (the fixed executable base).
+
+**Frame arithmetic.** The entry does six pushes (`0x30`) and then
+`sub $0x188`, so the entry RSP is `rsp + 0x1B8`: `0x188..0x1B0` are the saved
+R15,R14,R13,R12,RBX,RBP and only `0x1B8` is the return address (`0x1C0..0x1D8`
+are the four caller stack qwords). A draft in the working tree read `0x188`
+and would have logged the caller's R15 as `ret`; the corrected probe reads
+`0x1B8..0x1D8`. Verified with a temporary host harness (no emulator): the
+probe printed `ret=0x40b435` and `stack=[0x7ffd...,0x41aa930,0x0,0x0]`, exactly
+the instruction after the harness call and its real stack arguments.
+
+**RSI provenance.** The naked entry stores `%rsi` at `0x18` before anything can
+clobber it (the store is the only RSI use) and passes RSI unchanged to
+`KytyL4DescriptorPackerImpl`; both exits restore RSI from `0x18`. The compiled
+implementation moves RSI to RBX (callee-saved) and the probe reads it from
+there across the `ProbeEntry` call. It is not read from R13 (R13 holds the
+`ProbeEnabled` flag); `desc_saved_mismatch` is printed if the implementation's
+value ever differs from the saved entry RSI. The entry cannot turn a
+descriptor into a code pointer: a logged `0x41AA930` is what the caller
+passed.
+
+#### Static caller table
+
+All direct transfers to `0x175FE50` were scanned in `images/executable.bin`
+(VA = 0x400000 + file offset): **324 `E8 rel32` call sites in 95 functions,
+no `E9` tail jumps**, and no indirect reference to `0x175FE50` anywhere in the
+image (no 8-byte pointer, no RIP-relative LEA, no immediate). The continuation
+is `call VA + 5`. Function ranges come from the `.eh_frame_hdr`/FDE data at
+`0x936C000` (275856 ranges). Compact index (`function_start count
+continuations`):
+
+```
+004227e0   2  43d34b 44085c
+00490c10   1  491259
+00d252f0   1  d253af
+01742de0   1  1742f59
+0175e150   1  175e314
+0175f430   1  175f9df
+0175fd60   1  175fe1d
+01760000   1  17601f6
+01774f10   1  1775488
+01775960   1  1775aa9
+01fcadb0   1  1fcb2b2
+028a0420   6  28a0c3b 28a2127 28a2974 28a2a73 28a2f1f 28a317b
+029d21d0   1  29d2262
+02c6e940  14  C_host       2c6ef9b 2c6f04e 2c6f246 2c6f421 2c6f6c3 2c6f712 2c6fa45 2c6faae 2c6fd02 2c6fdb2 2c6ffb0 2c7023d 2c70443 2c70492
+02f90380  15  B_host       2f905b7 2f90606 2f907e9 2f909ec 2f90be9 2f90ddf 2f90fe2 2f9122e 2f9127d 2f91460 2f91659 2f91852 2f91a1e 2f91c17 2f91e17
+032854f0   1  3285567
+035dd2e0   5  35dd44a 35dd578 35dd677 35dd753 35dd878
+03d1e840   1  3d1ed0f
+0674e710   2  674e917 674ec49
+0674f130   1  674f360
+068060f0   2  6808605 68086d4
+08917ca0   5  891a258 891a2f5 891a53f 891a5a0 891a605
+0892fe10   1  8930547
+08935b30   1  893642d
+08936da0  14  8937d45 8937db1 8938366 8938417 893866e 893896a 8938e6a 8938f25 8939161 893937e 893967c 89396d5 8939bd0 8939c29
+0893af10  15  893b4fd 893b552 893b74f 893b9b8 893bbcf 893be29 893c092 893c539 893c58e 893c788 893c9de 893cc34 893ce49 893d09f 893d305
+0894f070   1  894f188
+0894fdc0   1  894fed5
+08951860   1  895193e
+0932ac40   2  932aca4 932ace6
+0932bdd0   2  932bea7 932bf3b
+0932c3c0   2  932c488 932c507
+0932cbe0   2  932ccb7 932cd1b
+0932d3e0   1  932d44e
+0932d590   2  932d733 932d791
+0932e530   4  932e613 932e66f 932e8af 932e936
+0932f280   2  932f2fb 932f359
+0932f5a0   2  932f635 932f69d
+0932f7d0   2  932f865 932f8cd
+093317b0   4  9331974 9331b63 9332107 9332151
+093323d0   5  9332732 933279a 93327f8 9332a11 9332a75
+09332c20   1  9332cd1
+09333280   2  9333444 933349f
+09333790   1  9333949
+09333e80   1  9334039
+09334570   1  93345f1
+09334790   2  933484d 93348b3
+09334b20   1  9334bcb
+09334fa0   1  933501a
+09335870   2  9335b00 9335b53
+09335db0   2  93366c9 9336888
+09336f90  10  9337a89 9338256 933833d 9338522 9338598 93394aa 9339c6e 9339d55 9339f18 9339f92
+0933ac10  10  933b6f9 933bed1 933bfb8 933c19d 933c213 933d0e1 933d8a5 933d98c 933db4f 933dbc9
+0933e7b0   4  933e974 933eb63 933f10e 933f158
+0933f3d0   5  933f732 933f79a 933f7f8 933fa11 933fa75
+0933fc20   1  933fcd1
+09340280   2  9340444 934049f
+09340790   1  9340949
+09340e90   1  9341049
+09341590   1  9341611
+093417b0   2  934186d 93418d3
+09341b30   1  9341bdb
+09341d90   1  9341e0e
+09342500   1  934328c
+093434f0   1  9344029
+09344280   1  9344310
+093446c0   2  934483d 9344ace
+09344f50  29  93466b9 9346715 9346771 93467cd 9346829 9346879 93468d5 9346931 93470cb 9347168 93471d9 9347247 934756e 9347639 93478b9 9347e84 9347efa 93481c5 9348234 9348718 9348789 9348de1 9348e45 9348ebf 9349183 934942f 934ac86 934af41 934b479
+0934bb90   6  934bc97 934bcfd 934bd5f 934c7d1 934c834 934c890
+0934ce50   2  934d013 934d080
+0934dc50   2  934dcdf 934dd37
+0934df30   2  934dff7 934e066
+0934e260   3  934e817 934eb78 934f473
+0934f720   1  934f79e
+0934f910   3  934f9a9 934fa07 934fa62
+0934fcb0   2  934fd82 934fdd2
+093510c0   2  9351149 9351368
+093515b0  29  grandparent  9352caa 9352d04 9352d5e 9352db8 9352e12 9352e61 9352ebb 9352f15 9353696 935372e 935379d 9353809 9353b2b 9353bf6 9353e6d 9354441 93544b7 93547a4 9354813 9354c82 9354cf6 9355352 93553b9 9355430 93556f3 935599e 93567d6 9356a89 9356ee9
+093573a0   3  old_fb3c    935796f 9357c0f 935856b
+09359060   1  93591ce
+09359a10   1  9359b6a
+09359f20  12  935b0f1 935b14a 935b1a3 935b1fc 935b24a 935b2a3 935b2fc 935b74d 935b7d9 935b83b 935b89a 935b8f9
+0935bca0  12  935ce71 935ceca 935cf23 935cf7c 935cfca 935d023 935d07c 935d4cd 935d559 935d5bb 935d61a 935d679
+0935da20   2  935deba 935e248
+0935e460   1  935e4d4
+0935e780   8  935e819 935e871 935ea6c 935ead2 935eb34 935f68d 935f6f2 935f750
+0935fe40   4  935fedb 935ff39 935ff94 936017b
+093603c0   1  936043e
+09360630   1  93606b5
+093608b0   3  936093a 9360998 93609f3
+09360c60   2  9360d1e 9360d72
+093630c0   1  936316b
+093633c0   1  9363431
+093635e0   1  9363664
+093638f0   2  9363d8a 9364118
+```
+
+Per-site last definition of RDI/RSI for the four database callers (line
+numbers are the `func_0x0135fe50()` lines of the GHIDRA decompiles, paired in
+address order; the decompiler had no prototype, so the arguments come from the
+disassembly):
+
+```
+B_host 0x2F90380 (15)
+  0x2F905B2 L144  RDI<=mov rdi,r14        RSI<=mov rsi,r12
+  0x2F90601 L150  RDI<=mov rdi,r14        RSI<=mov rsi,r12
+  0x2F907E4 L220  RDI<=lea rdi,[rbx+0x90] RSI<=mov rsi,r12
+  0x2F909E7 L288  RDI<=mov rdi,r15        RSI<=mov rsi,r12
+  0x2F90BE4 L356  RDI<=lea rdi,[rbx+0x90] RSI<=mov rsi,r12
+  0x2F90DDA L420  RDI<=lea rdi,[rbx+0x90] RSI<=mov rsi,r12
+  0x2F90FDD L488  RDI<=mov rdi,r15        RSI<=mov rsi,r12
+  0x2F91229 L556  RDI<=mov rdi,r14        RSI<=mov rsi,r12
+  0x2F91278 L637  RDI<=mov rdi,r14        RSI<=mov rsi,r12
+  0x2F9145B L643  RDI<=lea rdi,[rbx+0x90] RSI<=mov rsi,r12
+  0x2F91654 L713  RDI<=lea rdi,[rbx+0x90] RSI<=mov rsi,r12
+  0x2F9184D L781  RDI<=lea rdi,[rbx+0x90] RSI<=mov rsi,r12
+  0x2F91A19 L849  RDI<=lea rdi,[rbx+0x90] RSI<=mov rsi,r12
+  0x2F91C12 L917  RDI<=lea rdi,[rbx+0x90] RSI<=mov rsi,r12
+  0x2F91E12 L985  RDI<=mov rdi,r15        RSI<=mov rsi,r12
+C_host 0x2C6E940 (14)
+  0x2C6EF96 L326  RDI<=lea rdi,[rbx+0x190] RSI<=mov rsi,r13
+  0x2C6F049 L333  RDI<=lea rdi,[rbx+0x190] RSI<=mov rsi,r13
+  0x2C6F241 L428  RDI<=lea rdi,[rbx+0x190] RSI<=lea rsi,[rbx+0x1c238]
+  0x2C6F41C L470  RDI<=lea rdi,[rbx+0x190] RSI<=mov rsi,r13
+  0x2C6F6BE L557  RDI<=mov rdi,r15        RSI<=mov rsi,r12
+  0x2C6F70D L640  RDI<=mov rdi,r15        RSI<=mov rsi,r12
+  0x2C6FA40 L712  RDI<=lea rdi,[rbx+0x190] RSI<=lea rsi,[rbx+0x1c238]
+  0x2C6FAA9 L720  RDI<=lea rdi,[rbx+0x190] RSI<=lea rsi,[rbx+0x1c238]
+  0x2C6FCFD L786  RDI<=lea rdi,[rbx+0x190] RSI<=lea rsi,[rbx+0x1c238]
+  0x2C6FDAD L825  RDI<=lea rdi,[rbx+0x190] RSI<=lea rsi,[rbx+0x1c238]
+  0x2C6FFAB L901  RDI<=lea rdi,[rbx+0x190] RSI<=lea rsi,[rbx+0x1c238]
+  0x2C70238 L972  RDI<=mov rdi,r14        RSI<=mov rsi,r15
+  0x2C7043E L1065 RDI<=mov rdi,r15        RSI<=mov rsi,r12
+  0x2C7048D L1073 RDI<=mov rdi,r15        RSI<=mov rsi,r12
+old_fb3c 0x93573A0 (3)
+  0x935796A L307  RDI<=lea rdi,[rsp+0x160] RSI<=lea rsi,[rsp+0x178]
+  0x9357C0A L583  RDI<=lea rdi,[rsp+0x160] RSI<=lea rsi,[rsp+0x178]
+  0x9358566 L767  RDI<=lea rdi,[rsp+0x160] RSI<=lea rsi,[rsp+0x178]
+grandparent 0x93515B0 (29)
+  0x9352CA5 L937  RDI<=lea rdi,[rsp+0x2f0] RSI<=mov rsi,rbx
+  0x9352CFF L956  RDI<=lea rdi,[rsp+0x300] RSI<=mov rsi,rbx
+  0x9352D59 L975  RDI<=lea rdi,[rsp+0x310] RSI<=mov rsi,rbx
+  0x9352DB3 L994  RDI<=lea rdi,[rsp+0x320] RSI<=mov rsi,rbx
+  0x9352E0D L1013 RDI<=lea rdi,[rsp+0x330] RSI<=mov rsi,rbx
+  0x9352E5C L1025 RDI<=lea rdi,[rsp+0x340] RSI<=mov rsi,rbx
+  0x9352EB6 L1044 RDI<=lea rdi,[rsp+0x360] RSI<=mov rsi,rbx
+  0x9352F10 L1063 RDI<=lea rdi,[rsp+0x350] RSI<=mov rsi,rbx
+  0x9353691 L1331 RDI<=mov rdi,r15        RSI<=mov rsi,r14
+  0x9353729 L1354 RDI<=mov rdi,r15        RSI<=mov rsi,r14
+  0x9353798 L1371 RDI<=mov rdi,r15        RSI<=mov rsi,r14
+  0x9353804 L1389 RDI<=mov rdi,r15        RSI<=mov rsi,r14
+  0x9353B26 L1594 RDI<=lea rdi,[rsp+0x470] RSI<=lea rsi,[rsp+0x2f0]
+  0x9353BF1 L1803 RDI<=lea rdi,[rsp+0x470] RSI<=lea rsi,[rsp+0x2f0]
+  0x9353E68 L1895 RDI<=lea rdi,[rsp+0x470] RSI<=lea rsi,[rsp+0x2f0]
+  0x935443C L2028 RDI<=lea rdi,[rsp+0x470] RSI<=lea rsi,[rsp+0x2f0]
+  0x93544B2 L2049 RDI<=lea rdi,[rsp+0x470] RSI<=lea rsi,[rsp+0x2f0]
+  0x935479F L2182 RDI<=lea rdi,[rsp+0x470] RSI<=lea rsi,[rsp+0x2f0]
+  0x935480E L2200 RDI<=lea rdi,[rsp+0x470] RSI<=lea rsi,[rsp+0x2f0]
+  0x9354C7D L2336 RDI<=mov rdi,r12        RSI<=mov rsi,rbx
+  0x9354CF1 L2359 RDI<=mov rdi,r12        RSI<=mov rsi,rbx
+  0x935534D L2847 RDI<=mov rdi,r15        RSI<=mov rsi,r12
+  0x93553B4 L2949 RDI<=mov rdi,r15        RSI<=mov rsi,r12
+  0x935542B L3062 RDI<=mov rdi,r15        RSI<=mov rsi,r12
+  0x93556EE L3086 RDI<=lea rdi,[rsp+0x470] RSI<=lea rsi,[rsp+0x2f0]
+  0x9355999 L3113 RDI<=lea rdi,[rsp+0x470] RSI<=lea rsi,[rsp+0x2f0]
+  0x93567D1 L3492 RDI<=lea rdi,[rsp+0x470] RSI<=lea rsi,[rsp+0x2f0]
+  0x9356A84 L3601 RDI<=lea rdi,[rsp+0x470] RSI<=lea rsi,[rsp+0x2f0]
+  0x9356EE4 L3837 RDI<=lea rdi,[rsp+0x470] RSI<=lea rsi,[rsp+0x2f0]
+```
+
+No site loads RDI/RSI directly from a global: RSI is always a stack/struct
+pointer or a register move. No function that calls the packer references the
+registry nodes `0xEBC54D0`/`0xEBC3288`; those are only written by static
+constructors.
+
+#### 0x41AA930 identity
+
+A real 99-byte function (FDE `0x41AA930..0x41AA993`) with **no direct
+callers**. Its whole body:
+
+```
+push rbp; mov rbp,rsp; push rbx; push rax
+rbx = [0xAFDE498]; if (rbx) goto done
+rdi = &0xAFDE498; rsi = 0x93660A0; call 0x296A720   ; allocate/register 0x80-byte object
+[rbx+0x30]=0x259B6A0; [rbx+0x38]=0x48ADE80; [rbx+0x48]=0x93660B0; [rbx+0x78]|=0x10
+call 0x41AA9A0; [0xAFDE417]=rax
+done: rax=rbx; ret
+```
+
+It is one of a dependency chain `0x41AA930 -> 0x41AA9A0 -> 0x41AAA10 ->
+0x41AAA80` (each initializes a singleton, then calls the previous one). Its
+address is stored at `0xEBC54D0` by the static constructor `0x9365F80`, which
+builds a global `{function, next}` callback list rooted at `0xEBC54E0`
+(nodes `0xEBC54A0/4B0/4C0/4D0`, each `{func, next=previous}`). The helper
+`0x296A720` reads `fs:[0]` (TLS), allocates 0x80 bytes and registers the
+object in a global table at `[0xEBC42A8]+0x48`, so the family is a
+thread-local/static lazy-initializer registry, not a data descriptor.
+`0xEBC3288` (the RDI) is a node of another instance of the same registry,
+built by constructor `0x9364420`: `0xEBC3288 = {0x42283C0, 0xEBC3278}`. So the
+failing call passed (registry node, callback) - the packer's `(output,
+descriptor)` signature does not fit it.
+
+#### Decision tree for the next run
+
+1. `desc_saved_mismatch` present -> entry bug: the implementation's
+   descriptor is not the entry RSI. Fix the entry before interpreting more.
+2. `ret` in `0x400000..0xEBC8000` and `ret-5` is one of the continuations
+   above:
+   * `ret-5` in B_host/C_host/grandparent/old_fb3c: compare the observed RSI
+     with the last-def table. A stack/struct last-def with a code-pointer
+     value means the register diverged -> caller-computed-pointer anomaly;
+     reconcile with the no-crash-without-L4 runs by checking whether that
+     site is only reached after the redirect changed earlier flow (e.g. a
+     loop over the `0xEBC54E0` registry).
+   * `ret-5` in any other function: same procedure, classify by that site's
+     RDI/RSI last-def.
+3. `ret` in the image but not in the table -> indirect call (none is
+   statically referenced), return-address corruption, or a tail-jump/ABI
+   mismatch. Check `[ret-5] == 0xE8` and use the four stack qwords.
+4. `ret_off=external` -> the caller is outside the main executable (a PRX or
+   generated/JIT code in the final RWE segment); the table does not apply.
+   Identify the module from `ret` and treat it as a cross-module ABI
+   mismatch.
+5. `ret` maps to a site and RSI matches the table, yet the terminate persists
+   -> the packer arguments are normal; look downstream (timing/state), not at
+   this call.
+
+No emulator build and no GPU/game run was performed for this section; the only
+build is the standalone L4 test TU (which passes).
 
 ---
 

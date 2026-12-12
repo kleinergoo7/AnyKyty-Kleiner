@@ -2,6 +2,7 @@
 // L4-RUNTIME
 // L4-RUNTIME2
 // L4-RUNTIME3
+// L4-RUNTIME4
 #include <l4/GuestAbi.hpp>
 #include <array>
 #include <atomic>
@@ -66,6 +67,30 @@ bool ProbeRead(const std::uint64_t address, const std::span<std::byte> destinati
     }
 }
 
+// L4-RUNTIME4: entry context captured by the naked entry before the C++ call.
+// The frame layout is fixed by the assembly below (frame base at 0x150 of the
+// 0x188-byte frame):
+//   0x150 RAX at entry (caller-visible return register, undefined on entry)
+//   0x158 RSI at entry (the original descriptor, copied from the saved slot)
+//   0x160 return address ([RSP] at entry: the caller continuation)
+//   0x168..0x180 the next four stack qwords ([RSP+8]..[RSP+0x20])
+struct EntryContext {
+    std::uint64_t Rax;
+    std::uint64_t Rsi;
+    std::uint64_t ReturnAddress;
+    std::uint64_t Stack[4];
+};
+
+static_assert(sizeof(EntryContext) == 7 * sizeof(std::uint64_t), "the naked entry writes 7 qwords");
+
+// L4-RUNTIME4: the main executable is mapped at the fixed 0x400000 base
+// (app.elf's first LOAD; the same base the relinker rebases the eboot to).
+// ret_off is the relinker-input VA, i.e. the space of the caller table in
+// L4_PROTOTYPE.md; the app.elf file offset is ret_off + 0x4000 for that LOAD.
+// The range is diagnostic only: it labels the probe line, it never gates work.
+constexpr std::uint64_t GuestImageBase = 0x400000;
+constexpr std::uint64_t GuestImageEnd = 0xEBC8000;
+
 std::string HexBytes(const std::span<const std::byte> bytes) {
     static constexpr char digits[] = "0123456789abcdef";
     std::string text;
@@ -78,16 +103,38 @@ std::string HexBytes(const std::span<const std::byte> bytes) {
     return text;
 }
 
-void ProbeEntry(const std::uint64_t output, const std::uint64_t descriptor, const std::uint64_t n) {
+void ProbeEntry(const std::uint64_t output, const std::uint64_t descriptor, const std::uint64_t n,
+                const EntryContext* context) {
     if (!ProbeThrottled(n)) return;
     std::array<std::byte, 0x28> raw{};
     std::array<std::byte, 16> outBefore{};
     const bool rawOk = ProbeRead(descriptor, raw);
     const bool outOk = ProbeRead(output, outBefore);
-    std::fprintf(stderr, "[kyty-l4-probe] n=%llu entry out=0x%llx desc=0x%llx desc28=%s out16_before=%s\n",
+    const std::uint64_t rax = context != nullptr ? context->Rax : 0;
+    const std::uint64_t ret = context != nullptr ? context->ReturnAddress : 0;
+    char retOff[32] = "none";
+    if (ret >= GuestImageBase && ret < GuestImageEnd)
+        std::snprintf(retOff, sizeof(retOff), "0x%llx", static_cast<unsigned long long>(ret - GuestImageBase));
+    else if (ret != 0)
+        std::snprintf(retOff, sizeof(retOff), "external");
+    // L4-RUNTIME4: the descriptor the implementation received must be the
+    // saved entry RSI. Only print a marker when they differ, so the normal
+    // line stays short; a mismatch would mean the probe is not seeing the
+    // original argument.
+    const std::uint64_t savedRsi = context != nullptr ? context->Rsi : descriptor;
+    std::fprintf(stderr,
+                 "[kyty-l4-probe] n=%llu entry out=0x%llx desc=0x%llx rax=0x%llx ret=0x%llx ret_off=%s "
+                 "stack=[0x%llx,0x%llx,0x%llx,0x%llx]%s desc28=%s out16_before=%s\n",
                  static_cast<unsigned long long>(n),
                  static_cast<unsigned long long>(output),
                  static_cast<unsigned long long>(descriptor),
+                 static_cast<unsigned long long>(rax),
+                 static_cast<unsigned long long>(ret), retOff,
+                 context != nullptr ? static_cast<unsigned long long>(context->Stack[0]) : 0ull,
+                 context != nullptr ? static_cast<unsigned long long>(context->Stack[1]) : 0ull,
+                 context != nullptr ? static_cast<unsigned long long>(context->Stack[2]) : 0ull,
+                 context != nullptr ? static_cast<unsigned long long>(context->Stack[3]) : 0ull,
+                 savedRsi == descriptor ? "" : " desc_saved_mismatch",
                  rawOk ? HexBytes(raw).c_str() : "(unreadable)",
                  outOk ? HexBytes(outBefore).c_str() : "(unreadable)");
     std::fflush(stderr);
@@ -172,7 +219,8 @@ static_assert(sizeof(EntryResult) == 16, "the entry assembly expects RAX:RDX");
 // allocation can depend on that set. Falling back on every error is therefore
 // strictly safer than returning the native error directly.
 extern "C" __attribute__((used, visibility("hidden"))) EntryResult
-KytyL4DescriptorPackerImpl(const std::uint64_t output, const std::uint64_t descriptor) {
+KytyL4DescriptorPackerImpl(const std::uint64_t output, const std::uint64_t descriptor,
+                           const EntryContext* context) {
     std::uint64_t result = DescriptorErrorUnavailable;
     const std::uint64_t probe = ProbeEnabled() ? gProbeCount.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
     try {
@@ -180,7 +228,7 @@ KytyL4DescriptorPackerImpl(const std::uint64_t output, const std::uint64_t descr
         if (!gReady.load(std::memory_order_acquire) && KytyL4EnsureDependencies != nullptr) KytyL4EnsureDependencies();
 #endif
         if (probe != 0) {
-            try { ProbeEntry(output, descriptor, probe); } catch (...) {}
+            try { ProbeEntry(output, descriptor, probe, context); } catch (...) {}
         }
         if (gReady.load(std::memory_order_acquire) && gDependencies.Types != nullptr) {
             DescriptorFields fields{};
@@ -250,10 +298,14 @@ KytyL4DescriptorPackerImpl(const std::uint64_t output, const std::uint64_t descr
 // register is restored to its entry value, so the replayed guest code starts
 // from exactly the state of a normal call.
 //
-// Frame (0x158 bytes, 6 pushes then 344 = 8 mod 16 keeps the call aligned):
+// Frame (0x188 bytes, 6 pushes then 392 = 8 mod 16 keeps the call aligned):
 //   0x00 RAX  0x08 RCX  0x10 RDX  0x18 RSI  0x20 RDI
 //   0x28 R8   0x30 R9   0x38 R10  0x40 R11
 //   0x50..0x14F XMM0..XMM15 (16 bytes each)
+//   0x150..0x187 L4-RUNTIME4 EntryContext (RAX, RSI, return address, 4 stack
+//                qwords); RDX points at it for the implementation call.
+// The original RSP at entry is rsp+0x188 from the frame base, so the return
+// address and the caller's stack context are read from there.
 #if defined(__x86_64__) && !defined(_WIN32)
 extern "C" __attribute__((naked)) std::uint64_t KytyL4DescriptorPacker(std::uint64_t, std::uint64_t) {
     __asm__ volatile(
@@ -263,7 +315,7 @@ extern "C" __attribute__((naked)) std::uint64_t KytyL4DescriptorPacker(std::uint
         "pushq %r13\n\t"
         "pushq %r14\n\t"
         "pushq %r15\n\t"
-        "subq $0x158, %rsp\n\t"
+        "subq $0x188, %rsp\n\t"
         "movq %rax, 0x00(%rsp)\n\t"
         "movq %rcx, 0x08(%rsp)\n\t"
         "movq %rdx, 0x10(%rsp)\n\t"
@@ -289,6 +341,28 @@ extern "C" __attribute__((naked)) std::uint64_t KytyL4DescriptorPacker(std::uint
         "movdqu %xmm13, 0x120(%rsp)\n\t"
         "movdqu %xmm14, 0x130(%rsp)\n\t"
         "movdqu %xmm15, 0x140(%rsp)\n\t"
+        // L4-RUNTIME4: build the EntryContext at 0x150 of the frame. Six
+        // pushes (0x30) happened before sub $0x188, so the entry RSP is
+        // rsp+0x1B8 here: [rsp+0x1B8] is the caller continuation, the four
+        // qwords above it are the caller's stack context, and 0x188..0x1B0
+        // are the saved callee registers (r15,r14,r13,r12,rbx,rbp). RDX
+        // carries the context pointer; the entry RDX itself is already saved
+        // at 0x10 and is restored on both exits.
+        "movq 0x00(%rsp), %rax\n\t"
+        "movq %rax, 0x150(%rsp)\n\t"
+        "movq 0x18(%rsp), %rax\n\t"
+        "movq %rax, 0x158(%rsp)\n\t"
+        "movq 0x1b8(%rsp), %rax\n\t"
+        "movq %rax, 0x160(%rsp)\n\t"
+        "movq 0x1c0(%rsp), %rax\n\t"
+        "movq %rax, 0x168(%rsp)\n\t"
+        "movq 0x1c8(%rsp), %rax\n\t"
+        "movq %rax, 0x170(%rsp)\n\t"
+        "movq 0x1d0(%rsp), %rax\n\t"
+        "movq %rax, 0x178(%rsp)\n\t"
+        "movq 0x1d8(%rsp), %rax\n\t"
+        "movq %rax, 0x180(%rsp)\n\t"
+        "leaq 0x150(%rsp), %rdx\n\t"
         "call KytyL4DescriptorPackerImpl\n\t"
         "testq %rdx, %rdx\n\t"
         "jne 1f\n\t"
@@ -317,7 +391,7 @@ extern "C" __attribute__((naked)) std::uint64_t KytyL4DescriptorPacker(std::uint
         "movq 0x30(%rsp), %r9\n\t"
         "movq 0x38(%rsp), %r10\n\t"
         "movq 0x40(%rsp), %r11\n\t"
-        "addq $0x158, %rsp\n\t"
+        "addq $0x188, %rsp\n\t"
         "popq %r15\n\t"
         "popq %r14\n\t"
         "popq %r13\n\t"
@@ -352,7 +426,7 @@ extern "C" __attribute__((naked)) std::uint64_t KytyL4DescriptorPacker(std::uint
         "movq 0x30(%rsp), %r9\n\t"
         "movq 0x38(%rsp), %r10\n\t"
         "movq 0x40(%rsp), %r11\n\t"
-        "addq $0x158, %rsp\n\t"
+        "addq $0x188, %rsp\n\t"
         "popq %r15\n\t"
         "popq %r14\n\t"
         "popq %r13\n\t"
@@ -363,7 +437,7 @@ extern "C" __attribute__((naked)) std::uint64_t KytyL4DescriptorPacker(std::uint
 }
 #else
 extern "C" std::uint64_t KytyL4DescriptorPacker(const std::uint64_t output, const std::uint64_t descriptor) {
-    return KytyL4DescriptorPackerImpl(output, descriptor).Code;
+    return KytyL4DescriptorPackerImpl(output, descriptor, nullptr).Code;
 }
 #endif
 
