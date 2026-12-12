@@ -4480,8 +4480,26 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 			    ? (evidence_validated >= kValidatedEvidenceSamples &&        // PREFIX-VALIDATE
 			       evidence_validated_mismatch == 0)                          // PREFIX-VALIDATE
 			    : (evidence_compared >= kEvidenceCompares);                  // PREFIX-ACT2
-			if (!evidence_sufficient || evidence_mismatched_first != 0 || // GATE-FIX2 // PREFIX-ACT
-			    evidence_mismatched != 0) {                               // GATE-FIX2
+			// PREFIX-ACT4 (run 6828): in validated mode the common
+			// 0-real-mismatch conjunct must read validated_mismatch, NOT
+			// scan_shadow_mismatched. The shadow readback compare is the
+			// proven pre-state artifact (A1: guest snapshot is pre-state):
+			// in 6828 all 8 validated samples incremented shadow_mismatched
+			// (compared=8 mismatched=8) while the in-process reference
+			// adjudicated them word-exact (validated=8,
+			// validated_mismatch=0), so the old common conjunct could
+			// NEVER clear in validated mode -- and after ACT3 routing no
+			// new shadow compares accrue to clear it either. Strict and
+			// artifact-tolerant modes keep the shadow conjunct unchanged
+			// (double-loaded, GATE-FIX2); validated mode relies on
+			// validated_mismatch==0 (in evidence_sufficient above, loaded
+			// here as the conjunct) plus the per-shape prestatus gate.
+			const bool shadow_mismatch_ok = evidence_mismatched_first == 0 && // GATE-FIX2 // PREFIX-ACT
+			                                evidence_mismatched == 0;          // GATE-FIX2 // PREFIX-ACT4
+			const bool mismatch_conjunct_ok = evidence_mode_validated // PREFIX-ACT4
+			    ? (evidence_validated_mismatch == 0)                  // PREFIX-ACT4
+			    : shadow_mismatch_ok;                                 // PREFIX-ACT4
+			if (!evidence_sufficient || !mismatch_conjunct_ok) {      // GATE-FIX2 // PREFIX-ACT4
 				note_fallback(NativeBackend::PrefixScanReject::InvalidArgument,
 				              "shadow-evidence-gate"); // GATE-FIX B2
 				const uint64_t n_logged =
@@ -4702,7 +4720,24 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	// data_addr is the identity resolve keys off, and retained records
 	// store their hash/module for logging). Direct has no consumer-
 	// direct kind, so only ProducerDirect records match.
-	if (TryThinDispatch(buffer, cs_regs, thin_groups, mode, async_compute)) {
+	// ACCEL-DEP (DEP-CONTRACT): early thin (plain-plan arm in
+	// renderThin.cpp:486-556) carries no buffer ranges and performs NO
+	// skipped-producer check at all, and the bound arm checks only
+	// registry intersection (legacy non-intersection release, the run
+	// 6798 drift disease) -- neither applies the FB3C freshness
+	// predicate, and neither registers the taint the full Direct path
+	// registers in its record lambda. While the registry is live (the dep-starved
+	// regime this contract exists for), decline early thin HERE at the
+	// call site (renderThin.cpp is outside this workstream) and fall
+	// through to the resolved/full path, which taints and registers
+	// skipped outputs. Independent work is unaffected: the query is
+	// registry-liveness only, false in healthy regimes, and the guest
+	// thread never blocks (the full path executes or retains below).
+	// KYTY_FB3C_FRESHNESS_RELEASE=0 restores legacy thin behaviour.
+	const bool accel_dep_early_thin_deferred = // ACCEL-DEP
+	    Fb3cFreshnessReleaseEnabled() && m_context.GetPipelineCache().HasLiveSkippedProducers(); // ACCEL-DEP
+	if (!accel_dep_early_thin_deferred && // ACCEL-DEP: see block above
+	    TryThinDispatch(buffer, cs_regs, thin_groups, mode, async_compute)) {
 		if (DeferredReplayEnabled() && DeferredReplayBudget() > 0 && !m_retained_dispatches.empty()) {
 			std::array<uint32_t, 3> prefix_groups {thread_group_x, thread_group_y, thread_group_z};
 			if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
@@ -6912,6 +6947,69 @@ static std::string Fb3cRangeEvidenceText(const Fb3cRangeEvidence& evidence) { //
 	                   evidence.min_tick, evidence.max_tick, evidence.first_missing_addr, // FB3C-P9
 	                   evidence.first_missing_size, missing); // FB3C-P9
 } // FB3C-P9
+
+// ACCEL-DEP (DEP-CONTRACT): snapshot-decoded proven-tick evidence for paths
+// that execute WITHOUT PreparedBindings (deferred-replay tails, the
+// thin-resolved decline check at the DispatchIndirect call site). Mirrors
+// the FB3C-P9 required-range classes from Fb3cCollectRangeEvidence over a
+// ResourceSnapshot: (1) bound buffers the shader READS, positional
+// snapshot.buffers[i] <-> module buffers[i] (same pairing as thin-resolved
+// at renderThin.cpp:867 and DeferredReplayValidateRecord at :10367; short
+// descriptors carry no range, zero/invalid guest ranges are skipped --
+// validation drops malformed records later), (2) the guest args range when
+// include_args_range -- callers pass false for cpu_args (FB3C-P11:
+// host-validated mirror words carry no proven tick by design; the
+// total==1 snapshot rule stays at the live P11 site, unchanged).
+// GPU-only domain (include_uploads=false, FB3C-P8): an upload stamp must
+// not release replay/thin execution while the skipped-producer registry
+// is live. missing counts ranges with no tick or a tick older than the
+// FB3C freshness window.
+struct AccelDepSnapshotEvidence { // ACCEL-DEP
+	uint32_t required           = 0; // ACCEL-DEP
+	uint32_t missing            = 0; // ACCEL-DEP
+	uint64_t min_tick           = 0; // ACCEL-DEP
+	uint64_t first_missing_addr = 0; // ACCEL-DEP
+	uint64_t first_missing_size = 0; // ACCEL-DEP
+}; // ACCEL-DEP
+
+static AccelDepSnapshotEvidence AccelDepCollectSnapshotEvidence( // ACCEL-DEP
+    BufferCache& cache, const ShaderRecompiler::IR::CompiledShaderInfo& program,
+    const ShaderRecompiler::IR::ResourceSnapshot& snapshot, uint64_t now, bool include_read_ranges,
+    bool include_args_range, uint64_t args_addr) { // ACCEL-DEP
+	AccelDepSnapshotEvidence out; // ACCEL-DEP
+	std::vector<std::pair<uint64_t, uint64_t>> required; // ACCEL-DEP
+	const auto add_required = [&](uint64_t address, uint64_t size) { // ACCEL-DEP
+		if (size == 0 || address == 0 || !GuestRange {address, size}.Valid()) return; // ACCEL-DEP
+		const std::pair range {address, size}; // ACCEL-DEP
+		if (std::ranges::find(required, range) == required.end()) required.push_back(range); // ACCEL-DEP
+	}; // ACCEL-DEP
+	if (include_read_ranges) { // ACCEL-DEP
+		const auto count = std::min(program.info.buffers.size(), snapshot.buffers.size()); // ACCEL-DEP
+		for (size_t index = 0; index < count; ++index) { // ACCEL-DEP
+			if (!program.info.buffers[index].read) continue; // ACCEL-DEP
+			const auto& value = snapshot.buffers[index]; // ACCEL-DEP
+			if (value.dword_count < 4u) continue; // ACCEL-DEP: mirror DeferredReplayValidateRecord
+			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(value); // ACCEL-DEP
+			add_required(descriptor.Base48(), descriptor.GetSize()); // ACCEL-DEP
+		} // ACCEL-DEP
+	} // ACCEL-DEP
+	if (include_args_range) // ACCEL-DEP
+		add_required(args_addr, sizeof(vk::DispatchIndirectCommand)); // ACCEL-DEP
+	out.required = static_cast<uint32_t>(required.size()); // ACCEL-DEP
+	for (const auto& [address, size]: required) { // ACCEL-DEP
+		const auto tick = cache.LatestProvenGpuWriteTick(address, size, false); // ACCEL-DEP: GPU-only (FB3C-P8)
+		if (tick == 0 || tick > now || now - tick > Fb3cFreshnessWindowTicks()) { // ACCEL-DEP
+			++out.missing; // ACCEL-DEP
+			if (out.missing == 1) { // ACCEL-DEP
+				out.first_missing_addr = address; // ACCEL-DEP
+				out.first_missing_size = size; // ACCEL-DEP
+			} // ACCEL-DEP
+			continue; // ACCEL-DEP
+		} // ACCEL-DEP
+		out.min_tick = out.min_tick == 0 ? tick : std::min(out.min_tick, tick); // ACCEL-DEP
+	} // ACCEL-DEP
+	return out; // ACCEL-DEP
+} // ACCEL-DEP
 
 void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t args_addr,
                                              uint32_t mode, bool async_compute) {
@@ -9610,7 +9708,18 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	// cpu_args keeps args.xyz, GPU-args is the {0,0,0} sentinel). This
 	// DispatchIndirect guest path serves BOTH ProducerIndirect and
 	// ConsumerIndirect retained records, so both kinds match by prefix.
-	if (TryThinDispatch(buffer, cs_regs, thin_groups, mode, async_compute, args_addr, cpu_args, args)) {
+	// ACCEL-DEP (DEP-CONTRACT): same early-thin deferral as the Direct
+	// site above (see that block): the bound arm's registry-intersection
+	// decline is the legacy non-intersection release with no proven-tick
+	// arm, so a drifted/unwritten indirect dispatch executed thin while
+	// the live FB3C gate (below, snapshot at the record lambda) would
+	// have blocked it. While the registry is live, decline here and let
+	// resolve -> thin-resolved evidence check -> record(lambda) FB3C
+	// gate decide; KYTY_FB3C_FRESHNESS_RELEASE=0 restores legacy thin.
+	const bool accel_dep_early_thin_deferred = // ACCEL-DEP
+	    Fb3cFreshnessReleaseEnabled() && m_context.GetPipelineCache().HasLiveSkippedProducers(); // ACCEL-DEP
+	if (!accel_dep_early_thin_deferred && // ACCEL-DEP: see block above
+	    TryThinDispatch(buffer, cs_regs, thin_groups, mode, async_compute, args_addr, cpu_args, args)) {
 		if (DeferredReplayEnabled() && DeferredReplayBudget() > 0 && !m_retained_dispatches.empty()) {
 			DeferredReplayLiveMatchDropByPrefix(
 			    cs_regs, mode,
@@ -10194,7 +10303,41 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			return;
 		}
 	}
-	if (!Config::GraphicsDebugDumpEnabled() &&
+	// ACCEL-DEP (DEP-CONTRACT): thin-resolved success returns before the
+	// record lambda's FB3C gate, and TryThinResolvedDispatch's own
+	// decline (renderThin.cpp:913) is registry-intersection only -- the
+	// legacy non-intersection release (run 6798 drift). While the
+	// registry is live, require snapshot-decoded proven-tick evidence
+	// for every read range + the GPU args range (cpu_args args excluded,
+	// FB3C-P11) BEFORE calling thin; on missing evidence decline to
+	// record(input_info, 0) below, whose FB3C gate blocks or releases
+	// on the same predicate. Decline never blocks the guest thread:
+	// record() executes, retains (dep-blocked), or guest-reissues.
+	bool accel_dep_thin_declined = false; // ACCEL-DEP
+	if (Fb3cFreshnessReleaseEnabled() && // ACCEL-DEP
+	    m_context.GetPipelineCache().HasLiveSkippedProducers() && // ACCEL-DEP
+	    input_info.stage.module != nullptr && input_info.stage.resources != nullptr) { // ACCEL-DEP
+		const auto accel_dep_evidence = AccelDepCollectSnapshotEvidence( // ACCEL-DEP
+		    m_context.GetBufferCache(), input_info.stage.module->info, *input_info.stage.resources, // ACCEL-DEP
+		    m_context.GetCommandScheduler().CurrentTick(), true, !cpu_args, args_addr); // ACCEL-DEP
+		accel_dep_thin_declined = accel_dep_evidence.missing > 0; // ACCEL-DEP
+		if (accel_dep_thin_declined) { // ACCEL-DEP
+			static std::atomic<uint64_t> accel_dep_logged {0}; // ACCEL-DEP
+			const auto                   n = accel_dep_logged.fetch_add(1, std::memory_order_relaxed) + 1; // ACCEL-DEP
+			if (n <= 16) { // ACCEL-DEP: neighbor throttle (FB3C blocked lines)
+				LOGF("[accel-dep] thin-resolved-indirect declined shader=0x%016llx tick=%llu " // ACCEL-DEP
+				     "reason=proven-tick-missing required=%u missing=%u first_missing=0x%016llx/%llu " // ACCEL-DEP
+				     "(falling through to FB3C-gated record path)\n", // ACCEL-DEP
+				     static_cast<unsigned long long>(input_info.stage.module->info.shader_hash), // ACCEL-DEP
+				     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()), // ACCEL-DEP
+				     accel_dep_evidence.required, accel_dep_evidence.missing, // ACCEL-DEP
+				     static_cast<unsigned long long>(accel_dep_evidence.first_missing_addr), // ACCEL-DEP
+				     static_cast<unsigned long long>(accel_dep_evidence.first_missing_size)); // ACCEL-DEP
+			} // ACCEL-DEP
+		} // ACCEL-DEP
+	} // ACCEL-DEP
+	if (!accel_dep_thin_declined && // ACCEL-DEP
+	    !Config::GraphicsDebugDumpEnabled() &&
 	    TryThinResolvedDispatch(buffer, cs_regs, input_info, thin_groups, mode, async_compute, args_addr, cpu_args,
 	                            args)) {
 		// DEFER2-FIX (M3): thin-resolved indirect success supersedes an
@@ -11449,6 +11592,41 @@ void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
 					break;
 				}
 			}
+			// ACCEL-DEP (DEP-CONTRACT): generation re-check at execution
+			// time. latch_eval + the re-check above only cover keys in
+			// blocked_by (stamped at capture). A producer generation
+			// skipped AFTER capture -- key never in blocked_by, or
+			// re-registered after latching -- intersecting dep_ranges
+			// now was previously invisible here: the consumer tail would
+			// execute on that generation's unwritten ranges. Defer
+			// (keep the record parked in the retained store; guest
+			// thread proceeds, TTL/dep-expire bounds it) unless the key
+			// is currently replay-confirmed. Own key excluded (live
+			// taint registration at capture may register it).
+			if (!blocked_pending) { // ACCEL-DEP
+				const auto live_keys = m_context.GetPipelineCache().SkippedProducerKeysIntersecting( // ACCEL-DEP
+				    record->dep_ranges); // ACCEL-DEP
+				for (const auto& [k_hash, k_module]: live_keys) { // ACCEL-DEP
+					if (k_hash == record->shader_hash && k_module == record->module_id) continue; // ACCEL-DEP: own key
+					const auto stamped = std::ranges::find(record->blocked_by, std::pair {k_hash, k_module}); // ACCEL-DEP
+					if (stamped != record->blocked_by.end() && key_confirmed(k_hash, k_module)) continue; // ACCEL-DEP: covered above
+					static std::atomic<uint64_t> accel_dep_logged {0}; // ACCEL-DEP
+					const auto                   n = accel_dep_logged.fetch_add(1, std::memory_order_relaxed) + 1; // ACCEL-DEP
+					if (n <= 16 || n % 64 == 0) { // ACCEL-DEP: neighbor throttle
+						LOGF("[accel-dep] consumer-replay parked kind=%s shader=0x%016llx module=0x%016llx " // ACCEL-DEP
+						     "seq=%llu reason=new-live-producer-key blocked_shader=0x%016llx blocked_module=0x%016llx parked=%llu\n", // ACCEL-DEP
+						     DeferredReplayKindName(record->kind), // ACCEL-DEP
+						     static_cast<unsigned long long>(record->shader_hash), // ACCEL-DEP
+						     static_cast<unsigned long long>(record->module_id), // ACCEL-DEP
+						     static_cast<unsigned long long>(record->seq), // ACCEL-DEP
+						     static_cast<unsigned long long>(k_hash), // ACCEL-DEP
+						     static_cast<unsigned long long>(k_module), // ACCEL-DEP
+						     static_cast<unsigned long long>(n)); // ACCEL-DEP
+					} // ACCEL-DEP
+					blocked_pending = true; // ACCEL-DEP: park, never execute on the new generation
+					break; // ACCEL-DEP
+				} // ACCEL-DEP
+			} // ACCEL-DEP
 			if (blocked_pending) {
 				++index;
 				continue;
@@ -11757,6 +11935,55 @@ void RenderExecutor::DeferredReplayProducerPass(CommandBuffer& buffer) {
 			}
 			output_ranges = record->dep_ranges;
 		}
+		// ACCEL-DEP (DEP-CONTRACT): indirect replay tails execute
+		// dispatchIndirect on the LIVE guest args range (threads clamp
+		// pass / GetBufferCache ObtainRange) and the tails' own comments
+		// state the dep/freshness gate is skipped (producer replay is
+		// the work consumers wait on). Validation only probes that the
+		// args backing is readable (12B) -- a stale-generation grid
+		// passes. While the skipped-producer registry is live, require
+		// the same proven-tick evidence the live FB3C gate requires
+		// (GPU-only domain, FB3C-P8; args excluded only for cpu_args,
+		// FB3C-P11 -- cpu words are equality-checked in validation):
+		// consumers require every snapshot read range + args; producers
+		// require only the args range (their bound inputs are already
+		// readiness/taint ordered above, and their bound outputs have
+		// no prior tick by construction). Missing evidence PARKS the
+		// record (requeue, budget-free like stale-inputs; TTL bounds
+		// it) -- never executes, never drops, never blocks the guest
+		// thread. Registration-latch gap (documented in the contract
+		// doc): arming here is registry-live-now only; the per-function
+		// FB3C armed latches at the live sites are not visible here.
+		if ((kind == RetainedDispatchKind::ProducerIndirectThreads || // ACCEL-DEP
+		     kind == RetainedDispatchKind::ProducerIndirect || // ACCEL-DEP
+		     kind == RetainedDispatchKind::ConsumerIndirectThreads || // ACCEL-DEP
+		     kind == RetainedDispatchKind::ConsumerIndirect) && // ACCEL-DEP
+		    Fb3cFreshnessReleaseEnabled() && // ACCEL-DEP: env0 = legacy escape
+		    record->module != nullptr && record->snapshot != nullptr && // ACCEL-DEP
+		    m_context.GetPipelineCache().HasLiveSkippedProducers()) { // ACCEL-DEP: armed regime only
+			const auto accel_dep_evidence = AccelDepCollectSnapshotEvidence( // ACCEL-DEP
+			    m_context.GetBufferCache(), record->module->info, *record->snapshot, // ACCEL-DEP
+			    m_context.GetCommandScheduler().CurrentTick(), consumer, !record->cpu_args, // ACCEL-DEP
+			    record->args_addr); // ACCEL-DEP
+			if (accel_dep_evidence.missing > 0) { // ACCEL-DEP
+				record->attempts++; // ACCEL-DEP: park (budget-free requeue, mirrors stale-inputs)
+				const uint64_t n = log_outcome(counters.requeued, "requeue"); // ACCEL-DEP
+				if (n <= 16 || n % 64 == 0) { // ACCEL-DEP: neighbor throttle
+					LOGF("[accel-dep] replay parked kind=%s shader=0x%016llx module=0x%016llx seq=%llu " // ACCEL-DEP
+					     "reason=proven-tick-missing required=%u missing=%u first_missing=0x%016llx/%llu attempts=%u requeued=%llu live_records=%zu\n", // ACCEL-DEP
+					     DeferredReplayKindName(kind), static_cast<unsigned long long>(hash), // ACCEL-DEP
+					     static_cast<unsigned long long>(module_id), // ACCEL-DEP
+					     static_cast<unsigned long long>(seq), accel_dep_evidence.required, // ACCEL-DEP
+					     accel_dep_evidence.missing, // ACCEL-DEP
+					     static_cast<unsigned long long>(accel_dep_evidence.first_missing_addr), // ACCEL-DEP
+					     static_cast<unsigned long long>(accel_dep_evidence.first_missing_size), // ACCEL-DEP
+					     record->attempts, static_cast<unsigned long long>(n), // ACCEL-DEP
+					     m_retained_dispatches.size()); // ACCEL-DEP
+				} // ACCEL-DEP
+				++index; // ACCEL-DEP: keep record, guest thread proceeds elsewhere
+				continue; // ACCEL-DEP
+			} // ACCEL-DEP
+		} // ACCEL-DEP
 		if (!DeferredReplayValidateRecord(m_context, *record)) {
 			record->attempts++;
 			// DEFER2-FIX (B1/B2): validation failure drops for BOTH kinds

@@ -270,3 +270,43 @@ add_test(NAME native_backend_prefix_scan_capture COMMAND native_backend_prefix_s
 set_tests_properties(native_backend_prefix_scan_capture PROPERTIES
     PASS_REGULAR_EXPRESSION "prefix_scan_capture: ok"
     FAIL_REGULAR_EXPRESSION "prefix_scan_capture: FAILED")
+
+# // ACCEL-FIXTURE-STALE
+# Host-only stale-indirect-args fixture (audit 5.3): pure producer/consumer
+# generation+completion model, no production TUs, no Vulkan/game. The TU is
+# macro-guarded so kyty_gpu's graphics/**/*.cpp glob sees an empty TU there.
+add_executable(native_backend_stale_args_fixture_tests
+    staleArgsFixtureTest.cpp)
+target_compile_definitions(native_backend_stale_args_fixture_tests PRIVATE NATIVE_BACKEND_STALE_ARGS_FIXTURE_TEST_MAIN=1)
+target_compile_features(native_backend_stale_args_fixture_tests PRIVATE cxx_std_20)
+add_test(NAME native_backend_stale_args_fixture COMMAND native_backend_stale_args_fixture_tests)
+set_tests_properties(native_backend_stale_args_fixture PROPERTIES
+    PASS_REGULAR_EXPRESSION "native_backend_stale_args_fixture: ok"
+    FAIL_REGULAR_EXPRESSION "FAILED")
+
+# // ACCEL-FIXTURE-ORDER
+# Host-only producer/consumer + label-ordering + defer-not-skip fixture
+# (audit 5.3-5.5): discrete-event model, independent checker, naive variant
+# must be caught. Macro-guarded TU (empty TU in kyty_gpu glob).
+add_executable(native_backend_producer_consumer_fixture_tests
+    producerConsumerFixtureTest.cpp)
+target_compile_definitions(native_backend_producer_consumer_fixture_tests PRIVATE NATIVE_BACKEND_PRODUCER_CONSUMER_FIXTURE_TEST_MAIN=1)
+target_compile_features(native_backend_producer_consumer_fixture_tests PRIVATE cxx_std_20)
+add_test(NAME native_backend_producer_consumer_fixture COMMAND native_backend_producer_consumer_fixture_tests)
+set_tests_properties(native_backend_producer_consumer_fixture PROPERTIES
+    PASS_REGULAR_EXPRESSION "native_backend_producer_consumer_fixture: ok"
+    FAIL_REGULAR_EXPRESSION "FAILED")
+
+# // ACCEL-ACTIVATION
+# Persistent activation records + state machine (evidence separated from
+# activation; identity-bound to exe/impl/shape/device). Host-only.
+add_executable(native_backend_activation_tests
+    activationStateTest.cpp
+    ../activation/ActivationRecord.cpp)
+target_include_directories(native_backend_activation_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
+target_compile_definitions(native_backend_activation_tests PRIVATE NATIVE_BACKEND_ACTIVATION_TEST_MAIN=1)
+target_compile_features(native_backend_activation_tests PRIVATE cxx_std_20)
+add_test(NAME native_backend_activation COMMAND native_backend_activation_tests)
+set_tests_properties(native_backend_activation PROPERTIES
+    PASS_REGULAR_EXPRESSION "native_backend_activation: ok"
+    FAIL_REGULAR_EXPRESSION "FAILED")

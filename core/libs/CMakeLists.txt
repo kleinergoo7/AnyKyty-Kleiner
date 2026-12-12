@@ -140,8 +140,22 @@ if(MINGW)
     )
 endif()
 
+# Guest PRXs are loaded by name at runtime and bind their libc/libkernel
+# imports dynamically, so a relink of libc/libkernel must not by itself
+# force every dependent PRX to re-link. LINK_DEPENDS_NO_SHARED keeps the
+# logical (build-before) dependency but drops the file-level link input
+# that otherwise cascades one base-library relink to all ~413 modules.
+# Clean builds are unaffected (same link commands, same outputs); set
+# OFF to restore the exact pre-existing incremental semantics.
+option(ANYPS5_PRX_LINK_DEPENDS_NO_SHARED
+    "Do not re-link guest PRXs solely because libc/libkernel relinked (runtime-bound imports)"
+    ON)
+
 set(LIBC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/prx/libc)
 add_library(libc SHARED EXCLUDE_FROM_ALL)
+if(ANYPS5_PRX_LINK_DEPENDS_NO_SHARED)
+    set_property(TARGET libc PROPERTY LINK_DEPENDS_NO_SHARED ON)
+endif()
 set(LIBS_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 add_subdirectory(${LIBC_DIR} ${CMAKE_CURRENT_BINARY_DIR}/prx/libc)
 if(ANYPS5_LTO AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -184,9 +198,16 @@ set(LIBC_UNPATCHED ${UNPATCHED_DIR}/libc.prx)
 set(LIBC_PATCHED ${PATCHED_DIR}/libc.prx)
 set(LIBC_EXPORT_LIST ${CMAKE_CURRENT_BINARY_DIR}/libc.exports)
 
+# nid_patcher rewrites its output unconditionally, so go through a
+# temporary file with copy_if_different: when the export list content is
+# unchanged its mtime is preserved and the ~413 patch edges that depend
+# on it stay clean. The command still re-runs whenever libc relinks; it
+# just stops propagating a no-op rewrite.
 add_custom_command(
         OUTPUT ${LIBC_EXPORT_LIST}
-        COMMAND $<TARGET_FILE:nid_patcher> --write-export-list ${LIBC_UNPATCHED} ${LIBC_EXPORT_LIST}
+        COMMAND $<TARGET_FILE:nid_patcher> --write-export-list ${LIBC_UNPATCHED} ${LIBC_EXPORT_LIST}.tmp
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${LIBC_EXPORT_LIST}.tmp ${LIBC_EXPORT_LIST}
+        COMMAND ${CMAKE_COMMAND} -E rm -f ${LIBC_EXPORT_LIST}.tmp
         DEPENDS nid_patcher libc ${LIBC_UNPATCHED}
         COMMENT "Listing libc exports"
 )
@@ -229,6 +250,9 @@ foreach(LIB_DIR ${LIBS_DIRS})
             target_link_libraries(${LIB_NAME} PUBLIC libc)
         else()
             target_link_libraries(${LIB_NAME} PRIVATE libkernel PUBLIC libc)
+        endif()
+        if(ANYPS5_PRX_LINK_DEPENDS_NO_SHARED)
+            set_property(TARGET ${LIB_NAME} PROPERTY LINK_DEPENDS_NO_SHARED ON)
         endif()
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             target_link_options(${LIB_NAME} PRIVATE LINKER:-z,now)
@@ -421,6 +445,22 @@ include(prx/libSceFreeType/BuildInfo.cmake)
 
 include(${CMAKE_SOURCE_DIR}/cmake/PatchedRuntimeTargets.cmake)
 add_patched_runtime_targets(libs ${PATCHED_OUTPUTS})
+
+# Dev-fast subset (see docs/dev/BUILD_ACCEL.md and scripts/build_fast.sh):
+# kyty_gpu-adjacent modules developers iterate on. Building libs_fast
+# pulls in only these per-module aliases instead of the full `libs`
+# aggregate; it is never a substitute for a production `libs` build.
+set(ANYPS5_LIBS_FAST_MODULES "")
+foreach(fastModule IN ITEMS libc libkernel libSceAgcDriver libSceVideoOut)
+    if(TARGET libs_${fastModule})
+        list(APPEND ANYPS5_LIBS_FAST_MODULES ${fastModule})
+    else()
+        message(WARNING "libs_fast: per-module target libs_${fastModule} missing; excluding it from the dev-fast subset")
+    endif()
+endforeach()
+if(ANYPS5_LIBS_FAST_MODULES)
+    add_patched_runtime_fast_target(libs_fast libs ${ANYPS5_LIBS_FAST_MODULES})
+endif()
 include(prx/libSceLibreSsl/ErrorQueue.cmake)
 include(prx/libSceLibreSsl/MemoryBio.cmake)
 include(prx/libSceLibreSsl/Cmac.cmake)

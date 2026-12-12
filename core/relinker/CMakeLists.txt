@@ -1389,3 +1389,28 @@ if(BUILD_TESTING)
     set_property(TEST ${relinkerTests} APPEND PROPERTY ENVIRONMENT_MODIFICATION
         "TMPDIR=set:${relinkerTestTemp};TEMP=set:${relinkerTestTemp};TMP=set:${relinkerTestTemp};PYTHONUTF8=set:1")
 endif()
+
+# // ACCEL-L4-VALIDATE
+if(BUILD_TESTING)
+    add_test_executable(l4_validate_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/l4/tests/L4ValidateTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/l4/src/Redirect.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/l4/src/NativeDescriptorPacker.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/l4/src/GuestAbi.cpp)
+    target_include_directories(l4_validate_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/l4/include)
+    # Same reason as add_test_executable's GNU guard: ThinLTO drops/renames
+    # the globals that only the naked asm fixtures reference. Compile the
+    # test TU natively; it stays linkable with the LTO objects.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(l4_validate_tests PRIVATE -fno-lto)
+    endif()
+    add_test(NAME l4_validate COMMAND l4_validate_tests)
+    set_tests_properties(l4_validate PROPERTIES TIMEOUT 60)
+    # KYTY_L4_TEST_IMPORT_ONLY / KYTY_L4_FORCE_FALLBACK are read once per
+    # process (cached statics in Redirect.cpp / GuestAbi.cpp), so each gets
+    # its own invocation with the env preset by the test ENVIRONMENT.
+    add_test(NAME l4_validate_import_only COMMAND l4_validate_tests import-only)
+    set_tests_properties(l4_validate_import_only PROPERTIES TIMEOUT 60 ENVIRONMENT "KYTY_L4_TEST_IMPORT_ONLY=1")
+    add_test(NAME l4_validate_force_fallback COMMAND l4_validate_tests force-fallback)
+    set_tests_properties(l4_validate_force_fallback PROPERTIES TIMEOUT 60 ENVIRONMENT "KYTY_L4_FORCE_FALLBACK=1")
+endif()
