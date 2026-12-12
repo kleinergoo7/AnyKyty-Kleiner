@@ -1,8 +1,8 @@
 # AnyKyty — Experimental RAGE-native graphics backend (authoritative master plan)
 
 **Status:** approved and active
-**Date:** 2026-12-09
-**Branch:** `experimental/native-backend-backend`
+**Date:** 2026-12-09 (updated 2026-12-12, §24)
+**Branch:** `experimental/engine-native-backend`
 **Frozen reference:** `modernization/m3-m4` at `559b861423`, tag
 `checkpoint/original-renderer-frozen-2026-12-09` (copy:
 `docs/dev/frozen/MODERNIZATION_PLAN_v3.1.md`)
@@ -1575,3 +1575,63 @@ Sampling note: default shadow sampling is every 64th dispatch, so
 evidence accumulates ~1 sample/run; validation runs may use an
 env-controlled sampling stride (default 64 unchanged) to reach the
 evidence threshold within one or two runs.
+
+## 24. Development-acceleration milestone (2026-12-12, user directive)
+
+Before expanding the native backend further, shorten the
+build–debug–validate loop and convert existing modules into working
+implementations. Architecture, checkpoints and L1–L4 design are preserved;
+the 70% L3 / 20% L4 direction stands (§22). Procedures:
+[DEVELOPMENT_WORKFLOW.md](DEVELOPMENT_WORKFLOW.md). Live status:
+[CURRENT_STATE.md](CURRENT_STATE.md). Decisions: [DECISIONS.md](DECISIONS.md).
+
+1. **Build/deploy acceleration:** remove the ~413-PRX link + ~413 NID-patch
+   fan-out for small changes (dependency-precise incremental builds; dev
+   fast path vs optimized production path); preserve ThinLTO, PGO, the
+   Ubuntu/noble environment and all four production toolchains;
+   transactional, hash-verified deployment that automatically prevents
+   stale artifacts; clean-vs-incremental times measured before/after
+   ([BUILD_ACCEL.md](BUILD_ACCEL.md), [RUN_LEDGER.md](RUN_LEDGER.md)).
+2. **Isolated reproduction:** extend existing capture/replay and
+   differential infrastructure (no redundant framework) into persistent
+   fixtures for native/L4 calls, single dispatches, producer/consumer
+   sequences, stale indirect args/resource generations, eviction/sync,
+   pipeline compile/lookup, and label completion ordering. Every
+   reproducible defect gets an isolated regression before another long
+   game run where technically possible.
+3. **Native activation:** separate evidence collection from runtime
+   activation with persistent validation records bound to executable
+   identity, implementation revision, input shape and device config;
+   eliminate contradictory sampling/replacement conditions (PREFIX-ACT3
+   pattern); test activation transitions independently. A2 completes by
+   activating independently validated prefix-scan shapes (unvalidated
+   branches stay on guest fallback). A3/A4 complete via matched L4-on/off
+   tests, ABI/output-equivalence verification and repeatable execution —
+   invocation counters alone are not correctness proof.
+4. **Dependency/completion contract:** consolidate freshness/taint/dep
+   mechanisms into one documented generation-aware producer/consumer
+   contract shared by direct, indirect, thin, deferred and native paths:
+   correct resource versions and genuine producer completion required
+   (not writer recency); unavailable pipelines defer correctly — never
+   skip essential ops or fabricate guest completion; proven replay/thin
+   bypasses eliminated; guest synchronization semantics preserved;
+   incremental refactor with regressions, no whole-renderer rewrite
+   ([DEPENDENCY_CONTRACT.md](DEPENDENCY_CONTRACT.md)).
+5. **Evidence/workflow automation:** persistent machine-readable run
+   ledger (hashes, identity, config, cache fingerprint, counters,
+   verdicts, phase timings); automatic preflight of revisions, artifacts,
+   configs and env forwarding; batched experiments with controlled A/B
+   for attribution; duplicate counters consolidated and superseded
+   diagnostics retired after validated replacement; one authoritative
+   current-state document (this plan + CURRENT_STATE.md).
+6. **Subagent organization:** maximum productive concurrency without
+   model/provider restrictions; unique disjoint ownership per assignment;
+   immediate reassignment; offline work continues during serialized GPU
+   tests; one GPU workload at a time; desktop stability is a hard bound.
+
+**Acceptance:** measured incremental build/deploy improvement; stale
+deployment automatically prevented; ≥3 blocker classes with reusable
+isolated fixtures; activation-state logic independently tested; A2
+demonstrated by actual guest-dispatch replacement; A3/A4 reproducible,
+correctly attributed with matched controls; workflow and this plan
+updated and verified. The milestone is not complete on reports alone.
