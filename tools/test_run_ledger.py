@@ -222,6 +222,7 @@ class PreflightWarningsTest(unittest.TestCase):
             "KYTY_PIPELINE_CACHE_DIR": "/x",  # explicitly inherited (harness)
             "KYTY_SILENTLY_DROPPED": "1",  # neither -> WARNING
             "KYTY_REQUIRE_FRESH_DEPLOY": "1",  # harness-only inherited
+            "KYTY_LABEL_TRACE": "1",      # inherited: direct-getenv consumer
             "HOME": "/home/x",            # not KYTY_* -> ignored
             "OTHER_KYTY_LIKE": "1",       # not a KYTY_ prefix var -> ignored
         }
@@ -232,14 +233,25 @@ class PreflightWarningsTest(unittest.TestCase):
         self.assertIn("WARNING", warns[0])
         self.assertIn("may NOT reach the guest", warns[0])
 
+    def test_label_trace_in_default_inherited(self) -> None:
+        # 6829: KYTY_LABEL_TRACE reached the guest via direct getenv
+        # (49,399 trace lines) while preflight falsely warned. It is now
+        # in DEFAULT_INHERITED, so no warning even without the allowlist.
+        self.assertIn("KYTY_LABEL_TRACE", ledger_mod.DEFAULT_INHERITED)
+        warns = ledger_mod.preflight_warnings({"KYTY_LABEL_TRACE": "1"})
+        self.assertEqual(warns, [], warns)
+
     def test_preflight_env_cli(self) -> None:
         res = run_cli("run_ledger.py", "preflight-env",
                       "--allowlist", "KYTY_FORWARDED",
-                      env_extra={"KYTY_FORWARDED": "1", "KYTY_DROPPED_CLI": "1"})
+                      env_extra={"KYTY_FORWARDED": "1", "KYTY_DROPPED_CLI": "1",
+                                 "KYTY_LABEL_TRACE": "1"})
         # Outer CI env may contain other KYTY_* vars; ours must be present.
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("KYTY_DROPPED_CLI", res.stdout)
         self.assertNotIn("KYTY_FORWARDED is set", res.stdout)
+        # inherited by default (direct-getenv), so never warned.
+        self.assertNotIn("KYTY_LABEL_TRACE is set", res.stdout)
 
 
 if __name__ == "__main__":

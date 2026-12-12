@@ -208,10 +208,18 @@ void Summarize(uint64_t frame) {
 }
 
 Window SummarizeNow(uint64_t frame) {
-	auto& state = Get();
-	std::scoped_lock lock(state.mutex);
-	g_pending.store(0, std::memory_order_relaxed);
-	return Flush(state, NowNs(), frame);
+	// ACCEL-HARNESS: best-effort flush for abnormal-exit callers (device
+	// lost, renderer shutdown). The call sites are -fno-exceptions TUs, so
+	// the guard lives here (common/*.cpp is built with -fexceptions): a
+	// formatting/allocation failure must never change exit behaviour.
+	try {
+		auto& state = Get();
+		std::scoped_lock lock(state.mutex);
+		g_pending.store(0, std::memory_order_relaxed);
+		return Flush(state, NowNs(), frame);
+	} catch (...) {
+		return {};
+	}
 }
 
 }

@@ -61,6 +61,23 @@ else
     TARGETS="$TARGETS libs_fast"
 fi
 
+# kyty_gpu_bundle is a target only in the kyty_gpu sub-build
+# ($BUILD_TREE_GUEST/core/kyty/build.ninja). The root tree exposes the
+# ExternalProject phony `kyty_gpu`, whose build command runs
+# `cmake --build . --target kyty_gpu_bundle` in that sub-build
+# (core/kyty/cmake/KytyBackend.cmake). Naming kyty_gpu_bundle in the
+# root tree fails with "unknown target 'kyty_gpu_bundle'" -- dry-run
+# noise, and (through the old tee pipeline) a masked real failure.
+# Map it to the root name for both the dry-run count and the real build.
+ROOT_TARGETS=""
+for target in $TARGETS; do
+    if [ "$target" = "kyty_gpu_bundle" ]; then
+        ROOT_TARGETS="$ROOT_TARGETS kyty_gpu"
+    else
+        ROOT_TARGETS="$ROOT_TARGETS $target"
+    fi
+done
+
 game_active() {
     pgrep -f '/run/app[.]elf$' >/dev/null 2>&1
 }
@@ -95,11 +112,23 @@ count_edges() {
 DRY_LOG=$(mktemp "${TMPDIR:-/tmp/opencode}/build_fast-dry.XXXXXX.log")
 trap 'rm -f "$DRY_LOG"' EXIT
 
-echo "build_fast: targets: $TARGETS"
+echo "build_fast: targets: $TARGETS (root-tree names:$ROOT_TARGETS)"
 echo "build_fast: dry-run edge count (ninja -n) ..."
+# Dry-run in the root tree with ROOT_TARGETS only (see mapping above);
+# the kyty_gpu_bundle sub-build target is counted via the root `kyty_gpu`
+# phony that drives it. A dry-run failure is reported, not hidden: counts
+# are then a lower bound and the real build below fails loudly.
+dry_rc=0
 # shellcheck disable=SC2086
-"$NOBLE_RUN" sh -c "cd $BUILD_TREE_GUEST && ninja -n $TARGETS" >"$DRY_LOG" 2>&1 || true
+"$NOBLE_RUN" sh -c "cd $BUILD_TREE_GUEST && ninja -n $ROOT_TARGETS" >"$DRY_LOG" 2>&1 || dry_rc=$?
+if [ "$dry_rc" -ne 0 ]; then
+    echo "build_fast: WARNING: dry-run ninja -n exited $dry_rc; counts below are a lower bound" >&2
+fi
 echo "build_fast: dry-run: $(count_edges "$DRY_LOG")"
+if grep -q 'unknown target' "$DRY_LOG"; then
+    echo "build_fast: WARNING: dry-run log contains an unknown-target error:" >&2
+    grep 'unknown target' "$DRY_LOG" >&2 || true
+fi
 if grep -q 'Re-running CMake' "$DRY_LOG"; then
     echo "build_fast: note: dry-run stopped at the CMake regeneration edge;" >&2
     echo "build_fast: counts above are a lower bound until the tree is reconfigured by a real build." >&2
@@ -111,14 +140,25 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 BUILD_LOG=$(mktemp "${TMPDIR:-/tmp/opencode}/build_fast-build.XXXXXX.log")
-trap 'rm -f "$DRY_LOG" "$BUILD_LOG"' EXIT
+STEP_LOG=$(mktemp "${TMPDIR:-/tmp/opencode}/build_fast-step.XXXXXX.log")
+trap 'rm -f "$DRY_LOG" "$BUILD_LOG" "$STEP_LOG"' EXIT
 START=$(date +%s)
 echo "build_fast: building (parallel=$JOBS) ..."
 # One cmake --build per target: robust across generators and keeps the
 # progress denominator meaningful per target.
-for target in $TARGETS; do
+# NOTE: do not pipe through tee here. In POSIX sh a pipeline's exit
+# status is tee's, so a failed cmake step was masked and the script
+# exited 0. Capture the step's own status instead, then replay its log.
+for target in $ROOT_TARGETS; do
+    build_rc=0
     # shellcheck disable=SC2086
-    "$NOBLE_RUN" sh -c "cd $BUILD_TREE_GUEST && cmake --build . --target $target --parallel $JOBS" 2>&1 | tee -a "$BUILD_LOG"
+    "$NOBLE_RUN" sh -c "cd $BUILD_TREE_GUEST && cmake --build . --target $target --parallel $JOBS" >"$STEP_LOG" 2>&1 || build_rc=$?
+    cat "$STEP_LOG" >>"$BUILD_LOG"
+    cat "$STEP_LOG"
+    if [ "$build_rc" -ne 0 ]; then
+        echo "build_fast: ERROR: build step for target $target failed (exit $build_rc); full log in $BUILD_LOG" >&2
+        exit "$build_rc"
+    fi
 done
 END=$(date +%s)
 echo "build_fast: real build seconds=$((END - START))"

@@ -64,6 +64,13 @@ DEFAULT_INHERITED = (
     "KYTY_SHADER_CACHE_STAMP",        # always passed explicitly as --env
     "KYTY_PIPELINE_CACHE_ALLOW_GROWTH",  # always passed explicitly as --env
     "KYTY_GUARD_PIXEL_LOOPS",         # harness guard: non-empty aborts the bench
+    # Direct-getenv consumers in the guest reach this via the inherited
+    # environment (graphicsRun.cpp LabelTraceEnabled reads std::getenv).
+    # Run 6829 emitted 49,399 [kyty-label-trace] lines while preflight
+    # falsely warned it "may NOT reach the guest"; treating it as inherited
+    # (in addition to the explicit --env forwarding in run_bench_cache.sh
+    # FORWARD_ALLOWLIST) keeps preflight honest for the direct path.
+    "KYTY_LABEL_TRACE",
 )
 
 

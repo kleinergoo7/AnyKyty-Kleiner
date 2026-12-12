@@ -4,6 +4,7 @@
 #include "common/logging/log.h"
 #include "common/emulatorConfig.h"
 #include "common/hackNotice.h"
+#include "common/skipLog.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/scout.h"
 #include "graphics/host_gpu/renderer/cache/guestHostView.h"
@@ -180,6 +181,11 @@ bool RenderContext::ShutdownGpu(bool closing_process) {
 	m_pipeline_cache.FlushManifestRecording();
 	m_pipeline_cache.FlushDriverCache();
 	if (closing_process) m_pipeline_cache.Save();
+	// ACCEL-HARNESS: flush pending skip counters on renderer shutdown
+	// (clean exits otherwise lose up to one 10 s Summarize window;
+	// 6830 logged 4549 vs true 5372). Idempotent: an empty window
+	// prints nothing, so repeat shutdown calls are harmless.
+	(void)Common::SkipLog::SummarizeNow(FrameNumber());
 	return true;
 }
 

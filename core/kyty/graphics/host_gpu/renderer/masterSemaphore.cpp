@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/frameProfile.h"
+#include "common/skipLog.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/urgentWait.h"
 #include "graphics/host_gpu/renderer/vulkanResult.h"
@@ -28,6 +29,10 @@ namespace {
 // abort: every later submission on a lost context is invalid, and continuing
 // would either spin on waits that can never be signalled or corrupt state.
 [[noreturn]] void FailVulkanResult(const char* call, vk::Result result) {
+	// ACCEL-HARNESS: flush pending skip counters before this abnormal exit
+	// (SummarizeNow had no caller here; 6828 logged 33 skips vs true 530).
+	// Frame unknown on this path: 0 keeps totals ("since start ...") exact.
+	(void)Common::SkipLog::SummarizeNow(0);
 	const auto kind = VulkanResult::Classify(static_cast<int>(result));
 	if (VulkanResult::IsDeviceLost(kind)) {
 		EXIT("[kyty] GPU device lost: %s returned %s (%d). This is a driver/hardware fault "
