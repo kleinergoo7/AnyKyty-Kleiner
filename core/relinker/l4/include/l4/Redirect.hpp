@@ -14,6 +14,12 @@ namespace L4 {
 
 inline constexpr char RedirectEnv[] = "KYTY_L4_REDIRECT";
 
+// L4-RUNTIME5: KYTY_L4_TEST_IMPORT_ONLY=1 (read once by the planner) keeps the
+// import append/rename but plans a zero-length entry patch, so the entry is
+// left original. It isolates the import/PLT mechanics from the entry redirect
+// and the trampoline; it only has an effect while KYTY_L4_REDIRECT is on.
+inline constexpr char ImportOnlyEnv[] = "KYTY_L4_TEST_IMPORT_ONLY";
+
 struct RedirectEntry {
     std::string_view Name;
     std::uint64_t GuestVa;

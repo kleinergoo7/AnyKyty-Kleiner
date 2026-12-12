@@ -909,6 +909,15 @@ RelinkResult RelinkerPipeline::Relink() {
                     }
                     nidRefs.push_back(appended);
                     dynamicRefs.push_back(std::move(appended));
+                    // L4-RUNTIME5: KYTY_L4_TEST_IMPORT_ONLY plans a zero-length
+                    // entry patch. The import append above still happens, but
+                    // the entry is not rewritten, so there is nothing to
+                    // displace, no bytes to write and no trampoline payload to
+                    // publish.
+                    if (patch.Bytes.empty()) {
+                        ++applied;
+                        continue;
+                    }
                     l4Patches.push_back({fileOffset, patch.Bytes});
                     // L4-RUNTIME2: preserve the displaced entry bytes in the
                     // verified fill right after the function so the runtime can
@@ -984,7 +993,9 @@ RelinkResult RelinkerPipeline::Relink() {
                     dynamicRefs.push_back(std::move(readded));
                 }
 
-                l4Patches.push_back({fileOffset, patch.Bytes});
+                // L4-RUNTIME5: import-only mode plans a zero-length entry patch;
+                // the rename above is applied but no bytes are written.
+                if (!patch.Bytes.empty()) l4Patches.push_back({fileOffset, patch.Bytes});
                 ++applied;
             }
             // Applied, not planned: a patch refused above did not rename anything.

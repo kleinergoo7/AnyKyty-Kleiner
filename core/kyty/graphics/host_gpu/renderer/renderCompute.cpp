@@ -6767,7 +6767,14 @@ static IndirectThreadPass& ThreadPass(
 //            buffer_sources; ProducerRangesOf :1314 copies exactly these
 //            address/size pairs),
 //   REQUIRED (2) the guest args range (classic DispatchIndirect appends it at
-//            the snapshot; it is read for the grid dims),
+//            the snapshot; it is read for the grid dims). FB3C-P11: EXCLUDED
+//            when cpu_args -- the args words are host-read mirror data already
+//            freshness-checked at entry (no pending guest ops / GPU-dirty /
+//            GPU-modified, nonzero, DispatchGuard-bounded) and legitimately
+//            carry no proven GPU-write tick, so requiring GPU ticks there
+//            false-blocks. Every bound buffer range the shader reads stays
+//            REQUIRED: the shader still reads SRT/record buffers through BDA
+//            even when the args words are CPU-clean (6820 e7a01e45 wedge),
 //   EXCLUDED - DMA reach-estimate windows (ConsumerRangesOf :1648 dma_windows
 //            loop): a megabyte-scale reach, not a bound extent; no proven
 //            feed can ever cover it, so requiring it would permanently block
@@ -6803,7 +6810,8 @@ struct Fb3cRangeEvidence { // FB3C-P9
 static Fb3cRangeEvidence Fb3cCollectRangeEvidence( // FB3C-P9
     BufferCache& cache, const ShaderRecompiler::IR::CompiledShaderInfo& program,
     const PreparedBindings& bindings, std::span<const std::pair<uint64_t, uint64_t>> ranges,
-    bool include_uploads, uint64_t args_addr = 0, uint64_t args_size = 0) {
+    bool include_uploads, uint64_t args_addr = 0, uint64_t args_size = 0,
+    bool args_required = true) { // FB3C-P11: false for cpu_args (args excluded from required, still in total)
 	Fb3cRangeEvidence out; // FB3C-P9
 	out.total = static_cast<uint32_t>(ranges.size()); // FB3C-P9
 	std::vector<std::pair<uint64_t, uint64_t>> required; // FB3C-P9
@@ -6820,7 +6828,7 @@ static Fb3cRangeEvidence Fb3cCollectRangeEvidence( // FB3C-P9
 		const auto& source = bindings.buffer_sources[resource.descriptor_index]; // FB3C-P9
 		add_required(source.address, source.size); // FB3C-P9
 	} // FB3C-P9
-	add_required(args_addr, args_size); // FB3C-P9: class (2), classic indirect only
+	if (args_required) add_required(args_addr, args_size); // FB3C-P9: class (2), classic indirect only; FB3C-P11: cpu_args excludes the host-written args range
 	out.required = static_cast<uint32_t>(required.size()); // FB3C-P9
 	if (out.required == 0) { // FB3C-P9: no attributable read range -> pre-P9 breadth
 		for (const auto& [address, size]: ranges) { // FB3C-P9
@@ -9710,13 +9718,17 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		// max-over-ranges breadth with the all-range requirement over the
 		// ranges this dispatch reads (Fb3cCollectRangeEvidence); no
 		// args-specific SRT decode is added here.
-		// FB3C-P5 cpu_args: sampling is skipped when cpu_args (see gate):
-		// cpu_args args are host-read mirror words already freshness-checked
-		// at entry (no pending guest ops / GPU-dirty / GPU-modified over the
-		// args range, nonzero) and DispatchGuard-bounded at the clamp record,
-		// and CPU-written args legitimately carry no proven GPU-write tick --
-		// the tick arm has no valid evidence source there and would
-		// false-block. cpu_args keeps the classic dep gate byte-identical.
+		// FB3C-P5 cpu_args: the args range is excluded from the per-range
+		// EVIDENCE requirement (FB3C-P11), not from the gate. cpu_args args
+		// are host-read mirror words already freshness-checked at entry (no
+		// pending guest ops / GPU-dirty / GPU-modified over the args range,
+		// nonzero) and DispatchGuard-bounded at the clamp record, and
+		// CPU-written args legitimately carry no proven GPU-write tick --
+		// requiring ticks there would false-block. FB3C-P11: the gate stays
+		// ARMED for cpu_args and still requires evidence for every bound
+		// buffer range the shader reads (the 6820 e7a01e45 wedge: args were
+		// host-readable/clean, so the old `&& !cpu_args` predicate disarmed
+		// the WHOLE gate, yet the shader read unwritten SRT through BDA).
 		const bool     fb3c_freshness_armed = Fb3cFreshnessReleaseEnabled(); // FB3C-P5 (env shared with Threads)
 		std::vector<std::pair<uint64_t, uint64_t>> fb3c_consumer_ranges_snapshot { // FB3C-P5: non-const for the disarmed gate recompute (FB3C-P4 shape)
 		    consumer_ranges.begin(), consumer_ranges.end()}; // FB3C-P5
@@ -9725,6 +9737,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		bool           fb3c_registry_active = false; // FB3C-P5
 		bool           fb3c_gate_armed_snapshot = false; // FB3C-P8: env && (registry now || latch fresh); consumed at the gate
 		bool           fb3c_evidence_uploads_allowed = true; // FB3C-P8: query provenance (released log marker)
+		bool           fb3c_cpu_args_no_evidence = false; // FB3C-P11: cpu_args and no required read range left -> legacy pass
 		Fb3cRangeEvidence fb3c_range_evidence {}; // FB3C-P9: per-range audit over the gate span (all-range requirement)
 		// FB3C-P8: armed latch, same semantics as the FB3C-P6 threads
 		// latch (registry live within the freshness window arms the gate
@@ -9734,7 +9747,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		// two latches can only differ by an observation the other path
 		// made, which is a conservative (more arming) difference at worst.
 		static std::atomic<int64_t> fb3c_last_live_tick {-1}; // FB3C-P8: -1 = never sampled live (tick 0 stays distinguishable)
-		if (fb3c_freshness_armed && !cpu_args) { // FB3C-P5: GPU-read args only (cpu_args rationale above)
+		if (fb3c_freshness_armed) { // FB3C-P5; FB3C-P11: cpu_args no longer skips the snapshot (the gate stays armed, only the args range leaves the evidence requirement)
 			fb3c_registry_active = m_context.GetPipelineCache().HasLiveSkippedProducers(); // FB3C-P5; FB3C-P8: sampled before evidence
 			const auto fb3c_now_snapshot = m_context.GetCommandScheduler().CurrentTick(); // FB3C-P8
 			if (fb3c_registry_active) { // FB3C-P8: latch update on ANY classic-indirect snapshot sampling live
@@ -9759,8 +9772,25 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			// sources are excluded, see Fb3cCollectRangeEvidence.
 			fb3c_range_evidence = Fb3cCollectRangeEvidence( // FB3C-P9
 			    m_context.GetBufferCache(), program, *descriptor_stage, fb3c_consumer_ranges_snapshot, // FB3C-P9
-			    fb3c_evidence_uploads_allowed, args_addr, sizeof(vk::DispatchIndirectCommand)); // FB3C-P9
+			    fb3c_evidence_uploads_allowed, args_addr, sizeof(vk::DispatchIndirectCommand), // FB3C-P9
+			    !cpu_args); // FB3C-P11: cpu_args excludes the host-written args range from REQUIRED (bound read ranges stay required)
 			fb3c_writer_tick = fb3c_range_evidence.writer_tick; // FB3C-P9: min over required, 0 on any gap
+			if (cpu_args && fb3c_gate_armed_snapshot && fb3c_range_evidence.required == 0) { // FB3C-P11: only the args range existed
+				// FB3C-P11 edge case (a): nothing to prove besides the args words,
+				// which the cpu_args predicate already validated. Blocking would
+				// be a permanent false-block, so let the freshness arm pass
+				// (documented; the dep gate is unchanged). In the 6820/6824
+				// shape the shader reads SRT through bound buffers, so
+				// required > 0 in practice.
+				fb3c_cpu_args_no_evidence = true; // FB3C-P11
+				static std::atomic<uint64_t> fb3c_no_evidence_logged {0}; // FB3C-P11
+				if (fb3c_no_evidence_logged.fetch_add(1, std::memory_order_relaxed) == 0) { // FB3C-P11
+					LOGF("[fb3c-freshness] no-evidence-ranges shader=0x%016llx tick=%llu cpu_args=1 " // FB3C-P11
+					     "(no bound read ranges besides the host-written args range; freshness arm passes, dep gate unchanged)\n", // FB3C-P11
+					     static_cast<unsigned long long>(program.shader_hash), // FB3C-P11
+					     static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick())); // FB3C-P11
+				} // FB3C-P11
+			} // FB3C-P11
 		} // FB3C-P5
 		if (m_context.GetPipelineCache().SkippedProducerIntersects(consumer_ranges)) {
 			// DEFER3-FIX2 (MAJOR-2b): own-key invalidation immediately before
@@ -9881,10 +9911,12 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		// recording-identical, not execution-identical, and only the latter
 		// preserves legacy behavior.
 		// FB3C-P5 (FB3C-P4 MINOR-1 shape): fb3c_gate_armed is env-armed AND
-		// (registry-active at snapshot OR the FB3C-P8 armed latch is fresh)
-		// AND GPU-args (!cpu_args; rationale at the snapshot). When false
-		// (env0, registry inactive and latch stale at snapshot, or
-		// cpu_args) no freshness release/block can fire, so restore HEAD
+		// (registry-active at snapshot OR the FB3C-P8 armed latch is fresh).
+		// FB3C-P11: cpu_args no longer disarms -- its args range is excluded
+		// from the evidence requirement at the snapshot instead, so the gate
+		// still covers the bound buffer ranges the shader reads through BDA.
+		// When false (env0, registry inactive and latch stale at snapshot) no
+		// freshness release/block can fire, so restore HEAD
 		// behavior exactly: recompute the gate ranges HERE (ConsumerRangesOf
 		// with the args range appended, as HEAD) instead of using the
 		// snapshot for the dep test -- the bind/DMA preparation between
@@ -9894,7 +9926,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		// ConsumerRangesOf call can refresh the thread_local. When armed the
 		// snapshot is kept, so dep test + keys stay consistent with the ranges
 		// the tick evidence was computed over (FB3C-P3/P4 behavior).
-		const bool fb3c_gate_armed = fb3c_freshness_armed && fb3c_gate_armed_snapshot && !cpu_args; // FB3C-P5; FB3C-P8: registry-now OR latch-fresh (cpu_args stays disarmed)
+		const bool fb3c_gate_armed = fb3c_freshness_armed && fb3c_gate_armed_snapshot; // FB3C-P8: registry-now OR latch-fresh; FB3C-P11: cpu_args included
 		if (!fb3c_gate_armed) { // FB3C-P5: legacy mode -> gate-time recompute (HEAD)
 			const auto fb3c_recomputed_ranges = ConsumerRangesOf(m_context, input_info.stage, *descriptor_stage, args_addr,
 			                                                     sizeof(vk::DispatchIndirectCommand)); // FB3C-P5
@@ -9921,8 +9953,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		if (fb3c_gate_armed) { // FB3C-P5
 			if (!dep_blocked_indirect) { // FB3C-P5: tick-evidence arm (proven domain)
 				const auto fb3c_now = m_context.GetCommandScheduler().CurrentTick(); // FB3C-P5
-				fb3c_tick_evidence = fb3c_writer_tick != 0 && fb3c_writer_tick <= fb3c_now && // FB3C-P5
-				                     fb3c_now - fb3c_writer_tick <= Fb3cFreshnessWindowTicks(); // FB3C-P5
+				fb3c_tick_evidence = fb3c_cpu_args_no_evidence || // FB3C-P11: no required read range -> legacy pass (logged once)
+				                     (fb3c_writer_tick != 0 && fb3c_writer_tick <= fb3c_now && // FB3C-P5
+				                      fb3c_now - fb3c_writer_tick <= Fb3cFreshnessWindowTicks()); // FB3C-P5
 				fb3c_freshness_blocked = !fb3c_tick_evidence; // FB3C-P5
 			} else { // FB3C-P5: confirmed arm -- dep-blocked but all other keys confirmed
 				const auto fb3c_keys = m_context.GetPipelineCache().SkippedProducerKeysIntersecting( // FB3C-P5

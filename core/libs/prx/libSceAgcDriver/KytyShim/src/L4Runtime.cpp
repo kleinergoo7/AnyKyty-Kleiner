@@ -1,6 +1,7 @@
 // L4-RUNTIME
 // L4-RUNTIME2
 // L4-RUNTIME3
+// L4-RUNTIME5
 //
 // Runtime wiring for the L4 static redirect of the descriptor packer
 // (guest VA 0x175FE50). The relinker renames one unused guest import to
@@ -28,6 +29,7 @@
 #include <mutex>
 #include <span>
 #include <stdexcept>
+#include <string>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -123,6 +125,18 @@ std::uint64_t ReadField(const std::uint64_t address, const std::size_t bytes) {
     return value;
 }
 
+// L4-RUNTIME5: hex dump for the trampoline audit line.
+std::string HexBytes(const std::span<const std::uint8_t> bytes) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string text;
+    text.reserve(bytes.size() * 2);
+    for (const std::uint8_t byte : bytes) {
+        text.push_back(digits[(byte >> 4u) & 0xFu]);
+        text.push_back(digits[byte & 0xFu]);
+    }
+    return text;
+}
+
 // L4-RUNTIME2: build an executable fallback stub. It replays the displaced
 // entry bytes and jumps to the first untouched guest instruction. The jump
 // back is absolute (indirect through a literal) because the stub lives in a
@@ -168,7 +182,21 @@ std::uint64_t DiscoverFallbackTrampoline() {
     if (count != DisplacedEntryBytes) return 0;
     std::uint8_t displaced[8]{};
     std::memcpy(displaced, payload.data() + 2, count);
-    return BuildFallbackTrampoline(DescriptorPackerAddress, displaced, count);
+    const std::uint64_t trampoline = BuildFallbackTrampoline(DescriptorPackerAddress, displaced, count);
+    // L4-RUNTIME5: audit the generated stub once. payload is the preserved
+    // 'L',<length>,<displaced bytes>; resume is the first untouched guest
+    // instruction; page is the executable stub itself (displaced bytes, the
+    // absolute jump and the resume literal).
+    const std::uint64_t resume = DescriptorPackerAddress + count;
+    if (trampoline != 0) {
+        const auto page = std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(trampoline), 16);
+        std::fprintf(stderr, "[kyty-l4] trampoline resume=0x%llx payload=%s page=%s\n",
+                     static_cast<unsigned long long>(resume),
+                     HexBytes(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(payload.data()), payload.size())).c_str(),
+                     HexBytes(page).c_str());
+        std::fflush(stderr);
+    }
+    return trampoline;
 }
 
 // Throttled observability: the first four calls and then every 256th, so a
@@ -216,7 +244,23 @@ void Observe(const std::uint64_t output, const std::uint64_t descriptor, const s
 extern "C" void KytyL4EnsureDependencies() __attribute__((visibility("hidden")));
 
 extern "C" void KytyL4EnsureDependencies() {
+    // L4-RUNTIME5: the probe needs the entry VA in every mode, including
+    // force-fallback (where the dependency struct stays zeroed).
+    L4::SetRedirectedEntryAddress(DescriptorPackerAddress);
     std::call_once(gInstall, [] {
+        // L4-RUNTIME5: force-fallback A/B. Skip ALL dependency install work:
+        // no type-table read, no adapters, no InstallGuestAbiDependencies, so
+        // the dependency struct stays zeroed and the native packer cannot run.
+        // The trampoline is still discovered and published, because the forced
+        // fallback needs a valid jump target; it is not a dependency.
+        if (L4::ForceFallbackEnabled()) {
+            const std::uint64_t fallback = DiscoverFallbackTrampoline();
+            L4::SetFallbackTrampoline(fallback);
+            std::fprintf(stderr, "[kyty-l4] force fallback: dependencies skipped trampoline=0x%llx\n",
+                         static_cast<unsigned long long>(fallback));
+            std::fflush(stderr);
+            return;
+        }
         // Publish the fallback first: even when the table read below throws,
         // the entry can replay the original guest code instead of returning a
         // sentinel its callers ignore.

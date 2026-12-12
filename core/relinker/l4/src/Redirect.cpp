@@ -1,10 +1,12 @@
 // L4-BOOT
 // L4-BOOT2
+// L4-RUNTIME5
 #include <l4/Redirect.hpp>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -25,6 +27,18 @@ const std::vector<RedirectEntry> kEntries{
     {"default_noop_callback", 0x12D0u, 1u, "KytyL4DefaultNoopCallback", "", false},
     {"descriptor_packer", 0x135FE50u, 424u, "KytyL4DescriptorPacker", "libSceAgcDriver.prx", true},
 };
+
+// L4-RUNTIME5: KYTY_L4_TEST_IMPORT_ONLY=1 keeps the rename/import append but
+// plans a zero-length entry patch, so the entry stays original while the
+// import mechanics (new JUMP_SLOT, PLT growth, GOT relocation) are exercised.
+// It is the Run C control when the forced-fallback run still terminates.
+bool ImportOnlyEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv(ImportOnlyEnv);
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
 
 std::atomic<std::uint64_t> gNativeEngineFunctionsExecuted{0};
 std::atomic<std::uint64_t> gStaticallyRedirectedCalls{0};
@@ -188,6 +202,8 @@ RedirectPlan PlanRedirects(
                 plan.Diagnostics.push_back(std::string("L4 ") + std::string(entry.Name) + ": " + error.what());
                 continue;
             }
+            const bool importOnly = ImportOnlyEnabled();
+            if (importOnly) bytes.clear();
             const auto importIndex = imports.size();
             if (!usedImports.insert(importIndex).second) {
                 plan.Diagnostics.push_back(std::string("L4 ") + std::string(entry.Name) + ": new import slot is already used by another redirect");
@@ -196,7 +212,8 @@ RedirectPlan PlanRedirects(
             plan.Renames.push_back({importIndex, {}, std::string(entry.NativeSymbol), nativeLibrary, true});
             std::ostringstream description;
             description << "L4 " << entry.Name << ": 0x" << std::hex << entry.GuestVa
-                        << " -> NEW GOT 0x" << newImport.GotAddress << " (" << entry.NativeSymbol << ")";
+                        << " -> NEW GOT 0x" << newImport.GotAddress << " (" << entry.NativeSymbol << ")"
+                        << (importOnly ? " [import-only: entry not patched]" : "");
             plan.Patches.push_back({entry.GuestVa, newImport.GotAddress, std::move(bytes), description.str(), importIndex});
             continue;
         }
@@ -223,6 +240,8 @@ RedirectPlan PlanRedirects(
             plan.Diagnostics.push_back(std::string("L4 ") + std::string(entry.Name) + ": " + error.what());
             continue;
         }
+        const bool importOnly = ImportOnlyEnabled();
+        if (importOnly) bytes.clear();
         const auto importIndex = static_cast<std::size_t>(import - imports.begin());
         if (!usedImports.insert(importIndex).second) {
             plan.Diagnostics.push_back(std::string("L4 ") + std::string(entry.Name) + ": import " + wantedImport + " is already used by another redirect");
@@ -231,7 +250,8 @@ RedirectPlan PlanRedirects(
         plan.Renames.push_back({importIndex, import->Nid, std::string(entry.NativeSymbol), nativeLibrary});
         std::ostringstream description;
         description << "L4 " << entry.Name << ": 0x" << std::hex << entry.GuestVa
-                    << " -> GOT 0x" << import->GotAddress << " (" << entry.NativeSymbol << ")";
+                    << " -> GOT 0x" << import->GotAddress << " (" << entry.NativeSymbol << ")"
+                    << (importOnly ? " [import-only: entry not patched]" : "");
         plan.Patches.push_back({entry.GuestVa, import->GotAddress, std::move(bytes), description.str(), importIndex});
     }
     // Planned counts. The pipeline adds only the patches it actually applied,

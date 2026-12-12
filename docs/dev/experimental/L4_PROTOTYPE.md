@@ -1,4 +1,4 @@
-# L4-BOOT / L4-BOOT2 / L4-RUNTIME / L4-RUNTIME2 / L4-RUNTIME3 — relink-time redirection of one small engine function
+# L4-BOOT / L4-BOOT2 / L4-RUNTIME / L4-RUNTIME2 / L4-RUNTIME3 / L4-RUNTIME4 / L4-RUNTIME5 — relink-time redirection of one small engine function
 
 **Status:** experimental prototype, design + standalone-tested code, wired
 into the relinker behind the env gate, and runtime-wired into
@@ -7,17 +7,26 @@ fixes the runtime guest-memory access, corrects the redirect VA to the
 relinker's input address space, and adds a fallback trampoline for a native
 entry that cannot run. L4-RUNTIME3 falls back on every native error, restores
 the complete volatile register state before the replay, and adds descriptor
-probe mode. No emulator build, no GPU run, no game run in this workstream;
-the build and the game run belong to the main session.
-**Branch:** `experimental/engine-native-backend` (HEAD `b110760f4c`, wave-21,
-when L4-RUNTIME3 was written)
+probe mode. L4-RUNTIME4 adds the caller/stack context probe. L4-RUNTIME5 adds
+the force-fallback A/B switch, the trampoline payload audit log, the
+import-only control and the entry/continuation bytes in the probe. No
+emulator build, no GPU run, no game run in this workstream; the build and the
+game run belong to the main session.
+**Branch:** `experimental/engine-native-backend` (HEAD `02b1f30016`, wave-23,
+when L4-RUNTIME5 was written)
 **Markers:** `// L4-BOOT` for the original prototype, `// L4-BOOT2` for the
 review fixes (real pipeline data, atomic apply, guest-ABI entry, packer and
 overlap fixes), `// L4-RUNTIME` for the host-module wiring, `// L4-RUNTIME2`
 for the guest-memory accessor, redirect-VA and fallback-trampoline fixes,
-`// L4-RUNTIME3` for the ABI-state-preserving fallback and descriptor probe.
+`// L4-RUNTIME3` for the ABI-state-preserving fallback and descriptor probe,
+`// L4-RUNTIME4` for the entry-context probe, `// L4-RUNTIME5` for the A/B
+isolation switches and trampoline audit.
 **Env gate:** `KYTY_L4_REDIRECT`, default unset = fully OFF.
 **Probe:** `KYTY_L4_PROBE_DESC=1`, default unset = no probe.
+**A/B controls (L4-RUNTIME5):** `KYTY_L4_FORCE_FALLBACK=1` forces the guest
+trampoline and skips dependency install; `KYTY_L4_TEST_IMPORT_ONLY=1` keeps
+the import append/rename but plans a zero-length entry patch. Both default
+unset = normal behaviour.
 
 L4-BOOT2 changes `core/relinker/relinker/src/pipeline/RelinkerPipeline.cpp`
 (the hook region) and `core/relinker/CMakeLists.txt`; L4-RUNTIME additionally
@@ -1082,6 +1091,110 @@ descriptor)` signature does not fit it.
 
 No emulator build and no GPU/game run was performed for this section; the only
 build is the standalone L4 test TU (which passes).
+
+---
+
+### 3.10 L4-RUNTIME5: force-fallback A/B and trampoline payload verification
+
+**Run 0x70726f6823 evidence** (wave 23) narrowed the first in-game call to a
+static-init list walker: the call is an indirect `call rax` at `0x400062` in
+`app.elf`, the list root is `0xEBC54E0`, `RSI=0x41AA930` (the TLS/static-init
+registry initializer of §3.9, not a descriptor) and `RDI=0xEBC3288`. The
+native result is `0x8A6C0010`, so the entry falls back, the trampoline replays
+the displaced entry bytes and the game then terminates with
+`sceAgcDcbSetFlip: invalid command buffer cursors` (L4-unique: baseline runs
+do not terminate there). The trampoline math is verified: `resume = entry + 6
+= 0x175FE56`.
+
+Three mechanisms are still mixed in that outcome and must be separated:
+
+* (a) native implementation/dependency side effects (the packer ran, the
+  dependency install read the type tables and installed adapters),
+* (b) trampoline execution (the guest replay through the generated stub),
+* (c) the mere redirect/import append (entry patch, new `JUMP_SLOT`, PLT
+  growth, GOT relocation).
+
+#### Force fallback (`KYTY_L4_FORCE_FALLBACK=1`)
+
+Read once (`L4::ForceFallbackEnabled`). When set:
+
+* `KytyL4EnsureDependencies` skips every dependency step: no type-table read,
+  no guest-memory adapters, no `InstallGuestAbiDependencies`; the dependency
+  struct stays zeroed (`gReady == false`) and the native packer cannot run.
+  The trampoline is still discovered and published, because the forced
+  fallback needs a valid jump target; it is not a dependency.
+* `KytyL4DescriptorPackerImpl` runs the probe (if enabled) and then returns
+  `{DescriptorErrorUnavailable, fallback=1}` immediately, without reading a
+  descriptor field or packing. If no trampoline could be published the
+  fallback flag is 0, so the entry keeps the fail-closed sentinel instead of
+  jumping to null.
+* The naked entry is unchanged: it restores the full entry state and jumps to
+  the trampoline exactly as on a native error.
+
+#### Trampoline audit log
+
+At discovery the runtime prints once:
+
+```
+[kyty-l4] trampoline resume=0x175fe56 payload=4c06<displaced> page=<first 16 bytes>
+```
+
+`payload` is the preserved `'L',<length>,<6 displaced bytes>` the relinker
+wrote after the function, `resume` is `entry + 6`, and `page` is the
+executable stub itself (displaced bytes, `ff 25 00 00 00 00`, then the
+absolute resume literal). This proves the generated stub contents at runtime
+rather than by relinker-side reasoning only.
+
+#### Entry/continuation bytes in the probe
+
+`KYTY_L4_PROBE_DESC=1` now appends `entry6=<hex> cont6=<hex>`: the six bytes
+at the redirected entry (expected `ff 25 ...`, the applied GOT jump) and the
+six bytes at entry+6 (the first untouched guest instruction, the trampoline
+resume target). The entry VA is published by the host module through
+`SetRedirectedEntryAddress`; the probe reads it directly when no dependency
+is installed, so the fields are present in force-fallback runs too. `unset`
+means the host module did not publish the address.
+
+#### Import-only control (`KYTY_L4_TEST_IMPORT_ONLY=1`)
+
+The planner still appends the new `JUMP_SLOT` and renames it
+(`AppendsImport`), but plans a zero-length entry patch (the description says
+`[import-only: entry not patched]`). The pipeline applies the rename, grows
+the PLT and writes no entry bytes; the redirect is still counted
+(`applied=1`). With the entry unpatched the native function is never called,
+so this run isolates (c). It requires `KYTY_L4_REDIRECT` to be on (the import
+only exists in a redirect plan).
+
+#### A/B/C decision matrix
+
+| Run | Env | Isolates | Predicted signature | Interpretation |
+|---|---|---|---|---|
+| A | `KYTY_L4_FORCE_FALLBACK=1 KYTY_L4_PROBE_DESC=1` | (b)+(c), no (a) | `[kyty-l4] force fallback: dependencies skipped trampoline=0x...`, `trampoline resume=0x175fe56 ...`, `entry6=ff25... cont6=...`, no `native descriptor packer executed`, no `dependencies installed`, then fallback replay | terminate persists -> trampoline mechanics or import append cause it; clean -> native impl/deps side effects cause it |
+| B | normal redirect (`KYTY_L4_REDIRECT=descriptor_packer`, probe on) | (a)+(b)+(c) | `dependencies installed`, `native descriptor packer executed ... result=0x8a6c0010`, `fallback reason=0x8a6c0010`, same replay | reproduces the L4-unique terminate; compare with A |
+| C | `KYTY_L4_REDIRECT=descriptor_packer KYTY_L4_TEST_IMPORT_ONLY=1` (only if A terminates) | (c) alone | `L4 appended import: ...`, `L4 redirect: applied=1/1`, `[import-only: entry not patched]`, no native entry call, no probe entry line | terminate persists -> import append/PLT growth alone is the cause; clean -> the trampoline replay is the cause |
+
+If A is clean, (a) is the cause and B is only the confirmation run. If A
+terminates, C separates the trampoline from the import append. If C is clean
+as well, the remaining suspect is the trampoline replay path (register state
+or the resumed instruction), not the import.
+
+#### Risks
+
+* Force fallback still publishes the trampoline, so it does not test the
+  "no trampoline" fail-closed path; that path stays covered by the sentinel
+  rule in §3.5.
+* The probe's direct read of the entry is safe because the entry is executing;
+  it is not a general-purpose unchecked read.
+* Import-only leaves the appended GOT slot and PLT entry in the image even
+  though the entry is not patched. That is the point of the control, but the
+  run is not a baseline-equivalent image; compare it only with the redirected
+  run.
+* A terminate in A can still be a downstream state effect of a *different*
+  earlier call than the first one; the probe throttle and the fallback lines
+  must be read together.
+
+No emulator build and no GPU/game run was performed for this section; the
+standalone L4 test TU is the only build.
 
 ---
 

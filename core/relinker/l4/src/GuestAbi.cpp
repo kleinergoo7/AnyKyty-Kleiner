@@ -3,6 +3,7 @@
 // L4-RUNTIME2
 // L4-RUNTIME3
 // L4-RUNTIME4
+// L4-RUNTIME5
 #include <l4/GuestAbi.hpp>
 #include <array>
 #include <atomic>
@@ -45,6 +46,11 @@ void DirectWrite(const std::uint64_t address, const std::span<const std::byte> s
 // unreadable instead of disturbing the guest call.
 std::atomic<std::uint64_t> gProbeCount{0};
 
+// L4-RUNTIME5: the redirected entry VA, published by the host module. Read by
+// the probe only; never used to gate work. Atomic because guest threads may
+// probe concurrently.
+std::atomic<std::uint64_t> gRedirectedEntryAddress{0};
+
 bool ProbeEnabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("KYTY_L4_PROBE_DESC");
@@ -65,6 +71,24 @@ bool ProbeRead(const std::uint64_t address, const std::span<std::byte> destinati
     } catch (...) {
         return false;
     }
+}
+
+// L4-RUNTIME5: read the entry bytes even when no dependencies are installed
+// (force-fallback mode leaves the dependency struct zeroed). The entry is
+// executable by definition, so a direct mapped read is safe there; other
+// probed addresses keep using the dependency read above.
+bool ProbeReadEntry(const std::uint64_t address, const std::span<std::byte> destination) {
+    if (address == 0) return false;
+    if (gReady.load(std::memory_order_acquire) && gDependencies.Memory.Read != nullptr) {
+        try {
+            gDependencies.Memory.Read(address, destination);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+    std::memcpy(destination.data(), reinterpret_cast<const void*>(address), destination.size());
+    return true;
 }
 
 // L4-RUNTIME4: entry context captured by the naked entry before the C++ call.
@@ -122,9 +146,19 @@ void ProbeEntry(const std::uint64_t output, const std::uint64_t descriptor, cons
     // line stays short; a mismatch would mean the probe is not seeing the
     // original argument.
     const std::uint64_t savedRsi = context != nullptr ? context->Rsi : descriptor;
+    // L4-RUNTIME5: prove the patch/content state at call time: the six bytes at
+    // the entry (the applied GOT jump, expected ff 25 ..) and the six bytes at
+    // entry+6 (the trampoline resume target, i.e. the first untouched guest
+    // instruction). Both are read even in force-fallback mode, where no
+    // dependency is installed.
+    const std::uint64_t entryAddress = RedirectedEntryAddress();
+    std::array<std::byte, 6> entryBytes{};
+    std::array<std::byte, 6> continuationBytes{};
+    const bool entryOk = ProbeReadEntry(entryAddress, entryBytes);
+    const bool continuationOk = ProbeReadEntry(entryAddress != 0 ? entryAddress + 6 : 0, continuationBytes);
     std::fprintf(stderr,
                  "[kyty-l4-probe] n=%llu entry out=0x%llx desc=0x%llx rax=0x%llx ret=0x%llx ret_off=%s "
-                 "stack=[0x%llx,0x%llx,0x%llx,0x%llx]%s desc28=%s out16_before=%s\n",
+                 "stack=[0x%llx,0x%llx,0x%llx,0x%llx]%s desc28=%s out16_before=%s entry6=%s cont6=%s\n",
                  static_cast<unsigned long long>(n),
                  static_cast<unsigned long long>(output),
                  static_cast<unsigned long long>(descriptor),
@@ -136,7 +170,9 @@ void ProbeEntry(const std::uint64_t output, const std::uint64_t descriptor, cons
                  context != nullptr ? static_cast<unsigned long long>(context->Stack[3]) : 0ull,
                  savedRsi == descriptor ? "" : " desc_saved_mismatch",
                  rawOk ? HexBytes(raw).c_str() : "(unreadable)",
-                 outOk ? HexBytes(outBefore).c_str() : "(unreadable)");
+                 outOk ? HexBytes(outBefore).c_str() : "(unreadable)",
+                 entryAddress == 0 ? "unset" : (entryOk ? HexBytes(entryBytes).c_str() : "(unreadable)"),
+                 entryAddress == 0 ? "unset" : (continuationOk ? HexBytes(continuationBytes).c_str() : "(unreadable)"));
     std::fflush(stderr);
 }
 
@@ -184,6 +220,27 @@ std::uint64_t FallbackTrampoline() {
     return KytyL4FallbackTrampoline;
 }
 
+// L4-RUNTIME5: entry address for the probe (see GuestAbi.hpp).
+void SetRedirectedEntryAddress(const std::uint64_t address) {
+    gRedirectedEntryAddress.store(address, std::memory_order_relaxed);
+}
+
+std::uint64_t RedirectedEntryAddress() {
+    return gRedirectedEntryAddress.load(std::memory_order_relaxed);
+}
+
+// L4-RUNTIME5: read once. In force-fallback mode the implementation always
+// returns the fallback result, and KytyL4EnsureDependencies skips every
+// dependency/table step, so an A/B run can attribute the outcome to trampoline
+// execution (plus the appended import) instead of the native packer.
+bool ForceFallbackEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("KYTY_L4_FORCE_FALLBACK");
+        return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
 // Installed by the host module's L4 runtime source. The entry calls it once
 // when no dependencies are installed yet, so the guest type table is
 // snapshotted at the first redirected call (guest memory is certainly live
@@ -229,6 +286,14 @@ KytyL4DescriptorPackerImpl(const std::uint64_t output, const std::uint64_t descr
 #endif
         if (probe != 0) {
             try { ProbeEntry(output, descriptor, probe, context); } catch (...) {}
+        }
+        // L4-RUNTIME5: force-fallback A/B. No packing, no table interpretation:
+        // the entry takes the trampoline exactly like a native error would. The
+        // trampoline must exist (the host module publishes it before returning
+        // here); without one, requesting the fallback would jump to null, so
+        // the entry keeps the fail-closed sentinel instead.
+        if (ForceFallbackEnabled()) {
+            return {DescriptorErrorUnavailable, KytyL4FallbackTrampoline != 0 ? 1u : 0u};
         }
         if (gReady.load(std::memory_order_acquire) && gDependencies.Types != nullptr) {
             DescriptorFields fields{};

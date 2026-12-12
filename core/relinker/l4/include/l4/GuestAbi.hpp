@@ -2,6 +2,7 @@
 // L4-RUNTIME2
 // L4-RUNTIME3
 // L4-RUNTIME4
+// L4-RUNTIME5
 #ifndef L4_GUESTABI_HPP
 #define L4_GUESTABI_HPP
 
@@ -39,6 +40,13 @@ namespace L4 {
 // (see the caller table in docs/dev/experimental/L4_PROTOTYPE.md) and shows
 // whether RSI is a real descriptor pointer or, as in the first in-game call, a
 // code address.
+//
+// L4-RUNTIME5: the probe also reads the redirected entry itself: `entry6` is
+// the six bytes at the entry (the applied patch, expected `ff 25 ...`) and
+// `cont6` the six bytes at entry+6 (the first untouched guest instruction,
+// i.e. the trampoline resume target). The entry address is published by the
+// host module through SetRedirectedEntryAddress; with no address the fields
+// print `unset`.
 extern "C" std::uint64_t KytyL4DescriptorPacker(std::uint64_t output, std::uint64_t descriptor);
 
 // Guest memory access used by the entry. The default performs a direct copy,
@@ -93,6 +101,18 @@ GuestAbiDependencies CurrentGuestAbiDependencies();
 // behaviour.
 void SetFallbackTrampoline(std::uint64_t address);
 std::uint64_t FallbackTrampoline();
+
+// L4-RUNTIME5: the redirected guest entry VA (runtime space), published by the
+// host module so the probe can dump the applied patch and the continuation.
+// Zero means "not published"; the probe prints `unset` and reads nothing.
+void SetRedirectedEntryAddress(std::uint64_t address);
+std::uint64_t RedirectedEntryAddress();
+
+// L4-RUNTIME5: KYTY_L4_FORCE_FALLBACK=1 makes the native implementation take
+// the guest trampoline unconditionally, so an A/B run can isolate trampoline
+// execution and the appended import from the native packer and its dependency
+// install. Read once; cached for the process lifetime.
+bool ForceFallbackEnabled();
 
 }
 
