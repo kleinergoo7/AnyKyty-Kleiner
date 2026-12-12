@@ -2802,8 +2802,39 @@ NativeBackend::PrefixScanSiteOutcome NativeBackend::TryPrefixScanAtDispatchSite(
 	static std::atomic<uint64_t>            prestatus_gate_blocked {0};  // PRESTATUS-GATE
 	static std::atomic<uint64_t>            prestatus_gate_logged {0};   // PRESTATUS-GATE
 	const uint64_t dispatch_index    = scan_seen.fetch_add(1, std::memory_order_relaxed);
-	const bool     sampled_shadow    = PrefixScanShadowEnabled() && (dispatch_index % NativeBackend::PrefixScanSampleStride() == 0); // AM2-SAMPLE: stride env, default 64
-	const bool     replace_candidate = PrefixScanReplaceEnabled() && !sampled_shadow;
+	const bool     sampled_by_stride = PrefixScanShadowEnabled() && (dispatch_index % NativeBackend::PrefixScanSampleStride() == 0); // AM2-SAMPLE: stride env, default 64
+	// PREFIX-ACT3: decouple the replace arm from stride sampling once the
+	// validated evidence gate is ALREADY open at entry. Before this, a
+	// sampled dispatch could never be a replace candidate (stride 1 made
+	// EVERY dispatch sampled -> replacement never fired: 6818 validated=9
+	// replaced=0), and at stride>1 the remaining unsampled dispatches died
+	// before enough validated samples accrued (6819/6820/6827 validated
+	// 0-2). This reads exactly the atomics the replace arm's evidence gate
+	// reads (validated >= 8, validated_mismatch == 0); the arm re-checks
+	// them AND the per-shape prestatus gate itself, so this is only a
+	// ROUTING hint, never a substitute for those checks (a failed check in
+	// the arm still falls back to Guest). kPrefixGateValidatedMin mirrors
+	// kValidatedEvidenceSamples in the replace arm below (8).
+	// Strict mode never opens this (evidence_mode_validated only), so
+	// strict behaviour stays byte-identical.
+	static constexpr uint64_t kPrefixGateValidatedMin = 8; // PREFIX-ACT3
+	const bool prefix_gate_open_at_entry = // PREFIX-ACT3
+	    PrefixScanReplaceEnabled() && evidence_mode_validated && // PREFIX-ACT3
+	    scan_validated.load(std::memory_order_acquire) >= kPrefixGateValidatedMin && // PREFIX-ACT3
+	    scan_validated_mismatch.load(std::memory_order_acquire) == 0; // PREFIX-ACT3
+	if (sampled_by_stride && prefix_gate_open_at_entry) { // PREFIX-ACT3: this dispatch would have been a shadow sample; route it to replace instead (throttled log)
+		static std::atomic<uint64_t> gate_open_routed {0}; // PREFIX-ACT3
+		const uint64_t n_routed = gate_open_routed.fetch_add(1, std::memory_order_relaxed) + 1; // PREFIX-ACT3
+		if (n_routed <= 8 || n_routed % 64 == 0) { // PREFIX-ACT3
+			LOGF("[prefixscan] gate-open route=replace n=%llu validated=%llu validated_mismatch=%llu tick=%llu\n", // PREFIX-ACT3
+			     static_cast<unsigned long long>(n_routed), // PREFIX-ACT3
+			     static_cast<unsigned long long>(scan_validated.load(std::memory_order_relaxed)), // PREFIX-ACT3
+			     static_cast<unsigned long long>(scan_validated_mismatch.load(std::memory_order_relaxed)), // PREFIX-ACT3
+			     static_cast<unsigned long long>(scheduler.CurrentTick())); // PREFIX-ACT3
+		} // PREFIX-ACT3
+	} // PREFIX-ACT3
+	const bool sampled_shadow    = sampled_by_stride && !prefix_gate_open_at_entry; // PREFIX-ACT3: gate-open dispatches go to replace, not shadow
+	const bool replace_candidate = PrefixScanReplaceEnabled() && (!sampled_shadow || prefix_gate_open_at_entry); // PREFIX-ACT3: mutually exclusive -- replace wins when the gate is open
 	if (!sampled_shadow && !replace_candidate) {
 		return PrefixScanSiteOutcome::Guest;
 	}
@@ -9775,13 +9806,15 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			    fb3c_evidence_uploads_allowed, args_addr, sizeof(vk::DispatchIndirectCommand), // FB3C-P9
 			    !cpu_args); // FB3C-P11: cpu_args excludes the host-written args range from REQUIRED (bound read ranges stay required)
 			fb3c_writer_tick = fb3c_range_evidence.writer_tick; // FB3C-P9: min over required, 0 on any gap
-			if (cpu_args && fb3c_gate_armed_snapshot && fb3c_range_evidence.required == 0) { // FB3C-P11: only the args range existed
+			if (cpu_args && fb3c_gate_armed_snapshot && fb3c_range_evidence.required == 0 && // FB3C-P11: only the args range existed
+			    fb3c_range_evidence.total == 1) { // FB3C-P11-REVIEW MAJOR: required==0 is NOT 'args-only' -- write-only bound / DMA / extended ranges can remain in the snapshot and be read via BDA; pass only when the snapshot is literally just the args range
 				// FB3C-P11 edge case (a): nothing to prove besides the args words,
 				// which the cpu_args predicate already validated. Blocking would
 				// be a permanent false-block, so let the freshness arm pass
 				// (documented; the dep gate is unchanged). In the 6820/6824
 				// shape the shader reads SRT through bound buffers, so
-				// required > 0 in practice.
+				// required > 0 in practice. When total > 1 the P9 breadth
+				// fallback governs instead (may block; env0 escape).
 				fb3c_cpu_args_no_evidence = true; // FB3C-P11
 				static std::atomic<uint64_t> fb3c_no_evidence_logged {0}; // FB3C-P11
 				if (fb3c_no_evidence_logged.fetch_add(1, std::memory_order_relaxed) == 0) { // FB3C-P11
