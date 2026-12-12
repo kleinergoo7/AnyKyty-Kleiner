@@ -1,19 +1,23 @@
-# L4-BOOT / L4-BOOT2 / L4-RUNTIME / L4-RUNTIME2 — relink-time redirection of one small engine function
+# L4-BOOT / L4-BOOT2 / L4-RUNTIME / L4-RUNTIME2 / L4-RUNTIME3 — relink-time redirection of one small engine function
 
 **Status:** experimental prototype, design + standalone-tested code, wired
 into the relinker behind the env gate, and runtime-wired into
 `libSceAgcDriver` (export, dependency install, observability). L4-RUNTIME2
 fixes the runtime guest-memory access, corrects the redirect VA to the
 relinker's input address space, and adds a fallback trampoline for a native
-entry that cannot run. No emulator build, no GPU run, no game run in this
-workstream; the build and the game run belong to the main session.
-**Branch:** `experimental/engine-native-backend` (HEAD `70d2f1a887` when
-L4-RUNTIME2 was written)
+entry that cannot run. L4-RUNTIME3 falls back on every native error, restores
+the complete volatile register state before the replay, and adds descriptor
+probe mode. No emulator build, no GPU run, no game run in this workstream;
+the build and the game run belong to the main session.
+**Branch:** `experimental/engine-native-backend` (HEAD `b110760f4c`, wave-21,
+when L4-RUNTIME3 was written)
 **Markers:** `// L4-BOOT` for the original prototype, `// L4-BOOT2` for the
 review fixes (real pipeline data, atomic apply, guest-ABI entry, packer and
 overlap fixes), `// L4-RUNTIME` for the host-module wiring, `// L4-RUNTIME2`
-for the guest-memory accessor, redirect-VA and fallback-trampoline fixes.
+for the guest-memory accessor, redirect-VA and fallback-trampoline fixes,
+`// L4-RUNTIME3` for the ABI-state-preserving fallback and descriptor probe.
 **Env gate:** `KYTY_L4_REDIRECT`, default unset = fully OFF.
+**Probe:** `KYTY_L4_PROBE_DESC=1`, default unset = no probe.
 
 L4-BOOT2 changes `core/relinker/relinker/src/pipeline/RelinkerPipeline.cpp`
 (the hook region) and `core/relinker/CMakeLists.txt`; L4-RUNTIME additionally
@@ -560,8 +564,10 @@ ff 25 00 00 00 00             ; jmp qword ptr [rip+0]
 
 `GuestAbi.cpp`'s entry is a naked SysV function: it saves RDI/RSI in
 R12/R13, calls the implementation, and when the native path could not run
-(returns `EntryResult{DescriptorErrorUnavailable, fallback=1}`) it restores
-the exact entry state and jumps to the trampoline. The absolute jump back is
+(L4-RUNTIME2: returns `EntryResult{DescriptorErrorUnavailable, fallback=1}`)
+it restores the exact entry state and jumps to the trampoline. L4-RUNTIME3
+extends the fallback to every non-success result and restores the complete
+volatile register state (§3.8). The absolute jump back is
 needed because the trampoline lives in a host allocation far outside rel32
 range. Without a published payload the behaviour is unchanged (sentinel).
 
@@ -594,6 +600,195 @@ x86-64 (the Windows entry keeps the sentinel path); the stored payload is not
 checksummed (the `'L', 6` marker plus the instruction check are the guard);
 and the direct guest read keeps the existing TOCTOU bound of every direct
 guest access in the shim.
+
+### 3.8 L4-RUNTIME3: register-faithful fallback, probe mode and the first-call evidence
+
+**Run 0x70726f6821 evidence** (`/mnt/hdd/anykyty-test/phase8-20261208/gameplay/input-0x70726f6821/game.log:31470-31471`, terminate at `:31622`):
+
+```
+[kyty-l4] dependencies installed type_table=0xa2c51a0 entries=0xa2c5760 range_check=native guest_memory=direct/backing fallback=0x7eff01afa000
+[kyty-l4] native descriptor packer executed n=1 type=0xdb854806 field2=0x8d484775 stride=0xe33b4f3d size=0x51bb750358d4806 flags=0xfe out=0xebc3288 result=0x8a6c0010 native_counter=1
+...
+  what():  sceAgcDcbSetFlip: command buffer exhausted
+```
+
+`result=0x8a6c0010` is the type gate (`type > 0x4D`).
+
+#### ABI audit of the naked entry
+
+Entry state is SysV: on entry `RSP ≡ 8 (mod 16)`, RDI = output, RSI =
+descriptor, RAX undefined, RBX/RBP/R12-R15 and RSP callee-saved.
+
+* **Stack alignment.** L4-RUNTIME3 uses six pushes (RBP, RBX, R12-R15) and
+  `sub $0x158, %rsp`. `0x158 = 344 ≡ 8 (mod 16)`, so after `8 - 0 - 8` the
+  stack is `0 (mod 16)` immediately before `call`; the callee sees `8`, as
+  required. The previous L4-RUNTIME2 frame (four pushes + 8) had the same
+  property (`8 - 0 - 8 = 0`).
+* **Callee-saved registers.** RBP/RBX/R12/R13/R14/R15 are saved by the entry
+  and popped on both exits. R12/R13 hold RDI/RSI; the C++ implementation
+  preserves RBX/R14 by the ABI and the entry never writes them. RSP is
+  restored to the entry value on both paths (`add $0x158`, six pops).
+* **The implementation sees the original RSI.** RDI/RSI are not written
+  between entry and `call KytyL4DescriptorPackerImpl`; only copies go to
+  R12/R13.
+* **Red zone.** The entry and the guest target are both non-leaf (the guest
+  calls `0x1764420`), so no caller can keep red-zone data live across the
+  call. The trampoline starts from the entry RSP and replays the prologue, so
+  the guest's own red-zone use is unchanged.
+* **Gap found and fixed.** L4-RUNTIME2 restored only RDI/RSI and the
+  callee-saved set before the replay. The guest packer's early error path
+  touches only RBX, R14 and RAX: it leaves RCX, RDX, R8-R11 and all XMM
+  registers at their entry values. Callers built with interprocedural
+  register allocation can rely on that preservation. L4-RUNTIME3 saves and
+  restores all SysV volatile registers (RAX, RCX, RDX, RSI, RDI, R8-R11 and
+  XMM0-15) around the implementation: on the native return path everything
+  except RAX (the result); on the fallback path everything, so the replay
+  starts from exactly the normal-call state. Residual: YMM upper halves (the
+  legacy SSE restores leave them as the implementation left them), MXCSR
+  status bits, and the x87 stack.
+* **Observer safety.** `Observe` is now called inside its own try/catch; a
+  diagnostic must never unwind through the naked entry.
+
+#### Error-path analysis (`LAB_0135ffdb`)
+
+From `findings/GHIDRA/decompiled/0175fe50_descriptor_packer.c`:
+
+```
+LAB_0135ffdb:
+  if (*plVar4 != lVar2) { func_0x08f68a00(); /* no return */ }
+  return uVar6;
+```
+
+`plVar4 = _DAT_0a3e9fa8` and `lVar2 = *plVar4` are loaded in the prologue.
+The block is a stack-canary check followed by a single return. It writes
+nothing to the output, changes no other state, and is reached by every error
+branch (type, size, stride, null base, alignment, helper result). The native
+implementation's error returns also leave the output untouched, so the return
+value and the output buffer are semantically identical between guest and
+native for every error class. The only guest/native differences on that path
+are the register clobber profile (above) and that the native path skips the
+canary check (the C++ runtime has its own stack protection).
+
+#### Type read (re-examined, no change)
+
+The guest reads a **full dword** at `RSI+0x0C`:
+`uVar5 = *(uint *)((longlong)unaff_RSI + 0xc); if (0x4d < (ulonglong)uVar5)`
+(disassembly `mov ebx, dword ptr [rsi+0xc]; cmp rbx, 0x4d; ja`). The
+L4-RUNTIME2 change to a `uint32_t` type read (high dword of the qword at
+`+0x08`) is correct; a 16-bit read would accept `0x10000|small` values the
+guest rejects. `NativeDescriptorPacker` documents this at the gate.
+
+#### First-call descriptor evidence
+
+The five logged fields match the bytes at guest VA `0x41AA930` exactly, byte
+for byte: `type` is the dword at `+0x0C`, `field2` at `+0x10`, `stride` at
+`+0x14`, `size` at `+0x18`, `flags` at `+0x24`. `0x41AA930` is a real guest
+function prologue (`push rbp; mov rbp,rsp; ...`), and `out=0xEBC3288` lies in
+the zero-filled BSS part of the executable's writable LOAD. So the first
+native invocation was not a normal descriptor call: RSI was a code address
+and RDI a global object.
+
+The redirect itself is correct in the run's `app.elf`
+(`/mnt/hdd/anykyty-runtime/2026-12-06-gta6/run/app.elf`, modified just before
+the run): `0x175FE50: ff 25 aa b8 08 09` = `jmp [0xA7EB700]`, the
+`.rela.plt` entry 730 is `R_X86_64_JUMP_SLOT 4wEPd7vQqB0 + 0` at
+`0xA7EB700`, and no other relocation targets that slot. The call therefore
+entered through the patched entry, and some caller passed these arguments.
+
+Two consequences worth recording:
+
+* These arguments are independent of L4. A normal run reaches the same call
+  with the same values, and the guest returns the same `0x8a6c0010`. So this
+  call alone does not explain why only the L4 run crashes.
+* The earlier blanket statement that all callers discard RAX is not true:
+  e.g. `0x43D346` does `test eax,eax; jne 0x4315C8` and `0x35DD873` does
+  `test eax,eax; jne 0x35DDC02`. Several callers do handle the error; others
+  do not.
+
+Identifying the caller of this invocation is the open question for the main
+session (probe + a GDB breakpoint on the entry, §5.2).
+
+#### Fallback diff
+
+| | L4-RUNTIME2 | L4-RUNTIME3 |
+|---|---|---|
+| Fallback condition | `result == DescriptorErrorUnavailable` | `result != DescriptorOk` (any error) |
+| Registers restored | RDI/RSI + callee-saved | all volatile GPRs + XMM0-15 + callee-saved |
+| Counters | `native_counter` only | `native_counter` (all invocations that reached the packer), `fallback_counter` (replays), `success_counter` (DescriptorOk) |
+| Log | executed line | executed line + `[kyty-l4] fallback reason=0x%08x n=%llu fallback_n=%llu success_n=%llu` (first 4 fallbacks, then every 256th; `n` is the invocation ordinal, `fallback_n` the fallback ordinal) |
+
+`native_counter` remains `L4::SnapshotCounts().NativeEngineFunctionsExecuted`:
+one per invocation that reached `NativeDescriptorPacker` (including calls that
+then fail the type gate). `fallback_counter` and `success_counter` are
+L4Runtime-local atomics. Invocations that fall back because no type table
+could be installed do not reach the packer and are counted only by
+`fallback_counter`.
+
+#### Probe design
+
+`KYTY_L4_PROBE_DESC=1` enables two throttled stderr lines per invocation
+(first 32, then every 64th), written before interpretation and after the
+packer:
+
+```
+[kyty-l4-probe] n=1 entry out=0x... desc=0x... desc28=<0x28 raw bytes hex> out16_before=<16 bytes hex>
+[kyty-l4-probe] n=1 exit  out=0x... desc=0x... out16_after=<16 bytes hex> result=0x...
+```
+
+Reads go through the installed guest-memory ops, are skipped when memory is
+not readable, and never throw. Analysis plan: the entry dump is the exact
+0x28 bytes the guest would see, so it can be replayed offline against the
+decompile semantics (`0175fe50_descriptor_packer.c`); `out16_before` versus
+`out16_after` shows whether the native path wrote the output; a descriptor
+whose fields match a guest code address identifies a non-packer caller
+immediately. The probe is diagnostic only and does not change the pack path.
+
+#### Predicted signature for the next run
+
+With fallback on any error and the probe enabled, the first invocation is
+expected to print:
+
+```
+[kyty-l4-probe] n=1 entry ... desc28=554889e55350488b1d5b3be306...
+[kyty-l4] fallback reason=0x8a6c0010 n=1 success_n=0
+[kyty-l4] native descriptor packer executed n=1 type=0xdb854806 ... result=0x8a6c0010 native_counter=1 fallback_counter=1 success_counter=0
+[kyty-l4-probe] n=1 exit ... out16_after=<unchanged> result=0x8a6c0010
+```
+
+and then the guest packer runs with the same arguments and returns the same
+`0x8a6c0010` to the caller. The prediction is **no terminate from this call**:
+either the caller handles the error, or the crash was caused by the native
+path's register clobber divergence (now removed). The remaining risk is that
+the caller expected the function at `0x41AA930` to have run (a hijacked
+callback): then neither the native packer nor the guest packer fallback does
+what it wants, and the crash would persist. The probe descriptor is what
+distinguishes these cases.
+
+#### Verification (no emulator build)
+
+* The L4 standalone test TU compiles and runs with the system compiler:
+  `L4 standalone tests passed`. It now includes a synthetic-trampoline case:
+  the naked caller loads sentinels into RDX/RCX/R8/XMM0, the entry sees a
+  descriptor with type `0x4E`, falls back to generated machine code that
+  records the registers it sees and returns `0x1234`. The test asserts the
+  return value, RDI/RSI equal to the original arguments, volatile-register
+  restoration before the replay, and volatile-register preservation for the
+  caller on both the fallback and the native success path.
+* `GuestAbi.cpp` still links as a `-fPIC` shared object with only
+  `KytyL4DescriptorPacker` in the dynamic symbol table.
+* No emulator build, no GPU run, no game run was performed.
+
+#### Risks
+
+* The fallback replay still uses the trampoline built from six displaced
+  bytes; if the caller was not a packer caller, the guest packer will make the
+  same "wrong" decision the native path did, and the real problem is the
+  caller/redirect (see above).
+* Full volatile restoration covers GPRs and XMM but not YMM upper halves,
+  MXCSR status, x87, or AVX-512 state.
+* The probe is throttled and reads guest memory; a bogus descriptor prints as
+  unreadable rather than faulting, but a race with another thread writing the
+  descriptor can still show a torn snapshot (it is diagnostic).
 
 ---
 

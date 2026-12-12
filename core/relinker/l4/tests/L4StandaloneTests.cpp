@@ -1,5 +1,6 @@
 // L4-BOOT
 // L4-BOOT2
+// L4-RUNTIME3
 #include <l4/GuestAbi.hpp>
 #include <l4/NativeDescriptorPacker.hpp>
 #include <l4/Redirect.hpp>
@@ -10,6 +11,25 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+// L4-RUNTIME3: synthetic-trampoline fallback harness state. Plain C names so
+// the naked test caller can reference them from inline assembly.
+extern "C" {
+std::uint64_t gTrampolineRdi = 0;
+std::uint64_t gTrampolineRsi = 0;
+std::uint64_t gTrampolineRdx = 0;
+std::uint64_t gTrampolineRcx = 0;
+std::uint64_t gTrampolineR8 = 0;
+std::uint64_t gTrampolineXmm0 = 0;
+std::uint64_t gAfterRdx = 0;
+std::uint64_t gAfterRcx = 0;
+std::uint64_t gAfterR8 = 0;
+std::uint64_t gAfterXmm0 = 0;
+}
 
 namespace {
 
@@ -327,6 +347,109 @@ void TestGuestAbi() {
     L4::InstallGuestAbiDependencies({&types, L4::NativeDescriptorRangeCheck, L4::DefaultGuestMemoryOps()});
 }
 
+// L4-RUNTIME3: fallback harness. A synthetic trampoline (generated machine
+// code) records the registers it sees and returns 0x1234. The naked caller
+// loads sentinels into the volatile registers the guest packer preserves on
+// its early error path, calls the entry with a descriptor whose type fails the
+// native gate (so the entry must fall back), and captures the registers after
+// the call. It proves: the trampoline ran, RSP was restored (the trampoline's
+// ret returns to the caller), RDI/RSI are the original arguments, and the
+// volatile registers survive both the fallback and the native success path.
+#if defined(__x86_64__) && !defined(_WIN32)
+
+extern "C" __attribute__((naked)) std::uint64_t CallPackerWithSentinels(std::uint64_t, std::uint64_t) {
+    __asm__ volatile(
+        "pushq %rbp\n\t"
+        "movl $0xdeadbeef, %edx\n\t"
+        "movl $0xcafebabe, %ecx\n\t"
+        "movl $0x8badf00d, %r8d\n\t"
+        "movl $0x12345678, %eax\n\t"
+        "movd %eax, %xmm0\n\t"
+        "call KytyL4DescriptorPacker\n\t"
+        "movq %rax, %r9\n\t"
+        "movq %rdx, gAfterRdx(%rip)\n\t"
+        "movq %rcx, gAfterRcx(%rip)\n\t"
+        "movq %r8, gAfterR8(%rip)\n\t"
+        "movq %xmm0, %rax\n\t"
+        "movq %rax, gAfterXmm0(%rip)\n\t"
+        "movq %r9, %rax\n\t"
+        "popq %rbp\n\t"
+        "ret\n\t");
+}
+
+std::uint64_t BuildSyntheticTrampoline() {
+    auto* page = static_cast<std::uint8_t*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (page == MAP_FAILED) return 0;
+    std::vector<std::uint8_t> code;
+    const auto store = [&](void* slot, std::initializer_list<std::uint8_t> bytes) {
+        code.push_back(0x48);
+        code.push_back(0xb8); // movabs $slot, %rax
+        const auto address = reinterpret_cast<std::uint64_t>(slot);
+        for (unsigned i = 0; i < 8; ++i) code.push_back(static_cast<std::uint8_t>(address >> (8u * i)));
+        code.insert(code.end(), bytes);
+    };
+    store(&gTrampolineRdi, {0x48, 0x89, 0x38});   // mov %rdi,(%rax)
+    store(&gTrampolineRsi, {0x48, 0x89, 0x30});   // mov %rsi,(%rax)
+    store(&gTrampolineRdx, {0x48, 0x89, 0x10});   // mov %rdx,(%rax)
+    store(&gTrampolineRcx, {0x48, 0x89, 0x08});   // mov %rcx,(%rax)
+    store(&gTrampolineR8,  {0x4c, 0x89, 0x00});   // mov %r8,(%rax)
+    store(&gTrampolineXmm0, {0x66, 0x0f, 0xd6, 0x00}); // movq %xmm0,(%rax)
+    code.insert(code.end(), {0xb8, 0x34, 0x12, 0x00, 0x00, 0xc3}); // mov $0x1234,%eax; ret
+    std::memcpy(page, code.data(), code.size());
+    if (mprotect(page, 4096, PROT_READ | PROT_EXEC) != 0) return 0;
+    return reinterpret_cast<std::uint64_t>(page);
+}
+
+void TestFallbackTrampoline() {
+    const FixtureTable types;
+    L4::InstallGuestAbiDependencies({&types, L4::NativeDescriptorRangeCheck, L4::DefaultGuestMemoryOps()});
+    const std::uint64_t trampoline = BuildSyntheticTrampoline();
+    Check(trampoline != 0, "synthetic trampoline built");
+    if (trampoline == 0) return;
+    L4::SetFallbackTrampoline(trampoline);
+
+    std::array<std::byte, 0x28> descriptor{};
+    std::array<std::byte, 16> output{};
+    const std::uint32_t badType = 0x4Eu;
+    std::memcpy(descriptor.data() + 0x0C, &badType, sizeof(badType));
+    const auto out = reinterpret_cast<std::uint64_t>(output.data());
+    const auto desc = reinterpret_cast<std::uint64_t>(descriptor.data());
+
+    gTrampolineRdi = gTrampolineRsi = gTrampolineRdx = gTrampolineRcx = gTrampolineR8 = gTrampolineXmm0 = 0;
+    gAfterRdx = gAfterRcx = gAfterR8 = gAfterXmm0 = 0;
+    Check(CallPackerWithSentinels(out, desc) == 0x1234u, "fallback returns the trampoline value");
+    Check(gTrampolineRdi == out && gTrampolineRsi == desc, "fallback preserves rdi/rsi");
+    Check(gTrampolineRdx == 0xdeadbeefu && gTrampolineRcx == 0xcafebabeu &&
+          gTrampolineR8 == 0x8badf00du && gTrampolineXmm0 == 0x12345678u,
+          "fallback restores volatile registers before replay");
+    Check(gAfterRdx == 0xdeadbeefu && gAfterRcx == 0xcafebabeu &&
+          gAfterR8 == 0x8badf00du && gAfterXmm0 == 0x12345678u,
+          "fallback leaves volatile registers intact for the caller");
+
+    // Native success path: same preservation, output written, RAX = 0.
+    std::array<std::byte, 0x28> good{};
+    const auto store = [&](const std::size_t offset, const std::uint64_t value, const std::size_t bytes) {
+        std::memcpy(good.data() + offset, &value, bytes);
+    };
+    store(0x00, 0x8000u, 8);
+    store(0x08, 0x11223344u | (std::uint64_t{1u} << 32u), 8);
+    store(0x10, 0x0u, 4);
+    store(0x14, 4u, 4);
+    store(0x18, 0x10u, 8);
+    store(0x20, 1u, 8);
+    store(0x24, 0u, 1);
+    gAfterRdx = gAfterRcx = gAfterR8 = gAfterXmm0 = 0;
+    Check(CallPackerWithSentinels(out, reinterpret_cast<std::uint64_t>(good.data())) == L4::DescriptorOk, "native success returns zero");
+    Check(gAfterRdx == 0xdeadbeefu && gAfterRcx == 0xcafebabeu &&
+          gAfterR8 == 0x8badf00du && gAfterXmm0 == 0x12345678u,
+          "native success preserves volatile registers");
+
+    L4::SetFallbackTrampoline(0);
+    munmap(reinterpret_cast<void*>(trampoline), 4096);
+}
+
+#endif
+
 void TestCounters() {
     L4::ResetCounts();
     L4::NoteNativeEngineFunctionExecuted();
@@ -371,6 +494,9 @@ int main() {
     TestDescriptorPacker();
     TestRangeCheck();
     TestGuestAbi();
+#if defined(__x86_64__) && !defined(_WIN32)
+    TestFallbackTrampoline();
+#endif
     TestCounters();
     PrintDryRun();
     if (failures != 0) {

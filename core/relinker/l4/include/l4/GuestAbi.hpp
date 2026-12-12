@@ -1,5 +1,6 @@
 // L4-BOOT2
 // L4-RUNTIME2
+// L4-RUNTIME3
 #ifndef L4_GUESTABI_HPP
 #define L4_GUESTABI_HPP
 
@@ -24,6 +25,10 @@ namespace L4 {
 // host module's post-build nid_patch step turns that export into its NID, and
 // the relinker renames the repurposed guest import to the same name, so the
 // dynamic loader binds the two by NID.
+//
+// L4-RUNTIME3: KYTY_L4_PROBE_DESC=1 enables throttled stderr probes that dump
+// the raw 0x28 descriptor bytes at entry (before interpretation) and the 16
+// output bytes before and after the native packer. Diagnostic only.
 extern "C" std::uint64_t KytyL4DescriptorPacker(std::uint64_t output, std::uint64_t descriptor);
 
 // Guest memory access used by the entry. The default performs a direct copy,
@@ -64,10 +69,16 @@ GuestAbiDependencies CurrentGuestAbiDependencies();
 // displaced entry bytes the relinker preserves next to the redirected
 // function. It replays those bytes and jumps back to the first untouched
 // guest instruction. The runtime installs it before it reads any guest table.
-// When it is set and the native entry cannot run (dependency install failed,
-// malformed table, ...), the entry jumps to it instead of returning
-// DescriptorErrorUnavailable: the guest callers of 0x175FE50 do not check RAX,
-// so a sentinel return would let them consume an unwritten output buffer. Zero
+//
+// L4-RUNTIME3: the entry now falls back on *every* non-success result, not
+// only on DescriptorErrorUnavailable. The guest at 0x175FE50 returns early on
+// every error too (LAB_0135ffdb only checks the canary and returns the code
+// without writing the output), but running the guest keeps its exact
+// caller-visible register clobber set: the native C++ path clobbers a
+// different volatile set than the small guest function, and a caller built
+// with interprocedural register allocation can depend on that set. Before the
+// jump the entry restores every SysV volatile register (RAX, RCX, RDX, RSI,
+// RDI, R8-R11, XMM0-15), so the replay starts exactly like a normal call. Zero
 // means "no trampoline" and keeps the documented fail-closed sentinel
 // behaviour.
 void SetFallbackTrampoline(std::uint64_t address);

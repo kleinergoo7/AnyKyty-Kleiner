@@ -1,5 +1,6 @@
 // L4-BOOT
 // L4-BOOT2
+// L4-RUNTIME3
 #include <l4/NativeDescriptorPacker.hpp>
 #include <l4/Redirect.hpp>
 #include <algorithm>
@@ -56,6 +57,12 @@ std::uint64_t NativeDescriptorPacker(
     const DescriptorTypeTable& types,
     const DescriptorRangeCheck rangeCheck) {
     NoteNativeEngineFunctionExecuted();
+    // L4-RUNTIME3: the guest reads a full dword at RSI+0x0C and compares it
+    // zero-extended against 0x4D (`mov ebx, dword ptr [rsi+0xc];
+    // cmp rbx, 0x4d; ja LAB_0135ffdb`). Type is uint32_t for exactly that
+    // reason; the 16-bit view would accept 0x10000|small values the guest
+    // rejects. Every failure here leaves the output untouched, matching the
+    // guest's LAB_0135ffdb (canary check, then return the code).
     if (descriptor.Type > 0x4Du) return DescriptorErrorType;
 
     const auto typeInfo = types.Lookup(static_cast<std::uint16_t>(descriptor.Type));

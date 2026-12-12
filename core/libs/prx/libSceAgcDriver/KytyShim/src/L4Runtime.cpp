@@ -1,5 +1,6 @@
 // L4-RUNTIME
 // L4-RUNTIME2
+// L4-RUNTIME3
 //
 // Runtime wiring for the L4 static redirect of the descriptor packer
 // (guest VA 0x175FE50). The relinker renames one unused guest import to
@@ -64,7 +65,15 @@ constexpr std::size_t FallbackPayloadBytes = 2 + DisplacedEntryBytes;
 std::array<std::uint64_t, TypeIndexCount> gTypeIndex{};
 std::array<std::uint8_t, TypeEntryCount * TypeEntryStride> gTypeEntries{};
 std::once_flag gInstall;
+// L4-RUNTIME3 counter semantics:
+//   gExecutions   all native entry invocations that reached the observer
+//                 (printed as the per-line n= and equal to native_counter for
+//                 every invocation that reached the native packer),
+//   gSuccesses    invocations whose native result was DescriptorOk,
+//   gFallbacks    invocations that jumped to the guest trampoline.
 std::atomic<std::uint64_t> gExecutions{0};
+std::atomic<std::uint64_t> gSuccesses{0};
+std::atomic<std::uint64_t> gFallbacks{0};
 std::atomic<std::uint64_t> gInstallFailures{0};
 
 // L4-RUNTIME2: read through the guest's own mapping when it is fully mapped.
@@ -163,9 +172,25 @@ std::uint64_t DiscoverFallbackTrampoline() {
 }
 
 // Throttled observability: the first four calls and then every 256th, so a
-// long run stays greppable without flooding game.log.
+// long run stays greppable without flooding game.log. L4-RUNTIME3 adds a
+// separate fallback line that reports the reason (the native result code) and
+// the running success/fallback counts.
 void Observe(const std::uint64_t output, const std::uint64_t descriptor, const std::uint64_t result) {
     const std::uint64_t n = gExecutions.fetch_add(1, std::memory_order_relaxed) + 1;
+    const bool ok = result == L4::DescriptorOk;
+    if (ok) gSuccesses.fetch_add(1, std::memory_order_relaxed);
+    if (!ok && L4::FallbackTrampoline() != 0) {
+        const std::uint64_t f = gFallbacks.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (f <= 4 || (f % 256) == 0) {
+            std::fprintf(stderr,
+                         "[kyty-l4] fallback reason=0x%08x n=%llu fallback_n=%llu success_n=%llu\n",
+                         static_cast<unsigned>(result & 0xffffffffu),
+                         static_cast<unsigned long long>(n),
+                         static_cast<unsigned long long>(f),
+                         static_cast<unsigned long long>(gSuccesses.load(std::memory_order_relaxed)));
+            std::fflush(stderr);
+        }
+    }
     if (n > 4 && (n % 256) != 0) return;
     const std::uint64_t field1 = ReadField(descriptor + 0x08u, 8);
     const auto type = static_cast<std::uint32_t>(field1 >> 32u);
@@ -175,11 +200,13 @@ void Observe(const std::uint64_t output, const std::uint64_t descriptor, const s
     const auto flags = static_cast<std::uint8_t>(ReadField(descriptor + 0x24u, 1));
     const auto counts = L4::SnapshotCounts();
     std::fprintf(stderr,
-                 "[kyty-l4] native descriptor packer executed n=%llu type=0x%x field2=0x%x stride=0x%x size=0x%llx flags=0x%x out=0x%llx result=0x%llx native_counter=%llu\n",
+                 "[kyty-l4] native descriptor packer executed n=%llu type=0x%x field2=0x%x stride=0x%x size=0x%llx flags=0x%x out=0x%llx result=0x%llx native_counter=%llu fallback_counter=%llu success_counter=%llu\n",
                  static_cast<unsigned long long>(n), type, field2, stride,
                  static_cast<unsigned long long>(size), flags,
                  static_cast<unsigned long long>(output), static_cast<unsigned long long>(result),
-                 static_cast<unsigned long long>(counts.NativeEngineFunctionsExecuted));
+                 static_cast<unsigned long long>(counts.NativeEngineFunctionsExecuted),
+                 static_cast<unsigned long long>(gFallbacks.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(gSuccesses.load(std::memory_order_relaxed)));
     std::fflush(stderr);
 }
 
