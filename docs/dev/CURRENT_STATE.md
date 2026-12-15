@@ -1,8 +1,8 @@
 # Current state — AnyKyty-Kleiner experimental branch
 
-**Date:** 2026-12-12 (wave-27 checkpoint; external-review report assembled)
-**Revision:** `b794f315ac` (wave27-fixup, pushed) — this docs checkpoint follows it
-**Detailed evidence:** private external-review report `audit-20261213/ANYTY-REPORT-2026-12-13.md` (10 read-only workstreams + synthesis §§11–12) diffs this state against the 2026-12-12 audit
+**Date:** 2026-12-15 (checkpoint report; no acceptance gate advanced since 2026-12-13)
+**Revision:** `23129afe25` (wave28, pushed; 0 ahead/behind origin) — this docs checkpoint follows it
+**Detailed evidence:** private checkpoint report `audit-20261215/ANYTY-CHECKPOINT-2026-12-15.md` (10 read-only workstreams + synthesis §14 + accounting) diffs this state against `audit-20261213/ANYTY-REPORT-2026-12-13.md` and the 2026-12-12 audit
 **Branch:** `experimental/engine-native-backend`
 **Master plan:** [NATIVE_BACKEND_PLAN.md](NATIVE_BACKEND_PLAN.md) (§§0–24)
 **Procedures:** [DEVELOPMENT_WORKFLOW.md](DEVELOPMENT_WORKFLOW.md)
@@ -17,20 +17,20 @@ private persistent storage (`/mnt/hdd/anykyty-test/phase8-20261208/`,
 
 | Artifact | SHA-256 (prefix) | Notes |
 |---|---|---|
-| `libSceAgcDriver.prx` | `f3ced5e1…` | wave-27 build37 (transactional deploy, receipt verified) |
+| `libSceAgcDriver.prx` | `2a148bb7…` | wave-28 build38 (transactional deploy; receipt revision `23129afe25`, verified) |
 | relinker (`opt/relinker`) | `fc84035a…` | unchanged code (redeployed identical) |
-| installed `app.elf` | `5d75d0f1…` | wave-25 L4-relinked image (zero-fill-tail import slot) |
-| baseline `app.elf` (no redirect) | `a5881357…` | reference image |
+| installed `app.elf` | `a5881357…` | baseline image (L4 matrix halted at A and rolled back; L4 image `5d75d0f1…` preserved as `app.elf.before-matrix-6831`) |
+| baseline `app.elf` (no redirect) | `a5881357…` | reference image (`app.elf.pre-l4`) |
 
 ## Milestone status
 
 | Gate | Status | Evidence |
 |---|---|---|
 | A1 — synchronized capture/replay differential validation | **Achieved** | run 6816 independent replay PASS (A 0/64 diffs) |
-| A2 — prefix-scan activation in-game | **In progress** | 6828: validated=8, ACT3 gate-open routing fired (tick 55396), replaced=0 — blocked by common shadow-mismatch conjunct (PREFIX-ACT4 fix in wave-27). 6829 re-attempt: guest clean-exited at 100 s before any prefix dispatch — inconclusive, not failed. Next: identical re-attempt 6830 |
-| A3/A4 — L4 matched on/off, ABI-correct native execution | **Partial** | Host fixtures PASS (398 checks, byte-exact + volatile preservation; YMM-upper defect documented). In-game matched A/B (L4_VALIDATION.md §3) not yet executed: A-off → B-on → C/D matrix pending |
-| G1 — ≥900 s player-controlled gameplay ≥3 FPS, no device loss/skips | **Unmet** | 6828 died device-lost at 285 s (33 skips); actual 3D ~0.2 FPS (presentation FPS is not gameplay FPS, plan §0) |
-| Acceleration milestone (§24) | **Largely delivered, verification pending** | all 7 workstreams landed wave-27 (`7462c206c5`); host fixtures pass; build37 fast-path measured (no-op: 0 links/patches vs 413/413 in wave36); transactional deploy verified. Remaining: A2 actual replacement (6829), L4 matched runs, noble clean-build timing |
+| A2 — prefix-scan activation in-game | **In progress** | 6828: validated=8, ACT3 gate-open routing fired, replaced=0 (pre-ACT4 conjunct). Post-ACT4 attempts: 6829 clean exit at 100 s before any prefix dispatch; 6830 zero prefix dispatch, ring timeout soft-recovered. `replaced>0` has never occurred in any retained log (6808–6831 + ledger). Next: persist activation evidence across runs |
+| A3/A4 — L4 matched on/off, ABI-correct native execution | **Partial** | Host fixtures PASS (398 checks; YMM-upper defect confirmed host-side). L4 executes in-game (6826: 2,816 calls; 6830: 7,424; 0 fallbacks). The A-off control (6831) exists but is NOT matched (env differs) — matrix halted at A; B/B2/C/D pending |
+| G1 — ≥900 s player-controlled gameplay ≥3 FPS, no device loss/skips | **Unmet** | Best survival ~590 s (6826); 3D gameplay FPS never demonstrated (screenshots loading-class); PM4 elimination 0.0% everywhere instrumented; device loss/wedges persist |
+| Acceleration milestone (§24) | **Partial** | Infrastructure delivered (wave-27/28): fixtures pass, ledger, verified deploy, unmasked fast build. Not met: A2 actual replacement, A3/A4 matched controls, full-`libs` before/after + clean-build timing |
 
 ## Open blockers (short form; detail in private audit §5)
 
@@ -41,10 +41,15 @@ private persistent storage (`/mnt/hdd/anykyty-test/phase8-20261208/`,
    producer/consumer contract + defer-not-skip (DEPENDENCY_CONTRACT.md).
 2. Prefix shadow evidence is in-process only; merge branch never validated
    in-game; A-tail compare artifacts were measurement artifacts (A1).
-3. Compile storms (42–32,549 skips/run) and 19.7% ccache hit; every wave
-   rebuilds 846–852 edges (413 PRX links + 413 NID patches for ~9–15 TUs).
+3. Compile storms (up to 5,372 skips in 6830, 724 blocking compiles) and
+   a frozen ccache statistic (19.7% is from Dec 10; current scripts do
+   not set `CCACHE_DIR`). Full-`libs` builds historically rebuild 846–852
+   edges (413 PRX links + 413 NID patches for ~9–15 TUs); the dev-fast
+   subset path is now 12 links + 4 patches.
 4. Three of four production compiler trees are stale; final gate tooling
    needs repair before the four-toolchain milestone.
+5. Storage is tight (HDD 98%, /home overlay 98%, SSD 91%); ~90 G of bench
+   caches older than the last five runs are archivable with confirmation.
 
 ## Acceleration milestone — live workstreams (2026-12-12)
 
@@ -65,27 +70,27 @@ fixtures; activation logic independently tested; A2 shown by actual
 guest-dispatch replacement; A3/A4 matched-control evidence; workflow +
 plan updated and verified. Research reports alone do not complete it.
 
-## Next actionable tasks (in order; full roadmap in report §12)
+## Next actionable tasks (in order; full roadmap in checkpoint report §13–14)
 
-1. **Run 6830** — A2 re-attempt identical to 6829 (stride 1, validated,
-   PREFIX-ACT4 + DEP-CONTRACT driver `f3ced5e1…`, fresh-deploy preflight).
-   Require `validated>=8`, `replaced>0`, `native_disp>0`, `[accel-dep]`
-   lines consistent with DEPENDENCY_CONTRACT §4, no new wedge/corruption.
-   If prestatus per-shape blocks the dominant shape, diagnose + wave-28 fix.
-2. **Harness honesty batch** (between runs only): ledger auto-append in
-   `run_bench_cache.sh`; `KYTY_LABEL_TRACE` allowlist/registry fix (6829
-   warning was a false positive — 49,399 trace lines emitted); skip-flush
-   on exit (`SummarizeNow` caller — 6828 logged 33 skips vs 530 true);
-   `build_fast.sh` failure unmasking; scrub private paths before any push.
-3. **L4 matched matrix** A (baseline off) → B (on) → C (force-fallback) →
-   D (import-only) per L4_VALIDATION.md §3; restore baseline `app.elf`
-   afterwards; ledger each; disposition YMM-upper zeroing.
-4. Align ACTIVATION conjunct to ACT4 (`ActivationRecord.cpp:976` still
-   pre-ACT4), then wire persisted records into the prefix dispatch site
-   (cross-restart evidence; replaces process-lifetime statics).
-5. Argsgen/visibility ACT4-analogous gate audit; B7 generation word;
-   skip elimination (seed precompilation, B8 A/B); production-tree repair
-   + clean-build timings before any G1 attempt.
+1. **Resume the L4 matrix** from the completed A-off run: B (on) → B2
+   (repeat) → C (force-fallback) → D (import-only) per L4_VALIDATION.md §3;
+   restore the baseline `app.elf` after; ledger each; disposition the
+   YMM-upper zeroing. A-off control (6831) has run but is not matched.
+2. **Persist activation evidence across runs** (align `ActivationRecord.cpp:976`
+   to ACT4, then wire records into the prefix dispatch site) so A2 stops
+   depending on a lucky timeline; then require `replaced>0` and
+   `native_disp>0` in a fresh run.
+3. **Skip elimination**: seed precompilation for late-scene pipelines
+   (6830: 724 blocking compiles), then the B8 deferred-replay A/B.
+4. **B7 generation word** in the proven-tick domain (driven by the
+   stale-generation fixture); argsgen/visibility ACT4-analogous gate audit.
+5. **Instrument honesty leftovers** (wave-28 batch landed): SIGSEGV-path
+   skip flush, 6831 mirror-counter investigation, `l4_standalone` masked
+   green, ledger `replaced` extraction; resume RE (merge RE5/RE6, one
+   targeted sprint).
+6. **Production gate**: repair the three stale compiler trees and
+   `rebuild_four`, measure clean builds (all four), only then attempt the
+   900 s G1 run. Optionally archive ~90 G of old bench caches first.
 
 Process lesson (2026-12-12): never edit a harness script while a run that
 uses it is in flight — bash reads scripts incrementally by byte offset;
