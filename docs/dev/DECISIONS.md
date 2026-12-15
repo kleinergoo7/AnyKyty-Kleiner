@@ -6,6 +6,39 @@ Newest first. This file records *why*; the master plan
 [CURRENT_STATE.md](CURRENT_STATE.md) records live status. Publication-safe:
 identifiers (revisions, run stamps) only, no proprietary content.
 
+## 2026-12-15 — Multi-language architecture fixed; L3 classified by interception point
+
+- Adopted (user directive, recorded from the 2026-12-15 checkpoint):
+  C++ for the L1–L4 runtime; GLSL/SPIR-V for native GPU kernels (offline
+  compiled, Wave64/GFX8-oriented); assembly + generated C++ wrappers for
+  L4 redirection/ABI/trampolines/register preservation/variadics; Rust
+  preserved for launcher/package tooling/shader catalog/offline analysis
+  with runtime adoption only on independently demonstrated benefit;
+  Python for RE/codegen/differential testing/automation; Java only for
+  Ghidra extensions; TLA+/PlusCal for formal models of resource
+  generations, producer–consumer dependencies, deferred execution,
+  synchronization and completion signalling, with counterexamples
+  converted into executable production regression tests; JSON/YAML for
+  typed, versioned engine-function contracts generating ABI wrappers,
+  registration records, resource declarations, shader bindings,
+  activation records and validation fixtures (reusing the existing RE
+  database and production interfaces, never parallel infrastructure).
+- **Classification decision:** a shader replacement that happens after
+  PM4 generation/decoding inside the executor is **L2**, not genuine L3.
+  Genuine L3 intercepts the enclosing engine routine before AGC/PM4
+  generation; L4 (relink-time static redirect) is pre-PM4 by
+  construction. Code identifiers are not renamed for this; it governs
+  how work is described and claimed (e.g. no "L3 replacement" claim for a
+  post-decode dispatch suppression).
+- Rejected: C#, Zig, Slang, ISPC and other additional runtimes/languages
+  without a concrete bottleneck and comparative evaluation.
+- Rationale: language sprawl and untyped interfaces are a known source
+  of the project's accretion (12k-line renderer TU, triplicated evidence
+  representations); formal models target exactly the concurrency
+  contracts that have been hardest to validate (generations, completion,
+  deferral). The decision is documentation-level: no runtime change was
+  made for it.
+
 ## 2026-12-12 — Permanent documentation set; acceleration before expansion
 
 - Adopt the five-document authoritative set: root `AGENTS.md` (binding

@@ -1635,3 +1635,82 @@ isolated fixtures; activation-state logic independently tested; A2
 demonstrated by actual guest-dispatch replacement; A3/A4 reproducible,
 correctly attributed with matched controls; workflow and this plan
 updated and verified. The milestone is not complete on reports alone.
+
+## 25. Multi-language architecture and execution rules (2026-12-15, user directive)
+
+This section fixes the project's language responsibilities and the next
+implementation priorities. It does not change any runtime behaviour by
+itself and does not supersede §§0-24 except where stated. Live status:
+[CURRENT_STATE.md](CURRENT_STATE.md); decisions: [DECISIONS.md](DECISIONS.md);
+procedures: [DEVELOPMENT_WORKFLOW.md](DEVELOPMENT_WORKFLOW.md).
+
+### 25.1 Language responsibilities
+
+| Language | Responsibility |
+|---|---|
+| C++ | Primary L1-L4 runtime: Vulkan renderer, shader recompiler, render graph, resource management, synchronization, scheduling, relinker, ABI handling |
+| GLSL/SPIR-V | Native GPU kernels and graphics passes; RX 580 Polaris/GFX8 Wave64, Mesa RADV; compiled offline and embedded |
+| Assembly + generated C++ wrappers | L4 redirection, guest-ABI interoperability, trampolines, register preservation, variadic handling |
+| Rust | Existing launcher, package tooling, shader catalog, offline analysis preserved; runtime adoption only on independently demonstrated benefit |
+| Python | Reverse engineering, code generation, differential testing, automation, benchmarking |
+| Java | Ghidra-specific extensions where necessary |
+| TLA+/PlusCal | Formal models of resource generations, producer-consumer dependencies, deferred execution, synchronization, completion signalling; counterexamples become executable production regression tests |
+| JSON/YAML | Typed, versioned engine-function contracts generating ABI wrappers, registration records, resource declarations, shader bindings, activation records and validation fixtures, reusing the RE database and production interfaces |
+
+No C#, Zig, Slang, ISPC or other runtime/language is introduced without a
+concrete bottleneck and a comparative evaluation.
+
+### 25.2 Classification rule
+
+Replacement that occurs after PM4 generation/decoding (inside the
+executor) is L2. Genuine L3 intercepts the enclosing engine routine
+before AGC/PM4 generation. L4 is relink-time static redirection
+(pre-PM4). Descriptions and claims must follow this rule.
+
+### 25.3 Immediate implementation priorities
+
+1. **Activate existing native implementations:** correct
+   `ActivationRecord` against ACT4, persist independently validated
+   evidence across runs, wire it into production, and eliminate
+   duplicated prefix-scan/visibility/args-generation activation logic.
+   Achieve actual native replacement, not more shadow-only code.
+2. **Consolidate execution architecture:** one authoritative
+   generation-aware dependency and completion contract across direct,
+   indirect, thin, deferred, native and fallback paths; eliminate
+   essential-operation skipping, stale-data execution and fabricated
+   completion.
+3. **Modularize the renderer:** incrementally extract activation,
+   dependency validation, native dispatch and deferred execution from
+   `renderCompute.cpp`; consolidate overlapping ownership, resource
+   bookkeeping and PM4 traversal without adding managers.
+4. **Advance genuine L3/L4 interception:** complete the matched L4
+   control matrix, resolve outstanding ABI defects, resume targeted RE,
+   merge outstanding RE findings, and introduce contract-driven function
+   replacement before PM4 generation.
+5. **Eliminate development bottlenecks:** extend isolated capture/replay
+   and regression fixtures, preserve fast incremental builds and
+   transactional deployment, improve pipeline precooking, repair evidence
+   accounting, prevent repeated nondeterministic runs that add no
+   information, and address storage pressure safely before further long
+   runs.
+
+### 25.4 Execution rules
+
+- Keep the 70% L3 / 20% L4 / 5% L2 / 5% L1-shared allocation, with GTA VI
+  the sole compatibility target (as in §22).
+- Maximize productive subagent concurrency without model/provider
+  restrictions, recycle slots continuously, enforce disjoint ownership.
+- Preserve: frozen renderer as reference/fallback, the optimized build
+  environment, four-toolchain portability, offline-only Windows
+  validation, licensing compliance, desktop stability, and private
+  proprietary evidence.
+- Maintain one authoritative roadmap and persistent checkpoints; reuse
+  verified work; retire superseded mechanisms; avoid research-only or
+  prototype-only cycles.
+- Measure progress through actual native execution, eliminated
+  translation work, correct advancing scene frames, input
+  responsiveness and actual rendered FPS; continue toward stable
+  player-controlled gameplay at >=3 actual FPS for 900 s with smaller
+  independently verifiable milestones along the way. Architectural
+  refactoring or language experimentation is never a substitute for
+  gameplay progress.

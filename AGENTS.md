@@ -26,7 +26,20 @@ These rules govern work on `experimental/engine-native-backend` (the engine-nati
 
 - GTA VI is the sole compatibility target. Optimize for AMD RX 580 (Polaris10/GFX8) and Mesa RADV on Linux; keep new native code behind the same engine-level HLE (L3) and static relink-time replacement (L4) architecture in [NATIVE_BACKEND_PLAN.md](docs/dev/NATIVE_BACKEND_PLAN.md). Effort allocation: ~70% L3, ~20% L4, ~5% L2, ~5% L1/shared.
 - The frozen original renderer is the correctness reference. L4 stays experimental, reversible and env-gated (default OFF). No L5/full-engine reconstruction.
+- Classify by where the replacement happens: post-PM4 shader replacement inside the executor is **L2**, not genuine L3. Genuine L3 intercepts the enclosing engine routine *before* AGC/PM4 generation. L4 is relink-time static redirection (pre-PM4).
 - Prioritize activating and integrating existing native modules (prefix scan, visibility, args generation, meshlet, render graph) over new standalone prototypes or new diagnostic infrastructure. Shared native implementations must serve both dynamic interception (L3) and static replacement (L4) where the semantics match.
+
+### Language responsibilities (binding)
+
+- **C++** is the primary language of the L1–L4 runtime: Vulkan renderer, shader recompiler, render graph, resource management, synchronization, scheduling, relinker and guest-ABI handling.
+- **GLSL/SPIR-V** carries native GPU kernels and graphics passes, optimized for RX 580 Polaris/GFX8 Wave64 on Mesa RADV. GLSL is compiled offline and embedded as SPIR-V.
+- **Assembly + generated C++ wrappers** implement L4 redirection, guest-ABI interoperability, trampolines, register preservation and variadic handling.
+- **Rust** is preserved for the existing launcher, package tooling, shader catalog and offline analysis. Runtime adoption requires independently demonstrated benefits (current policy: no Rust in the runtime).
+- **Python** covers reverse engineering, code generation, differential testing, automation and benchmarking.
+- **Java** is used only for Ghidra-specific extensions where necessary.
+- **TLA+/PlusCal** formally models resource generations, producer–consumer dependencies, deferred execution, synchronization and completion signalling; every counterexample becomes an executable production regression test.
+- **JSON/YAML** carries typed, versioned engine-function contracts that generate ABI wrappers, registration records, resource declarations, shader bindings, activation records and validation fixtures. Reuse the existing RE database and production interfaces; never create parallel infrastructure.
+- Do not introduce C#, Zig, Slang, ISPC or other runtimes/languages unless a concrete bottleneck and a comparative evaluation justify them.
 
 ### Correctness (never negotiable)
 
@@ -56,4 +69,6 @@ These rules govern work on `experimental/engine-native-backend` (the engine-nati
 
 - Avoid redundant research, repeated failed experiments, unnecessary rebuilds and idle waiting. Measure build/prepare/run/analysis/implementation-cycle times (run ledger) and reuse them.
 - One authoritative current-state document ([CURRENT_STATE.md](docs/dev/CURRENT_STATE.md)) and one master plan ([NATIVE_BACKEND_PLAN.md](docs/dev/NATIVE_BACKEND_PLAN.md)); do not append contradictory sections to superseded documents. Retire superseded diagnostics after replacements are validated; consolidate duplicate counters.
+- Progress is measured only through actual native execution, eliminated translation work, correct advancing scene frames, input responsiveness and actual rendered FPS. Refactoring or language work never substitutes for gameplay progress, and prototypes, successful builds or loading-screen FPS never count as gameplay milestones.
+- Windows validation stays offline (compile/static only); desktop stability, licensing compliance and the privacy boundary (proprietary evidence stays outside the public repository) are preserved by every change.
 - Commit and push verified checkpoints with publication-safe code and docs only. Detailed runtime evidence and reverse-engineering artifacts remain in private persistent storage; this repository links to them by identifier (hashes, run stamps), never by content.

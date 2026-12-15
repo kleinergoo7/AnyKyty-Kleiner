@@ -1,11 +1,11 @@
 # Current state — AnyKyty-Kleiner experimental branch
 
-**Date:** 2026-12-15 (checkpoint report; no acceptance gate advanced since 2026-12-13)
-**Revision:** `23129afe25` (wave28, pushed; 0 ahead/behind origin) — this docs checkpoint follows it
+**Date:** 2026-12-15 (checkpoint report + multi-language architecture directive; no acceptance gate advanced since 2026-12-13)
+**Revision:** `4f73fe74b1` (docs checkpoint; the audited code HEAD was `23129afe25` wave28; pushed, 0 ahead/behind origin)
 **Detailed evidence:** private checkpoint report `audit-20261215/ANYTY-CHECKPOINT-2026-12-15.md` (10 read-only workstreams + synthesis §14 + accounting) diffs this state against `audit-20261213/ANYTY-REPORT-2026-12-13.md` and the 2026-12-12 audit
 **Branch:** `experimental/engine-native-backend`
-**Master plan:** [NATIVE_BACKEND_PLAN.md](NATIVE_BACKEND_PLAN.md) (§§0–24)
-**Procedures:** [DEVELOPMENT_WORKFLOW.md](DEVELOPMENT_WORKFLOW.md)
+**Master plan:** [NATIVE_BACKEND_PLAN.md](NATIVE_BACKEND_PLAN.md) (§§0–25; §25 = multi-language architecture and execution rules)
+**Procedures:** [DEVELOPMENT_WORKFLOW.md](DEVELOPMENT_WORKFLOW.md) · **Decisions:** [DECISIONS.md](DECISIONS.md)
 
 This is the single concise live-status document. Update it at every
 verified checkpoint (date, revision, evidence, next actionable task).
@@ -31,6 +31,25 @@ private persistent storage (`/mnt/hdd/anykyty-test/phase8-20261208/`,
 | A3/A4 — L4 matched on/off, ABI-correct native execution | **Partial** | Host fixtures PASS (398 checks; YMM-upper defect confirmed host-side). L4 executes in-game (6826: 2,816 calls; 6830: 7,424; 0 fallbacks). The A-off control (6831) exists but is NOT matched (env differs) — matrix halted at A; B/B2/C/D pending |
 | G1 — ≥900 s player-controlled gameplay ≥3 FPS, no device loss/skips | **Unmet** | Best survival ~590 s (6826); 3D gameplay FPS never demonstrated (screenshots loading-class); PM4 elimination 0.0% everywhere instrumented; device loss/wedges persist |
 | Acceleration milestone (§24) | **Partial** | Infrastructure delivered (wave-27/28): fixtures pass, ledger, verified deploy, unmasked fast build. Not met: A2 actual replacement, A3/A4 matched controls, full-`libs` before/after + clean-build timing |
+
+## Language architecture (binding, 2026-12-15; full text plan §25, rules AGENTS.md)
+
+C++ = L1–L4 runtime (renderer, recompiler, graph, resources, sync, scheduling, relinker, ABI);
+GLSL/SPIR-V = native GPU kernels (offline-compiled, Wave64/GFX8); assembly + generated C++
+wrappers = L4 redirection/ABI/trampolines; Rust = existing launcher/tooling/offline analysis only
+(runtime adoption needs demonstrated benefit); Python = RE/codegen/differential testing/automation;
+Java = Ghidra extensions only; TLA+/PlusCal = formal models of generations, producer–consumer
+dependencies, deferral and completion (counterexamples → regression tests); JSON/YAML = typed,
+versioned engine-function contracts (reusing the RE database, no parallel infrastructure).
+No C#/Zig/Slang/ISPC without a concrete bottleneck + comparative evaluation.
+Classification: post-PM4 shader replacement = **L2**, not genuine L3; L4 is pre-PM4 static redirect.
+
+Immediate priorities (plan §25.3): (1) activate existing natives — fix ACTIVATION against ACT4,
+persist evidence across runs, wire it, deduplicate activation logic in prefix/visibility/argsgen;
+(2) one generation-aware dependency/completion contract; (3) modularize `renderCompute.cpp`
+incrementally; (4) complete the matched L4 matrix, ABI defects, RE resume + merges, contract-driven
+pre-PM4 replacement; (5) dev bottlenecks (fixtures, fast builds, deploy, precooking, evidence
+accounting, storage).
 
 ## Open blockers (short form; detail in private audit §5)
 
